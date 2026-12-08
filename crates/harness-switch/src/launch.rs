@@ -54,7 +54,6 @@ fn facts(
     format!("headroom={room} deadline={}", when(due))
 }
 
-/// The account a new session would prime, while priming is on and this minute's priming pick is still free.
 pub fn prime_candidate(
     setup: &CliSetup,
     cands: &[Candidate<'_>],
@@ -69,8 +68,6 @@ pub fn prime_candidate(
     rank::prime(cands, &setup.rules, model, now, &recent)
 }
 
-/// Which starts may prime. Only a start whose usage lines harness-switch reads and whose session it binds can show
-/// that the window started and stay put. One that continues a conversation primes only once its cache is cold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Priming {
     Off,
@@ -79,21 +76,22 @@ enum Priming {
 }
 
 fn priming(adapter: &Adapter, args: &[OsString]) -> Priming {
-    match &adapter.switching {
-        Some(switching) if (adapter.supervise)(args) => {
-            if (switching.continues)(args) {
-                Priming::ColdOnly
-            } else {
-                Priming::On
-            }
-        }
-        _ => Priming::Off,
+    let reads_usage_and_binds_the_session =
+        adapter.switching.is_some() && (adapter.supervise)(args);
+    let continues = adapter
+        .switching
+        .as_ref()
+        .is_some_and(|switching| (switching.continues)(args));
+    match (reads_usage_and_binds_the_session, continues) {
+        (false, _) => Priming::Off,
+        (true, true) => Priming::ColdOnly,
+        (true, false) => Priming::On,
     }
 }
 
 /// The account to start on. A session that ran within `sticky_seconds` stays on its account while that account can
-/// still serve it, so its prompt cache is reused. A new or cache-cold session may prime an idle account.
-/// Anything else gets the ranking's best account, or the one that unblocks first when all are blocked.
+/// still serve it, so its prompt cache is reused. Anything else gets the ranking's best account, or the one that
+/// unblocks first when all are blocked.
 fn choose<'a>(
     setup: &'a CliSetup,
     store: &Store,
@@ -323,7 +321,6 @@ mod tests {
             .expect("seed usage");
     }
 
-    /// `busy` drains first and its short window runs; `idle` and `spare` reset with no use since.
     fn world(name: &str, prime_idle_windows: bool) -> World {
         let dir = std::env::temp_dir().join(format!("hs-launch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,5 +1,3 @@
-//! What `harness-switch status` shows, as one report that renders as a table or as JSON.
-//!
 //! The JSON shape is documented in the README (`status --json`). Add fields freely; renaming or removing one is a
 //! breaking change and bumps [`JSON_VERSION`].
 
@@ -25,7 +23,6 @@ pub struct Report {
     pub new_session_max_used_percent: f64,
     pub storm_starts_per_minute: u32,
     pub prime_idle_windows: bool,
-    /// The account the next new session starts on, and why: `rank` or `prime`.
     pub next: Option<Next>,
     pub accounts: Vec<AccountReport>,
 }
@@ -33,15 +30,20 @@ pub struct Report {
 #[derive(Debug, Serialize)]
 pub struct Next {
     pub account: String,
-    pub reason: &'static str,
+    pub reason: NextReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NextReason {
+    Rank,
+    Prime,
 }
 
 #[derive(Debug, Serialize)]
 pub struct AccountReport {
     pub account: String,
-    /// 1 is best. `None` when the account takes no new sessions.
     pub rank: Option<usize>,
-    /// `None` while blocked.
     pub headroom_percent: Option<f64>,
     pub windows: Vec<WindowReport>,
     pub deadline: Option<String>,
@@ -69,9 +71,7 @@ pub struct Options {
 
 #[derive(Debug, Serialize)]
 pub struct Priming {
-    /// `running`, `idle` or `unknown`, from the CLI's own readings.
-    pub short_window: &'static str,
-    /// The clock minute of this account's last priming pick, within the last hour.
+    pub short_window: rank::ShortWindow,
     pub primed_at: Option<String>,
 }
 
@@ -100,9 +100,6 @@ fn options(account: &Account) -> Options {
     }
 }
 
-/// Every account with its usage, its place in the ranking, the sessions bound to it, and which one a new session
-/// would start on. Reads local state files only, and removes expired session bindings, start markers and priming
-/// claims.
 pub fn report(
     adapter: &Adapter,
     setup: &CliSetup,
@@ -120,8 +117,8 @@ pub fn report(
         .then(|| launch::prime_candidate(setup, &cands, &primes, None, now))
         .flatten();
     let next = match prime {
-        Some(index) => Some((index, "prime")),
-        None => order.first().map(|&index| (index, "rank")),
+        Some(index) => Some((index, NextReason::Prime)),
+        None => order.first().map(|&index| (index, NextReason::Rank)),
     };
     let accounts = setup
         .accounts
@@ -145,7 +142,7 @@ pub fn report(
             options: options(account),
             home: account.home.display().to_string(),
             priming: Priming {
-                short_window: rank::short_window(usage, now).name(),
+                short_window: rank::short_window(usage, now),
                 primed_at: primes.accounts.get(id).copied().map(clock::rfc3339),
             },
         })
@@ -166,7 +163,6 @@ pub fn report(
     }
 }
 
-/// `{"version":1,"clis":[...]}`, one entry per CLI.
 pub fn json(reports: &[Report]) -> String {
     #[derive(Serialize)]
     struct Document<'a> {
@@ -227,8 +223,8 @@ fn options_text(options: &Options) -> String {
 
 fn priming_text(priming: &Priming) -> String {
     match &priming.primed_at {
-        Some(at) => format!("{} (primed {at})", priming.short_window),
-        None => priming.short_window.to_owned(),
+        Some(at) => format!("{} (primed {at})", priming.short_window.name()),
+        None => priming.short_window.name().to_owned(),
     }
 }
 
@@ -270,7 +266,9 @@ pub fn table(report: &Report) -> String {
             priming_text(&account.priming),
             account.home.clone(),
             match next {
-                Some(next) if next.reason == "prime" => "<- next (primes its short window)",
+                Some(next) if next.reason == NextReason::Prime => {
+                    "<- next (primes its short window)"
+                }
                 Some(_) => "<- next",
                 None => "",
             }

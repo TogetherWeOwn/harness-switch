@@ -4,7 +4,7 @@
 //! `priority` (lowest first), by whether the account's short window still has room for a new session, by whether a
 //! burst of sessions just started there, and only then by the strategy's own key.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::usage::{AccountId, Usage, Window};
 
@@ -41,7 +41,6 @@ pub struct Rules {
     /// After this many sessions start on one account within a minute, the next ones prefer another account
     /// of the same priority. 0 turns this off.
     pub storm_starts_per_minute: u32,
-    /// A new session may go to an account whose short window is idle, so its countdown starts.
     pub prime_idle_windows: bool,
 }
 
@@ -199,12 +198,10 @@ pub fn pick<'a>(
         .find(|id| !exclude.contains(id))
 }
 
-/// What the CLI's own readings say about an account's short window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ShortWindow {
-    /// A short window is counting down.
     Running,
-    /// Not counting: the account never ran here, or its short window reset with no reading since.
     Idle,
     /// The latest reading did not name a short window (Claude reports only the weekly one past its warning).
     Unknown,
@@ -237,12 +234,8 @@ pub fn short_window(usage: &Usage, now: i64) -> ShortWindow {
     }
 }
 
-/// Priming skips an account whose weekly window is this full: its short window would bring back little.
 pub const PRIME_MAX_WEEKLY_USED: f64 = 0.9;
 
-/// The account a new session should prime: the best-ranked open account of the top priority whose short window
-/// is idle, whose weekly windows have room, and that was not primed recently. `None` when that account is the
-/// strategy's own pick, which starts its window anyway.
 pub fn prime(
     cands: &[Candidate<'_>],
     rules: &Rules,
@@ -526,7 +519,6 @@ mod tests {
         assert_eq!(short_window(&weekly_only, NOW), ShortWindow::Unknown);
     }
 
-    /// `busy` drains first but its short window runs; `idle` and `spare` reset with no use since.
     fn priming_pool() -> Pool {
         let idle = |weekly: f64, due: i64| {
             read_at(

@@ -8,7 +8,6 @@
 //! id, so storm control sees a burst of starts before any of them has a session id.
 //!
 //! A priming pick claims its minute in `<state>/<cli>-sessions/primes/<minute>.prime`, holding the account id.
-//! The file is created only if absent, so of a burst of starts only one primes.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,10 +21,8 @@ use crate::usage::AccountId;
 /// The window a session start counts toward storm control.
 pub const STORM_WINDOW: i64 = 60;
 
-/// At most one priming pick per clock minute, per CLI.
 pub const PRIME_SPACING: i64 = 60;
 
-/// An account is primed at most once per this many seconds, in case its primed session never reports usage.
 pub const PRIME_COOLDOWN: i64 = 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +122,6 @@ impl Sessions {
         counts
     }
 
-    /// Claims this minute's priming pick for `account`. `false` when another start already primed in it.
     pub fn claim_prime(&self, account: &AccountId, now: i64) -> io::Result<bool> {
         let dir = self.dir.join("primes");
         fs::create_dir_all(&dir)?;
@@ -140,7 +136,6 @@ impl Sessions {
         }
     }
 
-    /// Priming picks of the last [`PRIME_COOLDOWN`]. Older claims are deleted.
     pub fn primes(&self, now: i64) -> Primes {
         let mut primes = Primes {
             accounts: BTreeMap::new(),
@@ -233,12 +228,9 @@ impl Sessions {
     }
 }
 
-/// Recent priming picks of one CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Primes {
-    /// The minute each account was last primed in, as unix seconds.
     pub accounts: BTreeMap<AccountId, i64>,
-    /// Whether this minute's priming pick is still free.
     pub slot_free: bool,
 }
 

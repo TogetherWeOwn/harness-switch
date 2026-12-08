@@ -34,7 +34,7 @@ pub static ADAPTER: Adapter = Adapter {
     }),
 };
 
-/// `claude update` must run with the caller's own config folder, the one T3 Code reads the update channel from.
+/// T3 Code reads the update channel from the caller's own config folder, so `update` must run with that folder too.
 fn account_free(args: &[OsString]) -> bool {
     matches!(
         args.first().and_then(|arg| arg.to_str()),
