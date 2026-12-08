@@ -7,7 +7,7 @@ const fs = require("node:fs");
 //   version-file  a plain VERSION file holding only the version
 //   lock-package  `version = "..."` of the named package in Cargo.lock or uv.lock
 // A project with no committed version (Go: the tag is the version) lists nothing.
-const RELEASE_VERSION_FILES = [{"path": "crates/harness-switch/Cargo.toml", "kind": "cargo-toml"}, {"path": "Cargo.lock", "kind": "lock-package", "name": "harness-switch"}];
+const RELEASE_VERSION_FILES = [{"path": "crates/harness-switch/Cargo.toml", "kind": "cargo-toml"}, {"path": "crates/harness-switch-api/Cargo.toml", "kind": "cargo-toml"}, {"path": "Cargo.lock", "kind": "lock-package", "name": "harness-switch"}, {"path": "Cargo.lock", "kind": "lock-package", "name": "harness-switch-api"}];
 const VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$/;
 
 function replaceOnce(source, pattern, replacement, what) {

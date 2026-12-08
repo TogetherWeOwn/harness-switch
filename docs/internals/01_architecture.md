@@ -10,7 +10,11 @@ The wrapper chooses one account's CLI home folder and starts the official CLI wi
 
 ## No network in the wrapper
 
-The wrapper opens no sockets at all and links no HTTP client. A later crate, `crates/harness-switch-api`, may listen on `127.0.0.1` by default to serve read-only usage data. It never makes an outbound connection. `deny.toml` bans network crates for the rest of the workspace, and `cargo deny check` is part of `make check` and CI.
+The wrapper opens no sockets at all and links no HTTP client. The usage API, `crates/harness-switch-api`, is the only crate that listens. It binds loopback addresses only (default `127.0.0.1:8318`), serves read-only usage data from the wrapper's own state files, and never makes an outbound connection. See [Usage API](#usage-api). `deny.toml` bans network crates for the rest of the workspace, and `cargo deny check` is part of `make check` and CI.
+
+## Usage API
+
+`harness-switch-api` is a library plus a binary. `routes.rs` is the table of every upstream management route and what we answer (serve, stub or refuse), `api.rs` does auth and the fixed answers, `entries.rs` turns the wrapper's accounts and usage files into credential entries, and `server.rs` is the only socket code. `http.rs` holds plain request and response data, so everything above the socket is tested without one. Accounts come from the wrapper's `config::resolve` and `Store`, read on every request; nothing inside an account home is opened. The contract tests in `crates/harness-switch-api/tests` compare every route with a golden derived from the upstream CLIProxyAPI v8.1.18 source, and a strace test asserts the running process makes no `connect()` call.
 
 ## Trust boundaries
 

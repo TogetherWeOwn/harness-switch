@@ -1,0 +1,23 @@
+{
+  "_provenance": {
+    "data": "invented; no real accounts, tokens or hostnames",
+    "kind": "derived",
+    "source": "internal/api/server_management.go managementAvailable (no secret configured, or Home mode): AbortWithStatus(404), empty body",
+    "upstream": "router-for-me/CLIProxyAPI@v8.1.18"
+  },
+  "request": {
+    "headers": {
+      "Authorization": "Bearer test-management-key"
+    },
+    "method": "GET",
+    "path": "/v8/management/config"
+  },
+  "response": {
+    "body": "",
+    "headers": {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Expose-Headers": "X-CPA-VERSION, X-CPA-COMMIT, X-CPA-BUILD-DATE, X-CPA-SUPPORT-PLUGIN, X-CPA-SERVER-ID, ... (internal/api/server_middleware.go corsExposedResponseHeaders)"
+    },
+    "status": 404
+  }
+}

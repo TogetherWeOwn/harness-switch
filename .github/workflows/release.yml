@@ -294,7 +294,7 @@ jobs:
         run: node .github/scripts/set-release-version.cjs "${{ needs.preflight.outputs.package_version }}"
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin harness-switch
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin harness-switch --bin harness-switch-api
 
       - name: Package
         shell: bash
@@ -306,7 +306,7 @@ jobs:
           set -euo pipefail
           name="harness-switch-$RELEASE_VERSION-$TARGET"
           mkdir -p "release/$name"
-          cp "target/$TARGET/release/harness-switch${{ matrix.exe }}" "release/$name/"
+          cp "target/$TARGET/release/harness-switch${{ matrix.exe }}" "target/$TARGET/release/harness-switch-api${{ matrix.exe }}" "release/$name/"
           cd release
           if [[ "$ARCHIVE" == "zip" ]]; then
             7z a -tzip "$name.zip" "$name" > /dev/null

@@ -1,0 +1,33 @@
+{
+  "_provenance": {
+    "data": "invented; no real accounts, tokens or hostnames",
+    "kind": "derived",
+    "source": "plugins.go ListPlugins / pluginListResponse",
+    "upstream": "router-for-me/CLIProxyAPI@v8.1.18"
+  },
+  "request": {
+    "headers": {
+      "Authorization": "Bearer test-management-key"
+    },
+    "method": "GET",
+    "path": "/v8/management/plugins"
+  },
+  "response": {
+    "body": {
+      "plugins": [],
+      "plugins_dir": "plugins",
+      "plugins_enabled": false
+    },
+    "headers": {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Expose-Headers": "X-CPA-VERSION, X-CPA-COMMIT, X-CPA-BUILD-DATE, X-CPA-SUPPORT-PLUGIN, X-CPA-SERVER-ID, ... (internal/api/server_middleware.go corsExposedResponseHeaders)",
+      "Content-Type": "application/json; charset=utf-8",
+      "X-CPA-BUILD-DATE": "<date>",
+      "X-CPA-COMMIT": "<commit>",
+      "X-CPA-SERVER-ID": "20fb88e4-73ab-44db-b5b5-4e7120ba3368",
+      "X-CPA-SUPPORT-PLUGIN": "0",
+      "X-CPA-VERSION": "harness-switch-<ver>"
+    },
+    "status": 200
+  }
+}

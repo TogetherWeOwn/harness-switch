@@ -9,7 +9,7 @@ One entry per AI harness CLI that starts the official CLI on the subscription ac
 
 Codex has no mid-session switch because resuming a Codex session on another account is untested, and moving a session on a guess could lose it. Codex's `codex exec --json` output carries no usage numbers, only the limit message, so there the next launch learns only that the account is blocked.
 
-harness-switch is a process wrapper, not a proxy. It never reads, copies, logs or passes a token, never touches a request, and opens no sockets. It only picks which account home folder the official CLI starts with. The CLI signs in, refreshes its login and talks to its vendor by itself.
+harness-switch is a process wrapper, not a proxy. The wrapper never reads, copies, logs or passes a token, never touches a request, and opens no sockets. It only picks which account home folder the official CLI starts with. The CLI signs in, refreshes its login and talks to its vendor by itself.
 
 ## Install
 
@@ -82,6 +82,52 @@ If no account is left, your tool gets the CLI's own limit message unchanged.
 - An account blocked by a limit stays skipped until the reset time the CLI reported, even if the limit lifts earlier.
 - Windows: Ctrl-C reaches both harness-switch and the CLI; signal forwarding is Unix-only.
 - Claude Code reads auth environment variables before its home folder, so a token in the environment overrides the account harness-switch picked.
+
+## Usage API
+
+`harness-switch-api` is a second binary that serves the usage harness-switch has already recorded over a read-only HTTP API. It follows the management routes of [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (v8.1.18), so a tool that takes a CLIProxyAPI base URL and management key can list your accounts and their quota without changes. It is not a proxy: it serves no model traffic, makes no outbound connection, and reads only the wrapper's config and its own usage files, never anything inside an account home.
+
+Add an `[api]` table to the config file and start it:
+
+```toml
+[api]
+management_key_file = "/path/to/key-file"   # a file of yours that holds the key; or management_key = "..."
+# listen = "127.0.0.1:8318"                 # loopback only; the default avoids CLIProxyAPI's 8317
+# ui_path = "/path/to/management.html"      # the page to serve at /management.html
+```
+
+```sh
+harness-switch-api                 # flags: --config, --listen, --management-key-file, --ui-path (flags win)
+```
+
+Point the tool at `http://127.0.0.1:8318` with that key (`Authorization: Bearer <key>` or `X-Management-Key`). Without a key, every management route answers an empty 404, as upstream does. The server refuses to start on a non-loopback address, and answers any non-loopback peer `403 remote management disabled`. Keep the key file readable by you only.
+
+**Served (real data), in both `/v0/management` and `/v8/management`:**
+
+- `GET /auth-files` (v8: `/credentials`): one entry per account with `quota.signals` built from the recorded Claude five-hour and seven-day windows (`Anthropic-Ratelimit-Unified-5h-Utilization` and `-Reset`, and the `7d` pair). A window that has already reset is left out. A blocked account shows `unavailable`, `next_retry_after` and a cooldown. Supports `name`, `auth_index`, `page` and `page_size`.
+- `GET /config` (a minimal tree with no keys), `GET /debug` (v0), `GET /server/server-id` (v8, a stable UUID kept in the state folder), `GET /usage-statistics-enabled`.
+- `GET /management.html`, with no key as upstream does, from the file `ui_path` names. It is never downloaded. `GET /healthz`.
+
+**Stubbed (fixed empty answers, because we hold no such data):** `auth-files/models`, `api-key-usage`, `usage-queue` (always `[]`, so nothing is consumed), `api-keys`, `quota/providers`, `latest-version` (a constant, never a lookup), logs and request logs, in-flight requests, `GET /plugins`, model definitions, and the empty provider-key lists.
+
+**Refused, with a JSON error body:**
+
+- `403`: `api-call` (it would send a token to a vendor), `auth-files/download`, OAuth sign-in, token refresh and verify (`verify` sends a real vendor request), cooldown and quota reset, model refresh, the plugin store, and writes to `usage-statistics-enabled`.
+- `405 Allow: GET, HEAD, OPTIONS`: every other write (`PUT`, `PATCH`, `POST`, `DELETE`). The app is read-only.
+- `501` on `quota/fetch` (v8: `404` on `plugins/:id/quota`): there is no quota provider, because upstream fills those by calling the vendor.
+- `config.yaml` is `404`, and `/v1/*` model paths are `404`.
+
+**Left out, and why:**
+
+- `GET /usage`: upstream removed it in v6.10.0, so a plain `404` matches.
+- Redis RESP on the same port: disabled upstream in v8, and a second protocol on the socket.
+- The failed-attempt IP ban: on a loopback socket it only locks you out of your own tools. Wrong keys always get `401`.
+- Quota signals other than the two recorded windows: the status words and representative claim would be guesses, and the CLI does not output them as data.
+- Providers other than Claude: they have no adapter yet, so their `signals` stay `{}`.
+- Email and `account` on each entry: knowing them means reading a credential store. `label` is the account name.
+- Per-request counters and `recent_requests` history: nothing is proxied, so all twenty buckets are zero (labels are UTC).
+
+The `/management.html` page needs the official management UI file, which you place yourself. The page's Quota tab shows per-account errors, because it asks `api-call` to reach vendors and that is refused.
 
 ## Documentation
 

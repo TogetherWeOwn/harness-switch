@@ -1,0 +1,691 @@
+{
+  "_provenance": {
+    "data": "invented; no real accounts, tokens or hostnames",
+    "kind": "derived",
+    "source": "internal/api/handlers/management/auth_files.go (ListAuthFiles, buildAuthFileEntryLocked); sdk/cliproxy/auth/{types,quota_signals,cooldown_view}.go",
+    "upstream": "router-for-me/CLIProxyAPI@v8.1.18"
+  },
+  "request": {
+    "headers": {
+      "Authorization": "Bearer test-management-key"
+    },
+    "method": "GET",
+    "path": "/v0/management/auth-files"
+  },
+  "response": {
+    "body": {
+      "files": [
+        {
+          "account": "dummy@example.com",
+          "account_type": "oauth",
+          "auth_index": "9a1f0c3be7d24455",
+          "cooldowns": [],
+          "disabled": false,
+          "email": "dummy@example.com",
+          "failed": 0,
+          "id": "antigravity-dummy@example.com",
+          "label": "dummy@example.com",
+          "name": "antigravity-dummy@example.com",
+          "project_id": "dummy-project-0001",
+          "provider": "antigravity",
+          "quota": {
+            "signals": {}
+          },
+          "recent_requests": [
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:20-21:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:30-21:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:40-21:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:50-22:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:00-22:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:10-22:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:20-22:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:30-22:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:40-22:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:50-23:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:00-23:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:10-23:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:20-23:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:30-23:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:40-23:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:50-00:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:00-00:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:10-00:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:20-00:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:30-00:40"
+            }
+          ],
+          "runtime_only": true,
+          "size": 0,
+          "source": "memory",
+          "status": "active",
+          "status_message": "",
+          "success": 0,
+          "type": "antigravity",
+          "unavailable": false
+        },
+        {
+          "account": "alice@example.com",
+          "account_type": "oauth",
+          "auth_index": "b799da203df01af5",
+          "cooldowns": [],
+          "disabled": false,
+          "email": "alice@example.com",
+          "failed": 0,
+          "id": "claude-alice@example.com",
+          "label": "alice@example.com",
+          "name": "claude-alice@example.com",
+          "provider": "claude",
+          "quota": {
+            "observed_at": "2026-12-08T00:29:58Z",
+            "signals": {
+              "Anthropic-Ratelimit-Unified-5h-Reset": "1796693400",
+              "Anthropic-Ratelimit-Unified-5h-Status": "allowed",
+              "Anthropic-Ratelimit-Unified-5h-Utilization": "0.42",
+              "Anthropic-Ratelimit-Unified-7d-Reset": "1797035400",
+              "Anthropic-Ratelimit-Unified-7d-Status": "allowed",
+              "Anthropic-Ratelimit-Unified-7d-Utilization": "0.53",
+              "Anthropic-Ratelimit-Unified-Representative-Claim": "five_hour",
+              "Anthropic-Ratelimit-Unified-Reset": "1796693400",
+              "Anthropic-Ratelimit-Unified-Status": "allowed"
+            }
+          },
+          "recent_requests": [
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:20-21:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:30-21:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:40-21:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:50-22:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:00-22:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:10-22:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:20-22:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:30-22:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:40-22:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:50-23:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:00-23:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:10-23:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:20-23:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:30-23:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:40-23:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:50-00:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:00-00:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:10-00:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:20-00:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:30-00:40"
+            }
+          ],
+          "runtime_only": true,
+          "size": 0,
+          "source": "memory",
+          "status": "active",
+          "status_message": "",
+          "success": 0,
+          "type": "claude",
+          "unavailable": false
+        },
+        {
+          "account": "disabled@example.com",
+          "account_type": "oauth",
+          "auth_index": "c62b935696257364",
+          "cooldowns": [],
+          "disabled": true,
+          "email": "disabled@example.com",
+          "failed": 0,
+          "id": "claude-disabled@example.com",
+          "label": "disabled@example.com",
+          "name": "claude-disabled@example.com",
+          "provider": "claude",
+          "quota": {
+            "signals": {}
+          },
+          "recent_requests": [
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:20-21:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:30-21:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:40-21:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:50-22:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:00-22:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:10-22:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:20-22:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:30-22:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:40-22:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:50-23:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:00-23:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:10-23:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:20-23:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:30-23:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:40-23:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:50-00:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:00-00:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:10-00:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:20-00:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:30-00:40"
+            }
+          ],
+          "runtime_only": true,
+          "size": 0,
+          "source": "memory",
+          "status": "disabled",
+          "status_message": "",
+          "success": 0,
+          "type": "claude",
+          "unavailable": false
+        },
+        {
+          "account": "codex-user@example.com",
+          "account_type": "oauth",
+          "auth_index": "2eff6fcd14d4e964",
+          "cooldowns": [],
+          "disabled": false,
+          "email": "codex-user@example.com",
+          "failed": 0,
+          "id": "codex-codex-user@example.com-plus",
+          "id_token": {
+            "plan_type": "plus"
+          },
+          "label": "codex-user@example.com",
+          "name": "codex-codex-user@example.com-plus",
+          "provider": "codex",
+          "quota": {
+            "observed_at": "2026-12-08T00:29:58Z",
+            "signals": {
+              "X-Codex-Active-Limit": "codex",
+              "X-Codex-Credits-Has-Credits": "False",
+              "X-Codex-Plan-Type": "plus",
+              "X-Codex-Primary-Reset-After-Seconds": "3600",
+              "X-Codex-Primary-Reset-At": "1796693400",
+              "X-Codex-Primary-Used-Percent": "12",
+              "X-Codex-Primary-Window-Minutes": "300",
+              "X-Codex-Secondary-Reset-After-Seconds": "345600",
+              "X-Codex-Secondary-Reset-At": "1797035400",
+              "X-Codex-Secondary-Used-Percent": "40",
+              "X-Codex-Secondary-Window-Minutes": "10080"
+            }
+          },
+          "recent_requests": [
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:20-21:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:30-21:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:40-21:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:50-22:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:00-22:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:10-22:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:20-22:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:30-22:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:40-22:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:50-23:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:00-23:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:10-23:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:20-23:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:30-23:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:40-23:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:50-00:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:00-00:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:10-00:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:20-00:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:30-00:40"
+            }
+          ],
+          "runtime_only": true,
+          "size": 0,
+          "source": "memory",
+          "status": "active",
+          "status_message": "",
+          "success": 0,
+          "type": "codex",
+          "unavailable": false
+        },
+        {
+          "account": "dummy@example.com",
+          "account_type": "oauth",
+          "auth_index": "51d0aa7e22c9b610",
+          "cooldowns": [],
+          "disabled": false,
+          "email": "dummy@example.com",
+          "failed": 0,
+          "id": "devin-dummy@example.com",
+          "label": "dummy@example.com",
+          "name": "devin-dummy@example.com",
+          "provider": "devin",
+          "quota": {
+            "signals": {}
+          },
+          "recent_requests": [
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:20-21:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:30-21:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:40-21:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "21:50-22:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:00-22:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:10-22:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:20-22:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:30-22:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:40-22:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "22:50-23:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:00-23:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:10-23:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:20-23:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:30-23:40"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:40-23:50"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "23:50-00:00"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:00-00:10"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:10-00:20"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:20-00:30"
+            },
+            {
+              "failed": 0,
+              "success": 0,
+              "time": "00:30-00:40"
+            }
+          ],
+          "runtime_only": true,
+          "size": 0,
+          "source": "memory",
+          "status": "active",
+          "status_message": "",
+          "success": 0,
+          "type": "devin",
+          "unavailable": false
+        }
+      ],
+      "observed_at": "2026-12-08T00:30:00Z"
+    },
+    "headers": {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Expose-Headers": "X-CPA-VERSION, X-CPA-COMMIT, X-CPA-BUILD-DATE, X-CPA-SUPPORT-PLUGIN, X-CPA-SERVER-ID, ... (internal/api/server_middleware.go corsExposedResponseHeaders)",
+      "Content-Type": "application/json; charset=utf-8",
+      "X-CPA-BUILD-DATE": "<date>",
+      "X-CPA-COMMIT": "<commit>",
+      "X-CPA-SERVER-ID": "20fb88e4-73ab-44db-b5b5-4e7120ba3368",
+      "X-CPA-SUPPORT-PLUGIN": "0",
+      "X-CPA-VERSION": "harness-switch-<ver>"
+    },
+    "status": 200
+  }
+}
