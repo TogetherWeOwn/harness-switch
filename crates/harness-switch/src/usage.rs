@@ -61,6 +61,23 @@ pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     }
 }
 
+/// How long a limit blocks an account when the CLI gave no reset time and no known window is full.
+const UNKNOWN_RESET_WAIT: i64 = 3600;
+
+/// When a limit lifts: the reset time the CLI reported, else the latest reset among windows that are full,
+/// else a short wait, so a limit never blocks an account for ever.
+pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now: i64) -> i64 {
+    reported
+        .or_else(|| {
+            windows
+                .values()
+                .filter(|window| window.used >= 1.0 && window.resets_at > now)
+                .map(|window| window.resets_at)
+                .max()
+        })
+        .unwrap_or(now + UNKNOWN_RESET_WAIT)
+}
+
 /// Remaining fraction of the tightest window, or `None` while the account is blocked.
 pub fn headroom(usage: &Usage, now: i64) -> Option<f64> {
     if usage.blocked_until.is_some_and(|until| until > now) {
@@ -280,6 +297,19 @@ mod tests {
             ("b", usage_with(&[], Some(NOW + 100))),
         ]);
         assert_eq!(soonest_unblocked(&all), Some(id("b")));
+    }
+
+    #[test]
+    fn block_end_prefers_the_reported_time_then_full_windows_then_a_short_wait() {
+        let windows: BTreeMap<_, _> = [
+            ("five_hour".to_owned(), window(1.0, NOW + 100)),
+            ("seven_day".to_owned(), window(0.3, NOW + 9_000)),
+            ("old".to_owned(), window(1.0, NOW - 5)),
+        ]
+        .into();
+        assert_eq!(block_end(&windows, Some(NOW + 7), NOW), NOW + 7);
+        assert_eq!(block_end(&windows, None, NOW), NOW + 100);
+        assert_eq!(block_end(&BTreeMap::new(), None, NOW), NOW + 3600);
     }
 
     #[test]

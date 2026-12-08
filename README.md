@@ -1,6 +1,13 @@
 # harness-switch
 
-One entry per AI harness CLI that starts the official CLI on the subscription account with the most usage left, and moves a running session to the next account when one hits its usage limit. Claude Code is supported today. Codex, Antigravity, Muse and Devin are planned, one adapter each.
+One entry per AI harness CLI that starts the official CLI on the subscription account with the most usage left. For Claude Code it also moves a running session to the next account when one hits its usage limit. Claude Code and Codex are supported today. Antigravity, Muse and Devin are planned, one adapter each.
+
+| CLI | Entry | Account is chosen | Usage comes from | When the account hits its limit |
+| --- | --- | --- | --- | --- |
+| Claude Code | `harness-switch claude` | at launch | `rate_limit_event` lines in stream-json output | the session moves to the next account |
+| Codex | `harness-switch codex` | at launch | `account/rateLimits/updated` from `codex app-server` | the account is marked blocked until its reset, so the next launch uses another one; the running session is not moved |
+
+Codex has no mid-session switch because resuming a Codex session on another account is untested, and moving a session on a guess could lose it. Codex's `codex exec --json` output carries no usage numbers, only the limit message, so there the next launch learns only that the account is blocked.
 
 harness-switch is a process wrapper, not a proxy. It never reads, copies, logs or passes a token, never touches a request, and opens no sockets. It only picks which account home folder the official CLI starts with. The CLI signs in, refreshes its login and talks to its vendor by itself.
 
@@ -10,17 +17,18 @@ Download the archive for your platform from the [releases page](https://github.c
 
 ## Set up accounts
 
-With no setup at all, harness-switch knows one account: the CLI's own default home, found the way the CLI finds it (for Claude Code, `$CLAUDE_CONFIG_DIR`, else `~/.claude`).
+With no setup at all, harness-switch knows one account: the CLI's own default home, found the way the CLI finds it (for Claude Code, `$CLAUDE_CONFIG_DIR`, else `~/.claude`; for Codex, `$CODEX_HOME`, else `~/.codex`).
 
 Add more accounts with the CLI's own login:
 
 ```sh
 harness-switch account add claude work
 harness-switch account add claude personal
+harness-switch account add codex work
 harness-switch account list claude
 ```
 
-`account add` creates a home under the app's data folder (`accounts/claude/<name>/`), links its `projects/` folder to the default home's `projects/` so every account sees the same sessions, and runs `claude auth login` with that home. Run it again to sign the account in again.
+`account add` creates a home under the app's data folder (`accounts/<cli>/<name>/`), links one folder of it to the same folder in the default home so every account sees the same sessions (`projects/` for Claude Code, `sessions/` for Codex, nothing else), and runs the CLI's own login with that home (`claude auth login`, `codex login`). Run it again to sign the account in again.
 
 If your accounts already live somewhere else, list their homes in the config file instead. Explicit `homes` replace the default and app-managed accounts; their order breaks ties:
 
@@ -34,7 +42,7 @@ homes = ["/srv/claude/a", "/srv/claude/b"]
 # default_account = false          # drop the CLI's default home from the pool
 ```
 
-For sessions to move between accounts, the homes must share one `projects/` folder (a symlink or junction to the same place). `account add` does this for you; for explicit homes, link them yourself.
+Codex has the same table, `[codex]`. For sessions to move between accounts, the homes must share one `projects/` folder (Claude Code) or `sessions/` folder (Codex), a symlink or junction to the same place. `account add` does this for you; for explicit homes, link them yourself.
 
 `HARNESS_SWITCH_CONFIG`, `HARNESS_SWITCH_DATA_DIR` and `HARNESS_SWITCH_STATE_DIR` override the config file, data folder and state folder.
 
@@ -44,11 +52,15 @@ Run the CLI through the wrapper: `harness-switch claude <args>`, or call it thro
 
 To give a tool such as T3 Code or an Agent SDK app one Claude entry, point the entry's Claude binary path at `harness-switch-claude` and leave its home folder unset. `harness-switch status claude` shows each account's last known usage and which account the next start will use.
 
+The same works for Codex: point the Codex entry's binary path at `harness-switch-codex` (T3 Code starts `codex app-server`, one process for all threads, so the account is chosen when that process starts).
+
 ## How the account is chosen
 
-At every start harness-switch reads its own per-account usage files and picks the account with the most headroom: 1 minus the highest used share of its windows (Claude: five-hour and seven-day). A window whose reset time has passed counts as empty. An account blocked by a limit is skipped until its reset time. An account with no data yet counts as unused, so it gets tried and learns its numbers. Ties go to the earlier account.
+At every start harness-switch reads its own per-account usage files and picks the account with the most headroom: 1 minus the highest used share of its windows (Claude: five-hour and seven-day; Codex: its primary and secondary windows). A window whose reset time has passed counts as empty. An account blocked by a limit is skipped until its reset time. An account with no data yet counts as unused, so it gets tried and learns its numbers. Ties go to the earlier account.
 
 The numbers come only from the CLI's own output. When Claude Code runs with `--output-format stream-json`, it prints `rate_limit_event` lines with each window's used share and reset time. harness-switch copies those numbers to `<state folder>/claude/<account>.json` and passes the lines on unchanged. It never asks a vendor for usage. Each start and switch is logged, without any stream content, to `<state folder>/claude.log`.
+
+Codex prints the same facts in two places harness-switch reads: `codex app-server` sends `account/rateLimits/updated` notifications (used percent and reset time of its primary and secondary windows) and an `error` notification with `usageLimitExceeded` when the limit is hit, and `codex exec --json` prints the limit message as an `error` or `turn.failed` line. harness-switch copies stdout to your tool byte for byte, in both modes, and records the numbers in `<state folder>/codex/<account>.json`. A limit blocks the account until its window resets. When the limit line gives no reset time (`codex exec --json`), harness-switch uses the reset of a window it already saw at 100 percent, else one hour. Codex's other modes (the interactive UI, `codex exec` without `--json`) pass straight through and record nothing.
 
 ## How switching works
 
@@ -65,7 +77,8 @@ If no account is left, your tool gets the CLI's own limit message unchanged.
 
 - The reply that hits the limit is cut off. The next account continues from the saved session after the message `continue`, so the model sees the cut and picks up from there.
 - Any other mode (the interactive terminal UI, `-p` with text output) picks the account at start only and cannot switch mid-session.
-- Usage is known only for accounts that have run through harness-switch in stream-json mode. A fresh account shows no data until its first run.
+- Codex never switches mid-session. When an account hits its limit the turn ends with Codex's own limit message, and the next launch uses another account. Only the account-wide limit blocks an account; a limit on a single model does not.
+- Usage is known only for accounts that have run through harness-switch in stream-json mode (Codex: `app-server` or `exec --json`). A fresh account shows no data until its first run.
 - An account blocked by a limit stays skipped until the reset time the CLI reported, even if the limit lifts earlier.
 - Windows: Ctrl-C reaches both harness-switch and the CLI; signal forwarding is Unix-only.
 - Claude Code reads auth environment variables before its home folder, so a token in the environment overrides the account harness-switch picked.

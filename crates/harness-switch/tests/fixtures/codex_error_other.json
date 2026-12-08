@@ -1,0 +1,1 @@
+{"method":"error","params":{"error":{"message":"Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.","codexErrorInfo":"contextWindowExceeded","additionalDetails":null,"misalignment":null},"willRetry":false,"threadId":"019b0000-0000-7000-8000-000000000001","turnId":"019b0000-0000-7000-8000-000000000002"}}

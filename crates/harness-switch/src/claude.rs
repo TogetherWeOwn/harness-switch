@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use crate::adapter::{Adapter, Replay, Signal};
+use crate::adapter::{Adapter, Replay, Signal, Switching};
 use crate::usage::{UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
@@ -16,10 +16,12 @@ pub static ADAPTER: Adapter = Adapter {
     login_args: &["auth", "login"],
     supervise,
     classify,
-    session_id_arg,
-    resume_args,
-    continue_line,
-    replay,
+    switching: Some(Switching {
+        session_id_arg,
+        resume_args,
+        continue_line,
+        replay,
+    }),
 };
 
 /// Where the CLI keeps its state when `CLAUDE_CONFIG_DIR` is unset.

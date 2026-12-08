@@ -1,8 +1,10 @@
 //! Stand-in for a vendor CLI, driven by the e2e tests. It never reads anything inside its home directory.
 //!
-//! It names itself after the last component of `CLAUDE_CONFIG_DIR` and keeps notes in `$FAKE_DIR`:
+//! It names itself after the last component of `CLAUDE_CONFIG_DIR` or `CODEX_HOME` and keeps notes in `$FAKE_DIR`:
 //! `<name>.args` (its arguments, one per line), `<name>.stdin` (every stdin line) and `login.txt`.
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `exit3` or `die`.
+//! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
+//! every byte it writes to stdout in `<name>.out`.
 
 use std::env;
 use std::ffi::OsString;
@@ -13,6 +15,11 @@ use std::path::{Path, PathBuf};
 const REJECTED: &str = include_str!("../fixtures/rate_limit_rejected.json");
 const ASSISTANT_LIMIT: &str = include_str!("../fixtures/assistant_limit.json");
 const RESULT_LIMIT: &str = include_str!("../fixtures/result_limit.json");
+const CODEX_UPDATED: &str = include_str!("../fixtures/codex_rate_limits_updated.json");
+const CODEX_REACHED: &str = include_str!("../fixtures/codex_rate_limits_reached.json");
+const CODEX_ERROR_LIMIT: &str = include_str!("../fixtures/codex_error_usage_limit.json");
+const CODEX_EXEC_ERROR: &str = include_str!("../fixtures/codex_exec_error.json");
+const CODEX_EXEC_FAILED: &str = include_str!("../fixtures/codex_exec_turn_failed.json");
 
 fn emit(line: &str) {
     let mut out = io::stdout().lock();
@@ -49,13 +56,100 @@ fn finish_ok(name: &str, session: &str) {
     ));
 }
 
+fn behavior_of(name: &str, dir: &Path) -> String {
+    fs::read_to_string(dir.join(format!("{name}.behavior")))
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_else(|_| "ok".to_owned())
+}
+
+/// Writes raw bytes to stdout and keeps a copy in `<name>.out`, so a test can compare what the host received.
+fn put(name: &str, dir: &Path, bytes: &[u8]) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(bytes);
+    let _ = out.flush();
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("{name}.out")))
+    {
+        let _ = file.write_all(bytes);
+    }
+}
+
+fn put_line(name: &str, dir: &Path, line: &str) {
+    put(name, dir, format!("{}\n", line.trim_end()).as_bytes());
+}
+
+/// `codex app-server` over stdio: answers `initialize`, and a `turn/start` request with a usage snapshot
+/// and then either a reply or the limit error.
+fn codex_app_server(name: &str, dir: &Path) -> i32 {
+    let behavior = behavior_of(name, dir);
+    for line in io::stdin().lock().lines().map_while(Result::ok) {
+        append(&dir.join(format!("{name}.stdin")), &line);
+        let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
+        match request["method"].as_str() {
+            Some("initialize") => put_line(
+                name,
+                dir,
+                &serde_json::json!({"id": request["id"], "result": {"userAgent": "fake"}})
+                    .to_string(),
+            ),
+            Some("turn/start") => {
+                put_line(name, dir, CODEX_UPDATED);
+                if behavior == "limited" {
+                    put_line(name, dir, CODEX_REACHED);
+                    put_line(name, dir, CODEX_ERROR_LIMIT);
+                } else {
+                    put_line(
+                        name,
+                        dir,
+                        &format!(
+                            r#"{{"method":"item/agentMessage/delta","params":{{"delta":"ok from {name}"}}}}"#
+                        ),
+                    );
+                }
+                put_line(
+                    name,
+                    dir,
+                    r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"completed"}}}"#,
+                );
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
+/// `codex exec --json`: JSON lines, one line that is not JSON and an unterminated last line, like a CLI that is cut short.
+fn codex_exec_json(name: &str, dir: &Path) -> i32 {
+    put_line(name, dir, r#"{"type":"thread.started","thread_id":"t"}"#);
+    put(name, dir, b"warning \xff not json\n");
+    if behavior_of(name, dir) == "limited" {
+        put_line(name, dir, CODEX_EXEC_ERROR);
+        put_line(name, dir, CODEX_EXEC_FAILED);
+        return 1;
+    }
+    put_line(
+        name,
+        dir,
+        &format!(
+            r#"{{"type":"item.completed","item":{{"id":"item_0","type":"agent_message","text":"ok from {name}"}}}}"#
+        ),
+    );
+    put_line(
+        name,
+        dir,
+        r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#,
+    );
+    put(name, dir, b"tail");
+    0
+}
+
 fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
     let session = flag_value(args, "--session-id")
         .or_else(|| flag_value(args, "--resume"))
         .unwrap_or_default();
-    let behavior = fs::read_to_string(dir.join(format!("{name}.behavior")))
-        .map(|text| text.trim().to_owned())
-        .unwrap_or_else(|_| "ok".to_owned());
+    let behavior = behavior_of(name, dir);
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         append(&dir.join(format!("{name}.stdin")), &line);
         if line.contains(r#""subtype":"initialize""#) {
@@ -131,7 +225,13 @@ fn main() {
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    let home = PathBuf::from(env::var_os("CLAUDE_CONFIG_DIR").unwrap_or_default());
+    let codex_home = env::var_os("CODEX_HOME");
+    let is_codex = codex_home.is_some();
+    let home = PathBuf::from(
+        codex_home
+            .or_else(|| env::var_os("CLAUDE_CONFIG_DIR"))
+            .unwrap_or_default(),
+    );
     let name = home
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -140,8 +240,13 @@ fn main() {
     if !dir.as_os_str().is_empty() {
         let _ = fs::write(dir.join(format!("{name}.args")), args.join("\n"));
     }
-    let code = if args.first().map(String::as_str) == Some("auth") {
+    let first = args.first().map(String::as_str);
+    let code = if matches!(first, Some("auth" | "login")) {
         login(&dir, &home, &args)
+    } else if is_codex && first == Some("app-server") {
+        codex_app_server(&name, &dir)
+    } else if is_codex && args.iter().any(|arg| arg == "--json") {
+        codex_exec_json(&name, &dir)
     } else if args.iter().any(|arg| arg.contains("stream-json")) {
         stream(&name, &dir, &args)
     } else {
