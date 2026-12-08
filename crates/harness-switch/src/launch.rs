@@ -5,7 +5,7 @@ use crate::adapter::Adapter;
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::store::Store;
-use crate::supervise;
+use crate::{observe, supervise};
 use crate::usage;
 
 /// The account to start on: most headroom, or the one that unblocks first when all are blocked.
@@ -42,7 +42,10 @@ pub fn launch(
 ) -> i32 {
     let account = choose(setup, store, clock::now());
     if (adapter.supervise)(&args) {
-        return supervise::run(adapter, setup, store, args, account);
+        return match &adapter.switching {
+            Some(switching) => supervise::run(adapter, switching, setup, store, args, account),
+            None => observe::run(adapter, setup, store, &args, account),
+        };
     }
     passthrough(adapter, setup, account, &args)
 }

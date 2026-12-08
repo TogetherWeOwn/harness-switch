@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use crate::adapter::{Adapter, Replay, Signal};
+use crate::adapter::{Adapter, Replay, Signal, Switching};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::machine::{Machine, Step};
@@ -95,7 +95,7 @@ fn with_newline(line: &[u8]) -> Vec<u8> {
     owned
 }
 
-fn pump_stdin(adapter: &Adapter, shared: &Shared) {
+fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
     loop {
@@ -103,7 +103,7 @@ fn pump_stdin(adapter: &Adapter, shared: &Shared) {
         if !matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
         }
-        let replay = (adapter.replay)(&line);
+        let replay = replay_of(&line);
         let mut link = lock(&shared.link);
         if let Replay::Keep { slot, request_id } = replay {
             link.replay.record(slot, request_id, with_newline(&line));
@@ -133,6 +133,7 @@ struct Switched {
 
 struct Supervisor<'a> {
     adapter: &'static Adapter,
+    switching: &'static Switching,
     setup: &'a CliSetup,
     store: &'a Store,
     args: Vec<OsString>,
@@ -148,6 +149,7 @@ struct Supervisor<'a> {
 /// Returns the exit code to use.
 pub fn run(
     adapter: &'static Adapter,
+    switching: &'static Switching,
     setup: &CliSetup,
     store: &Store,
     args: Vec<OsString>,
@@ -173,13 +175,14 @@ pub fn run(
     });
     proc::forward_signals(Arc::clone(&shared.pid));
     let pump_shared = Arc::clone(&shared);
-    thread::spawn(move || pump_stdin(adapter, &pump_shared));
+    thread::spawn(move || pump_stdin(switching.replay, &pump_shared));
 
     let mut supervisor = Supervisor {
         adapter,
+        switching,
         setup,
         store,
-        session: (adapter.session_id_arg)(&args),
+        session: (switching.session_id_arg)(&args),
         args,
         shared,
         child: spawned.child,
@@ -276,7 +279,7 @@ impl Supervisor<'_> {
             ),
         );
         self.tried.push(next_id.clone());
-        let resumed = (self.adapter.resume_args)(&self.args, &session);
+        let resumed = (self.switching.resume_args)(&self.args, &session);
         let spawned = match spawn(self.adapter, self.setup, next, &resumed) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -299,7 +302,7 @@ impl Supervisor<'_> {
             replayed.push(entry.request_id.clone());
         }
         let _ = stdin
-            .write_all(&(self.adapter.continue_line)(&session))
+            .write_all(&(self.switching.continue_line)(&session))
             .and_then(|()| stdin.flush());
         // Dropping stdin tells the child the host is done, as the host already told the old one.
         link.stdin = (!link.host_closed).then_some(stdin);

@@ -1,0 +1,1 @@
+{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex_other","limitName":"codex_other","normalModelSlug":null,"primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":1796706000},"secondary":null,"credits":null,"individualLimit":null,"spendControlReached":null,"planType":"plus","rateLimitReachedType":"rate_limit_reached"}}}
