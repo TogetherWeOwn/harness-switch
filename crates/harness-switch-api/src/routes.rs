@@ -25,10 +25,16 @@ const fn refuse(status: u16, error: &'static str) -> Refusal {
     }
 }
 
+/// What `api-call` answers for anything that is not a usage read it can serve from recorded state.
 pub static API_CALL: Refusal = refuse(
     403,
     "harness-switch is read-only and never proxies or exports credentials",
 );
+pub static UNKNOWN_AUTH_INDEX: Refusal = Refusal {
+    status: 404,
+    error: "auth credential not found for auth_index",
+    code: None,
+};
 pub static DOWNLOAD: Refusal = refuse(403, "credential download is disabled");
 pub static SIGN_IN: Refusal = refuse(
     403,
@@ -104,6 +110,8 @@ pub enum Writes {
     /// Anything but GET/HEAD answers 405 with an `Allow` header.
     NotAllowed,
     Refuse(&'static Refusal),
+    /// S: `POST` is a usage read answered from recorded state; every other write is refused.
+    UsageRead(&'static Refusal),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -193,7 +201,14 @@ static TABLE: &[(&str, &str, Route)] = &[
             writes: Writes::Refuse(&STATS_WRITE),
         },
     ),
-    ("/api-call", "/requests/api-call", refused(&API_CALL)),
+    (
+        "/api-call",
+        "/requests/api-call",
+        Route {
+            get: Some(Act::Refuse(&API_CALL)),
+            writes: Writes::UsageRead(&API_CALL),
+        },
+    ),
     ("/quota/fetch", "", refused(&QUOTA_FETCH)),
     ("/quota/providers", "", read(Act::QuotaProviders)),
     ("/quota/reset", "", refused(&RESET)),

@@ -10,6 +10,7 @@ use harness_switch::config;
 use harness_switch::paths::Paths;
 use serde_json::{Value, json};
 
+use crate::api_call;
 use crate::entries::{self, Generation};
 use crate::http::{Request, Response};
 use crate::routes::{self, Act, Ns, Refusal, Route, Writes};
@@ -222,6 +223,28 @@ impl Api {
         match route.writes {
             Writes::NotAllowed => not_allowed(),
             Writes::Refuse(refused) => refusal(refused),
+            Writes::UsageRead(refused) if request.method == "POST" => {
+                self.usage_read(request, refused)
+            }
+            Writes::UsageRead(refused) => refusal(refused),
+        }
+    }
+
+    /// `api-call`: answers a usage read from the recorded state. Nothing leaves this process, and the
+    /// request's `header` is never read.
+    fn usage_read(&self, request: &Request, refused: &Refusal) -> Response {
+        let Some(index) = api_call::usage_read(&request.body) else {
+            return refusal(refused);
+        };
+        let Ok((clis, _)) = config::load_file(&self.paths.config_file) else {
+            return error(500, "cannot read the harness-switch config");
+        };
+        let Some((cli, usage)) = entries::usage_of(&self.paths, &clis, &index) else {
+            return refusal(&routes::UNKNOWN_AUTH_INDEX);
+        };
+        match api_call::usage_body(cli, &usage, (self.clock)()) {
+            Some(body) => Response::json(200, &api_call::reply(&body)),
+            None => refusal(refused),
         }
     }
 

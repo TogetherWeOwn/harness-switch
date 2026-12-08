@@ -146,9 +146,9 @@ fn entry(cli: &str, account: &str, usage: &Usage, now: i64, generation: Generati
     entry
 }
 
-/// Every account of every known CLI, sorted by lowercased name. A CLI with no usable setup contributes none.
-pub fn all(paths: &Paths, config: &Config, now: i64, generation: Generation) -> Vec<Value> {
-    let mut entries = Vec::new();
+/// Every account of every known CLI with its recorded usage. A CLI with no usable setup contributes none.
+fn recorded(paths: &Paths, config: &Config) -> Vec<(&'static str, String, Usage)> {
+    let mut accounts = Vec::new();
     for adapter in ADAPTERS {
         let Ok(setup) = config::resolve(
             adapter,
@@ -160,17 +160,28 @@ pub fn all(paths: &Paths, config: &Config, now: i64, generation: Generation) -> 
         let store = Store::new(&paths.state_dir, adapter.name);
         for account in &setup.accounts {
             let usage = store.load(&account.id);
-            entries.push(entry(
-                adapter.name,
-                account.id.as_str(),
-                &usage,
-                now,
-                generation,
-            ));
+            accounts.push((adapter.name, account.id.as_str().to_owned(), usage));
         }
     }
+    accounts
+}
+
+/// Every account of every known CLI, sorted by lowercased name.
+pub fn all(paths: &Paths, config: &Config, now: i64, generation: Generation) -> Vec<Value> {
+    let mut entries: Vec<Value> = recorded(paths, config)
+        .iter()
+        .map(|(cli, account, usage)| entry(cli, account, usage, now, generation))
+        .collect();
     entries.sort_by_cached_key(|entry| entry["name"].as_str().unwrap_or_default().to_lowercase());
     entries
+}
+
+/// The CLI and recorded usage of the account that `index` names.
+pub fn usage_of(paths: &Paths, config: &Config, index: &str) -> Option<(&'static str, Usage)> {
+    recorded(paths, config)
+        .into_iter()
+        .find(|(cli, account, _)| auth_index(cli, account) == index)
+        .map(|(cli, _, usage)| (cli, usage))
 }
 
 #[cfg(test)]

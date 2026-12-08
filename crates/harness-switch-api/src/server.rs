@@ -4,6 +4,7 @@
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,6 +19,8 @@ use crate::http::Request;
 
 const WORKERS: usize = 4;
 const POLL: Duration = Duration::from_millis(50);
+/// A body longer than this is cut off, so a client cannot make us buffer without bound.
+const MAX_BODY: u64 = 64 * 1024;
 
 pub struct Running {
     addr: SocketAddr,
@@ -43,7 +46,7 @@ impl Running {
     }
 }
 
-fn respond(api: &Api, wire: tiny_http::Request) {
+fn respond(api: &Api, mut wire: tiny_http::Request) {
     let headers = wire
         .headers()
         .iter()
@@ -54,12 +57,17 @@ fn respond(api: &Api, wire: tiny_http::Request) {
             )
         })
         .collect();
-    let request = Request::new(
+    let mut request = Request::new(
         wire.method().as_str(),
         wire.url(),
         headers,
         wire.remote_addr().map(SocketAddr::ip),
     );
+    if request.method == "POST" {
+        let mut body = Vec::new();
+        let _ = wire.as_reader().take(MAX_BODY).read_to_end(&mut body);
+        request = request.with_body(body);
+    }
     let response = api.handle(&request);
     let mut out = WireResponse::from_data(response.body).with_status_code(response.status);
     for (name, value) in &response.headers {

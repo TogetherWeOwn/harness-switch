@@ -6,6 +6,7 @@
 //! proxies no model traffic, and never opens a credential store.
 
 pub mod api;
+pub mod api_call;
 pub mod entries;
 pub mod http;
 pub mod routes;
