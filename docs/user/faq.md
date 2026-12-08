@@ -14,4 +14,4 @@ Claude Code first. Codex, Antigravity, Muse and Devin are planned.
 
 ## What happens when an account hits its limit?
 
-TODO(owner): the switching behavior a user sees, and what happens to a running session.
+In stream-json mode (T3 Code, the Agent SDK) the session moves to the next account and continues: your tool sees the reply stop and pick up again, in the same session, with no limit message. In other modes the CLI's limit message is shown and the next start uses another account. See [How switching works](../../README.md#how-switching-works).

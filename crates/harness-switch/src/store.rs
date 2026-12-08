@@ -1,0 +1,141 @@
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use crate::clock;
+use crate::config::Account;
+use crate::usage::{self, AccountId, Usage, UsageUpdate};
+
+/// Per-account usage files plus the decision log for one CLI.
+///
+/// Each account has its own file, so concurrent wrappers never write the same path for different accounts.
+/// Files are replaced by rename, so a reader never sees a half-written file.
+pub struct Store {
+    dir: PathBuf,
+    log: PathBuf,
+}
+
+impl Store {
+    pub fn new(state_dir: &Path, cli: &str) -> Self {
+        Self {
+            dir: state_dir.join(cli),
+            log: state_dir.join(format!("{cli}.log")),
+        }
+    }
+
+    pub fn file(&self, id: &AccountId) -> PathBuf {
+        self.dir.join(format!("{id}.json"))
+    }
+
+    /// A missing or corrupt file reads as empty usage.
+    pub fn load(&self, id: &AccountId) -> Usage {
+        fs::read(self.file(id))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn load_all(&self, accounts: &[Account]) -> Vec<(AccountId, Usage)> {
+        accounts
+            .iter()
+            .map(|account| (account.id.clone(), self.load(&account.id)))
+            .collect()
+    }
+
+    pub fn update(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
+        let merged = usage::apply(self.load(id), update, now);
+        self.save(id, &merged)
+    }
+
+    fn save(&self, id: &AccountId, usage: &Usage) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let target = self.file(id);
+        let temp = self.dir.join(format!(".{id}.{}.tmp", std::process::id()));
+        let bytes = serde_json::to_vec(usage).map_err(io::Error::other)?;
+        fs::write(&temp, bytes)?;
+        fs::rename(&temp, &target).inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })
+    }
+
+    /// Decisions only: never stream content.
+    pub fn log(&self, now: i64, message: &str) {
+        let line = format!("{} {message}\n", clock::rfc3339(now));
+        let written = self
+            .log
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| OpenOptions::new().create(true).append(true).open(&self.log))
+            .and_then(|mut file| file.write_all(line.as_bytes()));
+        if let Err(error) = written {
+            eprintln!(
+                "harness-switch: cannot write {}: {error}",
+                self.log.display()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage::Window;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hs-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn unknown_and_corrupt_accounts_read_as_empty_usage() {
+        let dir = scratch("corrupt");
+        let store = Store::new(&dir, "claude");
+        let id = AccountId::new("a");
+        assert_eq!(store.load(&id), Usage::default());
+        fs::create_dir_all(dir.join("claude")).expect("mkdir");
+        fs::write(store.file(&id), b"{not json").expect("write");
+        assert_eq!(store.load(&id), Usage::default());
+    }
+
+    #[test]
+    fn updates_accumulate_per_account_and_leave_no_temp_files() {
+        let dir = scratch("update");
+        let store = Store::new(&dir, "claude");
+        let (a, b) = (AccountId::new("a"), AccountId::new("b"));
+        let five_hour = |used| UsageUpdate {
+            windows: [(
+                "five_hour".to_owned(),
+                Window {
+                    used,
+                    resets_at: 99,
+                },
+            )]
+            .into(),
+            blocked_until: None,
+        };
+        store.update(&a, five_hour(0.1), 10).expect("update");
+        store.update(&a, five_hour(0.6), 20).expect("update");
+        assert_eq!(store.load(&a).windows["five_hour"].used, 0.6);
+        assert_eq!(store.load(&a).updated_at, 20);
+        assert_eq!(store.load(&b), Usage::default());
+        let names: Vec<_> = fs::read_dir(dir.join("claude"))
+            .expect("dir")
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect();
+        assert_eq!(names, ["a.json"]);
+    }
+
+    #[test]
+    fn log_appends_one_timestamped_line_per_decision() {
+        let dir = scratch("log");
+        let store = Store::new(&dir, "claude");
+        store.log(0, "pick account=a headroom=1.00");
+        store.log(0, "no-account-left");
+        let text = fs::read_to_string(dir.join("claude.log")).expect("log");
+        assert_eq!(
+            text,
+            "1970-01-01T00:00:00Z pick account=a headroom=1.00\n1970-01-01T00:00:00Z no-account-left\n"
+        );
+    }
+}

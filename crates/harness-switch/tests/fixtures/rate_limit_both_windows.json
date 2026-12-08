@@ -1,0 +1,1 @@
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0,"resetsAt":1796706000,"status":"allowed"},"seven_day":{"utilization":0,"resetsAt":1797220800,"status":"allowed"}}},"uuid":"9a2e4b71-0c3d-4f68-b5a7-2d8e1c6f4a93","session_id":"0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30"}
