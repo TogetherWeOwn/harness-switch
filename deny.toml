@@ -10,11 +10,33 @@ ignore = []
 [licenses]
 allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0"]
 confidence-threshold = 0.93
+# MPL-2.0 is file-level copyleft and applies only to option-ext's own files, which we use unmodified.
+# It comes in through `directories` (dirs-sys), which the owner chose for platform app directories.
+exceptions = [{ crate = "option-ext", allow = ["MPL-2.0"] }]
 # The allow list is a policy, not a list of what is used today.
 unused-allowed-license = "allow"
 
 [bans]
 multiple-versions = "warn"
+# Owner rule: harness-switch has no network code of any kind. Any crate that could open a socket or speak HTTP/TLS is banned.
+deny = [
+    { crate = "reqwest" },
+    { crate = "hyper" },
+    { crate = "ureq" },
+    { crate = "curl" },
+    { crate = "isahc" },
+    { crate = "attohttpc" },
+    { crate = "surf" },
+    { crate = "h2" },
+    { crate = "rustls" },
+    { crate = "native-tls" },
+    { crate = "openssl" },
+    { crate = "tokio" },
+    { crate = "mio" },
+    { crate = "socket2" },
+    { crate = "async-std" },
+    { crate = "tungstenite" },
+]
 # `*` accepts any version, including a hijacked one.
 wildcards = "deny"
 
