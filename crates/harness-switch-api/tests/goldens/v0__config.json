@@ -1,0 +1,52 @@
+{
+  "_provenance": {
+    "data": "invented; no real accounts, tokens or hostnames",
+    "kind": "derived",
+    "note": "OURS: subset only. Upstream's full dump would leak keys; we must never emit secrets.",
+    "source": "config_basic.go GetConfig (upstream marshals the WHOLE Config via json tags, which includes api-keys and every provider key); json tags in internal/config/{config,sdk_config}.go",
+    "upstream": "router-for-me/CLIProxyAPI@v8.1.18"
+  },
+  "request": {
+    "headers": {
+      "Authorization": "Bearer test-management-key"
+    },
+    "method": "GET",
+    "path": "/v0/management/config"
+  },
+  "response": {
+    "body": {
+      "api-keys": [],
+      "debug": false,
+      "error-logs-max-files": 10,
+      "force-model-prefix": false,
+      "logging-to-file": false,
+      "logs-max-total-size-mb": 0,
+      "max-retry-credentials": 0,
+      "max-retry-interval": 0,
+      "proxy-url": "",
+      "quota-exceeded": {
+        "switch-preview-model": false,
+        "switch-project": false
+      },
+      "redis-usage-queue-retention-seconds": 60,
+      "request-log": false,
+      "request-retry": 0,
+      "routing": {
+        "strategy": "round-robin"
+      },
+      "usage-statistics-enabled": true,
+      "ws-auth": false
+    },
+    "headers": {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Expose-Headers": "X-CPA-VERSION, X-CPA-COMMIT, X-CPA-BUILD-DATE, X-CPA-SUPPORT-PLUGIN, X-CPA-SERVER-ID, ... (internal/api/server_middleware.go corsExposedResponseHeaders)",
+      "Content-Type": "application/json; charset=utf-8",
+      "X-CPA-BUILD-DATE": "<date>",
+      "X-CPA-COMMIT": "<commit>",
+      "X-CPA-SERVER-ID": "20fb88e4-73ab-44db-b5b5-4e7120ba3368",
+      "X-CPA-SUPPORT-PLUGIN": "0",
+      "X-CPA-VERSION": "harness-switch-<ver>"
+    },
+    "status": 200
+  }
+}
