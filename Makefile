@@ -7,7 +7,7 @@ TEST_ARGS ?=
 # sccache shares compiled crates between worktrees; the variable stays empty when it is not installed.
 export RUSTC_WRAPPER ?= $(shell command -v sccache 2>/dev/null)
 
-.PHONY: setup fmt fmt-check lint typecheck test deny build check check-changed staged
+.PHONY: setup fmt fmt-check lint typecheck test deny policy build check check-changed staged
 
 setup:
 	cargo fetch --locked
@@ -34,10 +34,14 @@ test:
 deny:
 	cargo deny check
 
+# The no-vendor-API, no-token rule at the top of AGENTS.md.
+policy:
+	bash scripts/policy-check.sh
+
 build:
 	cargo build --workspace --release --locked
 
-check: fmt-check lint typecheck test deny
+check: fmt-check lint typecheck test deny policy
 
 check-changed:
 	bash scripts/check-changed.sh
