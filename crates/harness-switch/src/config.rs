@@ -37,6 +37,21 @@ pub struct CliSection {
 
 pub type Config = BTreeMap<String, CliSection>;
 
+/// `[api]` table of the config file, read only by `harness-switch-api`. The wrapper ignores it.
+/// `listen` stays text here because the wrapper itself names no socket type.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiSection {
+    /// `host:port` to listen on. Must be a loopback address. Default `127.0.0.1:8318`.
+    pub listen: Option<String>,
+    /// The management key clients send. Prefer `management_key_file`.
+    pub management_key: Option<String>,
+    /// A file of ours that holds the management key.
+    pub management_key_file: Option<PathBuf>,
+    /// The management UI file to serve at `/management.html`. Never downloaded.
+    pub ui_path: Option<PathBuf>,
+}
+
 #[derive(Debug)]
 pub enum ConfigError {
     Read {
@@ -62,9 +77,16 @@ impl fmt::Display for ConfigError {
 
 /// A missing config file is an empty config.
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
+    load_file(path).map(|(config, _)| config)
+}
+
+/// Both parts of the config file: the CLI tables and the `[api]` table.
+pub fn load_file(path: &Path) -> Result<(Config, ApiSection), ConfigError> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(Config::new()),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok((Config::new(), ApiSection::default()));
+        }
         Err(source) => {
             return Err(ConfigError::Read {
                 path: path.to_owned(),
@@ -72,10 +94,16 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
             });
         }
     };
-    toml::from_str(&text).map_err(|source| ConfigError::Parse {
+    let parse = |source| ConfigError::Parse {
         path: path.to_owned(),
         source,
-    })
+    };
+    let mut table: toml::Table = toml::from_str(&text).map_err(parse)?;
+    let api = match table.remove("api") {
+        Some(api) => api.try_into().map_err(parse)?,
+        None => ApiSection::default(),
+    };
+    Ok((table.try_into().map_err(parse)?, api))
 }
 
 pub fn binary(adapter: &Adapter, section: Option<&CliSection>) -> PathBuf {
@@ -223,6 +251,25 @@ homes = ["/a/x", "/b/x"]"#,
     fn unknown_keys_are_rejected() {
         let parsed: Result<Config, _> = toml::from_str("[claude]\nhomez = []");
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn the_api_table_is_not_a_cli_and_is_parsed_on_its_own() {
+        let dir = std::env::temp_dir().join(format!("hs-config-api-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("config.toml");
+        fs::write(
+            &file,
+            "[claude]\nhomes = ['/h/a']\n[api]\nlisten = '127.0.0.1:9'\nui_path = '/ui.html'\n",
+        )
+        .expect("write");
+        let (config, api) = load_file(&file).expect("load");
+        assert_eq!(config.len(), 1);
+        assert_eq!(api.listen.as_deref(), Some("127.0.0.1:9"));
+        assert_eq!(api.ui_path, Some(PathBuf::from("/ui.html")));
+        assert!(load(&file).expect("wrapper view").contains_key("claude"));
+        fs::write(&file, "[api]\nlistn = '1'\n").expect("write");
+        assert!(load_file(&file).is_err());
     }
 
     #[test]
