@@ -79,6 +79,8 @@ pub struct CliSection {
     pub new_session_max_used: Option<f64>,
     /// Session starts per account per minute before new ones prefer another account (default 4, 0 = off).
     pub storm_starts_per_minute: Option<u32>,
+    /// Send a new session to an account whose short window is idle, so its countdown starts (default true).
+    pub prime_idle_windows: Option<bool>,
     /// Per-account options, keyed by account name.
     pub accounts: Option<BTreeMap<String, AccountSection>>,
 }
@@ -235,6 +237,9 @@ pub fn resolve(
         storm_starts_per_minute: section
             .and_then(|s| s.storm_starts_per_minute)
             .unwrap_or(defaults.storm_starts_per_minute),
+        prime_idle_windows: section
+            .and_then(|s| s.prime_idle_windows)
+            .unwrap_or(defaults.prime_idle_windows),
     };
     if !(0.0..=1.0).contains(&rules.new_session_max_used) {
         return Err(invalid(

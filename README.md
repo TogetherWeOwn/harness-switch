@@ -13,7 +13,7 @@ harness-switch is a process wrapper, not a proxy. The wrapper never reads, copie
 
 ## Install
 
-Download the archive for your platform from the [releases page](https://github.com/TogetherWeOwn/harness-switch/releases), check it against `SHA256SUMS`, and put `harness-switch` on your `PATH`. Builds exist for Linux x86_64, macOS arm64 and Windows x86_64. [Install](./docs/user/install.md) has the details and the build-from-source steps.
+Download the archive for your platform from the [releases page](https://github.com/TogetherWeOwn/harness-switch/releases), check it against `SHA256SUMS`, and put `harness-switch` on your `PATH`. Builds exist for Linux x86_64, macOS arm64 and Windows x86_64. [Install](./docs/user/install.md) has the details, the build-from-source steps, and how to update without stopping running sessions. `harness-switch --version` prints the installed version and `harness-switch --help` the commands.
 
 ## Set up accounts
 
@@ -54,6 +54,17 @@ Run the CLI through the wrapper: `harness-switch claude <args>`, or call it thro
 
 To give a tool such as T3 Code or an Agent SDK app one Claude entry, point the entry's Claude binary path at `harness-switch-claude` and leave its home folder unset. `harness-switch status claude` shows each account's last known usage and which account the next start will use.
 
+`harness-switch-claude update`, `upgrade`, `--version` and `-v` skip the account pick. So do `--version` and `-V` for Codex. They run the CLI exactly as you started it, with your own `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. So a tool's version check and its update button act on the real install, and never count as a session start.
+
+T3 Code decides from the binary path how to check and update Claude Code. Only a path that contains `/.local/share/claude/` or `/claude/versions/` counts as the native install, which it compares with the native release and updates with `<binary path> update`. Any other path is compared with the npm package, so a native install behind `harness-switch-claude` shows a false "update available" badge, and its update button would install the npm package. When your `binary` is the native install, give T3 Code a link in a folder whose path contains `/claude/versions/`:
+
+```sh
+mkdir -p ~/.local/share/harness-switch/t3/claude/versions
+ln -sf ~/.local/bin/harness-switch ~/.local/share/harness-switch/t3/claude/versions/harness-switch-claude
+```
+
+and set T3 Code's Claude binary path to that link. Keep the link outside `~/.local/share/claude/`, which Claude Code's installer manages.
+
 The same works for Codex: point the Codex entry's binary path at `harness-switch-codex` (T3 Code starts `codex app-server`, one process for all threads, so the account is chosen when that process starts).
 
 ## How the account is chosen
@@ -89,6 +100,7 @@ strategy = "drain-soonest"        # or "most-headroom", "fill-first"
 sticky_seconds = 3600             # 0 re-picks on every start
 new_session_max_used = 0.95       # 1.0 turns it off
 storm_starts_per_minute = 4       # 0 turns it off
+prime_idle_windows = true         # false turns priming off
 
 [claude.accounts.work]            # keyed by account name
 priority = 1                      # default 0; lower is preferred
@@ -96,7 +108,39 @@ ends_at = 2026-12-20              # a cancelled plan's last day (date or date-ti
 cordon = true                     # no new sessions; sessions already here stay
 ```
 
-Each pick, stay and switch is one line in `<state folder>/claude.log` with the reason, the account's headroom and deadline, and, for a stay, what a new session would have got (`best-new=`). `harness-switch status` shows each account's rank, deadline and bound sessions.
+**Priming starts an idle short window early.** It applies to Claude Code only. A five-hour window starts counting at an account's first request, not when the last one ended. An account that sits unused keeps its window stopped, so when the ranking finally reaches it, its five hours only begin then. With `prime_idle_windows` on, which is the default, the next new session goes to one idle account instead, so its countdown starts now and its usage comes back sooner. The session stays there for `sticky_seconds` like any other; later new sessions follow the strategy again. It repeats after each reset, and only while real sessions start. harness-switch never sends a request of its own. The rules:
+
+- Only a new session primes, or one idle for longer than `sticky_seconds`, logged as `reason=cache-cold`. A session with a warm prompt cache never moves for it. A start with `--continue`, `--resume` without a session id, or `--fork-session` primes only when harness-switch knows its cache is cold.
+- Only stream-json sessions prime, because only their usage lines show that the window started. A version check, the updater, an interactive start or `-p` with text output never primes.
+- An account is idle when the CLI's own readings say so. It never ran through harness-switch, or its short window reset and no reading came in since. Use outside stream-json sessions sends no reading, so such an account can look idle while its window runs. When Claude Code reports only the weekly window, as it does past the weekly warning, the short window counts as unknown and is not primed.
+- Blocked, cordoned and ended accounts, accounts below the top `priority`, and accounts whose weekly window is 90% used or more are never primed.
+- One priming pick per clock minute, and each account at most once an hour, so a burst of new sessions does not all land on idle accounts.
+
+Each pick, stay, priming pick and switch is one line in `<state folder>/claude.log` with the reason, the account's headroom and deadline, and, for a stay, what a new session would have got (`best-new=`). A priming pick reads `prime account=<name> reason=new ... instead-of=<the strategy's pick>`. `harness-switch status` shows each account's rank, deadline, bound sessions and short-window state, which is `running`, `idle` or `unknown`, with the minute of its last priming pick within the hour. It marks the account a new stream-json session would prime.
+
+`harness-switch status [<cli>] --json` prints the same report as JSON. Times are UTC RFC 3339 strings, shares are percent from 0 to 100, and a missing value is `null`. Fields may be added; a renamed or removed field raises `version`.
+
+```json
+{
+  "version": 1,
+  "clis": [{
+    "cli": "claude", "binary": "/usr/local/bin/claude", "strategy": "drain-soonest",
+    "sticky_seconds": 3600, "new_session_max_used_percent": 95.0, "storm_starts_per_minute": 4,
+    "prime_idle_windows": true,
+    "next": {"account": "work", "reason": "prime"},
+    "accounts": [{
+      "account": "work", "rank": 2, "headroom_percent": 80.0,
+      "windows": [{"name": "five_hour", "used_percent": 20.0, "resets_at": "2026-12-08T10:00:00Z", "rolled_over": true}],
+      "deadline": "2026-12-12T10:00:00Z", "blocked_until": null, "sessions": 1,
+      "options": {"priority": 0, "cordon": false, "ends_at": null},
+      "home": "/srv/claude/work",
+      "priming": {"short_window": "idle", "primed_at": null}
+    }]
+  }]
+}
+```
+
+`next.reason` is `rank` for the strategy's own pick. It is `prime` when the next new stream-json Claude session would prime that account; other starts still get the first-ranked account. `rank` is `null` for an account that takes no new session: blocked, full, cordoned or ended. When no CLI is named and one CLI's setup fails, its entry is left out of `clis`, the error goes to stderr, and the exit code is not 0.
 
 The numbers come only from the CLI's own output. When Claude Code runs with `--output-format stream-json`, it prints `rate_limit_event` lines with each window's used share and reset time. harness-switch copies those numbers to `<state folder>/claude/<account>.json` and passes the lines on unchanged. It never asks a vendor for usage. Each start and switch is logged, without any stream content, to `<state folder>/claude.log`.
 

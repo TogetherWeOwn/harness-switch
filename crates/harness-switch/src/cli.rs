@@ -6,12 +6,28 @@ const SYMLINK_PREFIX: &str = "harness-switch-";
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Run { cli: String, args: Vec<OsString> },
-    Status { cli: Option<String> },
+    Status { cli: Option<String>, json: bool },
+    Help,
+    Version,
     AccountAdd { cli: String, name: String },
     AccountList { cli: Option<String> },
 }
 
-const USAGE: &str = "usage: harness-switch <cli> [args...] | status [<cli>] | account add <cli> <name> | account list [<cli>]";
+const USAGE: &str = "usage: harness-switch <cli> [args...] | status [<cli>] [--json] | account add <cli> <name> | account list [<cli>] | --help | --version";
+
+pub const HELP: &str = "\
+harness-switch starts a harness CLI on the subscription account with the most usage left.
+
+usage:
+  harness-switch <cli> [args...]       run the CLI (claude, codex); every argument passes through
+  harness-switch-<cli> [args...]       the same, through a link named after the CLI
+  harness-switch status [<cli>] [--json]
+                                       each account's usage, rank and sessions, and the next pick
+  harness-switch account add <cli> <name>
+                                       add an account and sign it in with the CLI's own login
+  harness-switch account list [<cli>]  list the accounts
+  harness-switch --help | --version
+";
 
 fn text(arg: Option<&OsString>) -> Result<Option<String>, String> {
     arg.map(|arg| {
@@ -24,6 +40,19 @@ fn text(arg: Option<&OsString>) -> Result<Option<String>, String> {
 
 fn required(arg: Option<&OsString>) -> Result<String, String> {
     text(arg)?.ok_or_else(|| USAGE.to_owned())
+}
+
+fn status(args: &[OsString]) -> Result<Command, String> {
+    let mut cli = None;
+    let mut json = false;
+    for arg in args {
+        match text(Some(arg))?.as_deref() {
+            Some("--json") => json = true,
+            Some(name) if cli.is_none() && !name.starts_with('-') => cli = Some(name.to_owned()),
+            _ => return Err(USAGE.to_owned()),
+        }
+    }
+    Ok(Command::Status { cli, json })
 }
 
 /// Parses `argv`. A program name of `harness-switch-<cli>` (a symlink) runs `<cli>` with every argument untouched.
@@ -45,9 +74,9 @@ pub fn parse(argv: &[OsString]) -> Result<Command, String> {
     }
     match text(rest.first())?.as_deref() {
         None => Err(USAGE.to_owned()),
-        Some("status") => Ok(Command::Status {
-            cli: text(rest.get(1))?,
-        }),
+        Some("--help" | "-h") => Ok(Command::Help),
+        Some("--version" | "-V") => Ok(Command::Version),
+        Some("status") => status(&rest[1..]),
         Some("account") => match text(rest.get(1))?.as_deref() {
             Some("add") => Ok(Command::AccountAdd {
                 cli: required(rest.get(2))?,
@@ -103,13 +132,30 @@ mod tests {
     fn subcommands_parse() {
         assert_eq!(
             parse(&argv(&["harness-switch", "status"])),
-            Ok(Command::Status { cli: None })
+            Ok(Command::Status {
+                cli: None,
+                json: false
+            })
+        );
+        for args in [
+            ["harness-switch", "status", "claude", "--json"],
+            ["harness-switch", "status", "--json", "claude"],
+        ] {
+            assert_eq!(
+                parse(&argv(&args)),
+                Ok(Command::Status {
+                    cli: Some("claude".into()),
+                    json: true
+                })
+            );
+        }
+        assert_eq!(
+            parse(&argv(&["harness-switch", "--help"])),
+            Ok(Command::Help)
         );
         assert_eq!(
-            parse(&argv(&["harness-switch", "status", "claude"])),
-            Ok(Command::Status {
-                cli: Some("claude".into())
-            })
+            parse(&argv(&["harness-switch", "--version"])),
+            Ok(Command::Version)
         );
         assert_eq!(
             parse(&argv(&[
@@ -135,5 +181,7 @@ mod tests {
         assert!(parse(&argv(&["harness-switch"])).is_err());
         assert!(parse(&argv(&["harness-switch", "account"])).is_err());
         assert!(parse(&argv(&["harness-switch", "account", "add", "claude"])).is_err());
+        assert!(parse(&argv(&["harness-switch", "status", "claude", "codex"])).is_err());
+        assert!(parse(&argv(&["harness-switch", "status", "--jsn"])).is_err());
     }
 }

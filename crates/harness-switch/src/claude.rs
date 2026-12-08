@@ -22,15 +22,25 @@ pub static ADAPTER: Adapter = Adapter {
     shared_dirs: &["projects"],
     // Checked against `claude --help`: 2.1.x has the `auth` command with a `login` subcommand.
     login_args: &["auth", "login"],
+    account_free,
     supervise,
     classify,
     switching: Some(Switching {
         session_id_arg,
+        continues,
         resume_args,
         continue_line,
         replay,
     }),
 };
+
+/// T3 Code reads the update channel from the caller's own config folder, so `update` must run with that folder too.
+fn account_free(args: &[OsString]) -> bool {
+    matches!(
+        args.first().and_then(|arg| arg.to_str()),
+        Some("update" | "upgrade" | "--version" | "-v")
+    )
+}
 
 /// Where the CLI keeps its state when `CLAUDE_CONFIG_DIR` is unset.
 fn default_home() -> Option<PathBuf> {
@@ -97,6 +107,26 @@ fn strip_session_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
         }
     }
     (rest, session)
+}
+
+fn continues(args: &[OsString]) -> bool {
+    const FLAGS: [&str; 6] = [
+        "--continue",
+        "--resume",
+        "--fork-session",
+        "--from-pr",
+        "--teleport",
+        "-r",
+    ];
+    args.iter().filter_map(|arg| arg.to_str()).any(|arg| {
+        arg == "-c"
+            || FLAGS.iter().any(|flag| {
+                arg == *flag
+                    || arg
+                        .strip_prefix(flag)
+                        .is_some_and(|rest| rest.starts_with('='))
+            })
+    })
 }
 
 fn session_id_arg(args: &[OsString]) -> Option<String> {

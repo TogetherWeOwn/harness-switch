@@ -35,10 +35,18 @@ pub static ADAPTER: Adapter = Adapter {
     shared_dirs: &["sessions"],
     // Checked against `codex login --help`: `codex login` signs in, `status` is its only subcommand.
     login_args: &["login"],
+    account_free,
     supervise,
     classify,
     switching: None,
 };
+
+fn account_free(args: &[OsString]) -> bool {
+    matches!(
+        args.first().and_then(|arg| arg.to_str()),
+        Some("--version" | "-V")
+    )
+}
 
 /// Where the CLI keeps its state when `CODEX_HOME` is unset.
 fn default_home() -> Option<PathBuf> {
