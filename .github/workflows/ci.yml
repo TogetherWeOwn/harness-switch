@@ -76,6 +76,10 @@ jobs:
       - name: Check lints
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+      # The no-vendor-API, no-token rule at the top of AGENTS.md.
+      - name: Check maintainer policy
+        run: bash scripts/policy-check.sh
+
       # Advisories, bans, licenses and sources (deny.toml). deny.toml bans network crates, which is
       # how the hard rule in AGENTS.md (no network, no HTTP client) is enforced. It runs on every
       # run, not only on pull requests; the prebuilt binary is checksum-pinned.

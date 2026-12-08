@@ -1,5 +1,17 @@
 # Harness Switch
 
+## Maintainer rules: no vendor API, no tokens (account-ban risk, non-negotiable)
+
+This project only ever interacts with the official harness CLIs, during development too. These rules bind every person, agent, script, test, scratch command and CI job.
+
+1. Never send a request to a vendor endpoint yourself: no curl, wget, script or test code against Anthropic, OpenAI/ChatGPT, Google (cloudcode, generativelanguage, oauth2), Devin, or any usage/quota endpoint. Reading public docs and GitHub source is fine.
+2. Never open, read, cat, grep, copy, parse, hash, log or print any credential store: a CLI's credentials or auth file, a token file, an OS keychain entry, a settings file that holds a token, or a token env var. Not even to see what is in it. Signed-in state comes only from the CLI's own status output or its own error.
+3. Read usage only through the CLI itself: its own commands, its own output, its statusline input, or its own limit-reached messages. If a CLI exposes usage only through a token-backed endpoint, Harness Switch shows no usage for it and switches on the CLI's own limit message.
+4. Never run CLIProxyAPI, any proxy or a MITM against a real account, and never point a `*_BASE_URL` or `HTTPS_PROXY` anywhere, including to record fixtures. Compatibility fixtures come from upstream source, tests and docs only.
+5. Live tests start the real CLI normally, with a tiny prompt and nothing in between, on as few accounts and runs as possible.
+
+Enforced by `scripts/policy-check.sh` (in `make check` and CI): no vendor hostname or credential file name in `crates/*/src` or `crates/*/tests`, no HTTP client, TLS or async-network crate in any dependency tree (the usage API crate may link only its localhost server), no socket type in the wrapper; and by the strace integration test, which fails on any outbound `connect()`.
+
 Harness Switch is a process wrapper. It gives AI agents running in T3 Code one entry per AI harness CLI (Claude Code first; Codex, Antigravity, Muse and Devin later), starts the real CLI on the subscription account with the most usage left, and switches accounts when one hits its limit. It is a Cargo workspace: the wrapper is `crates/harness-switch` (binary `harness-switch`). It ships as a portable binary for Linux, macOS and Windows. A local read-only usage API, `crates/harness-switch-api`, joins the workspace later.
 
 **Hard rule: never touch the credentials or the traffic.** Harness Switch only picks a per-account CLI home folder and starts the official CLI. It never reads, copies, logs, or passes a token, and never touches or rewrites a request. The wrapper (`crates/harness-switch`) opens no sockets at all and makes no network connection. Only `crates/harness-switch-api` may listen (on `127.0.0.1` by default), and it never makes an outbound connection. No HTTP client crate appears anywhere in the workspace. `deny.toml` bans network crates and `cargo deny check` runs in `make check` and in CI. If a change seems to need any of this, stop and get a human sign-off.
