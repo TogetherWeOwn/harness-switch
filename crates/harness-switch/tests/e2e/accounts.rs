@@ -30,7 +30,7 @@ fn account_add_creates_the_home_links_shared_sessions_and_runs_the_clis_login() 
 
     let home = account_home(&sandbox, "work");
     assert!(home.is_dir());
-    let shared = sandbox.data.join("shared").join("claude").join("projects");
+    let shared = sandbox.home.join(".claude").join("projects");
     assert!(shared.is_dir());
     fs::write(shared.join("session.jsonl"), b"{}").expect("write through shared dir");
     assert!(

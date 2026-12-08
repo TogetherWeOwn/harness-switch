@@ -29,9 +29,14 @@ fn link_dir(target: &Path, link: &Path) -> io::Result<()> {
     junction::create(target, link)
 }
 
+/// Session directories link into the CLI's own default home, so sessions move freely between the default
+/// account and every managed one without writing anything inside the default home except the shared directory itself.
 fn share_dirs(adapter: &Adapter, paths: &Paths, home: &Path) -> io::Result<()> {
+    let default_home = (adapter.default_home)();
     for dir in adapter.shared_dirs {
-        let target = paths.shared_dir(adapter.name, dir);
+        let target = default_home
+            .as_ref()
+            .map_or_else(|| paths.shared_dir(adapter.name, dir), |h| h.join(dir));
         fs::create_dir_all(&target)?;
         let link = home.join(dir);
         match fs::symlink_metadata(&link) {
