@@ -19,6 +19,8 @@ Download the archive for your platform from the [releases page](https://github.c
 
 With no setup at all, harness-switch knows one account: the CLI's own default home, found the way the CLI finds it (for Claude Code, `$CLAUDE_CONFIG_DIR`, else `~/.claude`; for Codex, `$CODEX_HOME`, else `~/.codex`).
 
+When it starts a CLI on an account it removes, by name and without reading them, the variables that would send that CLI to another endpoint or credential instead (for Claude Code `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`; for Codex `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `CODEX_API_KEY`), so the account it picked is the one that runs.
+
 Add more accounts with the CLI's own login:
 
 ```sh
