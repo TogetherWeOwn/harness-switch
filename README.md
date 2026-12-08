@@ -72,8 +72,6 @@ If no account is left, your tool gets the CLI's own limit message unchanged.
 
 ## Documentation
 
-
-
 - [User guide](./docs/user/README.md)
 - [Install](./docs/user/install.md)
 - [FAQ](./docs/user/faq.md)

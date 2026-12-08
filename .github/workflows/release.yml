@@ -279,6 +279,14 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
+      # rust-toolchain.toml pins the compiler, so cargo builds with that toolchain, not the
+      # stable one above; the target must be added to the pinned one too.
+      - name: Add the target to the pinned toolchain
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: rustup target add "$TARGET"
+
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
