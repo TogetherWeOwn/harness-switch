@@ -8,10 +8,13 @@ use std::thread;
 use crate::adapter::{Adapter, Replay, Signal, Switching};
 use crate::clock;
 use crate::config::{Account, CliSetup};
+use crate::launch;
 use crate::machine::{Machine, Step};
 use crate::proc;
+use crate::rank;
+use crate::sessions::Sessions;
 use crate::store::Store;
-use crate::usage::{self, AccountId, UsageUpdate};
+use crate::usage::{AccountId, UsageUpdate};
 
 struct ReplayEntry {
     slot: &'static str,
@@ -135,6 +138,8 @@ struct Supervisor<'a> {
     switching: &'static Switching,
     setup: &'a CliSetup,
     store: &'a Store,
+    sessions: &'a Sessions,
+    model: Option<String>,
     args: Vec<OsString>,
     shared: Arc<Shared>,
     child: Child,
@@ -151,6 +156,7 @@ pub fn run(
     switching: &'static Switching,
     setup: &CliSetup,
     store: &Store,
+    sessions: &Sessions,
     args: Vec<OsString>,
     first: &Account,
 ) -> i32 {
@@ -181,6 +187,8 @@ pub fn run(
         switching,
         setup,
         store,
+        sessions,
+        model: crate::adapter::model_arg(&args),
         session: (switching.session_id_arg)(&args),
         args,
         shared,
@@ -230,11 +238,32 @@ impl Supervisor<'_> {
 
     fn record(&mut self, signal: &Signal) {
         match signal {
-            Signal::Usage(update) | Signal::Rejected(update) => {
+            Signal::Usage(update) => {
                 self.update_usage(update.clone());
+                self.touch();
             }
-            Signal::SessionId(session) => self.session = Some(session.clone()),
+            Signal::Rejected(update) => self.update_usage(update.clone()),
+            Signal::SessionId(session) => {
+                self.session = Some(session.clone());
+                self.bind();
+            }
+            Signal::TurnEnd => self.touch(),
             _ => {}
+        }
+    }
+
+    /// Binds the session to the account it now runs on, so its next launch comes back here.
+    fn bind(&self) {
+        if let Some(session) = &self.session
+            && let Err(error) = self.sessions.bind(session, &self.account, clock::now())
+        {
+            eprintln!("harness-switch: cannot record the session: {error}");
+        }
+    }
+
+    fn touch(&self) {
+        if let Some(session) = &self.session {
+            let _ = self.sessions.touch(session, clock::now());
         }
     }
 
@@ -260,8 +289,17 @@ impl Supervisor<'_> {
             );
             return None;
         };
-        let accounts = self.store.load_all(&self.setup.accounts);
-        let Some(next_id) = usage::pick(&accounts, now, &self.tried) else {
+        let usages = self.store.load_all(&self.setup.accounts);
+        let census = self.sessions.census(now, self.setup.sticky_seconds);
+        let cands = launch::candidates(self.setup, &usages, &census);
+        let picked = rank::pick(
+            &cands,
+            &self.setup.rules,
+            self.model.as_deref(),
+            now,
+            &self.tried,
+        );
+        let Some(next_id) = picked.cloned() else {
             self.store.log(now, "no-account-left");
             return None;
         };
@@ -273,8 +311,9 @@ impl Supervisor<'_> {
         self.store.log(
             now,
             &format!(
-                "switch from={} to={next_id} session={session}",
-                self.account
+                "switch from={} to={next_id} session={session} strategy={}",
+                self.account,
+                self.setup.rules.strategy.name()
             ),
         );
         self.tried.push(next_id.clone());
@@ -310,6 +349,7 @@ impl Supervisor<'_> {
         self.shared.pid.store(spawned.child.id(), Ordering::SeqCst);
         self.child = spawned.child;
         self.account = next_id;
+        self.bind();
         Some(Switched {
             reader: BufReader::new(spawned.stdout),
             replayed,

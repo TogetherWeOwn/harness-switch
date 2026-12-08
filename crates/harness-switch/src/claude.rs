@@ -64,20 +64,12 @@ fn supervise(args: &[OsString]) -> bool {
     is_stream_json("--output-format") && is_stream_json("--input-format")
 }
 
-fn is_session_uuid(value: &str) -> bool {
-    value.len() == 36
-        && value.char_indices().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => c == '-',
-            _ => c.is_ascii_hexdigit(),
-        })
-}
-
 /// Splits the session-selecting flags out of `args`. `--resume` also takes search text, so only a UUID counts as a session id.
 fn strip_session_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
     let mut rest = Vec::with_capacity(args.len());
     let mut session = None;
     let mut remember = |value: &str| {
-        if is_session_uuid(value) {
+        if crate::sessions::is_session_id(value) {
             session = Some(value.to_owned());
         }
     };
@@ -267,6 +259,10 @@ const PARSE_MARKERS: [&[u8]; 4] = [
 ];
 
 fn classify(line: &[u8]) -> Signal {
+    // A JSON string never holds an unescaped quote, so only a real result line starts like this.
+    if line.starts_with(br#"{"type":"result""#) {
+        return Signal::TurnEnd;
+    }
     if !PARSE_MARKERS.iter().any(|marker| contains(line, marker)) {
         return Signal::Pass;
     }
@@ -383,8 +379,8 @@ mod tests {
     }
 
     #[test]
-    fn the_result_line_after_a_limit_is_just_passed_on() {
-        assert_eq!(classify(RESULT_LIMIT.as_bytes()), Signal::Pass);
+    fn a_result_line_ends_the_turn() {
+        assert_eq!(classify(RESULT_LIMIT.as_bytes()), Signal::TurnEnd);
     }
 
     #[test]
@@ -411,7 +407,7 @@ mod tests {
     #[test]
     fn unrelated_and_malformed_lines_pass() {
         assert_eq!(
-            classify(br#"{"type":"result","subtype":"success"}"#),
+            classify(br#"{"type":"user","content":"{\"type\":\"result\"}"}"#),
             Signal::Pass
         );
         assert_eq!(classify(b"rate_limit but not json"), Signal::Pass);

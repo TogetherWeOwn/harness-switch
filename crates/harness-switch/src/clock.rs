@@ -21,6 +21,22 @@ pub fn rfc3339(unix_seconds: i64) -> String {
     )
 }
 
+/// Unix seconds at midnight UTC of a calendar date.
+pub fn unix_from_date(year: i64, month: i64, day: i64) -> i64 {
+    days_from_civil(year, month, day) * 86_400
+}
+
+// Howard Hinnant's days_from_civil, the inverse of `civil_from_days`.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let mp = (month + 9) % 12;
+    let day_of_year = (153 * mp + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 // Howard Hinnant's civil_from_days, shifted so the year starts on 1 March.
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
@@ -46,5 +62,15 @@ mod tests {
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(rfc3339(1_796_706_000), "2026-12-08T05:00:00Z");
         assert_eq!(rfc3339(1_797_069_600), "2026-12-12T10:00:00Z");
+    }
+
+    #[test]
+    fn dates_round_trip_through_unix_seconds() {
+        assert_eq!(unix_from_date(1970, 1, 1), 0);
+        assert_eq!(unix_from_date(2000, 2, 29), 951_782_400);
+        assert_eq!(
+            rfc3339(unix_from_date(2026, 12, 20)),
+            "2026-12-20T00:00:00Z"
+        );
     }
 }

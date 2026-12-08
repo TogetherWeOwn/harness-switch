@@ -25,3 +25,7 @@ The wrapper opens no sockets at all and links no HTTP client. The usage API, `cr
 ## Observe or switch is a property of the adapter
 
 An adapter with `switching: None` (Codex) is observed, never switched: its JSON-lines stdout is copied byte for byte while usage and limit lines are recorded, and its stdin and stderr are the CLI's own. A CLI gets `Some(Switching)` only after resuming a session on another account is proven for it. For Codex it is not, so a limit marks the account blocked and the next launch picks another.
+
+## Picking is pure, state is per file
+
+`rank.rs` orders accounts for a new session and has no I/O: it takes each account's usage, options and recent starts and returns the order. `launch::choose` adds stickiness on top: a session with a fresh binding in `sessions.rs` stays on its account while `rank::can_continue` holds, and only otherwise asks the ranking. Bindings are one file per session id (UUIDs only), written by rename like the usage files, so concurrent wrappers never share a file; `Sessions::census` counts recent starts and live bindings and deletes stale files on every launch. Codex has no session switching, so its launches are ranked but never bound.

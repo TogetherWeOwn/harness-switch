@@ -17,6 +17,8 @@ pub mod machine;
 pub mod observe;
 pub mod paths;
 pub mod proc;
+pub mod rank;
+pub mod sessions;
 pub mod status;
 pub mod store;
 pub mod supervise;

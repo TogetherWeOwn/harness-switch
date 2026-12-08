@@ -4,6 +4,7 @@ use crate::adapter::{self, ADAPTERS, Adapter};
 use crate::cli::{self, Command};
 use crate::config::{self, CliSetup, Config};
 use crate::paths::Paths;
+use crate::sessions::Sessions;
 use crate::store::Store;
 use crate::{accounts, clock, launch, status};
 
@@ -57,7 +58,8 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
             let setup = setup_for(adapter, &paths, &load_config(&paths)?)?;
             let store = Store::new(&paths.state_dir, adapter.name);
-            Ok(launch::launch(adapter, &setup, &store, args))
+            let sessions = Sessions::new(&paths.state_dir, adapter.name);
+            Ok(launch::launch(adapter, &setup, &store, &sessions, args))
         }
         Command::Status { cli } => {
             let adapters = selected(cli.as_deref())?;
@@ -68,7 +70,11 @@ fn dispatch(command: Command) -> Result<i32, i32> {
                 match setup_for(adapter, &paths, &config) {
                     Ok(setup) => {
                         let store = Store::new(&paths.state_dir, adapter.name);
-                        print!("{}", status::render(adapter, &setup, &store, clock::now()));
+                        let sessions = Sessions::new(&paths.state_dir, adapter.name);
+                        print!(
+                            "{}",
+                            status::render(adapter, &setup, &store, &sessions, clock::now())
+                        );
                     }
                     Err(failed) => code = failed,
                 }

@@ -18,39 +18,94 @@ fn passthrough_keeps_stdout_bytes_stderr_and_exit_code() {
     assert_eq!(output.status.code(), Some(7));
 }
 
-#[test]
-fn starts_on_the_account_with_the_most_headroom() {
-    let sandbox = Sandbox::new("pick-start");
-    sandbox.write_config(&["acctA", "acctB"]);
-    let far = harness_switch::clock::now() + 100_000;
+fn seed(
+    sandbox: &Sandbox,
+    account: &str,
+    windows: &[(&str, f64, i64)],
+    blocked_until: Option<i64>,
+) {
+    let now = harness_switch::clock::now();
+    let update = UsageUpdate {
+        windows: windows
+            .iter()
+            .map(|&(name, used, resets_in)| {
+                let resets_at = now + resets_in;
+                (name.to_owned(), Window { used, resets_at })
+            })
+            .collect(),
+        blocked_until: blocked_until.map(|wait| now + wait),
+    };
     sandbox
         .store()
-        .update(
-            &harness_switch::usage::AccountId::new("acctA"),
-            UsageUpdate {
-                windows: [(
-                    "seven_day".to_owned(),
-                    Window {
-                        used: 0.9,
-                        resets_at: far,
-                    },
-                )]
-                .into(),
-                blocked_until: None,
-            },
-            harness_switch::clock::now(),
-        )
+        .update(&harness_switch::usage::AccountId::new(account), update, now)
         .expect("seed usage");
+}
+
+fn account_for(sandbox: &Sandbox, extra: &[&str]) -> String {
     let output = sandbox
         .wrapper(&[])
         .args(["claude", "-p", "hi"])
+        .args(extra)
         .output()
         .expect("run wrapper");
-    assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=acctB"));
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    stdout
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("acct="))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+const DAY: i64 = 86_400;
+const S1: &str = "0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30";
+const S2: &str = "1c9f7b63-4e8f-4b2a-9d35-7a2f0e8c6b41";
+
+#[test]
+fn a_session_stays_on_its_account_and_new_ones_drain_the_soonest_reset() {
+    let sandbox = Sandbox::new("sticky");
+    sandbox.write_config(&["acctA", "acctB"]);
+    seed(&sandbox, "acctA", &[("seven_day", 0.9, 2 * DAY)], None);
+    seed(&sandbox, "acctB", &[("seven_day", 0.1, 6 * DAY)], None);
+
+    // Earliest deadline first: acctA's weekly usage expires sooner, so it is spent first.
+    assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctA");
+    // acctA's 5-hour window is now nearly full: new sessions go elsewhere, the bound one stays for its cache.
+    seed(&sandbox, "acctA", &[("five_hour", 0.97, 3600)], None);
+    assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctA");
+    assert_eq!(account_for(&sandbox, &["--resume", S2]), "acctB");
+    // Only a spent account moves a bound session.
+    seed(&sandbox, "acctA", &[], Some(3600));
+    assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctB");
+
+    let log = sandbox.decision_log();
+    for expected in [
+        format!("pick account=acctA reason=new strategy=drain-soonest session={S1}"),
+        format!("stay account=acctA session={S1}"),
+        "best-new=acctB".to_owned(),
+        format!("pick account=acctB reason=new strategy=drain-soonest session={S2}"),
+        format!("pick account=acctB reason=account-spent strategy=drain-soonest session={S1}"),
+    ] {
+        assert!(log.contains(&expected), "missing `{expected}` in\n{log}");
+    }
+}
+
+#[test]
+fn most_headroom_and_sticky_off_are_config_options() {
+    let sandbox = Sandbox::new("pick-start");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let config = std::fs::read_to_string(&sandbox.config).expect("config");
+    sandbox.write_raw_config(&format!(
+        "{config}strategy = 'most-headroom'\nsticky_seconds = 0\n"
+    ));
+    seed(&sandbox, "acctA", &[("seven_day", 0.9, 2 * DAY)], None);
+    assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctB");
+    seed(&sandbox, "acctB", &[("seven_day", 0.95, 6 * DAY)], None);
+    assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctA");
     assert!(
         sandbox
             .decision_log()
-            .contains("pick account=acctB headroom=1.00")
+            .contains("pick account=acctB reason=new strategy=most-headroom")
     );
 }
 
@@ -156,7 +211,7 @@ fn status_lists_accounts_and_marks_the_next_one() {
     let text = String::from_utf8_lossy(&output.stdout);
     let row = |name: &str| {
         text.lines()
-            .find(|l| l.starts_with(name))
+            .find(|l| l.split_whitespace().nth(1) == Some(name))
             .unwrap_or_default()
             .to_owned()
     };

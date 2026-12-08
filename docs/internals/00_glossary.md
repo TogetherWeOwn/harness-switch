@@ -6,3 +6,6 @@
 - **Wrapper**: the `harness-switch` binary that picks an account and starts the harness CLI.
 - **Switch**: starting on another account because the current one hit its limit.
 - **Usage API**: the `harness-switch-api` binary. It serves the usage the wrapper recorded, read-only and on loopback, in the shape CLIProxyAPI management clients expect.
+- **Binding**: which account a session last ran on. While it is fresh (`sticky_seconds`), the next start of that session uses the same account so its prompt cache is reused.
+- **Deadline**: when an account's unspent weekly usage is lost: its weekly reset, or its `ends_at` when that comes first. The `drain-soonest` strategy starts new sessions on the earliest deadline.
+- **Cordon**: an account option that keeps new sessions off an account while sessions already bound to it stay.
