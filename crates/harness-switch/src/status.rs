@@ -71,7 +71,7 @@ pub struct Options {
 pub struct Priming {
     /// `running`, `idle` or `unknown`, from the CLI's own readings.
     pub short_window: &'static str,
-    /// The minute of this account's last priming pick, within the sticky period.
+    /// The clock minute of this account's last priming pick, within the last hour.
     pub primed_at: Option<String>,
 }
 
@@ -112,10 +112,14 @@ pub fn report(
 ) -> Report {
     let usages = store.load_all(&setup.accounts);
     let census = sessions.census(now, setup.sticky_seconds);
-    let primes = sessions.primes(now, setup.sticky_seconds);
+    let primes = sessions.primes(now);
     let cands = launch::candidates(setup, &usages, &census);
     let order = rank::order(&cands, &setup.rules, None, now);
-    let next = match launch::prime_candidate(setup, &cands, &primes, None, now) {
+    let primes_here = adapter.switching.is_some();
+    let prime = primes_here
+        .then(|| launch::prime_candidate(setup, &cands, &primes, None, now))
+        .flatten();
+    let next = match prime {
         Some(index) => Some((index, "prime")),
         None => order.first().map(|&index| (index, "rank")),
     };
@@ -153,7 +157,7 @@ pub fn report(
         sticky_seconds: setup.sticky_seconds,
         new_session_max_used_percent: percent(setup.rules.new_session_max_used),
         storm_starts_per_minute: setup.rules.storm_starts_per_minute,
-        prime_idle_windows: setup.rules.prime_idle_windows,
+        prime_idle_windows: primes_here && setup.rules.prime_idle_windows,
         next: next.map(|(index, reason)| Next {
             account: setup.accounts[index].id.to_string(),
             reason,

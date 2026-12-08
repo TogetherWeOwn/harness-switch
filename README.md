@@ -108,15 +108,15 @@ ends_at = 2026-12-20              # a cancelled plan's last day (date or date-ti
 cordon = true                     # no new sessions; sessions already here stay
 ```
 
-**An idle short window gets started early (priming).** A five-hour window starts counting at an account's first request, not when the last one ended. An account that sits unused keeps its window stopped, so when the ranking finally reaches it, its five hours only begin then. With `prime_idle_windows` on (the default), the next new session goes to one idle account instead, so its countdown starts now and its usage comes back sooner. The session stays there for `sticky_seconds` like any other; later new sessions follow the strategy again. It repeats after each reset, and only while real sessions start: harness-switch never sends a request of its own. The rules:
+**An idle short window gets started early (priming, Claude Code only).** A five-hour window starts counting at an account's first request, not when the last one ended. An account that sits unused keeps its window stopped, so when the ranking finally reaches it, its five hours only begin then. With `prime_idle_windows` on (the default), the next new session goes to one idle account instead, so its countdown starts now and its usage comes back sooner. The session stays there for `sticky_seconds` like any other; later new sessions follow the strategy again. It repeats after each reset, and only while real sessions start: harness-switch never sends a request of its own. The rules:
 
-- Only a new session primes, or one idle for longer than `sticky_seconds` (`reason=cache-cold`). A session with a warm prompt cache never moves for it.
-- Only stream-json sessions prime, because only their usage lines show that the window started. A version check, the updater or an interactive start never primes.
-- An account is idle when the CLI's own readings say so: it never ran through harness-switch, or its short window reset and no reading came in since. When Claude Code reports only the weekly window (it does past the weekly warning), the short window counts as unknown and is not primed.
+- Only a new session primes, or one idle for longer than `sticky_seconds` (`reason=cache-cold`). A session with a warm prompt cache never moves for it. A start with `--continue`, `--resume` without a session id, or `--fork-session` primes only when harness-switch knows its cache is cold.
+- Only stream-json sessions prime, because only their usage lines show that the window started. A version check, the updater, an interactive start or `-p` with text output never primes.
+- An account is idle when the CLI's own readings say so. It never ran through harness-switch, or its short window reset and no reading came in since. Use outside stream-json sessions sends no reading, so such an account can look idle while its window runs. When Claude Code reports only the weekly window, as it does past the weekly warning, the short window counts as unknown and is not primed.
 - Blocked, cordoned and ended accounts, accounts below the top `priority`, and accounts whose weekly window is 90% used or more are never primed.
-- One priming pick per minute per CLI, and each account at most once per `sticky_seconds`, so a burst of new sessions does not all land on idle accounts.
+- One priming pick per clock minute, and each account at most once an hour, so a burst of new sessions does not all land on idle accounts.
 
-Each pick, stay, priming pick and switch is one line in `<state folder>/claude.log` with the reason, the account's headroom and deadline, and, for a stay, what a new session would have got (`best-new=`). A priming pick reads `prime account=<name> reason=new ... instead-of=<the strategy's pick>`. `harness-switch status` shows each account's rank, deadline, bound sessions and short-window state (`running`, `idle`, `unknown`, and when it was last primed), and marks the account a new session would prime.
+Each pick, stay, priming pick and switch is one line in `<state folder>/claude.log` with the reason, the account's headroom and deadline, and, for a stay, what a new session would have got (`best-new=`). A priming pick reads `prime account=<name> reason=new ... instead-of=<the strategy's pick>`. `harness-switch status` shows each account's rank, deadline, bound sessions and short-window state (`running`, `idle` or `unknown`, plus the minute of its last priming pick within the hour), and marks the account a new stream-json session would prime.
 
 `harness-switch status [<cli>] --json` prints the same report as JSON. Times are UTC RFC 3339 strings, shares are percent (0 to 100), and a missing value is `null`. Fields may be added; a renamed or removed field raises `version`.
 
@@ -140,7 +140,7 @@ Each pick, stay, priming pick and switch is one line in `<state folder>/claude.l
 }
 ```
 
-`next.reason` is `rank` for the strategy's own pick and `prime` for a priming pick (which applies to the next stream-json session). `rank` is `null` for an account that takes no new sessions.
+`next.reason` is `rank` for the strategy's own pick. It is `prime` when the next new stream-json Claude session would prime that account; other starts still get the first-ranked account. `rank` is `null` for an account that takes no new session: blocked, full, cordoned or ended. When no CLI is named and one CLI's setup fails, its entry is left out of `clis`, the error goes to stderr, and the exit code is not 0.
 
 The numbers come only from the CLI's own output. When Claude Code runs with `--output-format stream-json`, it prints `rate_limit_event` lines with each window's used share and reset time. harness-switch copies those numbers to `<state folder>/claude/<account>.json` and passes the lines on unchanged. It never asks a vendor for usage. Each start and switch is logged, without any stream content, to `<state folder>/claude.log`.
 

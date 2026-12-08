@@ -22,8 +22,11 @@ use crate::usage::AccountId;
 /// The window a session start counts toward storm control.
 pub const STORM_WINDOW: i64 = 60;
 
-/// At most one priming pick per this many seconds, per CLI.
+/// At most one priming pick per clock minute, per CLI.
 pub const PRIME_SPACING: i64 = 60;
+
+/// An account is primed at most once per this many seconds, in case its primed session never reports usage.
+pub const PRIME_COOLDOWN: i64 = 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
@@ -137,8 +140,8 @@ impl Sessions {
         }
     }
 
-    /// Priming picks made within `within` seconds. Older claims are deleted.
-    pub fn primes(&self, now: i64, within: i64) -> Primes {
+    /// Priming picks of the last [`PRIME_COOLDOWN`]. Older claims are deleted.
+    pub fn primes(&self, now: i64) -> Primes {
         let mut primes = Primes {
             accounts: BTreeMap::new(),
             slot_free: true,
@@ -154,9 +157,11 @@ impl Sessions {
                 .and_then(|stem| stem.parse::<i64>().ok());
             let at = slot.map(|slot| slot * PRIME_SPACING);
             match at {
-                Some(at) if now - at < within.max(PRIME_SPACING) => {
+                Some(at) if now - at < PRIME_COOLDOWN => {
                     primes.slot_free &= slot != Some(minute);
-                    if let Ok(account) = fs::read_to_string(&path) {
+                    if let Ok(account) = fs::read_to_string(&path)
+                        && !account.trim().is_empty()
+                    {
                         let latest = primes
                             .accounts
                             .entry(AccountId::new(account.trim()))
@@ -322,11 +327,11 @@ mod tests {
             !sessions.claim_prime(&b, 6_030).expect("claim"),
             "the burst's second start does not prime"
         );
-        let now = sessions.primes(6_030, 3_600);
+        let now = sessions.primes(6_030);
         assert_eq!(now.accounts, [(a.clone(), 6_000)].into());
         assert!(!now.slot_free);
         assert!(sessions.claim_prime(&b, 6_060).expect("next minute"));
-        let later = sessions.primes(6_000 + 3_600, 3_600);
+        let later = sessions.primes(6_000 + PRIME_COOLDOWN);
         assert_eq!(later.accounts, [(b, 6_060)].into(), "a's claim expired");
         assert!(later.slot_free);
     }

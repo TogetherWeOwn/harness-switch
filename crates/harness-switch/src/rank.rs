@@ -241,7 +241,8 @@ pub fn short_window(usage: &Usage, now: i64) -> ShortWindow {
 pub const PRIME_MAX_WEEKLY_USED: f64 = 0.9;
 
 /// The account a new session should prime: the best-ranked open account of the top priority whose short window
-/// is idle, whose weekly windows have room, and that was not primed recently.
+/// is idle, whose weekly windows have room, and that was not primed recently. `None` when that account is the
+/// strategy's own pick, which starts its window anyway.
 pub fn prime(
     cands: &[Candidate<'_>],
     rules: &Rules,
@@ -250,8 +251,9 @@ pub fn prime(
     recently_primed: &[AccountId],
 ) -> Option<usize> {
     let ranked = order(cands, rules, model, now);
-    let top = cands[*ranked.first()?].priority;
-    ranked.into_iter().find(|&index| {
+    let best = *ranked.first()?;
+    let top = cands[best].priority;
+    let index = ranked.into_iter().find(|&index| {
         let cand = &cands[index];
         cand.priority == top
             && !recently_primed.contains(cand.id)
@@ -259,7 +261,8 @@ pub fn prime(
             && live(cand.usage, model, now)
                 .filter(|(name, _)| is_weekly(name))
                 .all(|(_, window)| window.used < PRIME_MAX_WEEKLY_USED)
-    })
+    })?;
+    (index != best).then_some(index)
 }
 
 #[cfg(test)]

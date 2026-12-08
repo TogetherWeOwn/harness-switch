@@ -27,6 +27,7 @@ pub static ADAPTER: Adapter = Adapter {
     classify,
     switching: Some(Switching {
         session_id_arg,
+        continues,
         resume_args,
         continue_line,
         replay,
@@ -37,7 +38,7 @@ pub static ADAPTER: Adapter = Adapter {
 fn account_free(args: &[OsString]) -> bool {
     matches!(
         args.first().and_then(|arg| arg.to_str()),
-        Some("update" | "--version" | "-v")
+        Some("update" | "upgrade" | "--version" | "-v")
     )
 }
 
@@ -106,6 +107,26 @@ fn strip_session_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
         }
     }
     (rest, session)
+}
+
+fn continues(args: &[OsString]) -> bool {
+    const FLAGS: [&str; 6] = [
+        "--continue",
+        "--resume",
+        "--fork-session",
+        "--from-pr",
+        "--teleport",
+        "-r",
+    ];
+    args.iter().filter_map(|arg| arg.to_str()).any(|arg| {
+        arg == "-c"
+            || FLAGS.iter().any(|flag| {
+                arg == *flag
+                    || arg
+                        .strip_prefix(flag)
+                        .is_some_and(|rest| rest.starts_with('='))
+            })
+    })
 }
 
 fn session_id_arg(args: &[OsString]) -> Option<String> {

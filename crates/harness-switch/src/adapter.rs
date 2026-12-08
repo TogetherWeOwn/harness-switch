@@ -34,6 +34,8 @@ pub enum Replay {
 /// What a CLI needs to provide for harness-switch to move a running session to another account.
 pub struct Switching {
     pub session_id_arg: fn(&[OsString]) -> Option<String>,
+    /// Whether a start continues an earlier conversation, with or without naming its session id.
+    pub continues: fn(&[OsString]) -> bool,
     pub resume_args: fn(&[OsString], &str) -> Vec<OsString>,
     pub continue_line: fn(&str) -> Vec<u8>,
     pub replay: fn(&[u8]) -> Replay,
