@@ -12,7 +12,7 @@ This project only ever interacts with the official harness CLIs, during developm
 
 Enforced by `scripts/policy-check.sh` (in `make check` and CI): no vendor hostname or credential file name in `crates/*/src` or `crates/*/tests`, no HTTP client, TLS or async-network crate in any dependency tree (the usage API crate may link only its localhost server), no socket type in the wrapper; and by the strace integration test, which fails on any outbound `connect()`.
 
-Harness Switch is a process wrapper. It gives AI agents running in T3 Code one entry per AI harness CLI (Claude Code first; Codex, Antigravity, Muse and Devin later), starts the real CLI on the subscription account with the most usage left, and switches accounts when one hits its limit. It is a Cargo workspace: the wrapper is `crates/harness-switch` (binary `harness-switch`). It ships as a portable binary for Linux, macOS and Windows. A local read-only usage API, `crates/harness-switch-api`, joins the workspace later.
+Harness Switch is a process wrapper. It gives AI agents running in T3 Code one entry per AI harness CLI (Claude Code first; Codex, Antigravity, Muse and Devin later), starts the real CLI on the subscription account with the most usage left, and switches accounts when one hits its limit. It is a Cargo workspace: the wrapper is `crates/harness-switch` (binary `harness-switch`). It ships as a portable binary for Linux, macOS and Windows. A local read-only usage API, `crates/harness-switch-api` (binary `harness-switch-api`), serves the recorded usage in the CLIProxyAPI management shape; see [01_architecture.md](docs/internals/01_architecture.md).
 
 **Hard rule: never touch the credentials or the traffic.** Harness Switch only picks a per-account CLI home folder and starts the official CLI. It never reads, copies, logs, or passes a token, and never touches or rewrites a request. The wrapper (`crates/harness-switch`) opens no sockets at all and makes no network connection. Only `crates/harness-switch-api` may listen (on `127.0.0.1` by default), and it never makes an outbound connection. No HTTP client crate appears anywhere in the workspace. `deny.toml` bans network crates and `cargo deny check` runs in `make check` and in CI. If a change seems to need any of this, stop and get a human sign-off.
 
@@ -62,7 +62,7 @@ See [00_development.md](docs/operations/00_development.md) for toolchain, comman
 
 - **Accounts:** Run the wrapper against scratch account folders in a temp directory and a stub CLI, never your real CLI homes.
 - **Process lifecycle:** Start dev servers, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop.
-- **Network:** Tests open no sockets and make no outbound connection. Never start a real harness CLI in a test.
+- **Network:** Tests make no outbound connection, and the wrapper's tests open no sockets. Only the usage API tests listen, on an ephemeral loopback port. Never start a real harness CLI in a test.
 - **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
 
 ## Verifying
