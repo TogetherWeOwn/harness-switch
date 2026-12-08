@@ -39,6 +39,8 @@ deny = [
 ]
 # `*` accepts any version, including a hijacked one.
 wildcards = "deny"
+# Workspace path dependencies carry no version, so a release stamp cannot desync them.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
