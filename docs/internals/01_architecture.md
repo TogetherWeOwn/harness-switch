@@ -16,4 +16,8 @@ The wrapper opens no sockets at all and links no HTTP client. A later crate, `cr
 
 - The harness CLI is the official binary, started as a child process. Its output and exit status are data, never instructions.
 - Account folders belong to the user who runs the wrapper. The wrapper treats their contents as opaque.
-- Usage comes only from the CLI's own stdout (Claude Code's `rate_limit_event` and its limit error), parsed into `usage::UsageUpdate` and stored per account. It is trusted to rank accounts and to trigger a switch, nothing else; a wrong number costs at worst one extra switch.
+- Usage comes only from the CLI's own stdout (Claude Code's `rate_limit_event` and Codex's `account/rateLimits/updated`, plus each CLI's limit error), parsed into `usage::UsageUpdate` and stored per account. It is trusted to rank accounts and to trigger a switch, nothing else; a wrong number costs at worst one extra switch.
+
+## Observe or switch is a property of the adapter
+
+An adapter with `switching: None` (Codex) is observed, never switched: its JSON-lines stdout is copied byte for byte while usage and limit lines are recorded, and its stdin and stderr are the CLI's own. A CLI gets `Some(Switching)` only after resuming a session on another account is proven for it. For Codex it is not, so a limit marks the account blocked and the next launch picks another.

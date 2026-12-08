@@ -10,7 +10,7 @@ No. The wrapper opens no sockets and no connections.
 
 ## Which CLIs does it support?
 
-Claude Code first. Codex, Antigravity, Muse and Devin are planned.
+Claude Code and Codex. Antigravity, Muse and Devin are planned. Claude Code switches a running session on a limit; Codex picks its account at launch and records usage, with no mid-session switch ([why](../../README.md#harness-switch)).
 
 ## What happens when an account hits its limit?
 

@@ -1,6 +1,6 @@
 # Harness Switch User Guide
 
-Harness Switch gives AI agents running in T3 Code one entry per AI harness CLI. It starts the real CLI on the subscription account with the most usage left and switches accounts when one hits its limit. Claude Code comes first. It runs on Linux, macOS and Windows.
+Harness Switch gives AI agents running in T3 Code one entry per AI harness CLI. It starts the real CLI on the subscription account with the most usage left and, for Claude Code, switches accounts when one hits its limit. Claude Code and Codex are supported. It runs on Linux, macOS and Windows.
 
 It does not talk to the network, read your tokens, or touch your requests. It only picks which per-account CLI home folder the official CLI starts with.
 
