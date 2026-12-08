@@ -52,7 +52,7 @@ pub fn launch(
 
 fn passthrough(adapter: &Adapter, setup: &CliSetup, account: &Account, args: &[OsString]) -> i32 {
     let mut command = Command::new(&setup.binary);
-    command.args(args).env(adapter.home_env, &account.home);
+    adapter.on_account(command.args(args), &account.home);
     run_in_place(&mut command, setup)
 }
 

@@ -70,9 +70,8 @@ fn spawn(
     account: &Account,
     args: &[OsString],
 ) -> io::Result<Spawned> {
-    let mut child = Command::new(&setup.binary)
-        .args(args)
-        .env(adapter.home_env, &account.home)
+    let mut child = adapter
+        .on_account(Command::new(&setup.binary).args(args), &account.home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

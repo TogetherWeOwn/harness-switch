@@ -199,6 +199,9 @@ fn die() -> i32 {
 fn plain(name: &str) -> i32 {
     let mut out = io::stdout().lock();
     let _ = out.write_all(format!("acct={name}\n").as_bytes());
+    if env::var_os("ANTHROPIC_BASE_URL").is_some() {
+        let _ = out.write_all(b"route=inherited\n");
+    }
     let _ = out.write_all(b"raw\x00\xff\n");
     let _ = out.flush();
     eprintln!("to-stderr");

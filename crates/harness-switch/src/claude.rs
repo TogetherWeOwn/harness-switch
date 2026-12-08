@@ -10,6 +10,14 @@ use crate::usage::{UsageUpdate, Window};
 pub static ADAPTER: Adapter = Adapter {
     name: "claude",
     home_env: "CLAUDE_CONFIG_DIR",
+    route_env: &[
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+    ],
     default_home,
     shared_dirs: &["projects"],
     // Checked against `claude --help`: 2.1.x has the `auth` command with a `login` subcommand.

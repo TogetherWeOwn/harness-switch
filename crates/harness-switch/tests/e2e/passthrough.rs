@@ -170,3 +170,18 @@ fn status_lists_accounts_and_marks_the_next_one() {
     );
     assert!(!row("acctA").contains("<- next"), "{text}");
 }
+
+#[test]
+fn an_inherited_route_override_does_not_reach_the_cli() {
+    let sandbox = Sandbox::new("route-override");
+    sandbox.install_fake_as_claude();
+    let output = sandbox
+        .wrapper(&[])
+        .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+        .args(["claude", "-p", "hi"])
+        .output()
+        .expect("run wrapper");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("acct=.claude\n"));
+    assert!(!stdout.contains("route=inherited"));
+}

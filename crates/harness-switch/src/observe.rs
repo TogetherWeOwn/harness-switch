@@ -56,9 +56,8 @@ pub fn run(
     args: &[OsString],
     account: &Account,
 ) -> i32 {
-    let spawned = Command::new(&setup.binary)
-        .args(args)
-        .env(adapter.home_env, &account.home)
+    let spawned = adapter
+        .on_account(Command::new(&setup.binary).args(args), &account.home)
         .stdout(Stdio::piped())
         .spawn();
     let mut child = match spawned {

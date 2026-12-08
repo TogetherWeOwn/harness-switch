@@ -1,5 +1,6 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::usage::UsageUpdate;
 use crate::{claude, codex};
@@ -38,6 +39,9 @@ pub struct Switching {
 pub struct Adapter {
     pub name: &'static str,
     pub home_env: &'static str,
+    /// Variables that send the CLI to another endpoint or credential instead of the account's own
+    /// sign-in. Removed by name at launch, never read, so the picked account is the one that runs.
+    pub route_env: &'static [&'static str],
     pub default_home: fn() -> Option<PathBuf>,
     /// Directories inside an account home that every account shares, so a session can resume on another account.
     pub shared_dirs: &'static [&'static str],
@@ -47,6 +51,16 @@ pub struct Adapter {
     pub classify: fn(&[u8]) -> Signal,
     /// `None` means the CLI only picks its account at launch: its stream is observed, never switched.
     pub switching: Option<Switching>,
+}
+
+impl Adapter {
+    /// Points `command` at `home` and drops inherited route overrides.
+    pub fn on_account<'c>(&self, command: &'c mut Command, home: &Path) -> &'c mut Command {
+        for name in self.route_env {
+            command.env_remove(name);
+        }
+        command.env(self.home_env, home)
+    }
 }
 
 pub static ADAPTERS: &[&Adapter] = &[&claude::ADAPTER, &codex::ADAPTER];
