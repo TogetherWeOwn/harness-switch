@@ -87,6 +87,11 @@ fn limit_on_the_first_account_moves_the_session_to_the_second() {
         log.contains(&format!("switch from=acctA to=acctB session={SESSION}")),
         "{log}"
     );
+    // The next launch of this session comes back to the account it moved to.
+    let binding = harness_switch::sessions::Sessions::new(&sandbox.state, "claude")
+        .get(SESSION)
+        .expect("session bound");
+    assert_eq!(binding.account.as_str(), "acctB");
 }
 
 #[test]

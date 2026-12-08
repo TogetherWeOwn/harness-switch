@@ -78,38 +78,6 @@ pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now:
         .unwrap_or(now + UNKNOWN_RESET_WAIT)
 }
 
-/// Remaining fraction of the tightest window, or `None` while the account is blocked.
-pub fn headroom(usage: &Usage, now: i64) -> Option<f64> {
-    if usage.blocked_until.is_some_and(|until| until > now) {
-        return None;
-    }
-    // A window whose reset time has passed has rolled over, so it counts as unused.
-    let used = usage
-        .windows
-        .values()
-        .filter(|window| window.resets_at > now)
-        .map(|window| window.used.clamp(0.0, 1.0))
-        .fold(0.0, f64::max);
-    Some(1.0 - used)
-}
-
-/// The unblocked account with the most headroom. Ties go to the earlier account.
-pub fn pick(accounts: &[(AccountId, Usage)], now: i64, exclude: &[AccountId]) -> Option<AccountId> {
-    let mut best: Option<(&AccountId, f64)> = None;
-    for (id, usage) in accounts {
-        if exclude.contains(id) {
-            continue;
-        }
-        let Some(room) = headroom(usage, now) else {
-            continue;
-        };
-        if best.is_none_or(|(_, best_room)| room > best_room) {
-            best = Some((id, room));
-        }
-    }
-    best.map(|(id, _)| id.clone())
-}
-
 /// When every account is blocked: the one that unblocks first, so the user sees the real limit message.
 pub fn soonest_unblocked(accounts: &[(AccountId, Usage)]) -> Option<AccountId> {
     let mut best: Option<(&AccountId, i64)> = None;
@@ -147,46 +115,6 @@ mod tests {
         }
     }
 
-    fn room(usage: &Usage) -> f64 {
-        headroom(usage, NOW).expect("account should not be blocked")
-    }
-
-    #[test]
-    fn headroom_of_unknown_account_is_full() {
-        assert_eq!(room(&Usage::default()), 1.0);
-    }
-
-    #[test]
-    fn headroom_is_one_minus_the_tightest_window() {
-        let usage = usage_with(
-            &[
-                ("five_hour", window(0.25, NOW + 100)),
-                ("seven_day", window(0.75, NOW + 100)),
-            ],
-            None,
-        );
-        assert!((room(&usage) - 0.25).abs() < 1e-9);
-    }
-
-    #[test]
-    fn expired_window_rolls_forward_to_unused() {
-        let usage = usage_with(
-            &[
-                ("five_hour", window(0.9, NOW)),
-                ("seven_day", window(0.2, NOW + 100)),
-            ],
-            None,
-        );
-        assert!((room(&usage) - 0.8).abs() < 1e-9);
-    }
-
-    #[test]
-    fn blocked_account_has_no_headroom_until_the_block_ends() {
-        let usage = usage_with(&[], Some(NOW + 1));
-        assert_eq!(headroom(&usage, NOW), None);
-        assert_eq!(headroom(&usage, NOW + 1), Some(1.0));
-    }
-
     #[test]
     fn apply_merges_windows_and_keeps_untouched_ones() {
         let before = usage_with(
@@ -213,7 +141,7 @@ mod tests {
             blocked_until: Some(NOW + 500),
         };
         let after = apply(Usage::default(), update, NOW);
-        assert_eq!(headroom(&after, NOW), None);
+        assert_eq!(after.blocked_until, Some(NOW + 500));
     }
 
     #[test]
@@ -230,64 +158,6 @@ mod tests {
             .iter()
             .map(|(name, usage)| (id(name), usage.clone()))
             .collect()
-    }
-
-    #[test]
-    fn pick_takes_the_account_with_most_headroom() {
-        let all = accounts(&[
-            (
-                "a",
-                usage_with(&[("seven_day", window(0.8, NOW + 9))], None),
-            ),
-            (
-                "b",
-                usage_with(&[("seven_day", window(0.2, NOW + 9))], None),
-            ),
-            (
-                "c",
-                usage_with(&[("seven_day", window(0.5, NOW + 9))], None),
-            ),
-        ]);
-        assert_eq!(pick(&all, NOW, &[]), Some(id("b")));
-    }
-
-    #[test]
-    fn pick_breaks_ties_by_config_order() {
-        let all = accounts(&[
-            ("a", Usage::default()),
-            ("b", Usage::default()),
-            ("c", Usage::default()),
-        ]);
-        assert_eq!(pick(&all, NOW, &[]), Some(id("a")));
-        assert_eq!(pick(&all, NOW, &[id("a")]), Some(id("b")));
-    }
-
-    #[test]
-    fn pick_skips_blocked_and_excluded_accounts() {
-        let all = accounts(&[
-            ("a", usage_with(&[], Some(NOW + 9))),
-            ("b", Usage::default()),
-            ("c", Usage::default()),
-        ]);
-        assert_eq!(pick(&all, NOW, &[id("b")]), Some(id("c")));
-        assert_eq!(pick(&all, NOW, &[id("b"), id("c")]), None);
-    }
-
-    #[test]
-    fn pick_prefers_an_unknown_account_over_a_used_one() {
-        let all = accounts(&[
-            (
-                "a",
-                usage_with(&[("five_hour", window(0.4, NOW + 9))], None),
-            ),
-            ("b", Usage::default()),
-        ]);
-        assert_eq!(pick(&all, NOW, &[]), Some(id("b")));
-    }
-
-    #[test]
-    fn pick_returns_none_without_accounts() {
-        assert_eq!(pick(&[], NOW, &[]), None);
     }
 
     #[test]

@@ -7,14 +7,38 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::adapter::Adapter;
+use crate::clock;
+use crate::rank::{Rules, Strategy};
 use crate::usage::AccountId;
 
 pub const DEFAULT_ACCOUNT: &str = "default";
+
+/// How long a session stays on its account after its last activity: Claude Code's prompt-cache lifetime on a
+/// subscription. After that the cache is cold, so the next launch may pick afresh.
+pub const DEFAULT_STICKY_SECONDS: i64 = 3600;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Account {
     pub id: AccountId,
     pub home: PathBuf,
+    /// Lower is preferred. Default 0.
+    pub priority: i64,
+    /// When the subscription stops, as unix seconds. Its unspent weekly usage is lost then.
+    pub ends_at: Option<i64>,
+    /// No new sessions start here; sessions already on it stay.
+    pub cordon: bool,
+}
+
+impl Account {
+    fn new(id: AccountId, home: PathBuf) -> Self {
+        Self {
+            id,
+            home,
+            priority: 0,
+            ends_at: None,
+            cordon: false,
+        }
+    }
 }
 
 /// Everything needed to launch one CLI, parsed once from the config file and the app's account directory.
@@ -22,6 +46,19 @@ pub struct Account {
 pub struct CliSetup {
     pub binary: PathBuf,
     pub accounts: Vec<Account>,
+    pub rules: Rules,
+    /// Seconds a session stays bound to its account after its last activity. 0 re-picks on every launch.
+    pub sticky_seconds: i64,
+}
+
+/// `[<cli>.accounts.<name>]` table: per-account options. Every key is optional.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountSection {
+    pub priority: Option<i64>,
+    /// A TOML date or date-time (`2026-12-20` or `2026-12-20T09:00:00Z`). A time without an offset is UTC.
+    pub ends_at: Option<toml::value::Datetime>,
+    pub cordon: Option<bool>,
 }
 
 /// `[<cli>]` table of the config file. Every key is optional.
@@ -33,6 +70,17 @@ pub struct CliSection {
     pub homes: Option<Vec<PathBuf>>,
     /// Set to false to leave the CLI's own default home out of the pool.
     pub default_account: Option<bool>,
+    /// How a new session picks among accounts: `drain-soonest` (default), `most-headroom` or `fill-first`.
+    pub strategy: Option<Strategy>,
+    /// Seconds a session stays on its account after its last activity (default 3600, Claude Code's
+    /// prompt-cache lifetime on a subscription). 0 re-picks on every launch.
+    pub sticky_seconds: Option<i64>,
+    /// A new session avoids an account whose short window is at least this full (0..=1, default 0.95).
+    pub new_session_max_used: Option<f64>,
+    /// Session starts per account per minute before new ones prefer another account (default 4, 0 = off).
+    pub storm_starts_per_minute: Option<u32>,
+    /// Per-account options, keyed by account name.
+    pub accounts: Option<BTreeMap<String, AccountSection>>,
 }
 
 pub type Config = BTreeMap<String, CliSection>;
@@ -122,10 +170,7 @@ fn account_from_home(home: &Path) -> Result<Account, ConfigError> {
                 home.display()
             ))
         })?;
-    Ok(Account {
-        id: AccountId::new(name),
-        home: home.to_owned(),
-    })
+    Ok(Account::new(AccountId::new(name), home.to_owned()))
 }
 
 fn managed_accounts(root: &Path) -> Result<Vec<Account>, ConfigError> {
@@ -169,21 +214,93 @@ pub fn resolve(
             let default = use_default
                 .then(|| (adapter.default_home)())
                 .flatten()
-                .map(|home| Account {
-                    id: AccountId::new(DEFAULT_ACCOUNT),
-                    home,
-                });
+                .map(|home| Account::new(AccountId::new(DEFAULT_ACCOUNT), home));
             default
                 .into_iter()
                 .chain(managed_accounts(accounts_root)?)
                 .collect()
         }
     };
+    let mut accounts = accounts;
     check_unique(adapter, &accounts)?;
+    apply_account_options(adapter, section, &mut accounts)?;
+    let defaults = Rules::default();
+    let rules = Rules {
+        strategy: section
+            .and_then(|s| s.strategy)
+            .unwrap_or(defaults.strategy),
+        new_session_max_used: section
+            .and_then(|s| s.new_session_max_used)
+            .unwrap_or(defaults.new_session_max_used),
+        storm_starts_per_minute: section
+            .and_then(|s| s.storm_starts_per_minute)
+            .unwrap_or(defaults.storm_starts_per_minute),
+    };
+    if !(0.0..=1.0).contains(&rules.new_session_max_used) {
+        return Err(invalid(
+            adapter,
+            "new_session_max_used must be between 0 and 1",
+        ));
+    }
+    let sticky_seconds = section
+        .and_then(|s| s.sticky_seconds)
+        .unwrap_or(DEFAULT_STICKY_SECONDS);
+    if sticky_seconds < 0 {
+        return Err(invalid(adapter, "sticky_seconds must not be negative"));
+    }
     Ok(CliSetup {
         binary: binary(adapter, section),
         accounts,
+        rules,
+        sticky_seconds,
     })
+}
+
+fn invalid(adapter: &Adapter, reason: &str) -> ConfigError {
+    ConfigError::Invalid(format!("[{}] {reason}", adapter.name))
+}
+
+fn apply_account_options(
+    adapter: &Adapter,
+    section: Option<&CliSection>,
+    accounts: &mut [Account],
+) -> Result<(), ConfigError> {
+    let Some(options) = section.and_then(|s| s.accounts.as_ref()) else {
+        return Ok(());
+    };
+    for (name, option) in options {
+        let account = accounts
+            .iter_mut()
+            .find(|account| account.id.as_str() == name)
+            .ok_or_else(|| invalid(adapter, &format!("options for unknown account `{name}`")))?;
+        account.priority = option.priority.unwrap_or(0);
+        account.cordon = option.cordon.unwrap_or(false);
+        account.ends_at = option
+            .ends_at
+            .as_ref()
+            .map(|when| {
+                unix_seconds(when)
+                    .ok_or_else(|| invalid(adapter, &format!("`{name}` ends_at needs a date")))
+            })
+            .transpose()?;
+    }
+    Ok(())
+}
+
+/// A TOML date or date-time as unix seconds. A missing offset means UTC.
+fn unix_seconds(when: &toml::value::Datetime) -> Option<i64> {
+    let date = when.date?;
+    let midnight = clock::unix_from_date(date.year.into(), date.month.into(), date.day.into());
+    let time = when.time.map_or(0, |time| {
+        i64::from(time.hour) * 3600
+            + i64::from(time.minute) * 60
+            + i64::from(time.second.unwrap_or(0))
+    });
+    let offset = match when.offset {
+        Some(toml::value::Offset::Custom { minutes }) => i64::from(minutes) * 60,
+        _ => 0,
+    };
+    Some(midnight + time - offset)
 }
 
 fn check_unique(adapter: &Adapter, accounts: &[Account]) -> Result<(), ConfigError> {
@@ -270,6 +387,63 @@ homes = ["/a/x", "/b/x"]"#,
         assert!(load(&file).expect("wrapper view").contains_key("claude"));
         fs::write(&file, "[api]\nlistn = '1'\n").expect("write");
         assert!(load_file(&file).is_err());
+    }
+
+    #[test]
+    fn picking_options_and_account_options_are_read_and_checked() {
+        let section = section(
+            r#"[claude]
+homes = ["/h/a", "/h/b"]
+strategy = "most-headroom"
+sticky_seconds = 300
+new_session_max_used = 0.9
+storm_starts_per_minute = 0
+[claude.accounts.b]
+priority = 2
+ends_at = 2026-12-20
+cordon = true
+[claude.accounts.a]
+ends_at = 2026-12-20T09:00:00+01:00"#,
+        );
+        let setup =
+            resolve(&claude::ADAPTER, Some(&section), Path::new("/nowhere")).expect("setup");
+        assert_eq!(setup.rules.strategy, Strategy::MostHeadroom);
+        assert_eq!(setup.sticky_seconds, 300);
+        assert_eq!(setup.rules.new_session_max_used, 0.9);
+        assert_eq!(setup.rules.storm_starts_per_minute, 0);
+        let b = &setup.accounts[1];
+        assert_eq!((b.priority, b.cordon), (2, true));
+        assert_eq!(
+            b.ends_at.map(clock::rfc3339).as_deref(),
+            Some("2026-12-20T00:00:00Z")
+        );
+        assert_eq!(
+            setup.accounts[0].ends_at.map(clock::rfc3339).as_deref(),
+            Some("2026-12-20T08:00:00Z")
+        );
+
+        let defaults = resolve(
+            &claude::ADAPTER,
+            Some(&super::tests::section("[claude]\nhomes = ['/h/a']")),
+            Path::new("/nowhere"),
+        )
+        .expect("defaults");
+        assert_eq!(defaults.rules, Rules::default());
+        assert_eq!(defaults.sticky_seconds, DEFAULT_STICKY_SECONDS);
+
+        for bad in [
+            "[claude]\nhomes = ['/h/a']\n[claude.accounts.typo]\npriority = 1",
+            "[claude]\nhomes = ['/h/a']\nnew_session_max_used = 1.5",
+            "[claude]\nhomes = ['/h/a']\nsticky_seconds = -1",
+        ] {
+            let parsed = super::tests::section(bad);
+            assert!(
+                resolve(&claude::ADAPTER, Some(&parsed), Path::new("/nowhere")).is_err(),
+                "{bad}"
+            );
+        }
+        let bad_strategy: Result<Config, _> = toml::from_str("[claude]\nstrategy = 'random'");
+        assert!(bad_strategy.is_err());
     }
 
     #[test]

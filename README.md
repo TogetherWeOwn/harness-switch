@@ -1,6 +1,6 @@
 # harness-switch
 
-One entry per AI harness CLI that starts the official CLI on the subscription account with the most usage left. For Claude Code it also moves a running session to the next account when one hits its usage limit. Claude Code and Codex are supported today. Antigravity, Muse and Devin are planned, one adapter each.
+One entry per AI harness CLI that starts the official CLI on the best subscription account (by default the one whose weekly usage expires soonest) and keeps each session on its account so its prompt cache is reused. For Claude Code it also moves a running session to the next account when one hits its usage limit. Claude Code and Codex are supported today. Antigravity, Muse and Devin are planned, one adapter each.
 
 | CLI | Entry | Account is chosen | Usage comes from | When the account hits its limit |
 | --- | --- | --- | --- | --- |
@@ -58,7 +58,45 @@ The same works for Codex: point the Codex entry's binary path at `harness-switch
 
 ## How the account is chosen
 
-At every start harness-switch reads its own per-account usage files and picks the account with the most headroom: 1 minus the highest used share of its windows (Claude: five-hour and seven-day; Codex: its primary and secondary windows). A window whose reset time has passed counts as empty. An account blocked by a limit is skipped until its reset time. An account with no data yet counts as unused, so it gets tried and learns its numbers. Ties go to the earlier account.
+**A session stays where it started.** Claude Code caches the prompt on the account that served it, and each personal subscription is its own organization, so moving a session costs its cache. harness-switch remembers which account each session (its `--resume`, `--session-id` or the `session_id` the CLI prints) ran on, in `<state folder>/claude-sessions/<session id>.json`. The next start of that session goes back to the same account, even when another account has more room, until one of these happens:
+
+- the account is blocked by a limit or a window it counts is 100% used (`reason=account-spent`),
+- the account left the config (`reason=account-gone`),
+- the session was idle for longer than `sticky_seconds`, the prompt-cache lifetime, so there is no cache left to keep (`reason=cache-cold`).
+
+Idle time is measured from the session's last sign of life that harness-switch sees. In stream-json mode that is every usage line and every finished turn. An interactive or plain `-p` start hands the terminal to the CLI, so its last sign of life is the start itself: a resume more than `sticky_seconds` after that start may be re-picked even though the session was busy.
+
+Without a `--model`, a full model-family bucket (`seven_day_sonnet`) does not move a session off its account. If the session does use that family, the CLI's own rejection switches it.
+
+A short throttle or an overloaded error never moves a session: only a spent usage window does. Claude Code retries those by itself.
+
+**A new session goes to the best account.** Accounts that are blocked, cordoned or past their `ends_at` are left out; the rest are ordered by:
+
+1. `priority`, lowest first;
+2. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. When every account is over it, this step is skipped;
+3. storm control: an account that took `storm_starts_per_minute` starts (new, resumed or switched sessions) in the last minute goes behind the others, so a burst of sessions moved off a spent account spreads out instead of landing on one fresh account at once;
+4. the `strategy`:
+   - `drain-soonest` (default): earliest deadline first. The deadline is the weekly reset, or `ends_at` when that comes first. Weekly usage that would expire unspent is spent first. Accounts with no weekly reading come after known ones.
+   - `most-headroom`: the most usage left on the tightest window.
+   - `fill-first`: config order.
+5. config order.
+
+When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only the `--model` it runs counts it; another model's full bucket does not rule an account out. When every account is blocked, the start uses the open account that unblocks first, so the CLI shows its own limit message.
+
+```toml
+[claude]
+strategy = "drain-soonest"        # or "most-headroom", "fill-first"
+sticky_seconds = 3600             # 0 re-picks on every start
+new_session_max_used = 0.95       # 1.0 turns it off
+storm_starts_per_minute = 4       # 0 turns it off
+
+[claude.accounts.work]            # keyed by account name
+priority = 1                      # default 0; lower is preferred
+ends_at = 2026-12-20              # a cancelled plan's last day (date or date-time, UTC without an offset)
+cordon = true                     # no new sessions; sessions already here stay
+```
+
+Each pick, stay and switch is one line in `<state folder>/claude.log` with the reason, the account's headroom and deadline, and, for a stay, what a new session would have got (`best-new=`). `harness-switch status` shows each account's rank, deadline and bound sessions.
 
 The numbers come only from the CLI's own output. When Claude Code runs with `--output-format stream-json`, it prints `rate_limit_event` lines with each window's used share and reset time. harness-switch copies those numbers to `<state folder>/claude/<account>.json` and passes the lines on unchanged. It never asks a vendor for usage. Each start and switch is logged, without any stream content, to `<state folder>/claude.log`.
 
@@ -69,7 +107,7 @@ Codex prints the same facts in two places harness-switch reads: `codex app-serve
 Switching needs `--input-format stream-json` and `--output-format stream-json`, the mode T3 Code and the Agent SDK use. When the CLI reports that the account hit its usage limit:
 
 1. harness-switch holds the limit messages back from your tool and stops the CLI.
-2. It starts the CLI on the account with the most headroom left, with `--resume <session id>`.
+2. It starts the CLI on the best account not yet tried, ranked as for a new session, with `--resume <session id>`, and binds the session to it.
 3. It replays your tool's setup messages (`initialize` and later model or permission changes), drops the duplicate replies, and sends the message `continue`.
 4. The answer streams to your tool as if nothing happened, in the same session.
 

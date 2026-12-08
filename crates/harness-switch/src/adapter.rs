@@ -11,9 +11,13 @@ pub enum Signal {
     Pass,
     Usage(UsageUpdate),
     Rejected(UsageUpdate),
-    LimitReached { resets_at: Option<i64> },
+    LimitReached {
+        resets_at: Option<i64>,
+    },
     SessionId(String),
     ReplayResponse(String),
+    /// A turn finished: the session is active, so its account binding stays fresh.
+    TurnEnd,
 }
 
 /// Whether a stdin line must be replayed to a new child after a switch.
@@ -63,6 +67,20 @@ impl Adapter {
     }
 }
 
+/// The model a launch asks for (`--model x`, `--model=x` or `-m x`), used to rank by that model's own bucket.
+pub fn model_arg(args: &[OsString]) -> Option<String> {
+    let mut iter = args.iter().filter_map(|arg| arg.to_str());
+    while let Some(arg) = iter.next() {
+        if arg == "--model" || arg == "-m" {
+            return iter.next().map(str::to_owned);
+        }
+        if let Some(value) = arg.strip_prefix("--model=") {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
 pub static ADAPTERS: &[&Adapter] = &[&claude::ADAPTER, &codex::ADAPTER];
 
 pub fn lookup(name: &str) -> Option<&'static Adapter> {
@@ -75,6 +93,21 @@ pub fn lookup(name: &str) -> Option<&'static Adapter> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_comes_from_any_flag_form() {
+        let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            model_arg(&args(&["--model", "opus"])).as_deref(),
+            Some("opus")
+        );
+        assert_eq!(
+            model_arg(&args(&["-p", "--model=sonnet"])).as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(model_arg(&args(&["-m", "gpt"])).as_deref(), Some("gpt"));
+        assert_eq!(model_arg(&args(&["-p", "hi"])), None);
+    }
 
     #[test]
     fn known_clis_are_registered_and_unknown_ones_are_not() {
