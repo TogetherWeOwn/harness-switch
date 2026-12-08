@@ -53,7 +53,7 @@ fn options_text(account: &Account) -> String {
 }
 
 /// A table of every account with its usage, its place in the ranking, the sessions bound to it, and which one a
-/// new session would start on. Reads local state files only.
+/// new session would start on. Reads local state files only, and removes expired session bindings and start markers.
 pub fn render(
     adapter: &Adapter,
     setup: &CliSetup,

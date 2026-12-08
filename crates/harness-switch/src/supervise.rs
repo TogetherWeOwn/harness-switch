@@ -240,30 +240,25 @@ impl Supervisor<'_> {
         match signal {
             Signal::Usage(update) => {
                 self.update_usage(update.clone());
-                self.touch();
+                self.bind();
             }
             Signal::Rejected(update) => self.update_usage(update.clone()),
             Signal::SessionId(session) => {
                 self.session = Some(session.clone());
                 self.bind();
             }
-            Signal::TurnEnd => self.touch(),
+            Signal::TurnEnd => self.bind(),
             _ => {}
         }
     }
 
-    /// Binds the session to the account it now runs on, so its next launch comes back here.
+    /// Binds the session to the account it now runs on and marks it active, so its next launch comes back here.
+    /// Re-binding to the same account keeps the start time, and brings back a binding a cleanup removed.
     fn bind(&self) {
         if let Some(session) = &self.session
             && let Err(error) = self.sessions.bind(session, &self.account, clock::now())
         {
             eprintln!("harness-switch: cannot record the session: {error}");
-        }
-    }
-
-    fn touch(&self) {
-        if let Some(session) = &self.session {
-            let _ = self.sessions.touch(session, clock::now());
         }
     }
 
@@ -348,6 +343,9 @@ impl Supervisor<'_> {
 
         self.shared.pid.store(spawned.child.id(), Ordering::SeqCst);
         self.child = spawned.child;
+        if let Err(error) = self.sessions.started(&next_id, now) {
+            eprintln!("harness-switch: cannot record the session start: {error}");
+        }
         self.account = next_id;
         self.bind();
         Some(Switched {

@@ -64,20 +64,24 @@ The same works for Codex: point the Codex entry's binary path at `harness-switch
 - the account left the config (`reason=account-gone`),
 - the session was idle for longer than `sticky_seconds`, the prompt-cache lifetime, so there is no cache left to keep (`reason=cache-cold`).
 
+Idle time is measured from the session's last sign of life that harness-switch sees. In stream-json mode that is every usage line and every finished turn. An interactive or plain `-p` start hands the terminal to the CLI, so its last sign of life is the start itself: a resume more than `sticky_seconds` after that start may be re-picked even though the session was busy.
+
+Without a `--model`, a full model-family bucket (`seven_day_sonnet`) does not move a session off its account. If the session does use that family, the CLI's own rejection switches it.
+
 A short throttle or an overloaded error never moves a session: only a spent usage window does. Claude Code retries those by itself.
 
-**A new session goes to the best account.** Accounts that are blocked or cordoned are left out; the rest are ordered by:
+**A new session goes to the best account.** Accounts that are blocked, cordoned or past their `ends_at` are left out; the rest are ordered by:
 
 1. `priority`, lowest first;
 2. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. When every account is over it, this step is skipped;
-3. storm control: an account that took `storm_starts_per_minute` new sessions in the last minute goes behind the others, so a burst of sessions moved off a spent account spreads out instead of landing on one fresh account at once;
+3. storm control: an account that took `storm_starts_per_minute` starts (new, resumed or switched sessions) in the last minute goes behind the others, so a burst of sessions moved off a spent account spreads out instead of landing on one fresh account at once;
 4. the `strategy`:
    - `drain-soonest` (default): earliest deadline first. The deadline is the weekly reset, or `ends_at` when that comes first. Weekly usage that would expire unspent is spent first. Accounts with no weekly reading come after known ones.
    - `most-headroom`: the most usage left on the tightest window.
    - `fill-first`: config order.
 5. config order.
 
-When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only the `--model` it runs counts it; another model's full bucket does not rule an account out. When every account is blocked, the start uses the one that unblocks first, so the CLI shows its own limit message.
+When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only the `--model` it runs counts it; another model's full bucket does not rule an account out. When every account is blocked, the start uses the open account that unblocks first, so the CLI shows its own limit message.
 
 ```toml
 [claude]

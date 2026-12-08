@@ -3,6 +3,9 @@
 //! One small JSON file per session in `<state>/<cli>-sessions/<session-id>.json`:
 //! `{"account":"a","bound_at":1796700000,"seen_at":1796700300}`. Only session ids that are UUIDs are stored, so a
 //! file name never holds anything else. Files are replaced by rename, like the usage files.
+//!
+//! Every launch and switch also drops a start marker in `<state>/<cli>-sessions/starts/`, holding just the account
+//! id, so storm control sees a burst of starts before any of them has a session id.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,7 +22,7 @@ pub const STORM_WINDOW: i64 = 60;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub account: AccountId,
-    /// When the session last started on this account. Storm control counts these.
+    /// When the session started on this account.
     pub bound_at: i64,
     /// The session's latest activity: a launch, a usage reading or the end of a turn.
     pub seen_at: i64,
@@ -74,19 +77,43 @@ impl Sessions {
         )
     }
 
-    /// Marks the session active now, on whatever account it is bound to.
-    pub fn touch(&self, session: &str, now: i64) -> io::Result<()> {
-        match (self.file(session), self.get(session)) {
-            (Some(target), Some(binding)) if binding.seen_at < now => self.save(
-                session,
-                &target,
-                &Binding {
-                    seen_at: now,
-                    ..binding
-                },
-            ),
-            _ => Ok(()),
+    /// Records one session start on `account`, for storm control.
+    pub fn started(&self, account: &AccountId, now: i64) -> io::Result<()> {
+        let dir = self.dir.join("starts");
+        fs::create_dir_all(&dir)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.subsec_nanos());
+        fs::write(
+            dir.join(format!("{now}-{}-{nanos}.start", std::process::id())),
+            account.as_str(),
+        )
+    }
+
+    /// Start markers younger than the storm window, per account. Older ones are deleted.
+    fn recent_starts(&self, now: i64) -> BTreeMap<AccountId, u32> {
+        let mut counts = BTreeMap::new();
+        let Ok(entries) = fs::read_dir(self.dir.join("starts")) else {
+            return counts;
+        };
+        for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+            let at = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.split('-').next())
+                .and_then(|at| at.parse::<i64>().ok());
+            match at {
+                Some(at) if now - at < STORM_WINDOW => {
+                    if let Ok(account) = fs::read_to_string(&path) {
+                        *counts.entry(AccountId::new(account.trim())).or_insert(0) += 1;
+                    }
+                }
+                _ => {
+                    let _ = fs::remove_file(path);
+                }
+            }
         }
+        counts
     }
 
     fn save(&self, session: &str, target: &Path, binding: &Binding) -> io::Result<()> {
@@ -119,21 +146,26 @@ impl Sessions {
     }
 
     /// Per account: sessions started in the last [`STORM_WINDOW`], and sessions still bound (seen within `ttl`).
-    /// Also deletes bindings idle for longer than both `ttl` and the storm window, so the folder stays small.
+    /// Also deletes bindings idle for longer than both `ttl` and the storm window, so the folder stays small; a
+    /// binding another process refreshed meanwhile is kept.
     pub fn census(&self, now: i64, ttl: i64) -> BTreeMap<AccountId, Census> {
         let mut counts: BTreeMap<AccountId, Census> = BTreeMap::new();
+        for (account, starts) in self.recent_starts(now) {
+            counts.entry(account).or_default().recent_starts = starts;
+        }
+        let stale = |binding: &Binding| now - binding.seen_at > ttl.max(STORM_WINDOW);
         for (path, binding) in self.all() {
-            let idle = now - binding.seen_at;
-            if idle > ttl.max(STORM_WINDOW) {
-                let _ = fs::remove_file(path);
+            if stale(&binding) {
+                let again = fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Binding>(&bytes).ok());
+                if again.as_ref().is_none_or(stale) {
+                    let _ = fs::remove_file(path);
+                }
                 continue;
             }
-            let count = counts.entry(binding.account).or_default();
-            if now - binding.bound_at < STORM_WINDOW {
-                count.recent_starts += 1;
-            }
-            if idle <= ttl {
-                count.bound += 1;
+            if now - binding.seen_at < ttl {
+                counts.entry(binding.account).or_default().bound += 1;
             }
         }
         counts
@@ -165,7 +197,7 @@ mod tests {
         let (a, b) = (AccountId::new("a"), AccountId::new("b"));
         sessions.bind(S1, &a, 10).expect("bind");
         sessions.bind(S1, &a, 20).expect("rebind");
-        sessions.touch(S1, 30).expect("touch");
+        sessions.bind(S1, &a, 30).expect("activity");
         assert_eq!(
             sessions.get(S1),
             Some(Binding {
@@ -193,7 +225,9 @@ mod tests {
         let sessions = scratch("census");
         let a = AccountId::new("a");
         sessions.bind(S1, &a, 1_000).expect("bind");
+        sessions.started(&a, 1_000).expect("start");
         sessions.bind(S2, &a, 1_050).expect("bind");
+        sessions.started(&a, 1_050).expect("start");
         let census = sessions.census(1_070, 3_600);
         assert_eq!(
             census[&a],

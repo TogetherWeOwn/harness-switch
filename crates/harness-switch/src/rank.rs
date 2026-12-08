@@ -73,13 +73,16 @@ pub fn is_weekly(name: &str) -> bool {
     name.starts_with("seven_day") || name == "secondary"
 }
 
+/// The model family a window belongs to, as `opus` for `seven_day_opus`.
+fn family(name: &str) -> Option<&str> {
+    name.strip_prefix("seven_day_")
+        .filter(|family| MODEL_FAMILIES.contains(family))
+}
+
 /// Whether a window limits `model`. A model family's own bucket limits only that family; with no model known it
 /// limits every session.
 fn limits(name: &str, model: Option<&str>) -> bool {
-    let family = name
-        .strip_prefix("seven_day_")
-        .filter(|family| MODEL_FAMILIES.contains(family));
-    match (family, model) {
+    match (family(name), model) {
         (Some(family), Some(model)) => model.to_ascii_lowercase().contains(family),
         _ => true,
     }
@@ -133,17 +136,26 @@ pub fn deadline(usage: &Usage, model: Option<&str>, ends_at: Option<i64>, now: i
     }
 }
 
-/// Whether a session already bound to this account can keep running there.
+/// Whether a session already bound to this account can keep running there. With no model known, a full model
+/// family bucket does not move the session: it may not use that family, and a real rejection still switches it.
 pub fn can_continue(usage: &Usage, model: Option<&str>, now: i64) -> bool {
-    headroom(usage, model, now).is_some_and(|room| room > 0.0)
+    !is_blocked(usage, now)
+        && live(usage, model, now)
+            .filter(|(name, _)| model.is_some() || family(name).is_none())
+            .all(|(_, window)| window.used < 1.0)
 }
 
-/// Indices of the accounts a new session may start on, best first. Blocked and cordoned accounts are left out.
+/// Whether new sessions may start here: not cordoned and not past its end date.
+pub fn takes_new_sessions(cand: &Candidate<'_>, now: i64) -> bool {
+    !cand.cordon && cand.ends_at.is_none_or(|end| end > now)
+}
+
+/// Indices of the accounts a new session may start on, best first. Blocked, cordoned and ended accounts are left out.
 pub fn order(cands: &[Candidate<'_>], rules: &Rules, model: Option<&str>, now: i64) -> Vec<usize> {
     let mut ranked: Vec<(usize, f64)> = cands
         .iter()
         .enumerate()
-        .filter(|(_, cand)| !cand.cordon)
+        .filter(|(_, cand)| takes_new_sessions(cand, now))
         .filter_map(|(index, cand)| Some((index, headroom(cand.usage, model, now)?)))
         .filter(|&(_, room)| room > 0.0)
         .collect();
@@ -278,6 +290,12 @@ mod tests {
         assert_eq!(first(&cands, &Rules::default()).as_deref(), Some("fresh"));
         cands[0].ends_at = Some(NOW - DAY);
         assert_eq!(first(&cands, &Rules::default()).as_deref(), Some("nearly"));
+        cands[1].ends_at = Some(NOW);
+        assert_eq!(
+            first(&cands, &Rules::default()).as_deref(),
+            Some("half"),
+            "an account past its end date takes no new sessions"
+        );
     }
 
     #[test]
@@ -374,6 +392,15 @@ mod tests {
         assert!((room - 0.6).abs() < 1e-9);
         assert_eq!(headroom(&pool.usages[0], Some("sonnet"), NOW), Some(0.0));
         assert_eq!(headroom(&pool.usages[0], None, NOW), Some(0.0));
+        assert!(
+            can_continue(&pool.usages[0], None, NOW),
+            "a bound session with no model named is not moved for a full family bucket"
+        );
+        assert!(!can_continue(
+            &pool.usages[0],
+            Some("claude-sonnet-5-5"),
+            NOW
+        ));
         assert_eq!(
             deadline(&pool.usages[0], Some("opus"), None, NOW),
             Some(NOW + 2 * DAY)

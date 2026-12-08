@@ -98,11 +98,7 @@ fn choose<'a>(
                         facts(setup, &usages, &account.id, model, now),
                     ),
                 );
-                if let Some(session) = session
-                    && let Err(error) = sessions.bind(session, &account.id, now)
-                {
-                    eprintln!("harness-switch: cannot record the session: {error}");
-                }
+                record(sessions, session, &account.id, now);
                 return account;
             }
         },
@@ -111,7 +107,15 @@ fn choose<'a>(
     if best.is_none() {
         store.log(now, "no-account-left");
     }
-    let id = best.or_else(|| usage::soonest_unblocked(&usages));
+    // With every open account blocked, wait on the one that unblocks first, never on a cordoned or ended one.
+    let open: Vec<_> = cands
+        .iter()
+        .filter(|cand| rank::takes_new_sessions(cand, now))
+        .map(|cand| (cand.id.clone(), cand.usage.clone()))
+        .collect();
+    let id = best
+        .or_else(|| usage::soonest_unblocked(&open))
+        .or_else(|| usage::soonest_unblocked(&usages));
     let account = id
         .as_ref()
         .and_then(|id| setup.accounts.iter().find(|account| &account.id == id))
@@ -125,12 +129,20 @@ fn choose<'a>(
             facts(setup, &usages, &account.id, model, now),
         ),
     );
+    record(sessions, session, &account.id, now);
+    account
+}
+
+/// Counts the start for storm control and binds the session, when it has an id, to the account.
+fn record(sessions: &Sessions, session: Option<&str>, account: &AccountId, now: i64) {
+    if let Err(error) = sessions.started(account, now) {
+        eprintln!("harness-switch: cannot record the session start: {error}");
+    }
     if let Some(session) = session
-        && let Err(error) = sessions.bind(session, &account.id, now)
+        && let Err(error) = sessions.bind(session, account, now)
     {
         eprintln!("harness-switch: cannot record the session: {error}");
     }
-    account
 }
 
 /// Starts the real CLI on the chosen account and returns the exit code to use.
