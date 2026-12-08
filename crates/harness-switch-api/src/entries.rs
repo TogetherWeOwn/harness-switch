@@ -50,19 +50,35 @@ fn recent_requests(now: i64) -> Vec<Value> {
 /// Only windows that have not reset yet count: after the reset the recorded utilization is stale.
 fn signals(cli: &str, usage: &Usage, now: i64) -> BTreeMap<String, String> {
     let mut signals = BTreeMap::new();
-    if cli != "claude" {
-        return signals;
-    }
-    for (window, suffix) in [("five_hour", "5h"), ("seven_day", "7d")] {
-        let Some(recorded) = usage.windows.get(window).filter(|w| w.resets_at > now) else {
-            continue;
-        };
-        let prefix = format!("Anthropic-Ratelimit-Unified-{suffix}");
-        signals.insert(
-            format!("{prefix}-Utilization"),
-            recorded.used.clamp(0.0, 1.0).to_string(),
-        );
-        signals.insert(format!("{prefix}-Reset"), recorded.resets_at.to_string());
+    let live = |window: &str| usage.windows.get(window).filter(|w| w.resets_at > now);
+    match cli {
+        "claude" => {
+            for (window, suffix) in [("five_hour", "5h"), ("seven_day", "7d")] {
+                let Some(recorded) = live(window) else {
+                    continue;
+                };
+                let prefix = format!("Anthropic-Ratelimit-Unified-{suffix}");
+                signals.insert(
+                    format!("{prefix}-Utilization"),
+                    recorded.used.clamp(0.0, 1.0).to_string(),
+                );
+                signals.insert(format!("{prefix}-Reset"), recorded.resets_at.to_string());
+            }
+        }
+        "codex" => {
+            for (window, name) in [("primary", "Primary"), ("secondary", "Secondary")] {
+                let Some(recorded) = live(window) else {
+                    continue;
+                };
+                let prefix = format!("X-Codex-{name}");
+                signals.insert(
+                    format!("{prefix}-Used-Percent"),
+                    (recorded.used.clamp(0.0, 1.0) * 100.0).to_string(),
+                );
+                signals.insert(format!("{prefix}-Reset-At"), recorded.resets_at.to_string());
+            }
+        }
+        _ => {}
     }
     signals
 }
@@ -171,6 +187,26 @@ mod tests {
             blocked_until,
             updated_at: 90,
         }
+    }
+
+    #[test]
+    fn codex_windows_become_codex_percent_signals() {
+        let usage = Usage {
+            windows: [(
+                "primary".to_owned(),
+                Window {
+                    used: 0.73,
+                    resets_at: 500,
+                },
+            )]
+            .into(),
+            blocked_until: None,
+            updated_at: 90,
+        };
+        let signals = signals("codex", &usage, 100);
+        assert_eq!(signals["X-Codex-Primary-Used-Percent"], "73");
+        assert_eq!(signals["X-Codex-Primary-Reset-At"], "500");
+        assert_eq!(signals.len(), 2);
     }
 
     #[test]

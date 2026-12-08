@@ -50,7 +50,7 @@ impl World {
         fs::write(
             &config_file,
             format!(
-                "[claude]\nbinary = '/nonexistent/claude'\nhomes = [{}]\n",
+                "[claude]\nbinary = '/nonexistent/claude'\nhomes = [{}]\n\n[codex]\ndefault_account = false\n",
                 homes.join(", ")
             ),
         )
