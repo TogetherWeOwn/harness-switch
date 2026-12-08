@@ -1,0 +1,4 @@
+interface:
+  display_name: "Harness Switch Testing"
+  short_description: "Run harness-switch against scratch accounts and a stub CLI"
+  default_prompt: "Use $test-harness-switch to verify the affected flow in a real run of harness-switch."
