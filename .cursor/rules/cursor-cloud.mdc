@@ -1,0 +1,6 @@
+---
+description: Cloud agent setup
+alwaysApply: true
+---
+
+Install the pinned Rust toolchain with `rustup` (it reads `rust-toolchain.toml`), run `make setup`, then `make check`. No secrets or network services are needed.

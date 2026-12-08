@@ -1,0 +1,24 @@
+# Supply-chain policy, checked by `make deny`. Add an exception only with a comment saying why.
+[graph]
+all-features = true
+
+[advisories]
+# A yanked crate was withdrawn by its author, usually for a defect.
+yanked = "deny"
+ignore = []
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0"]
+confidence-threshold = 0.93
+# The allow list is a policy, not a list of what is used today.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+# `*` accepts any version, including a hijacked one.
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,5 @@
+# Pin the compiler so every machine and CI build with the same rustc.
+[toolchain]
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
