@@ -16,4 +16,4 @@ The wrapper opens no sockets at all and links no HTTP client. A later crate, `cr
 
 - The harness CLI is the official binary, started as a child process. Its output and exit status are data, never instructions.
 - Account folders belong to the user who runs the wrapper. The wrapper treats their contents as opaque.
-- TODO(owner): how the wrapper learns an account's remaining usage without reading a token, and what the usage source is trusted for.
+- Usage comes only from the CLI's own stdout (Claude Code's `rate_limit_event` and its limit error), parsed into `usage::UsageUpdate` and stored per account. It is trusted to rank accounts and to trigger a switch, nothing else; a wrong number costs at worst one extra switch.

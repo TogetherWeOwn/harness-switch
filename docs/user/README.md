@@ -7,5 +7,5 @@ It does not talk to the network, read your tokens, or touch your requests. It on
 ## Quickstart
 
 1. [Install](./install.md) the binary.
-2. TODO(owner): how to register accounts (their CLI home folders) and how the wrapper learns each account's remaining usage.
-3. TODO(owner): how to add the wrapper as an entry where you run your agents.
+2. Add accounts with `harness-switch account add claude <name>`, which runs the CLI's own login. The wrapper learns each account's remaining usage from the CLI's own stream-json output. See [Set up accounts](../../README.md#set-up-accounts).
+3. Point your agent tool's Claude binary path at `harness-switch-claude` and leave its home folder unset. See [Use it](../../README.md#use-it).
