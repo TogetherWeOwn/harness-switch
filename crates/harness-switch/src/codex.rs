@@ -231,10 +231,12 @@ mod tests {
 
     const UPDATED: &str = include_str!("../tests/fixtures/codex_rate_limits_updated.json");
     const REACHED: &str = include_str!("../tests/fixtures/codex_rate_limits_reached.json");
-    const OTHER_BUCKET: &str = include_str!("../tests/fixtures/codex_rate_limits_other_bucket.json");
+    const OTHER_BUCKET: &str =
+        include_str!("../tests/fixtures/codex_rate_limits_other_bucket.json");
     const READ_RESPONSE: &str = include_str!("../tests/fixtures/codex_rate_limits_response.json");
     const ERROR_LIMIT: &str = include_str!("../tests/fixtures/codex_error_usage_limit.json");
-    const ERROR_PER_MODEL: &str = include_str!("../tests/fixtures/codex_error_per_model_limit.json");
+    const ERROR_PER_MODEL: &str =
+        include_str!("../tests/fixtures/codex_error_per_model_limit.json");
     const ERROR_OTHER: &str = include_str!("../tests/fixtures/codex_error_other.json");
     const EXEC_ERROR: &str = include_str!("../tests/fixtures/codex_exec_error.json");
     const EXEC_FAILED: &str = include_str!("../tests/fixtures/codex_exec_turn_failed.json");
@@ -251,8 +253,8 @@ mod tests {
     fn expected_windows(primary: f64, secondary: f64) -> UsageUpdate {
         UsageUpdate {
             windows: [
-                ("primary".to_owned(), window(primary, 1_796_706_000)),
-                ("secondary".to_owned(), window(secondary, 1_797_220_800)),
+                ("primary".to_owned(), window(primary, 4_102_444_800)),
+                ("secondary".to_owned(), window(secondary, 4_103_049_600)),
             ]
             .into(),
             blocked_until: None,
@@ -339,7 +341,10 @@ mod tests {
             Signal::Pass
         );
         assert_eq!(classify(b"rateLimits but not json"), Signal::Pass);
-        assert_eq!(classify(br#"{"id":1,"result":"usage limit"}"#), Signal::Pass);
+        assert_eq!(
+            classify(br#"{"id":1,"result":"usage limit"}"#),
+            Signal::Pass
+        );
         assert_eq!(classify(b""), Signal::Pass);
     }
 

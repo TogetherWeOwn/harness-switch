@@ -5,8 +5,8 @@ use crate::adapter::Adapter;
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::store::Store;
-use crate::{observe, supervise};
 use crate::usage;
+use crate::{observe, supervise};
 
 /// The account to start on: most headroom, or the one that unblocks first when all are blocked.
 fn choose<'a>(setup: &'a CliSetup, store: &Store, now: i64) -> &'a Account {

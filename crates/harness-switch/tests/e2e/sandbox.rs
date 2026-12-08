@@ -37,6 +37,8 @@ pub fn fake_exe() -> PathBuf {
 
 /// A throwaway world: own HOME, config, data and state directories, plus the fake CLI's notes directory.
 pub struct Sandbox {
+    /// The CLI this sandbox configures: the config table, state folder and log carry its name.
+    pub cli: &'static str,
     pub root: PathBuf,
     pub home: PathBuf,
     pub config: PathBuf,
@@ -48,11 +50,16 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn new(name: &str) -> Self {
+        Self::for_cli(name, "claude")
+    }
+
+    pub fn for_cli(name: &str, cli: &'static str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("{name}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let sandbox = Self {
+            cli,
             home: root.join("home"),
             config: root.join("config.toml"),
             data: root.join("data"),
@@ -83,7 +90,8 @@ impl Sandbox {
             })
             .collect();
         self.write_raw_config(&format!(
-            "[claude]\nbinary = '{}'\nhomes = [{}]\n",
+            "[{}]\nbinary = '{}'\nhomes = [{}]\n",
+            self.cli,
             fake_exe().display(),
             homes.join(", ")
         ));
@@ -95,7 +103,11 @@ impl Sandbox {
 
     /// Puts the fake CLI on a private PATH under the name the real CLI has.
     pub fn install_fake_as_claude(&self) {
-        let name = format!("claude{}", std::env::consts::EXE_SUFFIX);
+        self.install_fake_as("claude");
+    }
+
+    pub fn install_fake_as(&self, cli: &str) {
+        let name = format!("{cli}{}", std::env::consts::EXE_SUFFIX);
         link_or_copy(&fake_exe(), &self.bin.join(name));
     }
 
@@ -108,7 +120,7 @@ impl Sandbox {
     }
 
     pub fn store(&self) -> Store {
-        Store::new(&self.state, "claude")
+        Store::new(&self.state, self.cli)
     }
 
     pub fn usage_of(&self, account: &str) -> Usage {
@@ -116,7 +128,7 @@ impl Sandbox {
     }
 
     pub fn decision_log(&self) -> String {
-        fs::read_to_string(self.state.join("claude.log")).unwrap_or_default()
+        fs::read_to_string(self.state.join(format!("{}.log", self.cli))).unwrap_or_default()
     }
 
     /// The wrapper command, optionally behind a tracer such as strace.
@@ -144,6 +156,7 @@ impl Sandbox {
             .env("USERPROFILE", &self.home)
             .env("PATH", &self.bin)
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
             .env_remove("FAKE_EXIT")
             .env_remove("FAKE_LOGIN_EXIT")
             .env_remove("XDG_CONFIG_HOME")
@@ -224,14 +237,17 @@ impl Host {
 
     /// Collects output until a line of the given `type` arrives.
     pub fn read_until_type(&mut self, kind: &str) {
+        self.read_until(&format!("`type` {kind}"), |line| type_of(line) == kind);
+    }
+
+    /// Collects output until a line satisfies `is_last`.
+    pub fn read_until(&mut self, what: &str, is_last: impl Fn(&str) -> bool) {
         loop {
-            let line = self.lines.recv_timeout(TIMEOUT).unwrap_or_else(|_| {
-                panic!(
-                    "timed out waiting for a `{kind}` line; saw {:#?}",
-                    self.seen
-                )
-            });
-            let done = type_of(&line) == kind;
+            let line = self
+                .lines
+                .recv_timeout(TIMEOUT)
+                .unwrap_or_else(|_| panic!("timed out waiting for {what}; saw {:#?}", self.seen));
+            let done = is_last(&line);
             self.seen.push(line);
             if done {
                 return;

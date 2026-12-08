@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::codex::run_app_server;
 use crate::sandbox::{Host, INITIALIZE, Sandbox, line_of, user_message};
 
 const STRACE: &str = "/usr/bin/strace";
@@ -51,14 +52,46 @@ fn run_switch(sandbox: &Sandbox, prefix: &[OsString]) {
     assert!(status.success());
 }
 
-type Scenario = fn(&Sandbox, &[OsString]);
-
-fn scenarios() -> [(&'static str, Scenario); 2] {
-    [("passthrough", run_passthrough), ("switch", run_switch)]
+fn run_codex_passthrough(sandbox: &Sandbox, prefix: &[OsString]) {
+    let status = sandbox
+        .wrapper(prefix)
+        .args(["codex", "exec", "hi"])
+        .stdout(Stdio::null())
+        .status()
+        .expect("run wrapper under strace");
+    assert!(status.success());
 }
 
-fn prepared(name: &str) -> Sandbox {
-    let sandbox = Sandbox::new(name);
+/// Observed: the CLI's stdout goes through the wrapper, which records the limit and never switches.
+fn run_codex_exec_json(sandbox: &Sandbox, prefix: &[OsString]) {
+    let status = sandbox
+        .wrapper(prefix)
+        .args(["codex", "exec", "--json", "hi"])
+        .stdout(Stdio::null())
+        .status()
+        .expect("run wrapper under strace");
+    assert_eq!(status.code(), Some(1), "the fake CLI exits 1 on a limit");
+}
+
+fn run_codex_app_server(sandbox: &Sandbox, prefix: &[OsString]) {
+    run_app_server(sandbox, prefix);
+}
+
+type Scenario = fn(&Sandbox, &[OsString]);
+
+/// Name, the CLI the sandbox is configured for, and what to run.
+fn scenarios() -> [(&'static str, &'static str, Scenario); 5] {
+    [
+        ("passthrough", "claude", run_passthrough),
+        ("switch", "claude", run_switch),
+        ("codex-passthrough", "codex", run_codex_passthrough),
+        ("codex-exec-json", "codex", run_codex_exec_json),
+        ("codex-app-server", "codex", run_codex_app_server),
+    ]
+}
+
+fn prepared(name: &str, cli: &'static str) -> Sandbox {
+    let sandbox = Sandbox::for_cli(name, cli);
     sandbox.write_config(&["acctA", "acctB"]);
     sandbox.set_behavior("acctA", "limited");
     sandbox
@@ -69,8 +102,8 @@ fn neither_the_wrapper_nor_the_cli_it_starts_opens_any_socket() {
     if !strace_works() {
         return;
     }
-    for (name, scenario) in scenarios() {
-        let sandbox = prepared(&format!("net-{name}"));
+    for (name, cli, scenario) in scenarios() {
+        let sandbox = prepared(&format!("net-{name}"), cli);
         let trace = sandbox.root.join("net.trace");
         scenario(&sandbox, &prefix("%network", &trace));
         let calls = fs::read_to_string(&trace).expect("trace file");
@@ -87,8 +120,8 @@ fn no_path_inside_an_account_home_is_ever_touched() {
     if !strace_works() {
         return;
     }
-    for (name, scenario) in scenarios() {
-        let sandbox = prepared(&format!("files-{name}"));
+    for (name, cli, scenario) in scenarios() {
+        let sandbox = prepared(&format!("files-{name}"), cli);
         let trace = sandbox.root.join("files.trace");
         scenario(&sandbox, &prefix("%file", &trace));
         let calls = fs::read_to_string(&trace).expect("trace file");
