@@ -1,0 +1,213 @@
+//! One credential-list entry per wrapper account, in the field names CLIProxyAPI consumers read.
+//!
+//! Everything comes from the wrapper's config and its own usage state files. Nothing is read from inside
+//! an account home, and no home path, token or email is ever emitted.
+
+use std::collections::BTreeMap;
+
+use harness_switch::adapter::ADAPTERS;
+use harness_switch::clock::rfc3339;
+use harness_switch::config::{self, Config};
+use harness_switch::paths::Paths;
+use harness_switch::store::Store;
+use harness_switch::usage::Usage;
+use serde_json::{Map, Value, json};
+
+/// Ten-minute buckets of recent requests, as upstream reports them. We proxy nothing, so every bucket is zero.
+const BUCKET_SECONDS: i64 = 600;
+const BUCKET_COUNT: i64 = 20;
+
+/// Both API generations list the same accounts; v8 adds the sign-in recovery fields.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Generation {
+    V0,
+    V8,
+}
+
+/// FNV-1a over the account's own id. Stable across runs and releases, and never derived from a token.
+pub fn auth_index(cli: &str, account: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in format!("harness-switch:{cli}:{account}").bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Time labels are UTC; the process has no timezone database.
+fn recent_requests(now: i64) -> Vec<Value> {
+    let current = now.div_euclid(BUCKET_SECONDS);
+    (0..BUCKET_COUNT)
+        .map(|age| {
+            let start = (current - (BUCKET_COUNT - 1 - age)) * BUCKET_SECONDS;
+            let clock = |at: i64| format!("{:02}:{:02}", at.rem_euclid(86_400) / 3600, at.rem_euclid(3600) / 60);
+            json!({"time": format!("{}-{}", clock(start), clock(start + BUCKET_SECONDS)), "success": 0, "failed": 0})
+        })
+        .collect()
+}
+
+/// Passive quota signals for one provider, named like the response headers upstream records them from.
+/// Only windows that have not reset yet count: after the reset the recorded utilization is stale.
+fn signals(cli: &str, usage: &Usage, now: i64) -> BTreeMap<String, String> {
+    let mut signals = BTreeMap::new();
+    if cli != "claude" {
+        return signals;
+    }
+    for (window, suffix) in [("five_hour", "5h"), ("seven_day", "7d")] {
+        let Some(recorded) = usage.windows.get(window).filter(|w| w.resets_at > now) else {
+            continue;
+        };
+        let prefix = format!("Anthropic-Ratelimit-Unified-{suffix}");
+        signals.insert(
+            format!("{prefix}-Utilization"),
+            recorded.used.clamp(0.0, 1.0).to_string(),
+        );
+        signals.insert(format!("{prefix}-Reset"), recorded.resets_at.to_string());
+    }
+    signals
+}
+
+fn entry(cli: &str, account: &str, usage: &Usage, now: i64, generation: Generation) -> Value {
+    let id = format!("{cli}-{account}");
+    let signals = signals(cli, usage, now);
+    let mut quota = Map::new();
+    if !signals.is_empty() && usage.updated_at > 0 {
+        quota.insert("observed_at".to_owned(), json!(rfc3339(usage.updated_at)));
+    }
+    quota.insert("signals".to_owned(), json!(signals));
+
+    let blocked_until = usage.blocked_until.filter(|&until| until > now);
+    let mut entry = json!({
+        "id": id,
+        "name": id,
+        "auth_index": auth_index(cli, account),
+        "type": cli,
+        "provider": cli,
+        "label": account,
+        "account_type": "oauth",
+        "status": if blocked_until.is_some() { "error" } else { "active" },
+        "status_message": if blocked_until.is_some() { "usage limit reached" } else { "" },
+        "disabled": false,
+        "unavailable": blocked_until.is_some(),
+        "runtime_only": true,
+        "source": "memory",
+        "size": 0,
+        "success": 0,
+        "failed": 0,
+        "recent_requests": recent_requests(now),
+        "quota": quota,
+        "cooldowns": [],
+    });
+    let fields = entry.as_object_mut().expect("entry is an object");
+    if let Some(until) = blocked_until {
+        fields.insert("next_retry_after".to_owned(), json!(rfc3339(until)));
+        fields.insert(
+            "cooldowns".to_owned(),
+            json!([{
+                "scope": "credential",
+                "reason": "credential_quota",
+                "retry_at": rfc3339(until),
+                "remaining_seconds": until - now,
+            }]),
+        );
+    }
+    if generation == Generation::V8 {
+        fields.insert("requires_sign_in".to_owned(), json!(false));
+        fields.insert("renewal_state".to_owned(), json!("awaiting_first_renewal"));
+        fields.insert(
+            "recovery_stage".to_owned(),
+            json!(if blocked_until.is_some() {
+                "quota_blocked"
+            } else {
+                "loaded"
+            }),
+        );
+        fields.insert("quota_blocked".to_owned(), json!(blocked_until.is_some()));
+        fields.insert("adopted".to_owned(), json!(false));
+        fields.insert("inference_verified".to_owned(), json!(false));
+        fields.insert("renewal_verified".to_owned(), json!(false));
+    }
+    entry
+}
+
+/// Every account of every known CLI, sorted by lowercased name. A CLI with no usable setup contributes none.
+pub fn all(paths: &Paths, config: &Config, now: i64, generation: Generation) -> Vec<Value> {
+    let mut entries = Vec::new();
+    for adapter in ADAPTERS {
+        let Ok(setup) = config::resolve(
+            adapter,
+            config.get(adapter.name),
+            &paths.accounts_root(adapter.name),
+        ) else {
+            continue;
+        };
+        let store = Store::new(&paths.state_dir, adapter.name);
+        for account in &setup.accounts {
+            let usage = store.load(&account.id);
+            entries.push(entry(
+                adapter.name,
+                account.id.as_str(),
+                &usage,
+                now,
+                generation,
+            ));
+        }
+    }
+    entries.sort_by_cached_key(|entry| entry["name"].as_str().unwrap_or_default().to_lowercase());
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_switch::usage::Window;
+
+    fn usage(windows: &[(&str, f64, i64)], blocked_until: Option<i64>) -> Usage {
+        Usage {
+            windows: windows
+                .iter()
+                .map(|&(name, used, resets_at)| (name.to_owned(), Window { used, resets_at }))
+                .collect(),
+            blocked_until,
+            updated_at: 90,
+        }
+    }
+
+    #[test]
+    fn only_unreset_windows_become_signals() {
+        let usage = usage(&[("five_hour", 0.42, 200), ("seven_day", 0.9, 50)], None);
+        let signals = signals("claude", &usage, 100);
+        assert_eq!(signals.len(), 2);
+        assert_eq!(
+            signals["Anthropic-Ratelimit-Unified-5h-Utilization"],
+            "0.42"
+        );
+        assert_eq!(signals["Anthropic-Ratelimit-Unified-5h-Reset"], "200");
+    }
+
+    #[test]
+    fn a_blocked_account_reports_its_cooldown() {
+        let entry = entry("claude", "a", &usage(&[], Some(160)), 100, Generation::V8);
+        assert_eq!(entry["unavailable"], true);
+        assert_eq!(entry["quota_blocked"], true);
+        assert_eq!(entry["cooldowns"][0]["remaining_seconds"], 60);
+        assert_eq!(entry["quota"]["signals"], json!({}));
+        assert!(entry["quota"].get("observed_at").is_none());
+    }
+
+    #[test]
+    fn buckets_end_with_the_current_ten_minutes() {
+        let buckets = recent_requests(1_796_693_400 - 30);
+        assert_eq!(buckets.len(), 20);
+        assert_eq!(buckets[19]["time"], "01:20-01:30");
+        assert_eq!(buckets[0]["time"], "22:10-22:20");
+    }
+
+    #[test]
+    fn auth_index_is_stable_sixteen_hex() {
+        let index = auth_index("claude", "work");
+        assert_eq!(index.len(), 16);
+        assert_eq!(index, auth_index("claude", "work"));
+        assert_ne!(index, auth_index("claude", "home"));
+    }
+}
