@@ -1,0 +1,295 @@
+//! Usage domain and the on-disk state-file format. Pure: no I/O.
+//!
+//! One JSON file per account holds a serialized [`Usage`]:
+//! `{"windows":{"five_hour":{"used":0.4,"resets_at":1796706000}},"blocked_until":null,"updated_at":1796700000}`.
+//! `used` is 0..=1, every time is unix seconds. Missing fields read as empty.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AccountId(String);
+
+impl AccountId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for AccountId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    pub used: f64,
+    pub resets_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    pub windows: BTreeMap<String, Window>,
+    pub blocked_until: Option<i64>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageUpdate {
+    pub windows: BTreeMap<String, Window>,
+    pub blocked_until: Option<i64>,
+}
+
+pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
+    let mut windows = usage.windows;
+    windows.extend(update.windows);
+    // An update that does not block clears a block that has already expired.
+    let blocked_until = update
+        .blocked_until
+        .or_else(|| usage.blocked_until.filter(|&until| until > now));
+    Usage {
+        windows,
+        blocked_until,
+        updated_at: now,
+    }
+}
+
+/// Remaining fraction of the tightest window, or `None` while the account is blocked.
+pub fn headroom(usage: &Usage, now: i64) -> Option<f64> {
+    if usage.blocked_until.is_some_and(|until| until > now) {
+        return None;
+    }
+    // A window whose reset time has passed has rolled over, so it counts as unused.
+    let used = usage
+        .windows
+        .values()
+        .filter(|window| window.resets_at > now)
+        .map(|window| window.used.clamp(0.0, 1.0))
+        .fold(0.0, f64::max);
+    Some(1.0 - used)
+}
+
+/// The unblocked account with the most headroom. Ties go to the earlier account.
+pub fn pick(accounts: &[(AccountId, Usage)], now: i64, exclude: &[AccountId]) -> Option<AccountId> {
+    let mut best: Option<(&AccountId, f64)> = None;
+    for (id, usage) in accounts {
+        if exclude.contains(id) {
+            continue;
+        }
+        let Some(room) = headroom(usage, now) else {
+            continue;
+        };
+        if best.is_none_or(|(_, best_room)| room > best_room) {
+            best = Some((id, room));
+        }
+    }
+    best.map(|(id, _)| id.clone())
+}
+
+/// When every account is blocked: the one that unblocks first, so the user sees the real limit message.
+pub fn soonest_unblocked(accounts: &[(AccountId, Usage)]) -> Option<AccountId> {
+    let mut best: Option<(&AccountId, i64)> = None;
+    for (id, usage) in accounts {
+        let until = usage.blocked_until.unwrap_or(i64::MIN);
+        if best.is_none_or(|(_, best_until)| until < best_until) {
+            best = Some((id, until));
+        }
+    }
+    best.map(|(id, _)| id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_000_000;
+
+    fn id(name: &str) -> AccountId {
+        AccountId::new(name)
+    }
+
+    fn window(used: f64, resets_at: i64) -> Window {
+        Window { used, resets_at }
+    }
+
+    fn usage_with(windows: &[(&str, Window)], blocked_until: Option<i64>) -> Usage {
+        Usage {
+            windows: windows
+                .iter()
+                .map(|(name, w)| ((*name).to_owned(), *w))
+                .collect(),
+            blocked_until,
+            updated_at: 0,
+        }
+    }
+
+    fn room(usage: &Usage) -> f64 {
+        headroom(usage, NOW).expect("account should not be blocked")
+    }
+
+    #[test]
+    fn headroom_of_unknown_account_is_full() {
+        assert_eq!(room(&Usage::default()), 1.0);
+    }
+
+    #[test]
+    fn headroom_is_one_minus_the_tightest_window() {
+        let usage = usage_with(
+            &[
+                ("five_hour", window(0.25, NOW + 100)),
+                ("seven_day", window(0.75, NOW + 100)),
+            ],
+            None,
+        );
+        assert!((room(&usage) - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn expired_window_rolls_forward_to_unused() {
+        let usage = usage_with(
+            &[
+                ("five_hour", window(0.9, NOW)),
+                ("seven_day", window(0.2, NOW + 100)),
+            ],
+            None,
+        );
+        assert!((room(&usage) - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn blocked_account_has_no_headroom_until_the_block_ends() {
+        let usage = usage_with(&[], Some(NOW + 1));
+        assert_eq!(headroom(&usage, NOW), None);
+        assert_eq!(headroom(&usage, NOW + 1), Some(1.0));
+    }
+
+    #[test]
+    fn apply_merges_windows_and_keeps_untouched_ones() {
+        let before = usage_with(
+            &[
+                ("five_hour", window(0.1, NOW + 10)),
+                ("seven_day", window(0.5, NOW + 10)),
+            ],
+            None,
+        );
+        let update = UsageUpdate {
+            windows: [("five_hour".to_owned(), window(0.3, NOW + 20))].into(),
+            blocked_until: None,
+        };
+        let after = apply(before, update, NOW);
+        assert_eq!(after.windows["five_hour"], window(0.3, NOW + 20));
+        assert_eq!(after.windows["seven_day"], window(0.5, NOW + 10));
+        assert_eq!(after.updated_at, NOW);
+    }
+
+    #[test]
+    fn apply_rejected_update_blocks_the_account() {
+        let update = UsageUpdate {
+            windows: BTreeMap::new(),
+            blocked_until: Some(NOW + 500),
+        };
+        let after = apply(Usage::default(), update, NOW);
+        assert_eq!(headroom(&after, NOW), None);
+    }
+
+    #[test]
+    fn apply_plain_update_keeps_a_live_block_and_drops_an_expired_one() {
+        let plain = || UsageUpdate::default();
+        let live = apply(usage_with(&[], Some(NOW + 5)), plain(), NOW);
+        assert_eq!(live.blocked_until, Some(NOW + 5));
+        let expired = apply(usage_with(&[], Some(NOW - 5)), plain(), NOW);
+        assert_eq!(expired.blocked_until, None);
+    }
+
+    fn accounts(entries: &[(&str, Usage)]) -> Vec<(AccountId, Usage)> {
+        entries
+            .iter()
+            .map(|(name, usage)| (id(name), usage.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn pick_takes_the_account_with_most_headroom() {
+        let all = accounts(&[
+            (
+                "a",
+                usage_with(&[("seven_day", window(0.8, NOW + 9))], None),
+            ),
+            (
+                "b",
+                usage_with(&[("seven_day", window(0.2, NOW + 9))], None),
+            ),
+            (
+                "c",
+                usage_with(&[("seven_day", window(0.5, NOW + 9))], None),
+            ),
+        ]);
+        assert_eq!(pick(&all, NOW, &[]), Some(id("b")));
+    }
+
+    #[test]
+    fn pick_breaks_ties_by_config_order() {
+        let all = accounts(&[
+            ("a", Usage::default()),
+            ("b", Usage::default()),
+            ("c", Usage::default()),
+        ]);
+        assert_eq!(pick(&all, NOW, &[]), Some(id("a")));
+        assert_eq!(pick(&all, NOW, &[id("a")]), Some(id("b")));
+    }
+
+    #[test]
+    fn pick_skips_blocked_and_excluded_accounts() {
+        let all = accounts(&[
+            ("a", usage_with(&[], Some(NOW + 9))),
+            ("b", Usage::default()),
+            ("c", Usage::default()),
+        ]);
+        assert_eq!(pick(&all, NOW, &[id("b")]), Some(id("c")));
+        assert_eq!(pick(&all, NOW, &[id("b"), id("c")]), None);
+    }
+
+    #[test]
+    fn pick_prefers_an_unknown_account_over_a_used_one() {
+        let all = accounts(&[
+            (
+                "a",
+                usage_with(&[("five_hour", window(0.4, NOW + 9))], None),
+            ),
+            ("b", Usage::default()),
+        ]);
+        assert_eq!(pick(&all, NOW, &[]), Some(id("b")));
+    }
+
+    #[test]
+    fn pick_returns_none_without_accounts() {
+        assert_eq!(pick(&[], NOW, &[]), None);
+    }
+
+    #[test]
+    fn soonest_unblocked_prefers_the_earliest_block_end() {
+        let all = accounts(&[
+            ("a", usage_with(&[], Some(NOW + 900))),
+            ("b", usage_with(&[], Some(NOW + 100))),
+        ]);
+        assert_eq!(soonest_unblocked(&all), Some(id("b")));
+    }
+
+    #[test]
+    fn state_file_format_round_trips_and_tolerates_missing_fields() {
+        let usage = usage_with(&[("five_hour", window(0.4, 1_796_706_000))], Some(7));
+        let json = serde_json::to_string(&usage).expect("serialize");
+        assert_eq!(serde_json::from_str::<Usage>(&json).expect("parse"), usage);
+        assert_eq!(
+            serde_json::from_str::<Usage>("{}").expect("parse"),
+            Usage::default()
+        );
+    }
+}

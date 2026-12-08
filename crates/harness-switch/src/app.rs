@@ -1,0 +1,99 @@
+use std::ffi::OsString;
+
+use crate::adapter::{self, ADAPTERS, Adapter};
+use crate::cli::{self, Command};
+use crate::config::{self, CliSetup, Config};
+use crate::paths::Paths;
+use crate::store::Store;
+use crate::{accounts, clock, launch, status};
+
+fn fail(message: impl std::fmt::Display, code: i32) -> i32 {
+    eprintln!("harness-switch: {message}");
+    code
+}
+
+fn adapter_named(name: &str) -> Result<&'static Adapter, i32> {
+    adapter::lookup(name).ok_or_else(|| {
+        let known: Vec<_> = ADAPTERS.iter().map(|adapter| adapter.name).collect();
+        fail(
+            format!("unknown cli `{name}` (known: {})", known.join(", ")),
+            2,
+        )
+    })
+}
+
+fn load_config(paths: &Paths) -> Result<Config, i32> {
+    config::load(&paths.config_file).map_err(|error| fail(error, 1))
+}
+
+fn setup_for(adapter: &Adapter, paths: &Paths, config: &Config) -> Result<CliSetup, i32> {
+    config::resolve(
+        adapter,
+        config.get(adapter.name),
+        &paths.accounts_root(adapter.name),
+    )
+    .map_err(|error| fail(error, 1))
+}
+
+/// The adapters a subcommand applies to: the named one, or all of them.
+fn selected(cli: Option<&str>) -> Result<Vec<&'static Adapter>, i32> {
+    match cli {
+        Some(name) => Ok(vec![adapter_named(name)?]),
+        None => Ok(ADAPTERS.to_vec()),
+    }
+}
+
+pub fn run(argv: &[OsString]) -> i32 {
+    match cli::parse(argv) {
+        Ok(command) => dispatch(command).unwrap_or_else(|code| code),
+        Err(message) => fail(message, 2),
+    }
+}
+
+fn dispatch(command: Command) -> Result<i32, i32> {
+    match command {
+        Command::Run { cli, args } => {
+            let adapter = adapter_named(&cli)?;
+            let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
+            let setup = setup_for(adapter, &paths, &load_config(&paths)?)?;
+            let store = Store::new(&paths.state_dir, adapter.name);
+            Ok(launch::launch(adapter, &setup, &store, args))
+        }
+        Command::Status { cli } => {
+            let adapters = selected(cli.as_deref())?;
+            let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
+            let config = load_config(&paths)?;
+            let mut code = 0;
+            for adapter in adapters {
+                match setup_for(adapter, &paths, &config) {
+                    Ok(setup) => {
+                        let store = Store::new(&paths.state_dir, adapter.name);
+                        print!("{}", status::render(adapter, &setup, &store, clock::now()));
+                    }
+                    Err(failed) => code = failed,
+                }
+            }
+            Ok(code)
+        }
+        Command::AccountAdd { cli, name } => {
+            let adapter = adapter_named(&cli)?;
+            let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
+            let config = load_config(&paths)?;
+            let binary = config::binary(adapter, config.get(adapter.name));
+            accounts::add(adapter, &paths, &binary, &name).map_err(|e| fail(e, 1))
+        }
+        Command::AccountList { cli } => {
+            let adapters = selected(cli.as_deref())?;
+            let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
+            let config = load_config(&paths)?;
+            let mut code = 0;
+            for adapter in adapters {
+                match setup_for(adapter, &paths, &config) {
+                    Ok(setup) => print!("{}", accounts::list(&setup)),
+                    Err(failed) => code = failed,
+                }
+            }
+            Ok(code)
+        }
+    }
+}

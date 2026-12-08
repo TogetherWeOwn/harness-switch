@@ -1,0 +1,341 @@
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+
+use crate::adapter::{Adapter, Replay, Signal};
+use crate::clock;
+use crate::config::{Account, CliSetup};
+use crate::machine::{Machine, Step};
+use crate::proc;
+use crate::store::Store;
+use crate::usage::{self, AccountId, UsageUpdate};
+
+struct ReplayEntry {
+    slot: &'static str,
+    request_id: String,
+    line: Vec<u8>,
+}
+
+/// The latest host line of each replayable kind, in the order the kinds first appeared.
+#[derive(Default)]
+struct ReplayLog {
+    entries: Vec<ReplayEntry>,
+}
+
+impl ReplayLog {
+    fn record(&mut self, slot: &'static str, request_id: String, line: Vec<u8>) {
+        match self.entries.iter_mut().find(|entry| entry.slot == slot) {
+            Some(entry) => {
+                entry.request_id = request_id;
+                entry.line = line;
+            }
+            None => self.entries.push(ReplayEntry {
+                slot,
+                request_id,
+                line,
+            }),
+        }
+    }
+}
+
+/// What the host-stdin thread and the switch share. One lock covers the child's stdin and the replay log,
+/// so a host line is either recorded and written to the old child before a switch, or written to the new child after it.
+struct Link {
+    stdin: Option<ChildStdin>,
+    replay: ReplayLog,
+    host_closed: bool,
+}
+
+struct Shared {
+    link: Mutex<Link>,
+    pid: Arc<AtomicU32>,
+}
+
+fn lock(link: &Mutex<Link>) -> MutexGuard<'_, Link> {
+    link.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Spawned {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+}
+
+fn spawn(
+    adapter: &Adapter,
+    setup: &CliSetup,
+    account: &Account,
+    args: &[OsString],
+) -> io::Result<Spawned> {
+    let mut child = Command::new(&setup.binary)
+        .args(args)
+        .env(adapter.home_env, &account.home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    match (child.stdin.take(), child.stdout.take()) {
+        (Some(stdin), Some(stdout)) => Ok(Spawned {
+            child,
+            stdin,
+            stdout,
+        }),
+        _ => Err(io::Error::other("child pipes missing")),
+    }
+}
+
+fn with_newline(line: &[u8]) -> Vec<u8> {
+    let mut owned = line.to_vec();
+    if owned.last() != Some(&b'\n') {
+        owned.push(b'\n');
+    }
+    owned
+}
+
+fn pump_stdin(adapter: &Adapter, shared: &Shared) {
+    let mut input = io::stdin().lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if !matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            break;
+        }
+        let replay = (adapter.replay)(&line);
+        let mut link = lock(&shared.link);
+        if let Replay::Keep { slot, request_id } = replay {
+            link.replay.record(slot, request_id, with_newline(&line));
+        }
+        if let Some(stdin) = link.stdin.as_mut() {
+            // A failed write means the child is gone or being replaced; a switch replays what matters.
+            let _ = stdin.write_all(&line).and_then(|()| stdin.flush());
+        }
+    }
+    let mut link = lock(&shared.link);
+    link.host_closed = true;
+    link.stdin = None;
+}
+
+fn emit(out: &mut impl Write, lines: &[Vec<u8>]) -> io::Result<()> {
+    for line in lines {
+        out.write_all(line)?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+struct Switched {
+    reader: BufReader<ChildStdout>,
+    replayed: Vec<String>,
+}
+
+struct Supervisor<'a> {
+    adapter: &'static Adapter,
+    setup: &'a CliSetup,
+    store: &'a Store,
+    args: Vec<OsString>,
+    shared: Arc<Shared>,
+    child: Child,
+    account: AccountId,
+    tried: Vec<AccountId>,
+    session: Option<String>,
+    machine: Machine,
+}
+
+/// Runs the CLI with its stdio piped through us and moves the session to another account when one hits its limit.
+/// Returns the exit code to use.
+pub fn run(
+    adapter: &'static Adapter,
+    setup: &CliSetup,
+    store: &Store,
+    args: Vec<OsString>,
+    first: &Account,
+) -> i32 {
+    let spawned = match spawn(adapter, setup, first, &args) {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            eprintln!(
+                "harness-switch: cannot start {}: {error}",
+                setup.binary.display()
+            );
+            return 127;
+        }
+    };
+    let shared = Arc::new(Shared {
+        link: Mutex::new(Link {
+            stdin: Some(spawned.stdin),
+            replay: ReplayLog::default(),
+            host_closed: false,
+        }),
+        pid: Arc::new(AtomicU32::new(spawned.child.id())),
+    });
+    proc::forward_signals(Arc::clone(&shared.pid));
+    let pump_shared = Arc::clone(&shared);
+    thread::spawn(move || pump_stdin(adapter, &pump_shared));
+
+    let mut supervisor = Supervisor {
+        adapter,
+        setup,
+        store,
+        session: (adapter.session_id_arg)(&args),
+        args,
+        shared,
+        child: spawned.child,
+        account: first.id.clone(),
+        tried: vec![first.id.clone()],
+        machine: Machine::new(),
+    };
+    supervisor.pump_stdout(BufReader::new(spawned.stdout))
+}
+
+impl Supervisor<'_> {
+    fn pump_stdout(&mut self, mut reader: BufReader<ChildStdout>) -> i32 {
+        let mut out = io::stdout().lock();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                break;
+            }
+            let signal = (self.adapter.classify)(&line);
+            self.record(&signal);
+            let delivered = match self.machine.step(signal, std::mem::take(&mut line)) {
+                Step::Forward(lines) => emit(&mut out, &lines),
+                Step::Hold | Step::Drop => Ok(()),
+                Step::Switch { held, resets_at } => match self.switch(resets_at) {
+                    Some(switched) => {
+                        self.machine.swallow(switched.replayed);
+                        reader = switched.reader;
+                        Ok(())
+                    }
+                    None => emit(&mut out, &held),
+                },
+            };
+            if delivered.is_err() {
+                proc::terminate(&mut self.child);
+                return 1;
+            }
+        }
+        let released = self.machine.take_held();
+        if emit(&mut out, &released).is_err() {
+            proc::terminate(&mut self.child);
+            return 1;
+        }
+        self.child.wait().map_or(1, proc::exit_code)
+    }
+
+    fn record(&mut self, signal: &Signal) {
+        match signal {
+            Signal::Usage(update) | Signal::Rejected(update) => {
+                self.update_usage(update.clone());
+            }
+            Signal::SessionId(session) => self.session = Some(session.clone()),
+            _ => {}
+        }
+    }
+
+    fn update_usage(&self, update: UsageUpdate) {
+        if let Err(error) = self.store.update(&self.account, update, clock::now()) {
+            eprintln!("harness-switch: cannot record usage: {error}");
+        }
+    }
+
+    /// Moves the session to the best account not yet tried. `None` leaves the current child running.
+    fn switch(&mut self, resets_at: Option<i64>) -> Option<Switched> {
+        let now = clock::now();
+        if resets_at.is_some() {
+            self.update_usage(UsageUpdate {
+                blocked_until: resets_at,
+                ..UsageUpdate::default()
+            });
+        }
+        let Some(session) = self.session.clone() else {
+            self.store.log(
+                now,
+                &format!("switch-skipped account={} reason=no-session", self.account),
+            );
+            return None;
+        };
+        let accounts = self.store.load_all(&self.setup.accounts);
+        let Some(next_id) = usage::pick(&accounts, now, &self.tried) else {
+            self.store.log(now, "no-account-left");
+            return None;
+        };
+        let next = self
+            .setup
+            .accounts
+            .iter()
+            .find(|account| account.id == next_id)?;
+        self.store.log(
+            now,
+            &format!(
+                "switch from={} to={next_id} session={session}",
+                self.account
+            ),
+        );
+        self.tried.push(next_id.clone());
+        let resumed = (self.adapter.resume_args)(&self.args, &session);
+        let spawned = match spawn(self.adapter, self.setup, next, &resumed) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                eprintln!(
+                    "harness-switch: cannot start {}: {error}",
+                    self.setup.binary.display()
+                );
+                return None;
+            }
+        };
+
+        self.shared.pid.store(0, Ordering::SeqCst);
+        proc::terminate(&mut self.child);
+
+        let mut link = lock(&self.shared.link);
+        let mut replayed = Vec::new();
+        let mut stdin = spawned.stdin;
+        for entry in &link.replay.entries {
+            let _ = stdin.write_all(&entry.line);
+            replayed.push(entry.request_id.clone());
+        }
+        let _ = stdin
+            .write_all(&(self.adapter.continue_line)(&session))
+            .and_then(|()| stdin.flush());
+        // Dropping stdin tells the child the host is done, as the host already told the old one.
+        link.stdin = (!link.host_closed).then_some(stdin);
+        drop(link);
+
+        self.shared.pid.store(spawned.child.id(), Ordering::SeqCst);
+        self.child = spawned.child;
+        self.account = next_id;
+        Some(Switched {
+            reader: BufReader::new(spawned.stdout),
+            replayed,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_log_keeps_the_latest_line_per_slot_in_first_seen_order() {
+        let mut log = ReplayLog::default();
+        log.record("initialize", "1".into(), b"init\n".to_vec());
+        log.record("set_model", "2".into(), b"model-a\n".to_vec());
+        log.record("set_model", "3".into(), b"model-b\n".to_vec());
+        let lines: Vec<_> = log
+            .entries
+            .iter()
+            .map(|e| (e.request_id.as_str(), e.line.as_slice()))
+            .collect();
+        assert_eq!(lines, [("1", &b"init\n"[..]), ("3", &b"model-b\n"[..])]);
+    }
+
+    #[test]
+    fn with_newline_adds_a_missing_terminator_only() {
+        assert_eq!(with_newline(b"a"), b"a\n");
+        assert_eq!(with_newline(b"a\n"), b"a\n");
+    }
+}

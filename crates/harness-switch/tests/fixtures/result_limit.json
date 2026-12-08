@@ -1,0 +1,1 @@
+{"type":"result","subtype":"success","is_error":true,"duration_ms":412,"num_turns":1,"result":"You've hit your weekly limit · resets Dec 11, 6am (UTC)","terminal_reason":"api_error","api_error_status":429,"session_id":"0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30","uuid":"2c6d8e0f-4a1b-4d93-b7e5-8f3a1c9d5e72"}
