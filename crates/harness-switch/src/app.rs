@@ -61,23 +61,42 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let sessions = Sessions::new(&paths.state_dir, adapter.name);
             Ok(launch::launch(adapter, &setup, &store, &sessions, args))
         }
-        Command::Status { cli } => {
+        Command::Help => {
+            print!("{}", cli::HELP);
+            Ok(0)
+        }
+        Command::Version => {
+            println!("harness-switch {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        Command::Status { cli, json } => {
             let adapters = selected(cli.as_deref())?;
             let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
             let config = load_config(&paths)?;
             let mut code = 0;
+            let mut reports = Vec::new();
             for adapter in adapters {
                 match setup_for(adapter, &paths, &config) {
                     Ok(setup) => {
                         let store = Store::new(&paths.state_dir, adapter.name);
                         let sessions = Sessions::new(&paths.state_dir, adapter.name);
-                        print!(
-                            "{}",
-                            status::render(adapter, &setup, &store, &sessions, clock::now())
-                        );
+                        reports.push(status::report(
+                            adapter,
+                            &setup,
+                            &store,
+                            &sessions,
+                            clock::now(),
+                        ));
                     }
                     Err(failed) => code = failed,
                 }
+            }
+            if json {
+                print!("{}", status::json(&reports));
+            } else {
+                reports
+                    .iter()
+                    .for_each(|report| print!("{}", status::table(report)));
             }
             Ok(code)
         }

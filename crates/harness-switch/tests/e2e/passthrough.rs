@@ -224,6 +224,53 @@ fn status_lists_accounts_and_marks_the_next_one() {
         "{text}"
     );
     assert!(!row("acctA").contains("<- next"), "{text}");
+
+    let output = sandbox
+        .wrapper(&[])
+        .args(["status", "--json", "claude"])
+        .output()
+        .expect("run status --json");
+    assert_eq!(output.status.code(), Some(0));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status JSON");
+    assert_eq!(json["version"], 1);
+    let claude = &json["clis"][0];
+    assert_eq!(claude["cli"], "claude");
+    assert_eq!(claude["next"]["account"], "acctB");
+    let a = &claude["accounts"][0];
+    assert_eq!(a["account"], "acctA");
+    assert_eq!(a["rank"], 2);
+    assert_eq!(a["headroom_percent"], 40.0);
+    assert_eq!(a["windows"][0]["name"], "five_hour");
+    assert_eq!(a["windows"][0]["used_percent"], 60.0);
+    assert_eq!(a["priming"]["short_window"], "running");
+}
+
+#[test]
+fn help_and_version_answer_without_a_cli() {
+    let sandbox = Sandbox::new("help");
+    for flag in ["--help", "--version"] {
+        let output = sandbox.wrapper(&[]).arg(flag).output().expect("run");
+        assert_eq!(output.status.code(), Some(0), "{flag}");
+        assert!(String::from_utf8_lossy(&output.stdout).starts_with("harness-switch"));
+    }
+}
+
+#[test]
+fn the_updater_runs_with_the_callers_own_config_and_picks_no_account() {
+    let sandbox = Sandbox::new("update");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let output = sandbox
+        .wrapper(&[])
+        .env("CLAUDE_CONFIG_DIR", sandbox.root.join("callers"))
+        .args(["claude", "update"])
+        .output()
+        .expect("run wrapper");
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=callers\n"));
+    assert!(
+        sandbox.decision_log().is_empty(),
+        "{}",
+        sandbox.decision_log()
+    );
 }
 
 #[test]

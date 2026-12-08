@@ -41,6 +41,8 @@ pub struct Rules {
     /// After this many sessions start on one account within a minute, the next ones prefer another account
     /// of the same priority. 0 turns this off.
     pub storm_starts_per_minute: u32,
+    /// A new session may go to an account whose short window is idle, so its countdown starts.
+    pub prime_idle_windows: bool,
 }
 
 impl Default for Rules {
@@ -49,6 +51,7 @@ impl Default for Rules {
             strategy: Strategy::DrainSoonest,
             new_session_max_used: 0.95,
             storm_starts_per_minute: 4,
+            prime_idle_windows: true,
         }
     }
 }
@@ -194,6 +197,69 @@ pub fn pick<'a>(
         .into_iter()
         .map(|index| cands[index].id)
         .find(|id| !exclude.contains(id))
+}
+
+/// What the CLI's own readings say about an account's short window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortWindow {
+    /// A short window is counting down.
+    Running,
+    /// Not counting: the account never ran here, or its short window reset with no reading since.
+    Idle,
+    /// The latest reading did not name a short window (Claude reports only the weekly one past its warning).
+    Unknown,
+}
+
+impl ShortWindow {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Idle => "idle",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+pub fn short_window(usage: &Usage, now: i64) -> ShortWindow {
+    if usage.updated_at == 0 && usage.windows.is_empty() {
+        return ShortWindow::Idle;
+    }
+    let last_reset = usage
+        .windows
+        .iter()
+        .filter(|(name, _)| !is_weekly(name))
+        .map(|(_, window)| window.resets_at)
+        .max();
+    match last_reset {
+        Some(reset) if reset > now => ShortWindow::Running,
+        Some(reset) if usage.updated_at <= reset => ShortWindow::Idle,
+        _ => ShortWindow::Unknown,
+    }
+}
+
+/// Priming skips an account whose weekly window is this full: its short window would bring back little.
+pub const PRIME_MAX_WEEKLY_USED: f64 = 0.9;
+
+/// The account a new session should prime: the best-ranked open account of the top priority whose short window
+/// is idle, whose weekly windows have room, and that was not primed recently.
+pub fn prime(
+    cands: &[Candidate<'_>],
+    rules: &Rules,
+    model: Option<&str>,
+    now: i64,
+    recently_primed: &[AccountId],
+) -> Option<usize> {
+    let ranked = order(cands, rules, model, now);
+    let top = cands[*ranked.first()?].priority;
+    ranked.into_iter().find(|&index| {
+        let cand = &cands[index];
+        cand.priority == top
+            && !recently_primed.contains(cand.id)
+            && short_window(cand.usage, now) == ShortWindow::Idle
+            && live(cand.usage, model, now)
+                .filter(|(name, _)| is_weekly(name))
+                .all(|(_, window)| window.used < PRIME_MAX_WEEKLY_USED)
+    })
 }
 
 #[cfg(test)]
@@ -424,5 +490,112 @@ mod tests {
             None,
             NOW
         ));
+    }
+
+    fn read_at(mut usage: Usage, updated_at: i64) -> Usage {
+        usage.updated_at = updated_at;
+        usage
+    }
+
+    #[test]
+    fn the_short_window_state_comes_only_from_the_clis_readings() {
+        let week = ("seven_day", 0.3, NOW + DAY);
+        assert_eq!(
+            short_window(&Usage::default(), NOW),
+            ShortWindow::Idle,
+            "never ran here"
+        );
+        let live = read_at(usage(&[("five_hour", 0.0, NOW + 10), week], None), NOW - 5);
+        assert_eq!(short_window(&live, NOW), ShortWindow::Running);
+        let reset = read_at(usage(&[("five_hour", 0.4, NOW - 10), week], None), NOW - 20);
+        assert_eq!(
+            short_window(&reset, NOW),
+            ShortWindow::Idle,
+            "reset, no reading since"
+        );
+        let read_since = read_at(reset.clone(), NOW - 5);
+        assert_eq!(
+            short_window(&read_since, NOW),
+            ShortWindow::Unknown,
+            "a reading after the reset that does not name the window says nothing about it"
+        );
+        let weekly_only = read_at(usage(&[week], None), NOW - 5);
+        assert_eq!(short_window(&weekly_only, NOW), ShortWindow::Unknown);
+    }
+
+    /// `busy` drains first but its short window runs; `idle` and `spare` reset with no use since.
+    fn priming_pool() -> Pool {
+        let idle = |weekly: f64, due: i64| {
+            read_at(
+                usage(
+                    &[("five_hour", 0.2, NOW - 100), ("seven_day", weekly, due)],
+                    None,
+                ),
+                NOW - 200,
+            )
+        };
+        Pool::new(vec![
+            (
+                "busy",
+                read_at(
+                    usage(
+                        &[
+                            ("five_hour", 0.5, NOW + 3600),
+                            ("seven_day", 0.5, NOW + DAY),
+                        ],
+                        None,
+                    ),
+                    NOW - 5,
+                ),
+            ),
+            ("spare", idle(0.1, NOW + 6 * DAY)),
+            ("idle", idle(0.2, NOW + 3 * DAY)),
+        ])
+    }
+
+    fn primed(cands: &[Candidate<'_>], recent: &[&str]) -> Option<String> {
+        let recent: Vec<_> = recent.iter().map(|name| AccountId::new(*name)).collect();
+        prime(cands, &Rules::default(), None, NOW, &recent).map(|index| cands[index].id.to_string())
+    }
+
+    #[test]
+    fn priming_picks_the_best_ranked_idle_account() {
+        let pool = priming_pool();
+        assert_eq!(
+            first(&pool.cands(), &Rules::default()).as_deref(),
+            Some("busy")
+        );
+        assert_eq!(primed(&pool.cands(), &[]).as_deref(), Some("idle"));
+    }
+
+    #[test]
+    fn priming_skips_blocked_nearly_spent_and_recently_primed_accounts() {
+        let mut pool = priming_pool();
+        pool.usages[2].blocked_until = Some(NOW + 60);
+        assert_eq!(primed(&pool.cands(), &[]).as_deref(), Some("spare"));
+        pool.usages[1].windows.insert(
+            "seven_day".to_owned(),
+            Window {
+                used: 0.9,
+                resets_at: NOW + 6 * DAY,
+            },
+        );
+        assert_eq!(
+            primed(&pool.cands(), &[]),
+            None,
+            "at its weekly limit's edge"
+        );
+        let pool = priming_pool();
+        assert_eq!(primed(&pool.cands(), &["idle"]).as_deref(), Some("spare"));
+        assert_eq!(primed(&pool.cands(), &["idle", "spare"]), None);
+    }
+
+    #[test]
+    fn priming_never_overrides_priority_or_cordon() {
+        let pool = priming_pool();
+        let mut cands = pool.cands();
+        cands[2].priority = 1;
+        cands[1].cordon = true;
+        assert_eq!(primed(&cands, &[]), None);
     }
 }

@@ -50,6 +50,8 @@ pub struct Adapter {
     /// Directories inside an account home that every account shares, so a session can resume on another account.
     pub shared_dirs: &'static [&'static str],
     pub login_args: &'static [&'static str],
+    /// Invocations that use no account, such as the version or the updater. They run as the bare CLI would.
+    pub account_free: fn(&[OsString]) -> bool,
     /// Whether this invocation's stdout is a JSON-lines stream that `classify` can read.
     pub supervise: fn(&[OsString]) -> bool,
     pub classify: fn(&[u8]) -> Signal,

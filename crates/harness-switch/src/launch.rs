@@ -6,7 +6,7 @@ use crate::adapter::{self, Adapter};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::rank::{self, Candidate};
-use crate::sessions::{Census, Sessions};
+use crate::sessions::{Census, Primes, Sessions};
 use crate::store::Store;
 use crate::usage::{self, AccountId, Usage};
 use crate::{observe, supervise};
@@ -54,15 +54,36 @@ fn facts(
     format!("headroom={room} deadline={}", when(due))
 }
 
+/// The account a new supervised session would prime: idle, not the strategy's own pick anyway, and with this
+/// minute's priming pick still free.
+pub fn prime_candidate(
+    setup: &CliSetup,
+    cands: &[Candidate<'_>],
+    primes: &Primes,
+    model: Option<&str>,
+    now: i64,
+) -> Option<usize> {
+    if !setup.rules.prime_idle_windows || !primes.slot_free {
+        return None;
+    }
+    let recent: Vec<_> = primes.accounts.keys().cloned().collect();
+    let index = rank::prime(cands, &setup.rules, model, now, &recent)?;
+    let best = rank::order(cands, &setup.rules, model, now)
+        .first()
+        .copied();
+    (best != Some(index)).then_some(index)
+}
+
 /// The account to start on. A session that ran within `sticky_seconds` stays on its account while that account can
-/// still serve it, so its prompt cache is reused. Anything else gets the ranking's best account, or the one that
-/// unblocks first when all are blocked.
+/// still serve it, so its prompt cache is reused. A new or cache-cold supervised session may prime an idle account.
+/// Anything else gets the ranking's best account, or the one that unblocks first when all are blocked.
 fn choose<'a>(
     setup: &'a CliSetup,
     store: &Store,
     sessions: &Sessions,
     session: Option<&str>,
     model: Option<&str>,
+    supervised: bool,
     now: i64,
 ) -> &'a Account {
     let usages = store.load_all(&setup.accounts);
@@ -104,6 +125,29 @@ fn choose<'a>(
         },
     };
 
+    if supervised && reason != "account-spent" && reason != "account-gone" {
+        let primes = sessions.primes(now, setup.sticky_seconds);
+        if let Some(index) = prime_candidate(setup, &cands, &primes, model, now) {
+            let account = &setup.accounts[index];
+            match sessions.claim_prime(&account.id, now) {
+                Ok(true) => {
+                    store.log(
+                        now,
+                        &format!(
+                            "prime account={} reason={reason} session={label} short-window=idle instead-of={} {}",
+                            account.id,
+                            best.as_ref().map_or("-", AccountId::as_str),
+                            facts(setup, &usages, &account.id, model, now),
+                        ),
+                    );
+                    record(sessions, session, &account.id, now);
+                    return account;
+                }
+                Ok(false) => {}
+                Err(error) => eprintln!("harness-switch: cannot record the priming pick: {error}"),
+            }
+        }
+    }
     if best.is_none() {
         store.log(now, "no-account-left");
     }
@@ -157,16 +201,21 @@ pub fn launch(
         .switching
         .as_ref()
         .and_then(|switching| (switching.session_id_arg)(&args));
+    if (adapter.account_free)(&args) {
+        return run_in_place(Command::new(&setup.binary).args(&args), setup);
+    }
     let model = adapter::model_arg(&args);
+    let supervised = (adapter.supervise)(&args);
     let account = choose(
         setup,
         store,
         sessions,
         session.as_deref(),
         model.as_deref(),
+        supervised,
         clock::now(),
     );
-    if (adapter.supervise)(&args) {
+    if supervised {
         return match &adapter.switching {
             Some(switching) => {
                 supervise::run(adapter, switching, setup, store, sessions, args, account)
@@ -207,5 +256,148 @@ fn run_in_place(command: &mut Command, setup: &CliSetup) -> i32 {
             );
             127
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::rank::Rules;
+    use crate::usage::{UsageUpdate, Window};
+
+    const NOW: i64 = 1_800_000_000;
+    const DAY: i64 = 86_400;
+    const S1: &str = "0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30";
+    const S2: &str = "1c9f7b63-4e8f-4b2a-9d35-7a2f0e8c6b41";
+
+    struct World {
+        setup: CliSetup,
+        store: Store,
+        sessions: Sessions,
+    }
+
+    fn account(name: &str) -> Account {
+        Account {
+            id: AccountId::new(name),
+            home: PathBuf::from(name),
+            priority: 0,
+            ends_at: None,
+            cordon: false,
+        }
+    }
+
+    fn seen(store: &Store, name: &str, windows: &[(&str, f64, i64)], at: i64) {
+        let windows = windows
+            .iter()
+            .map(|&(window, used, resets_at)| (window.to_owned(), Window { used, resets_at }))
+            .collect();
+        let update = UsageUpdate {
+            windows,
+            blocked_until: None,
+        };
+        store
+            .update(&AccountId::new(name), update, at)
+            .expect("seed usage");
+    }
+
+    /// `busy` drains first and its short window runs; `idle` and `spare` reset with no use since.
+    fn world(name: &str, prime_idle_windows: bool) -> World {
+        let dir = std::env::temp_dir().join(format!("hs-launch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let setup = CliSetup {
+            binary: PathBuf::from("claude"),
+            accounts: ["busy", "idle", "spare"].map(account).to_vec(),
+            rules: Rules {
+                prime_idle_windows,
+                ..Rules::default()
+            },
+            sticky_seconds: 3600,
+        };
+        let store = Store::new(&dir, "claude");
+        seen(
+            &store,
+            "busy",
+            &[
+                ("five_hour", 0.5, NOW + 3600),
+                ("seven_day", 0.5, NOW + DAY),
+            ],
+            NOW - 5,
+        );
+        for (name, due) in [("idle", NOW + 3 * DAY), ("spare", NOW + 6 * DAY)] {
+            seen(
+                &store,
+                name,
+                &[("five_hour", 0.2, NOW - 100), ("seven_day", 0.1, due)],
+                NOW - 200,
+            );
+        }
+        World {
+            setup,
+            store,
+            sessions: Sessions::new(&dir, "claude"),
+        }
+    }
+
+    impl World {
+        fn start(&self, session: Option<&str>, supervised: bool, now: i64) -> &str {
+            choose(
+                &self.setup,
+                &self.store,
+                &self.sessions,
+                session,
+                None,
+                supervised,
+                now,
+            )
+            .id
+            .as_str()
+        }
+    }
+
+    #[test]
+    fn a_new_supervised_session_primes_an_idle_account_only_when_on() {
+        assert_eq!(world("prime-on", true).start(Some(S1), true, NOW), "idle");
+        assert_eq!(world("prime-off", false).start(Some(S1), true, NOW), "busy");
+        assert_eq!(
+            world("prime-plain", true).start(None, false, NOW),
+            "busy",
+            "a start whose usage is never read does not prime"
+        );
+    }
+
+    #[test]
+    fn a_session_with_a_warm_cache_never_moves_to_prime() {
+        let world = world("prime-bound", true);
+        world
+            .sessions
+            .bind(S1, &AccountId::new("busy"), NOW - 600)
+            .expect("bind");
+        assert_eq!(world.start(Some(S1), true, NOW), "busy");
+    }
+
+    #[test]
+    fn a_session_idle_past_the_sticky_period_counts_as_new() {
+        let world = world("prime-cold", true);
+        world
+            .sessions
+            .bind(S1, &AccountId::new("busy"), NOW - 3600)
+            .expect("bind");
+        assert_eq!(world.start(Some(S1), true, NOW), "idle");
+    }
+
+    #[test]
+    fn a_burst_primes_once_per_minute_and_each_account_once() {
+        let world = world("prime-burst", true);
+        assert_eq!(world.start(Some(S1), true, NOW), "idle");
+        assert_eq!(world.start(Some(S2), true, NOW + 1), "busy");
+        assert_eq!(world.start(None, true, NOW + 2), "busy");
+        assert_eq!(
+            world.start(None, true, NOW + 60),
+            "spare",
+            "next minute: the other idle account, not `idle` again"
+        );
+        assert_eq!(world.start(None, true, NOW + 120), "busy");
     }
 }

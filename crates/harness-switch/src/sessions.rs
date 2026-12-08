@@ -6,10 +6,13 @@
 //!
 //! Every launch and switch also drops a start marker in `<state>/<cli>-sessions/starts/`, holding just the account
 //! id, so storm control sees a burst of starts before any of them has a session id.
+//!
+//! A priming pick claims its minute in `<state>/<cli>-sessions/primes/<minute>.prime`, holding the account id.
+//! The file is created only if absent, so of a burst of starts only one primes.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +21,9 @@ use crate::usage::AccountId;
 
 /// The window a session start counts toward storm control.
 pub const STORM_WINDOW: i64 = 60;
+
+/// At most one priming pick per this many seconds, per CLI.
+pub const PRIME_SPACING: i64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
@@ -116,6 +122,56 @@ impl Sessions {
         counts
     }
 
+    /// Claims this minute's priming pick for `account`. `false` when another start already primed in it.
+    pub fn claim_prime(&self, account: &AccountId, now: i64) -> io::Result<bool> {
+        let dir = self.dir.join("primes");
+        fs::create_dir_all(&dir)?;
+        let claim = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(format!("{}.prime", now.div_euclid(PRIME_SPACING))));
+        match claim {
+            Ok(mut file) => file.write_all(account.as_str().as_bytes()).map(|()| true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Priming picks made within `within` seconds. Older claims are deleted.
+    pub fn primes(&self, now: i64, within: i64) -> Primes {
+        let mut primes = Primes {
+            accounts: BTreeMap::new(),
+            slot_free: true,
+        };
+        let Ok(entries) = fs::read_dir(self.dir.join("primes")) else {
+            return primes;
+        };
+        let minute = now.div_euclid(PRIME_SPACING);
+        for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+            let slot = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<i64>().ok());
+            let at = slot.map(|slot| slot * PRIME_SPACING);
+            match at {
+                Some(at) if now - at < within.max(PRIME_SPACING) => {
+                    primes.slot_free &= slot != Some(minute);
+                    if let Ok(account) = fs::read_to_string(&path) {
+                        let latest = primes
+                            .accounts
+                            .entry(AccountId::new(account.trim()))
+                            .or_insert(at);
+                        *latest = (*latest).max(at);
+                    }
+                }
+                _ => {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        primes
+    }
+
     fn save(&self, session: &str, target: &Path, binding: &Binding) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let temp = self
@@ -170,6 +226,15 @@ impl Sessions {
         }
         counts
     }
+}
+
+/// Recent priming picks of one CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Primes {
+    /// The minute each account was last primed in, as unix seconds.
+    pub accounts: BTreeMap<AccountId, i64>,
+    /// Whether this minute's priming pick is still free.
+    pub slot_free: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -246,5 +311,23 @@ mod tests {
         );
         assert_eq!(sessions.get(S1), None, "an expired binding is deleted");
         assert!(sessions.get(S2).is_some());
+    }
+
+    #[test]
+    fn only_one_start_per_minute_primes_and_old_claims_expire() {
+        let sessions = scratch("primes");
+        let (a, b) = (AccountId::new("a"), AccountId::new("b"));
+        assert!(sessions.claim_prime(&a, 6_000).expect("claim"));
+        assert!(
+            !sessions.claim_prime(&b, 6_030).expect("claim"),
+            "the burst's second start does not prime"
+        );
+        let now = sessions.primes(6_030, 3_600);
+        assert_eq!(now.accounts, [(a.clone(), 6_000)].into());
+        assert!(!now.slot_free);
+        assert!(sessions.claim_prime(&b, 6_060).expect("next minute"));
+        let later = sessions.primes(6_000 + 3_600, 3_600);
+        assert_eq!(later.accounts, [(b, 6_060)].into(), "a's claim expired");
+        assert!(later.slot_free);
     }
 }

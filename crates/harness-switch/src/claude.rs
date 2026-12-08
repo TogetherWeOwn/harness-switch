@@ -22,6 +22,7 @@ pub static ADAPTER: Adapter = Adapter {
     shared_dirs: &["projects"],
     // Checked against `claude --help`: 2.1.x has the `auth` command with a `login` subcommand.
     login_args: &["auth", "login"],
+    account_free,
     supervise,
     classify,
     switching: Some(Switching {
@@ -31,6 +32,14 @@ pub static ADAPTER: Adapter = Adapter {
         replay,
     }),
 };
+
+/// `claude update` must run with the caller's own config folder, the one T3 Code reads the update channel from.
+fn account_free(args: &[OsString]) -> bool {
+    matches!(
+        args.first().and_then(|arg| arg.to_str()),
+        Some("update" | "--version" | "-v")
+    )
+}
 
 /// Where the CLI keeps its state when `CLAUDE_CONFIG_DIR` is unset.
 fn default_home() -> Option<PathBuf> {
