@@ -10,7 +10,9 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 
-use harness_switch::usage::{UsageUpdate, Window};
+use harness_switch::store::Store;
+use harness_switch::usage::{AccountId, UsageUpdate, Window};
+use harness_switch_api::entries::auth_index;
 use harness_switch_api::server;
 use serde_json::{Map, Value, json};
 use support::{KEY, Reply, SERVER_ID, UI_HTML, World, authed, call, in_process};
@@ -789,5 +791,188 @@ fn the_entry_has_exactly_the_contract_fields_and_never_a_path() {
             "Anthropic-Ratelimit-Unified-7d-Utilization",
         ]
     );
+    running.stop();
+}
+
+const API_CALL_V0: &str = "/v0/management/api-call";
+
+/// A usage read as T3's reader sends it: the placeholder, never a token.
+fn usage_read(index: &str, url: &str) -> String {
+    json!({
+        "auth_index": index,
+        "method": "GET",
+        "url": url,
+        "header": {"Authorization": "Bearer $TOKEN$", "X-Probe": "HEADER-SENTINEL"},
+    })
+    .to_string()
+}
+
+fn api_call(addr: SocketAddr, target: &str, body: &str) -> Reply {
+    call(
+        addr,
+        "POST",
+        target,
+        &[("Authorization", &format!("Bearer {KEY}"))],
+        body,
+    )
+}
+
+/// The `body` string of a 200 `api-call` reply, parsed.
+fn usage_body(reply: &Reply) -> Value {
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let reply = reply.json();
+    assert_eq!(reply["status_code"], 200);
+    let body = reply["body"].as_str().expect("body is a JSON string");
+    serde_json::from_str(body).expect("body is JSON")
+}
+
+#[test]
+fn api_call_answers_a_claude_usage_read_from_recorded_windows() {
+    let world = World::new("api-call-claude");
+    let (running, addr) = running(&world);
+    let alice = auth_index("claude", "alice@example.com");
+    for target in [API_CALL_V0, "/v8/management/requests/api-call"] {
+        let reply = api_call(
+            addr,
+            target,
+            &usage_read(&alice, "https://host.invalid/v1/usage"),
+        );
+        assert!(!reply.text().contains("HEADER-SENTINEL"));
+        assert_eq!(
+            usage_body(&reply),
+            json!({
+                "five_hour": {"utilization": 42.0, "resets_at": "2026-12-08T01:30:00Z"},
+                "seven_day": {"utilization": 53.0, "resets_at": "2026-12-12T00:30:00Z"},
+            })
+        );
+    }
+    let bob = auth_index("claude", "bob@example.com");
+    let reply = api_call(
+        addr,
+        API_CALL_V0,
+        &usage_read(&bob, "https://host.invalid/v1/usage"),
+    );
+    assert_eq!(usage_body(&reply), json!({}));
+    running.stop();
+}
+
+#[test]
+fn api_call_answers_a_codex_usage_read_from_the_recorded_primary_window() {
+    let world = World::new("api-call-codex");
+    let home = world.root.join("homes").join("carol@example.com");
+    fs::create_dir_all(&home).expect("create home");
+    let config = fs::read_to_string(&world.paths.config_file).expect("read config");
+    let config = config.replace(
+        "[codex]\ndefault_account = false",
+        &format!(
+            "[codex]\nbinary = '/nonexistent/codex'\nhomes = ['{}']",
+            home.display()
+        ),
+    );
+    fs::write(&world.paths.config_file, config).expect("write config");
+    Store::new(&world.paths.state_dir, "codex")
+        .update(
+            &AccountId::new("carol@example.com"),
+            UsageUpdate {
+                windows: [(
+                    "primary".to_owned(),
+                    Window {
+                        used: 0.73,
+                        resets_at: 1_796_693_400,
+                    },
+                )]
+                .into(),
+                blocked_until: None,
+            },
+            1_796_689_800 - 2,
+        )
+        .expect("record usage");
+    let (running, addr) = running(&world);
+    let carol = auth_index("codex", "carol@example.com");
+    let reply = api_call(
+        addr,
+        API_CALL_V0,
+        &usage_read(&carol, "https://host.invalid/v1/usage"),
+    );
+    assert_eq!(
+        usage_body(&reply),
+        json!({"rate_limit": {"primary_window": {"used_percent": 73.0, "reset_at": 1_796_693_400}}})
+    );
+    running.stop();
+}
+
+#[test]
+fn api_call_reports_a_window_that_has_reset_as_unused() {
+    let world = World::new("api-call-expired");
+    world.record(
+        "alice@example.com",
+        UsageUpdate {
+            windows: [(
+                "five_hour".to_owned(),
+                Window {
+                    used: 0.9,
+                    resets_at: 1_796_689_800,
+                },
+            )]
+            .into(),
+            blocked_until: None,
+        },
+        1_796_689_800 - 5,
+    );
+    let (running, addr) = running(&world);
+    let alice = auth_index("claude", "alice@example.com");
+    let reply = api_call(
+        addr,
+        API_CALL_V0,
+        &usage_read(&alice, "https://host.invalid/v1/usage"),
+    );
+    let body = usage_body(&reply);
+    assert_eq!(
+        body["five_hour"],
+        json!({"utilization": 0.0, "resets_at": null})
+    );
+    assert_eq!(body["seven_day"]["utilization"], 53.0);
+    running.stop();
+}
+
+#[test]
+fn api_call_refuses_what_it_cannot_answer_from_recorded_state() {
+    let world = World::new("api-call-refused");
+    let (running, addr) = running(&world);
+    let alice = auth_index("claude", "alice@example.com");
+    let refused = |body: String| {
+        let reply = api_call(addr, API_CALL_V0, &body);
+        assert_eq!(reply.status, 403, "{body}");
+        assert_eq!(reply.json()["code"], "read_only");
+    };
+    refused(usage_read(&alice, "https://host.invalid/v1/credits"));
+    refused(usage_read(&alice, "https://host.invalid/v1/usage/consume"));
+    refused(usage_read(
+        &alice,
+        "https://host.invalid/v1/other?next=/usage",
+    ));
+    refused(usage_read(&alice, "https://host.invalid/v1/usage").replace("GET", "POST"));
+    refused("not json".to_owned());
+    refused(String::new());
+
+    let reply = api_call(
+        addr,
+        API_CALL_V0,
+        &usage_read("0000000000000000", "https://h.invalid/usage"),
+    );
+    assert_eq!(reply.status, 404);
+    assert_eq!(
+        reply.json()["error"],
+        "auth credential not found for auth_index"
+    );
+
+    let put = call(
+        addr,
+        "PUT",
+        API_CALL_V0,
+        &[("Authorization", &format!("Bearer {KEY}"))],
+        &usage_read(&alice, "https://host.invalid/v1/usage"),
+    );
+    assert_eq!(put.status, 403);
     running.stop();
 }

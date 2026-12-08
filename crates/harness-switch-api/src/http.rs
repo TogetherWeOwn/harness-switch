@@ -13,6 +13,8 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     /// The socket peer. Never taken from a header such as `X-Forwarded-For`.
     pub peer: Option<IpAddr>,
+    /// Only read for the one route that takes a JSON body.
+    pub body: Vec<u8>,
 }
 
 impl Request {
@@ -33,7 +35,13 @@ impl Request {
                 .map(|(name, value)| (name.to_ascii_lowercase(), value))
                 .collect(),
             peer,
+            body: Vec::new(),
         }
+    }
+
+    pub fn with_body(mut self, body: Vec<u8>) -> Self {
+        self.body = body;
+        self
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {

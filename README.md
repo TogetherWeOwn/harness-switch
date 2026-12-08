@@ -107,6 +107,7 @@ Point the tool at `http://127.0.0.1:8318` with that key (`Authorization: Bearer 
 **Served (real data), in both `/v0/management` and `/v8/management`:**
 
 - `GET /auth-files` (v8: `/credentials`): one entry per account with `quota.signals` built from the recorded Claude five-hour and seven-day windows (`Anthropic-Ratelimit-Unified-5h-Utilization` and `-Reset`, and the `7d` pair). A window that has already reset is left out. A blocked account shows `unavailable`, `next_retry_after` and a cooldown. Supports `name`, `auth_index`, `page` and `page_size`.
+- `POST /api-call` (v8: `/requests/api-call`) answers a usage read from recorded state and proxies nothing. Send `auth_index` from `auth-files`, `method` `GET` and a `url` whose path ends in `/usage`; the host is ignored and `header` and `data` are never read, so no token is needed. The reply is `{status_code, header, body}` with `body` a JSON string in the usage shape of the account's CLI: Claude `five_hour` and `seven_day` as `{utilization, resets_at}` (percent 0 to 100, RFC 3339), Codex `rate_limit.primary_window` and `secondary_window` as `{used_percent, reset_at}` (unix seconds). A window that has already reset reports `0` and no reset time, and a window never recorded is left out. An unknown `auth_index` is `404`.
 - `GET /config` (a minimal tree with no keys), `GET /debug` (v0), `GET /server/server-id` (v8, a stable UUID kept in the state folder), `GET /usage-statistics-enabled`.
 - `GET /management.html`, with no key as upstream does, from the file `ui_path` names. It is never downloaded. `GET /healthz`.
 
@@ -114,7 +115,7 @@ Point the tool at `http://127.0.0.1:8318` with that key (`Authorization: Bearer 
 
 **Refused, with a JSON error body:**
 
-- `403`: `api-call` (it would send a token to a vendor), `auth-files/download`, OAuth sign-in, token refresh and verify (`verify` sends a real vendor request), cooldown and quota reset, model refresh, the plugin store, and writes to `usage-statistics-enabled`.
+- `403`: `api-call` for anything but that usage read (other URLs, other methods, a CLI with no usage shape; it would send a token to a vendor), `auth-files/download`, OAuth sign-in, token refresh and verify (`verify` sends a real vendor request), cooldown and quota reset, model refresh, the plugin store, and writes to `usage-statistics-enabled`.
 - `405 Allow: GET, HEAD, OPTIONS`: every other write (`PUT`, `PATCH`, `POST`, `DELETE`). The app is read-only.
 - `501` on `quota/fetch` (v8: `404` on `plugins/:id/quota`): there is no quota provider, because upstream fills those by calling the vendor.
 - `config.yaml` is `404`, and `/v1/*` model paths are `404`.
@@ -129,7 +130,7 @@ Point the tool at `http://127.0.0.1:8318` with that key (`Authorization: Bearer 
 - Email and `account` on each entry: knowing them means reading a credential store. `label` is the account name.
 - Per-request counters and `recent_requests` history: nothing is proxied, so all twenty buckets are zero (labels are UTC).
 
-The `/management.html` page needs the official management UI file, which you place yourself. The page's Quota tab shows per-account errors, because it asks `api-call` to reach vendors and that is refused.
+The `/management.html` page needs the official management UI file, which you place yourself. The page's Quota tab only gets answers for the usage reads `api-call` can serve from recorded state; its other vendor calls are refused.
 
 ## Documentation
 

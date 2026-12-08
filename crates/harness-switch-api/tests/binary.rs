@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
 
+use harness_switch_api::entries::auth_index;
 use support::{KEY, World, authed, call};
 
 const BIN: &str = env!("CARGO_BIN_EXE_harness-switch-api");
@@ -178,7 +179,10 @@ mod strace {
         let addr = listening(&mut child);
         let pid = first_pid(&trace);
 
-        let api_call_body = r#"{"auth_index":"0","method":"GET","url":"https://example.invalid/usage","header":{"Authorization":"Bearer $TOKEN$"}}"#;
+        let api_call_body = format!(
+            r#"{{"auth_index":"{}","method":"GET","url":"https://example.invalid/usage","header":{{"Authorization":"Bearer $TOKEN$"}}}}"#,
+            auth_index("claude", "alice@example.com")
+        );
         let key = format!("Bearer {KEY}");
         let headers = [("Authorization", key.as_str())];
         for (method, target, body) in [
@@ -188,8 +192,12 @@ mod strace {
             ("GET", "/v8/management/server/latest-version", ""),
             ("GET", "/v0/management/usage-queue", ""),
             ("GET", "/v0/management/plugin-store", ""),
-            ("POST", "/v0/management/api-call", api_call_body),
-            ("POST", "/v8/management/requests/api-call", api_call_body),
+            ("POST", "/v0/management/api-call", api_call_body.as_str()),
+            (
+                "POST",
+                "/v8/management/requests/api-call",
+                api_call_body.as_str(),
+            ),
             ("POST", "/v0/management/quota/fetch", ""),
             ("GET", "/v0/management/auth-files/download?name=x", ""),
             ("PATCH", "/v0/management/auth-files/status", "{}"),
