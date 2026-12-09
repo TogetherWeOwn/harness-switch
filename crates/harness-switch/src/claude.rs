@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching};
-use crate::clock::{self, Civil, MONTHS};
+use crate::clock::{self, MONTHS};
 use crate::rewrite::{
     LazyView, Line, View, entries, field, items, number_field, string, string_field,
 };
@@ -447,27 +447,33 @@ fn reset_text(message: &str, shown: i64, until: i64, now: i64) -> Option<(String
         Some((hour, minute)) => (hour.parse::<i64>().ok()?, minute.parse::<i64>().ok()?),
         None => (hm.parse().ok()?, 0),
     };
-    let offset = clock::offset_showing(shown, now, |local, today| {
-        local.date() == (year.unwrap_or(today.year), month, day)
-            && local.hour12() == (hour, pm)
-            && local.minute == minute
-    })?;
-    let (local, today) = (Civil::at(until + offset), Civil::at(now + offset));
-    let (hour, pm) = local.hour12();
-    let year = match local.year == today.year {
-        true => String::new(),
-        false => format!(", {}", local.year),
-    };
-    let minute = match local.minute {
-        0 => String::new(),
-        minute => format!(":{minute:02}"),
-    };
-    let half = if pm { "pm" } else { "am" };
-    let new = format!(
-        "{} {}{year}, {hour}{minute}{half}",
-        local.month_name(),
-        local.day
-    );
+    let new = clock::render_in_zone_showing(
+        shown,
+        now,
+        until,
+        |local, today| {
+            local.date() == (year.unwrap_or(today.year), month, day)
+                && local.hour12() == (hour, pm)
+                && local.minute == minute
+        },
+        |local, today| {
+            let (hour, pm) = local.hour12();
+            let year = match local.year == today.year {
+                true => String::new(),
+                false => format!(", {}", local.year),
+            };
+            let minute = match local.minute {
+                0 => String::new(),
+                minute => format!(":{minute:02}"),
+            };
+            let half = if pm { "pm" } else { "am" };
+            format!(
+                "{} {}{year}, {hour}{minute}{half}",
+                local.month_name(),
+                local.day
+            )
+        },
+    )?;
     Some((old.to_owned(), new))
 }
 
