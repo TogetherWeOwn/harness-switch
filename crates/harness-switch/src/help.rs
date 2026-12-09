@@ -17,7 +17,8 @@ The table lists, per account: its rank for a new session (- when it takes
 none: blocked, full, cordoned or ended), headroom on its tightest window,
 deadline (weekly reset or ends_at), sessions bound to it, and the short
 window's state (running, idle or unknown). Usage is known only for accounts
-that ran through harness-switch in stream-json mode.
+that ran through harness-switch with machine-readable output (Claude Code
+stream-json; Codex `exec --json` or `app-server`).
 
 Examples:
   harness-switch status
@@ -46,7 +47,8 @@ Add an account and sign it in with the CLI's own login.
 Usage: harness-switch account add <cli> <name>
 
   <cli>     the CLI, such as claude or codex
-  <name>    the account's name: letters, digits, `.`, `_` and `-`
+  <name>    up to 64 letters, digits, `.`, `_` and `-`; not starting with
+            `.` and not `default`
 
 Creates the home <data>/accounts/<cli>/<name>/, links its session folder
 (projects/ for Claude Code, sessions/ for Codex) to the default home's so a
@@ -120,7 +122,13 @@ pub fn main_page(adapters: &[&Adapter], paths: Option<&Paths>) -> String {
         .collect();
     let links: String = names
         .iter()
-        .map(|name| format!("  ln -s harness-switch ~/.local/bin/harness-switch-{name}\n"))
+        .map(|name| {
+            if cfg!(windows) {
+                format!("  mklink /H harness-switch-{name}.exe harness-switch.exe\n")
+            } else {
+                format!("  ln -s harness-switch ~/.local/bin/harness-switch-{name}\n")
+            }
+        })
         .collect();
     let homes = adapters
         .iter()
@@ -149,8 +157,9 @@ pub fn main_page(adapters: &[&Adapter], paths: Option<&Paths>) -> String {
     format!(
         "\
 harness-switch starts an AI harness CLI on the subscription account with the
-most usage left and keeps each session on its account. For Claude Code it
-moves a running session to the next account when one hits its limit.
+most usage left and keeps each session on its account. For a Claude Code
+stream-json session it moves the session to the next account when one hits
+its limit.
 It never reads a token and opens no network connection.
 
 Usage:
@@ -195,9 +204,11 @@ Config file (TOML; every key is optional):
   new_session_max_used = 0.95  new sessions avoid an account whose 5-hour
                                window is this full (0 to 1; 1 = off)
   storm_starts_per_minute = 4  an account that took this many starts in a
-                               minute goes last for new ones (0 = off)
+                               minute goes behind the others of its priority
+                               for new ones (0 = off)
   prime_idle_windows = true    send a new session to an account whose
                                5-hour window is idle, so it starts counting
+                               (Claude Code stream-json sessions only)
 
   [claude.accounts.work]       options for one account, by name
   priority = 0                 lower is preferred
@@ -224,7 +235,9 @@ State and logs (in the state folder):
 {files}
 T3 Code: set the CLI's binary path to harness-switch-<cli> and leave its
 home folder unset. Make the links next to the binary:
-{links}
+{links}With a native Claude Code install, see the README's \"Use it\" section so
+T3 Code checks and updates the right install.
+
 More: README.md and docs/user/ in
 https://github.com/TogetherWeOwn/harness-switch
 "
@@ -235,6 +248,7 @@ https://github.com/TogetherWeOwn/harness-switch
 mod tests {
     use super::*;
     use crate::adapter::ADAPTERS;
+    use crate::cli::Command;
     use crate::config::{AccountSection, ApiSection, CliSection};
     use crate::rank::Strategy;
 
@@ -280,9 +294,41 @@ mod tests {
         }
     }
 
+    /// The usage line of each command. A new `Command` variant does not compile until it is listed here.
+    fn usage_line(command: &Command) -> &'static str {
+        match command {
+            Command::Run { .. } => "harness-switch <cli> [args...]",
+            Command::Status { .. } => "harness-switch status [<cli>] [--json]",
+            Command::Help(_) => "harness-switch help [<command>]",
+            Command::Version => "harness-switch --version",
+            Command::AccountAdd { .. } => "harness-switch account add <cli> <name>",
+            Command::AccountList { .. } => "harness-switch account list [<cli>]",
+        }
+    }
+
     #[test]
     fn the_help_names_every_command_cli_and_variable() {
         let help = rendered();
+        let commands = [
+            Command::Run {
+                cli: String::new(),
+                args: Vec::new(),
+            },
+            Command::Status {
+                cli: None,
+                json: false,
+            },
+            Command::Help(None),
+            Command::Version,
+            Command::AccountAdd {
+                cli: String::new(),
+                name: String::new(),
+            },
+            Command::AccountList { cli: None },
+        ];
+        for command in &commands {
+            assert!(help.contains(usage_line(command)), "{command:?}");
+        }
         for (command, _) in COMMANDS {
             assert!(
                 help.contains(&format!("harness-switch {command}")),

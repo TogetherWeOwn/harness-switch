@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use crate::help;
+use crate::{adapter, help};
 
 const SYMLINK_PREFIX: &str = "harness-switch-";
 
@@ -48,14 +48,20 @@ fn help_request(rest: &[OsString]) -> Result<Option<Command>, String> {
     let words: Vec<_> = rest.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
     match words.first() {
         Some(&("--help" | "-h")) => Ok(Some(Command::Help(None))),
-        Some(&"help") if words.len() == 1 => Ok(Some(Command::Help(None))),
+        Some(&"help") if matches!(words.get(1), None | Some(&("--help" | "-h"))) => {
+            Ok(Some(Command::Help(None)))
+        }
         Some(&"help") => help::page(&words[1..])
             .map(|page| Some(Command::Help(Some(page))))
-            .ok_or_else(|| {
-                format!(
+            .ok_or_else(|| match adapter::lookup(words[1]) {
+                Some(cli) => format!(
+                    "`harness-switch {name} --help` is the CLI's own help",
+                    name = cli.name
+                ),
+                None => format!(
                     "no help for `{}`; see harness-switch --help",
                     words[1..].join(" ")
-                )
+                ),
             }),
         _ if words.iter().any(|word| matches!(*word, "--help" | "-h")) => {
             let leading: Vec<_> = words

@@ -18,12 +18,13 @@ and never reads inside an account home.
 
 Usage: harness-switch-api [options]
 
-Options (each wins over the [api] table of the config file):
+Options (each wins over its [api] key; --config over HARNESS_SWITCH_CONFIG):
   --config FILE               the config file (default: as harness-switch)
   --listen HOST:PORT          a literal loopback address
                               (default 127.0.0.1:8318)
   --management-key-file FILE  a file that holds the management key
-  --ui-path FILE              the page to serve at /management.html
+  --ui-path PATH              the page to serve at /management.html, or a
+                              folder that holds management.html
   -h, --help                  this help
 
 Config file, [api] table (every key is optional):
@@ -31,7 +32,8 @@ Config file, [api] table (every key is optional):
   listen = \"127.0.0.1:8318\"          loopback only; never 0.0.0.0
   management_key_file = \"/path/key\"  preferred: keep it readable by you
   management_key = \"...\"             the key itself, when no file is set
-  ui_path = \"/path/management.html\"  never downloaded; you place it
+  ui_path = \"/path/management.html\"  a file or folder you place; never
+                                     downloaded
 
 Without a key every management route answers 404. Clients send the key as
 `Authorization: Bearer <key>` or `X-Management-Key: <key>`.
@@ -40,8 +42,9 @@ Endpoints, under /v0/management and /v8/management:
   GET  /auth-files (v8: /credentials)   accounts and their recorded windows
   POST /api-call (v8: /requests/api-call)
                                         a usage read, from recorded state
-  GET  /config, /usage-statistics-enabled, /debug (v0),
-       /server/server-id (v8)
+  GET  /config, /usage-statistics-enabled (v8: /config/observability/
+       usage/usage-statistics-enabled), /debug (v0 only),
+       /server/server-id (v8 only)
   Other CLIProxyAPI routes answer fixed empty data, 403 (sign-in, download,
   reset, any other api-call), 405 (writes) or 404.
 Outside them: GET /healthz and GET /management.html (no key).
@@ -157,7 +160,8 @@ mod tests {
             .expect_err("unknown key")
             .to_string();
         let _ = std::fs::remove_file(&file);
-        let keys: Vec<_> = error.split('`').skip(3).step_by(2).collect();
+        let expected = error.split_once("expected").expect("a list").1;
+        let keys: Vec<_> = expected.split('`').skip(1).step_by(2).collect();
         assert!(!keys.is_empty(), "{error}");
         for name in keys.into_iter().chain([CONFIG_ENV, DATA_ENV, STATE_ENV]) {
             assert!(USAGE.contains(name), "help does not name `{name}`");
