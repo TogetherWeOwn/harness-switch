@@ -1,7 +1,7 @@
 //! The help pages: `harness-switch --help` and one page per command.
 //! `<cli> --help` is never answered here: it passes through to the CLI.
 
-use crate::adapter::Adapter;
+use crate::adapter::{Adapter, HomeVia};
 use crate::paths::{CONFIG_ENV, DATA_ENV, Paths, STATE_ENV};
 
 const STATUS: &str = "\
@@ -18,12 +18,15 @@ none: blocked, full, cordoned or ended), headroom on its tightest window,
 deadline (weekly reset or ends_at), sessions bound to it, and the short
 window's state (running, idle or unknown). Usage is known only for accounts
 that ran through harness-switch with machine-readable output (Claude Code
-stream-json; Codex `exec --json` or `app-server`).
+stream-json; Codex `exec --json` or `app-server`). For Antigravity,
+harness-switch runs `agy usage --json` on each account whose reading is over
+10 minutes old, before a start and for status.
 
 Examples:
   harness-switch status
   harness-switch status claude
   harness-switch status codex --json
+  harness-switch status antigravity
 ";
 
 const ACCOUNT: &str = "\
@@ -46,19 +49,26 @@ Add an account and sign it in with the CLI's own login.
 
 Usage: harness-switch account add <cli> <name>
 
-  <cli>     the CLI, such as claude or codex
+  <cli>     the CLI: claude, codex or antigravity (agy)
   <name>    up to 64 letters, digits, `.`, `_` and `-`; not starting with
             `.` and not `default`
 
-Creates the home <data>/accounts/<cli>/<name>/, links its session folder
-(projects/ for Claude Code, sessions/ for Codex) to the default home's so a
-session can resume on any account, and runs the CLI's login there (`claude
-auth login`, `codex login`). Run it again to sign the account in again.
-harness-switch never reads what the login writes.
+Creates the home <data>/accounts/<cli>/<name>/, links its session folders
+(projects/ for Claude Code, sessions/ for Codex, conversations/ and brain/
+for Antigravity) to the default home's so a session can resume on any
+account, and runs the CLI's login there (`claude auth login`, `codex
+login`). Run it again to sign the account in again. harness-switch never
+reads what the login writes.
+
+Antigravity: `agy` starts with no arguments. Pick Google OAuth, sign in with
+that account, then leave with /exit. harness-switch then runs `agy usage
+--json` to confirm the sign-in. On macOS and Windows `agy` keeps one sign-in
+in the system keychain, so only its default account can be used there.
 
 Examples:
   harness-switch account add claude work
   harness-switch account add codex personal
+  harness-switch account add antigravity work
 ";
 
 const ACCOUNT_LIST: &str = "\
@@ -118,10 +128,21 @@ pub fn main_page(adapters: &[&Adapter], paths: Option<&Paths>) -> String {
     let names: Vec<_> = adapters.iter().map(|adapter| adapter.name).collect();
     let clis: String = adapters
         .iter()
-        .map(|a| format!("  {:<12}default home from {}\n", a.name, a.home_env))
+        .map(|a| {
+            let name = match a.program {
+                program if program == a.name => a.name.to_owned(),
+                program => format!("{}, {program}", a.name),
+            };
+            let home = match a.home {
+                HomeVia::Env(variable) => format!("home from {variable}"),
+                HomeVia::Custom(_) => "home set per account by a CLI flag".to_owned(),
+            };
+            format!("  {name:<20}{home}\n")
+        })
         .collect();
-    let links: String = names
+    let links: String = adapters
         .iter()
+        .map(|adapter| adapter.program)
         .map(|name| {
             if cfg!(windows) {
                 format!("  mklink /H harness-switch-{name}.exe harness-switch.exe\n")
@@ -132,7 +153,10 @@ pub fn main_page(adapters: &[&Adapter], paths: Option<&Paths>) -> String {
         .collect();
     let homes = adapters
         .iter()
-        .map(|adapter| adapter.home_env)
+        .filter_map(|adapter| match adapter.home {
+            HomeVia::Env(variable) => Some(variable),
+            HomeVia::Custom(_) => None,
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let files = files(paths);
@@ -175,7 +199,7 @@ Usage:
 --help included, goes to the CLI unchanged: `harness-switch {example} --help`
 is the CLI's own help.
 
-CLIs:
+CLIs (`harness-switch <cli>` takes either name):
 {clis}
 Examples:
 {examples}
@@ -227,6 +251,9 @@ Environment:
   {homes}
       the default account's home; each start sets it to the picked
       account's home and drops variables that would route the CLI elsewhere
+  DBUS_SESSION_BUS_ADDRESS
+      set to `disabled:` for an added Antigravity account, so `agy` keeps
+      that account's sign-in in its own folder
 
 State and logs (in the state folder):
   <cli>.log                one line per pick, stay and switch, with reason
@@ -237,6 +264,8 @@ T3 Code: set the CLI's binary path to harness-switch-<cli> and leave its
 home folder unset. Make the links next to the binary:
 {links}With a native Claude Code install, see the README's \"Use it\" section so
 T3 Code checks and updates the right install.
+T3 Code starts `agy` with its own profile folder, so harness-switch-agy only
+passes through there: add one T3 Code Antigravity instance per Google account.
 
 More: README.md and docs/user/ in
 https://github.com/TogetherWeOwn/harness-switch
@@ -336,8 +365,11 @@ mod tests {
             );
         }
         for adapter in ADAPTERS {
-            assert!(help.contains(adapter.home_env), "{}", adapter.home_env);
-            assert!(help.contains(&format!("harness-switch-{}", adapter.name)));
+            assert!(help.contains(adapter.name), "{}", adapter.name);
+            assert!(help.contains(&format!("harness-switch-{}", adapter.program)));
+            if let HomeVia::Env(variable) = adapter.home {
+                assert!(help.contains(variable), "{variable}");
+            }
         }
         for variable in [CONFIG_ENV, DATA_ENV, STATE_ENV] {
             assert!(help.contains(variable), "{variable}");

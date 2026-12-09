@@ -219,7 +219,7 @@ mod tests {
             assert_eq!(parse(&argv(&full)).ok(), page(words), "{args:?}");
         }
         assert!(parse(&argv(&["harness-switch", "help", "nope"])).is_err());
-        for cli in ["claude", "codex"] {
+        for cli in ["claude", "codex", "antigravity", "agy"] {
             for full in [
                 vec!["harness-switch", cli, "--help"],
                 vec!["harness-switch", cli, "-p", "hi", "-h"],
