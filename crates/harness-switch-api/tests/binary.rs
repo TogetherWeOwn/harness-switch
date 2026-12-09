@@ -243,16 +243,19 @@ mod strace {
                 "bound a non-loopback address: {bind}"
             );
         }
-        let homes = world.root.join("homes").display().to_string();
-        // Config resolves each home's own path (readlink) to refuse two accounts in one folder; nothing inside is read.
-        let touched: Vec<_> = calls
-            .lines()
-            .filter(|l| l.contains(&homes) && !l.contains(" readlink(\""))
-            .collect();
-        assert!(
-            touched.is_empty(),
-            "an account home was touched:\n{touched:#?}"
-        );
+        for account in ["alice@example.com", "bob@example.com"] {
+            let home = world.root.join("homes").join(account).display().to_string();
+            // Config resolves the folder's own path (the same-folder check), which reads nothing inside it.
+            let resolves_the_folder = |l: &str| l.contains(&format!("readlink(\"{home}\","));
+            let touched: Vec<_> = calls
+                .lines()
+                .filter(|l| l.contains(&home) && !resolves_the_folder(l))
+                .collect();
+            assert!(
+                touched.is_empty(),
+                "{account}'s home was touched:\n{touched:#?}"
+            );
+        }
         assert!(
             calls.contains("alice@example.com.json"),
             "the trace should cover the usage state file"

@@ -144,11 +144,17 @@ mod tests {
 
     #[test]
     fn the_help_names_every_flag_key_and_variable_in_80_columns() {
-        let flags = USAGE
+        let flags: Vec<_> = USAGE
             .lines()
             .filter_map(|line| line.strip_prefix("  --"))
             .filter_map(|rest| rest.split_whitespace().next())
-            .map(|name| format!("--{name}"));
+            .map(|name| format!("--{name}"))
+            .collect();
+        // The four flags `parse` takes; the loop below checks the other direction.
+        assert_eq!(
+            flags,
+            ["--config", "--listen", "--management-key-file", "--ui-path"]
+        );
         for flag in flags {
             let parsed = parse(&[OsString::from(&flag), OsString::from("v")]);
             assert!(parsed.is_ok(), "help names `{flag}`, which does not parse");
