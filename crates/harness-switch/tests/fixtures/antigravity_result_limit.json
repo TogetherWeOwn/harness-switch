@@ -1,0 +1,1 @@
+{"event":"result","result":{"conversation_id":"5f4f5ae2-9519-40ca-add4-f76886ed463d","status":"ERROR","response":"","error":"RESOURCE_EXHAUSTED (code 429): You have exhausted your quota on this model.","duration_seconds":0,"num_turns":1,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}}

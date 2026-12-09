@@ -21,6 +21,17 @@ pub fn rfc3339(unix_seconds: i64) -> String {
     )
 }
 
+/// Unix seconds of a UTC timestamp such as `2026-12-16T13:31:04Z`, with optional fractional seconds.
+pub fn parse_rfc3339_utc(text: &str) -> Option<i64> {
+    let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
+    let mut date = date.splitn(3, '-').map(str::parse::<i64>);
+    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    let time = time.split('.').next()?;
+    let mut time = time.splitn(3, ':').map(str::parse::<i64>);
+    let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
+    Some(unix_from_date(year, month, day) + hour * 3600 + minute * 60 + second)
+}
+
 /// Unix seconds at midnight UTC of a calendar date.
 pub fn unix_from_date(year: i64, month: i64, day: i64) -> i64 {
     days_from_civil(year, month, day) * 86_400
@@ -62,6 +73,20 @@ mod tests {
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(rfc3339(1_796_706_000), "2026-12-08T05:00:00Z");
         assert_eq!(rfc3339(1_797_069_600), "2026-12-12T10:00:00Z");
+    }
+
+    #[test]
+    fn utc_timestamps_parse_back() {
+        assert_eq!(
+            parse_rfc3339_utc("2026-12-08T05:00:00Z"),
+            Some(1_796_706_000)
+        );
+        assert_eq!(
+            parse_rfc3339_utc("2026-12-08T05:00:00.250Z"),
+            Some(1_796_706_000)
+        );
+        assert_eq!(parse_rfc3339_utc("2026-12-08T05:00:00+01:00"), None);
+        assert_eq!(parse_rfc3339_utc("soon"), None);
     }
 
     #[test]

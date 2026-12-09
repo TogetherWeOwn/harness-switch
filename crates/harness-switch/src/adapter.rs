@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::usage::UsageUpdate;
-use crate::{claude, codex};
+use crate::{antigravity, claude, codex};
 
 /// What one stdout line of a supervised CLI means to the switcher.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,10 +41,20 @@ pub struct Switching {
     pub replay: fn(&[u8]) -> Replay,
 }
 
+/// How a CLI is pointed at an account home.
+pub enum HomeVia {
+    /// The CLI reads its home from this environment variable.
+    Env(&'static str),
+    /// The CLI has no such variable: this sets whatever arguments and environment do the same, or says why it cannot.
+    Custom(fn(&mut Command, &Path) -> Result<(), String>),
+}
+
 /// Everything that differs between vendor CLIs. One static entry per CLI.
 pub struct Adapter {
     pub name: &'static str,
-    pub home_env: &'static str,
+    /// The CLI's own command name: the default `binary`, and a second name `harness-switch <cli>` accepts.
+    pub program: &'static str,
+    pub home: HomeVia,
     /// Variables that send the CLI to another endpoint or credential instead of the account's own
     /// sign-in. Removed by name at launch, never read, so the picked account is the one that runs.
     pub route_env: &'static [&'static str],
@@ -59,15 +69,30 @@ pub struct Adapter {
     pub classify: fn(&[u8]) -> Signal,
     /// `None` means the CLI only picks its account at launch: its stream is observed, never switched.
     pub switching: Option<Switching>,
+    /// The CLI's own usage command, for a CLI whose sessions do not report usage. Its output goes through `classify`.
+    pub usage_args: Option<&'static [&'static str]>,
 }
 
 impl Adapter {
-    /// Points `command` at `home` and drops inherited route overrides.
-    pub fn on_account<'c>(&self, command: &'c mut Command, home: &Path) -> &'c mut Command {
+    /// `binary args` on the account at `home`, with inherited route overrides dropped.
+    pub fn command(
+        &self,
+        binary: &Path,
+        home: &Path,
+        args: &[OsString],
+    ) -> Result<Command, String> {
+        let mut command = Command::new(binary);
         for name in self.route_env {
             command.env_remove(name);
         }
-        command.env(self.home_env, home)
+        match self.home {
+            HomeVia::Env(name) => {
+                command.env(name, home);
+            }
+            HomeVia::Custom(point) => point(&mut command, home)?,
+        }
+        command.args(args);
+        Ok(command)
     }
 }
 
@@ -85,13 +110,14 @@ pub fn model_arg(args: &[OsString]) -> Option<String> {
     None
 }
 
-pub static ADAPTERS: &[&Adapter] = &[&claude::ADAPTER, &codex::ADAPTER];
+pub static ADAPTERS: &[&Adapter] = &[&claude::ADAPTER, &codex::ADAPTER, &antigravity::ADAPTER];
 
+/// The adapter called `name`, by its own name or by its CLI's command name (`agy` for Antigravity).
 pub fn lookup(name: &str) -> Option<&'static Adapter> {
     ADAPTERS
         .iter()
         .copied()
-        .find(|adapter| adapter.name == name)
+        .find(|adapter| adapter.name == name || adapter.program == name)
 }
 
 #[cfg(test)]
@@ -117,6 +143,9 @@ mod tests {
     fn known_clis_are_registered_and_unknown_ones_are_not() {
         assert!(lookup("claude").is_some_and(|adapter| adapter.switching.is_some()));
         assert!(lookup("codex").is_some_and(|adapter| adapter.switching.is_none()));
+        for name in ["antigravity", "agy"] {
+            assert!(lookup(name).is_some_and(|adapter| adapter.name == "antigravity"));
+        }
         assert!(lookup("nonesuch").is_none());
     }
 }

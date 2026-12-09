@@ -159,7 +159,7 @@ pub fn load_file(path: &Path) -> Result<(Config, ApiSection), ConfigError> {
 pub fn binary(adapter: &Adapter, section: Option<&CliSection>) -> PathBuf {
     section
         .and_then(|section| section.binary.clone())
-        .unwrap_or_else(|| PathBuf::from(adapter.name))
+        .unwrap_or_else(|| PathBuf::from(adapter.program))
 }
 
 fn account_from_home(home: &Path) -> Result<Account, ConfigError> {

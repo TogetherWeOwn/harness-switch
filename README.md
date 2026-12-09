@@ -1,13 +1,16 @@
 # harness-switch
 
-One entry per AI harness CLI that starts the official CLI on the best subscription account (by default the one whose weekly usage expires soonest) and keeps each session on its account so its prompt cache is reused. For Claude Code it also moves a running session to the next account when one hits its usage limit. Claude Code and Codex are supported today. Antigravity, Muse and Devin are planned, one adapter each.
+One entry per AI harness CLI that starts the official CLI on the best subscription account (by default the one whose weekly usage expires soonest) and keeps each session on its account so its prompt cache is reused. For Claude Code it also moves a running session to the next account when one hits its usage limit. Claude Code, Codex and Antigravity are supported today. Muse and Devin are planned, one adapter each.
 
 | CLI | Entry | Account is chosen | Usage comes from | When the account hits its limit |
 | --- | --- | --- | --- | --- |
 | Claude Code | `harness-switch claude` | at launch | `rate_limit_event` lines in stream-json output | the session moves to the next account |
 | Codex | `harness-switch codex` | at launch | `account/rateLimits/updated` from `codex app-server` | the account is marked blocked until its reset, so the next launch uses another one; the running session is not moved |
+| Antigravity | `harness-switch antigravity` (or `agy`) | at launch | `agy usage --json`, which harness-switch runs on each account whose record is over 10 minutes old before a launch | the account is marked blocked; the next launch uses another one; the running session is not moved |
 
 Codex has no mid-session switch because resuming a Codex session on another account is untested, and moving a session on a guess could lose it. Codex's `codex exec --json` output carries no usage numbers, only the limit message, so there the next launch learns only that the account is blocked.
+
+Antigravity sessions report no quota, so harness-switch asks `agy` itself: `agy usage --json` prints each account's Gemini five-hour and weekly quota, and harness-switch records it. It never asks Google itself; only `agy` does. Antigravity has no mid-session switch because resuming a conversation on a second signed-in account has not been tested yet. See [Antigravity accounts](#antigravity-accounts) for how its accounts are kept apart.
 
 harness-switch is a process wrapper, not a proxy. The wrapper never reads, copies, logs or passes a token, never touches a request, and opens no sockets. It only picks which account home folder the official CLI starts with. The CLI signs in, refreshes its login and talks to its vendor by itself.
 
@@ -17,9 +20,9 @@ Download the archive for your platform from the [releases page](https://github.c
 
 ## Set up accounts
 
-With no setup at all, harness-switch knows one account: the CLI's own default home, found the way the CLI finds it (for Claude Code, `$CLAUDE_CONFIG_DIR`, else `~/.claude`; for Codex, `$CODEX_HOME`, else `~/.codex`).
+With no setup at all, harness-switch knows one account: the CLI's own default home, found the way the CLI finds it (for Claude Code, `$CLAUDE_CONFIG_DIR`, else `~/.claude`; for Codex, `$CODEX_HOME`, else `~/.codex`; for Antigravity, `~/.gemini/antigravity-cli`).
 
-When it starts a CLI on an account it removes, by name and without reading them, the variables that would send that CLI to another endpoint or credential instead (for Claude Code `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`; for Codex `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `CODEX_API_KEY`), so the account it picked is the one that runs.
+When it starts a CLI on an account it removes, by name and without reading them, the variables that would send that CLI to another endpoint or credential instead (for Claude Code `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`; for Codex `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `CODEX_API_KEY`; for Antigravity `GEMINI_API_KEY`, `AGY_ADC_AUTH`), so the account it picked is the one that runs.
 
 Add more accounts with the CLI's own login:
 
@@ -27,10 +30,19 @@ Add more accounts with the CLI's own login:
 harness-switch account add claude work
 harness-switch account add claude personal
 harness-switch account add codex work
+harness-switch account add antigravity work
 harness-switch account list claude
 ```
 
-`account add` creates a home under the app's data folder (`accounts/<cli>/<name>/`), links one folder of it to the same folder in the default home so every account sees the same sessions (`projects/` for Claude Code, `sessions/` for Codex, nothing else), and runs the CLI's own login with that home (`claude auth login`, `codex login`). Run it again to sign the account in again.
+`account add` creates a home under the app's data folder (`accounts/<cli>/<name>/`), links one folder of it to the same folder in the default home so every account sees the same sessions (`projects/` for Claude Code, `sessions/` for Codex, `conversations/` and `brain/` for Antigravity, nothing else), and runs the CLI's own login with that home (`claude auth login`, `codex login`, `agy` with no arguments). Run it again to sign the account in again.
+
+### Antigravity accounts
+
+`harness-switch account add antigravity work` starts `agy` on the new, empty account. `agy` says it is not signed in and asks for a login method: pick `Google OAuth`. It opens your browser, or prints a Google sign-in link and waits for `authorization code...`; open the link, sign in with that account's Google login, and paste the code the page shows. Then leave `agy` with `/exit` or Ctrl-C twice. harness-switch then runs `agy usage --json` on the new account and says `account work is signed in` when `agy` reports its quota, or that it reports no usage when the sign-in did not finish. `harness-switch status antigravity` then shows the account's five-hour and weekly use.
+
+`agy` has no documented setting for another home folder yet ([google-antigravity/antigravity-cli#155](https://github.com/google-antigravity/antigravity-cli/issues/155)). Until it does, harness-switch starts `agy` on an added account with its undocumented `--app_data_dir` flag, which puts all of that account's files in its own folder, and turns off the session bus for it (`DBUS_SESSION_BUS_ADDRESS=disabled:`) so `agy` keeps the sign-in in that folder rather than in the system keyring, whose one entry every folder would share. Programs the agent runs inherit that setting, so they cannot reach the desktop session bus. Before it starts `agy` on an added account, harness-switch checks, offline, that this `agy` version still honors the flag, and refuses to start it if not, rather than run two accounts on one sign-in. The default account always runs as plain `agy`.
+
+On macOS and Windows `agy` keeps the sign-in in the system keychain, which no setting turns off, so harness-switch uses only `agy`'s default account there and refuses an added one.
 
 If your accounts already live somewhere else, list their homes in the config file instead. Explicit `homes` replace the default and app-managed accounts; their order breaks ties:
 
@@ -44,7 +56,7 @@ homes = ["/srv/claude/a", "/srv/claude/b"]
 # default_account = false          # drop the CLI's default home from the pool
 ```
 
-Codex has the same table, `[codex]`. For sessions to move between accounts, the homes must share one `projects/` folder (Claude Code) or `sessions/` folder (Codex), a symlink or junction to the same place. `account add` does this for you; for explicit homes, link them yourself.
+Codex and Antigravity have the same table, `[codex]` and `[antigravity]`. For sessions to move between accounts, the homes must share one `projects/` folder (Claude Code) or `sessions/` folder (Codex), a symlink or junction to the same place. `account add` does this for you; for explicit homes, link them yourself.
 
 `HARNESS_SWITCH_CONFIG`, `HARNESS_SWITCH_DATA_DIR` and `HARNESS_SWITCH_STATE_DIR` override the config file, data folder and state folder.
 
@@ -66,6 +78,8 @@ ln -sf ~/.local/bin/harness-switch ~/.local/share/harness-switch/t3/claude/versi
 and set T3 Code's Claude binary path to that link. Keep the link outside `~/.local/share/claude/`, which Claude Code's installer manages.
 
 The same works for Codex: point the Codex entry's binary path at `harness-switch-codex` (T3 Code starts `codex app-server`, one process for all threads, so the account is chosen when that process starts).
+
+For Antigravity, link `harness-switch-agy` (`ln -sf ~/.local/bin/harness-switch ~/.local/bin/harness-switch-agy`) and point the tool's `agy` binary path at it. `--version`, `update` and `changelog` skip the account pick.
 
 ## How the account is chosen
 
@@ -162,7 +176,9 @@ If no account is left, your tool gets the CLI's own limit message unchanged.
 - The reply that hits the limit is cut off. The next account continues from the saved session after the message `continue`, so the model sees the cut and picks up from there.
 - Any other mode (the interactive terminal UI, `-p` with text output) picks the account at start only and cannot switch mid-session.
 - Codex never switches mid-session. When an account hits its limit the turn ends with Codex's own limit message, and the next launch uses another account. Only the account-wide limit blocks an account; a limit on a single model does not.
-- Usage is known only for accounts that have run through harness-switch in stream-json mode (Codex: `app-server` or `exec --json`). A fresh account shows no data until its first run.
+- Usage is known only for accounts that have run through harness-switch in stream-json mode (Codex: `app-server` or `exec --json`). A fresh account shows no data until its first run. Antigravity is the exception: harness-switch asks `agy usage --json` before a launch and on `status`.
+- Antigravity never switches mid-session, and ranks only on the Gemini quota. A session on a Claude or GPT model in `agy` is ranked by the Gemini buckets, and its own quota message still blocks the account.
+- Antigravity's per-account folders rely on `agy`'s undocumented `--app_data_dir` until [#155](https://github.com/google-antigravity/antigravity-cli/issues/155) ships a supported way.
 - An account blocked by a limit stays skipped until the reset time the CLI reported, even if the limit lifts earlier.
 - Windows: Ctrl-C reaches both harness-switch and the CLI; signal forwarding is Unix-only.
 - Claude Code reads auth environment variables before its home folder, so a token in the environment overrides the account harness-switch picked.
@@ -188,7 +204,7 @@ Point the tool at `http://127.0.0.1:8318` with that key (`Authorization: Bearer 
 
 **Served (real data), in both `/v0/management` and `/v8/management`:**
 
-- `GET /auth-files` (v8: `/credentials`): one entry per account with `quota.signals` built from the recorded Claude five-hour and seven-day windows (`Anthropic-Ratelimit-Unified-5h-Utilization` and `-Reset`, and the `7d` pair). A window that has already reset is left out. A blocked account shows `unavailable`, `next_retry_after` and a cooldown. Supports `name`, `auth_index`, `page` and `page_size`.
+- `GET /auth-files` (v8: `/credentials`): one entry per account with `quota.signals` built from the recorded Claude five-hour and seven-day windows (`Anthropic-Ratelimit-Unified-5h-Utilization` and `-Reset`, and the `7d` pair), and for Antigravity `Antigravity-Quota-5h-Remaining-Fraction` and `-Reset`, and the `7d` pair. A window that has already reset is left out. A blocked account shows `unavailable`, `next_retry_after` and a cooldown. Supports `name`, `auth_index`, `page` and `page_size`.
 - `POST /api-call` (v8: `/requests/api-call`) answers a usage read from recorded state and proxies nothing. Send `auth_index` from `auth-files`, `method` `GET` and a `url` whose path ends in `/usage`; the host is ignored and `header` and `data` are never read, so no token is needed. The reply is `{status_code, header, body}` with `body` a JSON string in the usage shape of the account's CLI: Claude `five_hour` and `seven_day` as `{utilization, resets_at}` (percent 0 to 100, RFC 3339), Codex `rate_limit.primary_window` and `secondary_window` as `{used_percent, reset_at}` (unix seconds). A window that has already reset reports `0` and no reset time, and a window never recorded is left out. An unknown `auth_index` is `404`.
 - `GET /config` (a minimal tree with no keys), `GET /debug` (v0), `GET /server/server-id` (v8, a stable UUID kept in the state folder), `GET /usage-statistics-enabled`.
 - `GET /management.html`, with no key as upstream does, from the file `ui_path` names. It is never downloaded. `GET /healthz`.

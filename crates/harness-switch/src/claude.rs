@@ -4,12 +4,13 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use crate::adapter::{Adapter, Replay, Signal, Switching};
+use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching};
 use crate::usage::{UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
     name: "claude",
-    home_env: "CLAUDE_CONFIG_DIR",
+    program: "claude",
+    home: HomeVia::Env("CLAUDE_CONFIG_DIR"),
     route_env: &[
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",
@@ -32,6 +33,7 @@ pub static ADAPTER: Adapter = Adapter {
         continue_line,
         replay,
     }),
+    usage_args: None,
 };
 
 /// T3 Code reads the update channel from the caller's own config folder, so `update` must run with that folder too.
