@@ -243,7 +243,11 @@ fn exec_error(message: Option<&str>) -> Signal {
 /// Rate-limit snapshots, pushed or read, show the pool. When every account is out, the limit message's
 /// "try again at" shows the soonest reset of any account instead of this account's.
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
-    if !PARSE_MARKERS.iter().any(|marker| contains(bytes, marker)) {
+    // Classifying first keeps prose, other buckets and per-model limits from loading every account's usage.
+    if !matches!(
+        classify(bytes),
+        Signal::Usage(_) | Signal::Rejected(_) | Signal::LimitReached { .. }
+    ) {
         return None;
     }
     let mut line = Line::new(bytes)?;
@@ -291,8 +295,11 @@ fn pool_snapshot(line: &mut Line, snapshot: Option<&RawValue>, view: &View) {
     }
     for name in ["primary", "secondary"] {
         if let (Some(window), Some(pooled)) = (field(snapshot, name), view.pool.windows.get(name)) {
-            line.set_number(field(window, "usedPercent"), pooled.used * 100.0);
-            line.set_number(field(window, "resetsAt"), pooled.resets_at as f64);
+            line.set_integer(
+                field(window, "usedPercent"),
+                (pooled.used * 100.0).round() as i64,
+            );
+            line.set_integer(field(window, "resetsAt"), pooled.resets_at);
         }
     }
 }

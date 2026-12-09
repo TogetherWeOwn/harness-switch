@@ -285,7 +285,7 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
         let Some(pooled) = name.and_then(|name| view.pool.windows.get(name)) else {
             continue;
         };
-        line.set_number(field(bucket, "remaining_fraction"), 1.0 - pooled.used);
+        line.set_fraction(field(bucket, "remaining_fraction"), 1.0 - pooled.used);
         line.set_string(
             field(bucket, "reset_time"),
             &clock::rfc3339(pooled.resets_at),

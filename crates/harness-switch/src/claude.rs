@@ -351,7 +351,13 @@ fn classify_rate_limit(info: &RateLimitInfo) -> Signal {
 /// result show the soonest reset of any account instead of this account's.
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     let limit_result = bytes.starts_with(br#"{"type":"result""#) && contains(bytes, b"hit your");
-    if !limit_result && !contains(bytes, b"rate_limit") {
+    // Classifying first keeps prose that mentions a rate limit from loading every account's usage.
+    if !limit_result
+        && !matches!(
+            classify(bytes),
+            Signal::Usage(_) | Signal::Rejected(_) | Signal::LimitReached { .. }
+        )
+    {
         return None;
     }
     let mut line = Line::new(bytes)?;
@@ -391,11 +397,11 @@ fn pool_info(line: &mut Line, info: &RawValue, view: &View) {
     let mut set = |part: &RawValue, name: &str| {
         if is_rejected(&string_field(part, "status")) {
             if let Some(until) = view.pool.all_out_until {
-                line.set_number(field(part, "resetsAt"), until as f64);
+                line.set_integer(field(part, "resetsAt"), until);
             }
         } else if let Some(pooled) = view.pool.windows.get(name) {
-            line.set_number(field(part, "utilization"), pooled.used);
-            line.set_number(field(part, "resetsAt"), pooled.resets_at as f64);
+            line.set_fraction(field(part, "utilization"), pooled.used);
+            line.set_integer(field(part, "resetsAt"), pooled.resets_at);
         }
     };
     if let Some(name) = string_field(info, "rateLimitType") {

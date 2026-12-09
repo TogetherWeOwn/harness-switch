@@ -21,7 +21,6 @@ pub fn rfc3339(unix_seconds: i64) -> String {
     )
 }
 
-/// Unix seconds of a UTC timestamp such as `2026-12-16T13:31:04Z`, with optional fractional seconds.
 pub const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
@@ -65,13 +64,18 @@ impl Civil {
 
 /// The UTC offset, to the quarter hour, under which `utc` reads as a time `shows` accepts, given the local `now` too.
 /// A CLI prints reset times in its own local zone; reading the offset back from its text means the wrapper never
-/// looks up a time zone itself.
+/// looks up a time zone itself. A time with no date fits both +12:00 and -12:00 and the like; then there is no answer.
 pub fn offset_showing(utc: i64, now: i64, shows: impl Fn(Civil, Civil) -> bool) -> Option<i64> {
-    (-48..=56)
+    let mut fits = (-48..=56)
         .map(|quarter| quarter * 900)
-        .find(|offset| shows(Civil::at(utc + offset), Civil::at(now + offset)))
+        .filter(|offset| shows(Civil::at(utc + offset), Civil::at(now + offset)));
+    match (fits.next(), fits.next()) {
+        (Some(offset), None) => Some(offset),
+        _ => None,
+    }
 }
 
+/// Unix seconds of a UTC timestamp such as `2026-12-16T13:31:04Z`, with optional fractional seconds.
 pub fn parse_rfc3339_utc(text: &str) -> Option<i64> {
     let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
     let mut date = date.splitn(3, '-').map(str::parse::<i64>);
@@ -136,6 +140,15 @@ mod tests {
         assert_eq!(Civil::at(utc - 16_200).hour12(), (7, true));
         assert_eq!(Civil::at(utc).hour12(), (12, false));
         assert_eq!(offset_showing(utc, utc, |_, _| false), None);
+        // 03:04 today without a date reads the same at +13:00 and -11:00, a day apart.
+        let shown_at = unix_from_date(2026, 12, 9) + 14 * 3600 + 4 * 60;
+        let today_at_3_04 = |local: Civil, today: Civil| {
+            local.date() == today.date() && (local.hour, local.minute) == (3, 4)
+        };
+        assert_eq!(
+            offset_showing(shown_at, shown_at - 3600, today_at_3_04),
+            None
+        );
     }
 
     #[test]

@@ -40,26 +40,22 @@ impl<'a> Line<'a> {
         start..start + part.len()
     }
 
-    /// Sets a number, keeping an integer an integer, unless it already holds that value.
-    pub fn set_number(&mut self, raw: Option<&RawValue>, value: f64) {
+    /// Sets a whole-number field, such as a unix time or a percent, unless it already holds that value.
+    pub fn set_integer(&mut self, raw: Option<&RawValue>, value: i64) {
+        self.set_number(raw, value as f64, value.to_string());
+    }
+
+    /// Sets a fraction field, to four places. A CLI may write a fraction of 0 or 1 without a decimal point.
+    pub fn set_fraction(&mut self, raw: Option<&RawValue>, value: f64) {
+        let value = (value * 10_000.0).round() / 10_000.0;
+        self.set_number(raw, value, value.to_string());
+    }
+
+    fn set_number(&mut self, raw: Option<&RawValue>, value: f64, text: String) {
         let Some(token) = raw.map(RawValue::get) else {
             return;
         };
-        let Ok(old) = token.parse::<f64>() else {
-            return;
-        };
-        let integer = !token.contains(['.', 'e', 'E']);
-        let new = if integer {
-            value.round()
-        } else {
-            (value * 10_000.0).round() / 10_000.0
-        };
-        if new != old {
-            let text = if integer {
-                format!("{}", new as i64)
-            } else {
-                new.to_string()
-            };
+        if token.parse::<f64>().is_ok_and(|old| old != value) {
             self.edits.push((self.span(token), text));
         }
     }
@@ -137,8 +133,8 @@ mod tests {
         let input = br#"{"b": {"n":42,"f":0.5,"s":"a\u00b7b at 3pm"} ,"a":[1, {"t":"2100-01-01T00:00:00Z"}]}"#;
         let mut line = Line::new(input).expect("json");
         let b = field(line.root, "b").expect("b");
-        line.set_number(field(b, "n"), 26.4);
-        line.set_number(field(b, "f"), 0.123_456);
+        line.set_integer(field(b, "n"), 26);
+        line.set_fraction(field(b, "f"), 0.123_456);
         line.replace_within(field(b, "s").expect("s"), "3pm", "4pm");
         let t = field(items(field(line.root, "a").expect("a"))[1], "t");
         line.set_string(t, "2099-12-31T19:00:00Z", |old| old == "x");
@@ -151,11 +147,20 @@ mod tests {
     #[test]
     fn a_value_that_already_matches_leaves_the_line_alone() {
         let mut line = Line::new(br#"{"n":42,"f":0.79,"z":null}"#).expect("json");
-        line.set_number(field(line.root, "n"), 42.000_000_000_000_01);
-        line.set_number(field(line.root, "f"), 0.79);
-        line.set_number(field(line.root, "z"), 1.0);
-        line.set_number(field(line.root, "missing"), 1.0);
+        line.set_integer(field(line.root, "n"), 42);
+        line.set_fraction(field(line.root, "f"), 0.790_000_000_1);
+        line.set_fraction(field(line.root, "z"), 1.0);
+        line.set_fraction(field(line.root, "missing"), 1.0);
         assert_eq!(line.finish(), None);
         assert!(Line::new(b"not json").is_none());
+    }
+
+    #[test]
+    fn a_fraction_written_as_a_whole_number_stays_a_fraction() {
+        let mut line = Line::new(br#"{"used":0,"left":1}"#).expect("json");
+        line.set_fraction(field(line.root, "used"), 0.6);
+        line.set_fraction(field(line.root, "left"), 0.34);
+        let rewritten = String::from_utf8(line.finish().expect("changed")).expect("utf-8");
+        assert_eq!(rewritten, r#"{"used":0.6,"left":0.34}"#);
     }
 }
