@@ -154,7 +154,12 @@ fn no_path_inside_an_account_home_is_ever_touched() {
         );
         for account in ["acctA", "acctB"] {
             let home = sandbox.home_of(account).display().to_string();
-            let touched: Vec<_> = calls.lines().filter(|l| l.contains(&home)).collect();
+            // Resolving the folder's own path (the same-folder check) reads nothing inside it.
+            let resolves_the_folder = |l: &str| l.contains(&format!("readlink(\"{home}\""));
+            let touched: Vec<_> = calls
+                .lines()
+                .filter(|l| l.contains(&home) && !resolves_the_folder(l))
+                .collect();
             assert!(
                 touched.is_empty(),
                 "{name}: {account} touched:\n{touched:#?}"

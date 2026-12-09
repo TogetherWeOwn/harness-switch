@@ -50,21 +50,16 @@ fn default_home() -> Option<PathBuf> {
 }
 
 /// Flags with which a caller picks agy's home itself, as T3 Code does for `agy acp`. Such a start is the caller's own.
-const HOME_FLAGS: [&str; 4] = [
-    "--gemini-dir",
-    "--gemini_dir",
-    "--app-data-dir",
-    "--app_data_dir",
-];
+/// agy parses flags Go-style, so each also works with a single dash.
+const HOME_FLAGS: [&str; 4] = ["gemini-dir", "gemini_dir", "app-data-dir", "app_data_dir"];
 
 fn account_free(args: &[OsString]) -> bool {
     let names_its_home = args.iter().filter_map(|arg| arg.to_str()).any(|arg| {
-        HOME_FLAGS.iter().any(|flag| {
-            arg == *flag
-                || arg
-                    .strip_prefix(flag)
-                    .is_some_and(|rest| rest.starts_with('='))
-        })
+        let Some(name) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+            return false;
+        };
+        let name = name.split_once('=').map_or(name, |(name, _)| name);
+        HOME_FLAGS.contains(&name)
     });
     names_its_home
         || matches!(
@@ -115,7 +110,9 @@ fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
 /// disabled session bus: `agy` then keeps the sign-in in a file inside that home instead of the one system
 /// keyring entry it shares across folders (google-antigravity/antigravity-cli#1610).
 fn point_at_home(command: &mut Command, home: &Path) -> Result<(), String> {
-    if default_home().as_deref() == Some(home) {
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if default_home().is_some_and(|default| canonical(&default) == canonical(home)) {
         return Ok(());
     }
     keyring_is_per_home()?;
@@ -396,6 +393,8 @@ mod tests {
             "antigravity-acp"
         ])));
         assert!(account_free(&args(&["--app_data_dir=x", "-p", "hi"])));
+        assert!(account_free(&args(&["-app_data_dir=x", "-p", "hi"])));
+        assert!(account_free(&args(&["-p", "hi", "-gemini_dir", "/g"])));
         assert!(account_free(&args(&["--help"])));
         assert!(!account_free(&args(&["acp"])));
         assert!(!account_free(&args(&["-p", "--gemini-dirt"])));
