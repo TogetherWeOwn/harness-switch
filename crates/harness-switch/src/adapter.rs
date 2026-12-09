@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::rewrite::LazyView;
 use crate::usage::UsageUpdate;
 use crate::{antigravity, claude, codex};
 
@@ -67,6 +68,9 @@ pub struct Adapter {
     /// Whether this invocation's stdout is a JSON-lines stream that `classify` can read.
     pub supervise: fn(&[OsString]) -> bool,
     pub classify: fn(&[u8]) -> Signal,
+    /// Fills a stdout line's usage numbers and reset times with the pool's, keeping the CLI's own shape. `None` keeps
+    /// the line as it is.
+    pub rewrite: fn(&[u8], &LazyView) -> Option<Vec<u8>>,
     /// `None` means the CLI only picks its account at launch: its stream is observed, never switched.
     pub switching: Option<Switching>,
     /// The CLI's own usage command, for a CLI whose sessions do not report usage. Its output goes through `classify`.

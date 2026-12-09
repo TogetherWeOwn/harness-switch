@@ -1,5 +1,6 @@
-//! Runs a CLI that cannot switch accounts mid-session. Its stdout is copied to the host byte for byte
-//! while each line is classified, so the next launch knows the account's usage and its limits.
+//! Runs a CLI that cannot switch accounts mid-session. Its stdout is copied to the host line for line
+//! while each line is classified, so the next launch knows the account's usage and its limits. A usage
+//! line shows the pool across accounts; every other byte is the CLI's own.
 //! Stdin, stderr, signals and the exit code are the CLI's own.
 
 use std::ffi::OsString;
@@ -87,11 +88,13 @@ pub fn run(
         if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
         }
-        if out.write_all(&line).and_then(|()| out.flush()).is_err() {
+        record(store, account, (adapter.classify)(&line));
+        let rewritten = (adapter.rewrite)(&line, &|| store.view(&setup.accounts, &account.id));
+        let shown = rewritten.as_deref().unwrap_or(&line);
+        if out.write_all(shown).and_then(|()| out.flush()).is_err() {
             proc::terminate(&mut child);
             return 1;
         }
-        record(store, account, (adapter.classify)(&line));
     }
     child.wait().map_or(1, proc::exit_code)
 }

@@ -20,11 +20,15 @@ The wrapper opens no sockets at all and links no HTTP client. The usage API, `cr
 
 - The harness CLI is the official binary, started as a child process. Its output and exit status are data, never instructions.
 - Account folders belong to the user who runs the wrapper. The wrapper treats their contents as opaque.
-- Usage comes only from the CLI's own stdout (Claude Code's `rate_limit_event` and Codex's `account/rateLimits/updated`, plus each CLI's limit error; for Antigravity, whose sessions report no quota, the stdout of its own `agy usage --json`, which `refresh.rs` runs per stale account), parsed into `usage::UsageUpdate` and stored per account. It is trusted to rank accounts and to trigger a switch, nothing else; a wrong number costs at worst one extra switch.
+- Usage comes only from the CLI's own stdout (Claude Code's `rate_limit_event` and Codex's `account/rateLimits/updated`, plus each CLI's limit error; for Antigravity, whose sessions report no quota, the stdout of its own `agy usage --json`, which `refresh.rs` runs per stale account), parsed into `usage::UsageUpdate` and stored per account. It is trusted to rank accounts, to trigger a switch and to fill in the numbers the host sees, nothing else; a wrong number costs at worst one extra switch or one wrong reset time shown.
 
 ## Observe or switch is a property of the adapter
 
-An adapter with `switching: None` (Codex, Antigravity) is observed, never switched: its JSON-lines stdout is copied byte for byte while usage and limit lines are recorded, and its stdin and stderr are the CLI's own. A CLI gets `Some(Switching)` only after resuming a session on another account is proven for it. For Codex it is not, so a limit marks the account blocked and the next launch picks another.
+An adapter with `switching: None` (Codex, Antigravity) is observed, never switched: its JSON-lines stdout is copied line for line while usage and limit lines are recorded, and its stdin and stderr are the CLI's own. A CLI gets `Some(Switching)` only after resuming a session on another account is proven for it. For Codex it is not, so a limit marks the account blocked and the next launch picks another.
+
+## The host sees the pool, in the CLI's own bytes
+
+T3 Code and other hosts parse the CLI's output as the CLI's, so each adapter's `rewrite` changes only the values of usage numbers and reset times to `usage::pool` across the CLI's accounts. `rewrite.rs` finds each value's byte span through `serde_json`'s borrowed `RawValue` and replaces just that span: re-serializing the line would reorder keys, re-escape strings and turn `1` into `1.0`. A reset time inside a message is re-rendered in the CLI's own format, with the UTC offset read back from the CLI's text and the reset it reported, so the wrapper never looks up a time zone. If either cannot be read back, the line stays the CLI's.
 
 ## Antigravity's home is an undocumented flag, checked on every start
 

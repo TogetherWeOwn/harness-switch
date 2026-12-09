@@ -3,8 +3,13 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching};
+use crate::clock::{self, Civil, MONTHS};
+use crate::rewrite::{
+    LazyView, Line, View, entries, field, items, number_field, string, string_field,
+};
 use crate::usage::{UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
@@ -26,6 +31,7 @@ pub static ADAPTER: Adapter = Adapter {
     account_free,
     supervise,
     classify,
+    rewrite,
     switching: Some(Switching {
         session_id_arg,
         continues,
@@ -341,6 +347,124 @@ fn classify_rate_limit(info: &RateLimitInfo) -> Signal {
     })
 }
 
+/// Rate-limit events show the pool. When every account is out, the limit event, the limit reply and the turn's
+/// result show the soonest reset of any account instead of this account's.
+fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
+    let limit_result = bytes.starts_with(br#"{"type":"result""#) && contains(bytes, b"hit your");
+    if !limit_result && !contains(bytes, b"rate_limit") {
+        return None;
+    }
+    let mut line = Line::new(bytes)?;
+    let root = line.root;
+    let view = view();
+    match string_field(root, "type").as_deref() {
+        Some("rate_limit_event") => pool_info(&mut line, field(root, "rate_limit_info")?, &view),
+        Some("assistant")
+            if string_field(root, "api_error").as_deref() == Some("usage_limit_reached") =>
+        {
+            let info = field(root, "api_error_params").and_then(|p| field(p, "rate_limit_info"))?;
+            let shown = number_field(info, "resetsAt");
+            pool_info(&mut line, info, &view);
+            let content = field(root, "message").and_then(|m| field(m, "content"))?;
+            for text in items(content)
+                .into_iter()
+                .filter_map(|part| field(part, "text"))
+            {
+                retime(&mut line, text, shown, &view);
+            }
+        }
+        Some("result") if field(root, "is_error").map(RawValue::get) == Some("true") => {
+            retime(
+                &mut line,
+                field(root, "result")?,
+                view.own.blocked_until,
+                &view,
+            );
+        }
+        _ => {}
+    }
+    line.finish()
+}
+
+/// A rejected part keeps this account's numbers unless every account is out; then it shows the soonest unblock.
+fn pool_info(line: &mut Line, info: &RawValue, view: &View) {
+    let mut set = |part: &RawValue, name: &str| {
+        if is_rejected(&string_field(part, "status")) {
+            if let Some(until) = view.pool.all_out_until {
+                line.set_number(field(part, "resetsAt"), until as f64);
+            }
+        } else if let Some(pooled) = view.pool.windows.get(name) {
+            line.set_number(field(part, "utilization"), pooled.used);
+            line.set_number(field(part, "resetsAt"), pooled.resets_at as f64);
+        }
+    };
+    if let Some(name) = string_field(info, "rateLimitType") {
+        set(info, &name);
+    }
+    for (name, part) in field(info, "unifiedWindows")
+        .map(entries)
+        .unwrap_or_default()
+    {
+        set(part, &name);
+    }
+}
+
+fn retime(line: &mut Line, text: &RawValue, shown: Option<i64>, view: &View) {
+    let (Some(until), Some(shown), Some(message)) = (view.pool.all_out_until, shown, string(text))
+    else {
+        return;
+    };
+    if let Some((old, new)) = reset_text(&message, shown, until, view.now) {
+        line.replace_within(text, &old, &new);
+    }
+}
+
+/// Claude Code's reset time in `message` ("resets Dec 11, 6am (UTC)", with the year when it is not this year's),
+/// which reads `shown`, and the same text for `until` in the same time zone.
+fn reset_text(message: &str, shown: i64, until: i64, now: i64) -> Option<(String, String)> {
+    let rest = &message[message.find("resets ")? + "resets ".len()..];
+    let old = &rest[..rest.find(" (")?];
+    let parts: Vec<&str> = old.split(", ").collect();
+    let (date, year, time) = match parts[..] {
+        [date, time] => (date, None, time),
+        [date, year, time] => (date, Some(year.parse::<i64>().ok()?), time),
+        _ => return None,
+    };
+    let (month, day) = date.split_once(' ')?;
+    let month = MONTHS.iter().position(|name| *name == month)? as i64 + 1;
+    let day: i64 = day.parse().ok()?;
+    let (hm, pm) = match time.strip_suffix("pm") {
+        Some(hm) => (hm, true),
+        None => (time.strip_suffix("am")?, false),
+    };
+    let (hour, minute) = match hm.split_once(':') {
+        Some((hour, minute)) => (hour.parse::<i64>().ok()?, minute.parse::<i64>().ok()?),
+        None => (hm.parse().ok()?, 0),
+    };
+    let offset = clock::offset_showing(shown, now, |local, today| {
+        local.date() == (year.unwrap_or(today.year), month, day)
+            && local.hour12() == (hour, pm)
+            && local.minute == minute
+    })?;
+    let (local, today) = (Civil::at(until + offset), Civil::at(now + offset));
+    let (hour, pm) = local.hour12();
+    let year = match local.year == today.year {
+        true => String::new(),
+        false => format!(", {}", local.year),
+    };
+    let minute = match local.minute {
+        0 => String::new(),
+        minute => format!(":{minute:02}"),
+    };
+    let half = if pm { "pm" } else { "am" };
+    let new = format!(
+        "{} {}{year}, {hour}{minute}{half}",
+        local.month_name(),
+        local.day
+    );
+    Some((old.to_owned(), new))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,5 +678,82 @@ mod tests {
         assert_eq!(parsed["message"]["role"], "user");
         assert_eq!(parsed["message"]["content"], "continue");
         assert_eq!(parsed["session_id"], SESSION);
+    }
+
+    const NOW: i64 = 1_796_860_000;
+    const SHOWN: i64 = 1_796_968_800;
+    const SOONER: i64 = SHOWN - 41_400;
+
+    fn view_of(windows: &[(&str, Window)], all_out_until: Option<i64>) -> View {
+        View {
+            pool: crate::usage::Pool {
+                windows: windows.iter().map(|(n, w)| ((*n).to_owned(), *w)).collect(),
+                all_out_until,
+            },
+            own: crate::usage::Usage {
+                blocked_until: Some(SHOWN),
+                ..Default::default()
+            },
+            now: NOW,
+        }
+    }
+
+    fn shown(line: &str, view: &LazyView) -> String {
+        rewrite(line.as_bytes(), view).map_or_else(
+            || line.to_owned(),
+            |bytes| String::from_utf8(bytes).expect("utf-8"),
+        )
+    }
+
+    #[test]
+    fn a_rate_limit_event_shows_the_pool_in_the_clis_own_shape() {
+        let pool = || view_of(&[("seven_day", window(0.5, 1_797_000_000))], None);
+        assert_eq!(
+            shown(WARNING, &pool),
+            WARNING
+                .replace("0.79", "0.5")
+                .replace("1797069600", "1797000000")
+        );
+        // A rejected event keeps this account's numbers while another account still has room.
+        assert_eq!(shown(REJECTED, &pool), REJECTED);
+    }
+
+    #[test]
+    fn when_every_account_is_out_the_limit_lines_show_the_soonest_reset() {
+        let out = || view_of(&[("seven_day", window(0.9, 1_797_000_000))], Some(SOONER));
+        assert_eq!(
+            shown(REJECTED, &out),
+            REJECTED.replace("1796968800", "1796927400")
+        );
+        assert_eq!(
+            shown(ASSISTANT_LIMIT, &out),
+            ASSISTANT_LIMIT
+                .replace("1796968800", "1796927400")
+                .replace("resets Dec 11, 6am", "resets Dec 10, 6:30pm")
+        );
+        assert_eq!(
+            shown(RESULT_LIMIT, &out),
+            RESULT_LIMIT.replace("resets Dec 11, 6am", "resets Dec 10, 6:30pm")
+        );
+        assert_eq!(shown(ASSISTANT_TEXT, &out), ASSISTANT_TEXT);
+        assert_eq!(shown(SYSTEM_INIT, &out), SYSTEM_INIT);
+    }
+
+    #[test]
+    fn while_an_account_has_room_the_limit_reply_is_the_clis_own() {
+        let free = || view_of(&[], None);
+        assert_eq!(shown(ASSISTANT_LIMIT, &free), ASSISTANT_LIMIT);
+        assert_eq!(shown(RESULT_LIMIT, &free), RESULT_LIMIT);
+    }
+
+    #[test]
+    fn a_reset_time_is_moved_in_the_clis_own_time_zone() {
+        let message = "You've hit your session limit · resets Dec 11, 1am (America/New_York)";
+        let next_year = SHOWN + 21 * 86_400 + 1_800;
+        assert_eq!(
+            reset_text(message, SHOWN, next_year, NOW),
+            Some(("Dec 11, 1am".to_owned(), "Jan 1, 2027, 1:30am".to_owned()))
+        );
+        assert_eq!(reset_text("resets soon (UTC)", SHOWN, next_year, NOW), None);
     }
 }

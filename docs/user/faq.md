@@ -18,4 +18,8 @@ Run `harness-switch account add antigravity <name>`, sign in with that Google ac
 
 ## What happens when an account hits its limit?
 
-In stream-json mode (T3 Code, the Agent SDK) the session moves to the next account and continues: your tool sees the reply stop and pick up again, in the same session, with no limit message. In other modes the CLI's limit message is shown and the next start uses another account. See [How switching works](../../README.md#how-switching-works).
+In stream-json mode (T3 Code, the Agent SDK) the session moves to the next account and continues: your tool sees the reply stop and pick up again, in the same session, with no limit message. In other modes the CLI's limit message is shown and the next start uses another account. When every account is out, the limit message shows when the first account comes back, not when the last one used does. See [How switching works](../../README.md#how-switching-works).
+
+## Which usage does my tool see?
+
+All of that CLI's accounts together. The usage lines your tool reads (Claude Code's rate-limit events, Codex's rate-limit updates, `agy usage --json`) keep the CLI's exact shape, but each window shows the average use across your accounts and the soonest reset. To see one account on its own, run `harness-switch status <cli>` or read it from the usage API, where each account is its own entry ([details](../../README.md#what-your-tool-sees)).

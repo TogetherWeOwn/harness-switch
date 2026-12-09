@@ -121,14 +121,6 @@ fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
     link.stdin = None;
 }
 
-fn emit(out: &mut impl Write, lines: &[Vec<u8>]) -> io::Result<()> {
-    for line in lines {
-        out.write_all(line)?;
-        out.flush()?;
-    }
-    Ok(())
-}
-
 struct Switched {
     reader: BufReader<ChildStdout>,
     replayed: Vec<String>,
@@ -213,7 +205,7 @@ impl Supervisor<'_> {
             let signal = (self.adapter.classify)(&line);
             self.record(&signal);
             let delivered = match self.machine.step(signal, std::mem::take(&mut line)) {
-                Step::Forward(lines) => emit(&mut out, &lines),
+                Step::Forward(lines) => self.emit(&mut out, &lines),
                 Step::Hold | Step::Drop => Ok(()),
                 Step::Switch { held, resets_at } => match self.switch(resets_at) {
                     Some(switched) => {
@@ -221,7 +213,7 @@ impl Supervisor<'_> {
                         reader = switched.reader;
                         Ok(())
                     }
-                    None => emit(&mut out, &held),
+                    None => self.emit(&mut out, &held),
                 },
             };
             if delivered.is_err() {
@@ -230,11 +222,22 @@ impl Supervisor<'_> {
             }
         }
         let released = self.machine.take_held();
-        if emit(&mut out, &released).is_err() {
+        if self.emit(&mut out, &released).is_err() {
             proc::terminate(&mut self.child);
             return 1;
         }
         self.child.wait().map_or(1, proc::exit_code)
+    }
+
+    /// Writes lines to the host, with usage numbers and reset times shown for the pool across accounts.
+    fn emit(&self, out: &mut impl Write, lines: &[Vec<u8>]) -> io::Result<()> {
+        let view = || self.store.view(&self.setup.accounts, &self.account);
+        for line in lines {
+            let rewritten = (self.adapter.rewrite)(line, &view);
+            out.write_all(rewritten.as_deref().unwrap_or(line))?;
+            out.flush()?;
+        }
+        Ok(())
     }
 
     fn record(&mut self, signal: &Signal) {

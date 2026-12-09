@@ -156,9 +156,9 @@ Each pick, stay, priming pick and switch is one line in `<state folder>/claude.l
 
 `next.reason` is `rank` for the strategy's own pick. It is `prime` when the next new stream-json Claude session would prime that account; other starts still get the first-ranked account. `rank` is `null` for an account that takes no new session: blocked, full, cordoned or ended. When no CLI is named and one CLI's setup fails, its entry is left out of `clis`, the error goes to stderr, and the exit code is not 0.
 
-The numbers come only from the CLI's own output. When Claude Code runs with `--output-format stream-json`, it prints `rate_limit_event` lines with each window's used share and reset time. harness-switch copies those numbers to `<state folder>/claude/<account>.json` and passes the lines on unchanged. It never asks a vendor for usage. Each start and switch is logged, without any stream content, to `<state folder>/claude.log`.
+The numbers come only from the CLI's own output. When Claude Code runs with `--output-format stream-json`, it prints `rate_limit_event` lines with each window's used share and reset time. harness-switch copies those numbers to `<state folder>/claude/<account>.json` and passes the lines on with the numbers of all accounts together ([What your tool sees](#what-your-tool-sees)). It never asks a vendor for usage. Each start and switch is logged, without any stream content, to `<state folder>/claude.log`.
 
-Codex prints the same facts in two places harness-switch reads: `codex app-server` sends `account/rateLimits/updated` notifications (used percent and reset time of its primary and secondary windows) and an `error` notification with `usageLimitExceeded` when the limit is hit, and `codex exec --json` prints the limit message as an `error` or `turn.failed` line. harness-switch copies stdout to your tool byte for byte, in both modes, and records the numbers in `<state folder>/codex/<account>.json`. A limit blocks the account until its window resets. When the limit line gives no reset time (`codex exec --json`), harness-switch uses the reset of a window it already saw at 100 percent, else one hour. Codex's other modes (the interactive UI, `codex exec` without `--json`) pass straight through and record nothing.
+Codex prints the same facts in two places harness-switch reads: `codex app-server` sends `account/rateLimits/updated` notifications (used percent and reset time of its primary and secondary windows) and an `error` notification with `usageLimitExceeded` when the limit is hit, and `codex exec --json` prints the limit message as an `error` or `turn.failed` line. harness-switch copies stdout to your tool line for line, in both modes, with only the usage numbers and reset times changed ([What your tool sees](#what-your-tool-sees)), and records the numbers in `<state folder>/codex/<account>.json`. A limit blocks the account until its window resets. When the limit line gives no reset time (`codex exec --json`), harness-switch uses the reset of a window it already saw at 100 percent, else one hour. Codex's other modes (the interactive UI, `codex exec` without `--json`) pass straight through and record nothing.
 
 ## How switching works
 
@@ -169,7 +169,15 @@ Switching needs `--input-format stream-json` and `--output-format stream-json`, 
 3. It replays your tool's setup messages (`initialize` and later model or permission changes), drops the duplicate replies, and sends the message `continue`.
 4. The answer streams to your tool as if nothing happened, in the same session.
 
-If no account is left, your tool gets the CLI's own limit message unchanged.
+If no account is left, your tool gets the CLI's own limit message, with the time the first account comes back.
+
+## What your tool sees
+
+Your tool talks to harness-switch as it would to the CLI: the same commands, flags, lines and fields. Only the usage numbers and reset times in them describe all of that CLI's accounts together.
+
+- **A usage reading shows the pool.** Each window's use is the average over the accounts harness-switch has a reading for, and its reset is the soonest one that gives usage back. That covers Claude Code's `rate_limit_event` lines, Codex's `account/rateLimits/updated` notifications and `account/rateLimits/read` answers, and the Gemini buckets of `agy usage --json`. An account with no reading yet does not count, so with one known account your tool sees exactly what the CLI printed.
+- **When every account is out, the limit shows the soonest reset.** Claude Code's limit event and its "resets Dec 11, 6am" text, and Codex's "Try again at …" text, name the time the first account comes back, not the reset of the account that ran out last. The time keeps the CLI's own format and time zone. Antigravity's quota message names no time; there `agy usage --json` shows the soonest reset.
+- **One account on its own:** `harness-switch status <cli>` lists each account, and in the [usage API](#usage-api) each account is its own entry, so a usage read there is for that account only. There is no option to start a CLI on a chosen account.
 
 ## Known limits
 
@@ -180,6 +188,7 @@ If no account is left, your tool gets the CLI's own limit message unchanged.
 - Antigravity never switches mid-session, and ranks only on the Gemini quota. A session on a Claude or GPT model in `agy` is ranked by the Gemini buckets, and its own quota message still blocks the account.
 - Antigravity's per-account folders rely on `agy`'s undocumented `--app_data_dir` until [#155](https://github.com/google-antigravity/antigravity-cli/issues/155) ships a supported way.
 - An account blocked by a limit stays skipped until the reset time the CLI reported, even if the limit lifts earlier.
+- The pool is only as fresh as the readings harness-switch has. `agy usage --json` shows Antigravity's Claude and GPT buckets for the picked account only, because harness-switch does not record them. A `codex exec --json` limit message keeps Codex's own time, because the reset it names is not known.
 - Windows: Ctrl-C reaches both harness-switch and the CLI; signal forwarding is Unix-only.
 - Claude Code reads auth environment variables before its home folder, so a token in the environment overrides the account harness-switch picked.
 
