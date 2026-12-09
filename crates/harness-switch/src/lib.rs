@@ -13,6 +13,7 @@ pub mod cli;
 pub mod clock;
 pub mod codex;
 pub mod config;
+pub mod help;
 pub mod launch;
 pub mod machine;
 pub mod observe;

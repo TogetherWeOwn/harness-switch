@@ -1,33 +1,21 @@
 use std::ffi::OsString;
 use std::path::Path;
 
+use crate::help;
+
 const SYMLINK_PREFIX: &str = "harness-switch-";
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Run { cli: String, args: Vec<OsString> },
     Status { cli: Option<String>, json: bool },
-    Help,
+    Help(Option<&'static str>),
     Version,
     AccountAdd { cli: String, name: String },
     AccountList { cli: Option<String> },
 }
 
-const USAGE: &str = "usage: harness-switch <cli> [args...] | status [<cli>] [--json] | account add <cli> <name> | account list [<cli>] | --help | --version";
-
-pub const HELP: &str = "\
-harness-switch starts a harness CLI on the subscription account with the most usage left.
-
-usage:
-  harness-switch <cli> [args...]       run the CLI (claude, codex, antigravity); every argument passes through
-  harness-switch-<cli> [args...]       the same, through a link named after the CLI
-  harness-switch status [<cli>] [--json]
-                                       each account's usage, rank and sessions, and the next pick
-  harness-switch account add <cli> <name>
-                                       add an account and sign it in with the CLI's own login
-  harness-switch account list [<cli>]  list the accounts
-  harness-switch --help | --version
-";
+const USAGE: &str = "usage: harness-switch <cli> [args...] | status [<cli>] [--json] | account add <cli> <name> | account list [<cli>] | help [<command>] | --version";
 
 fn text(arg: Option<&OsString>) -> Result<Option<String>, String> {
     arg.map(|arg| {
@@ -55,6 +43,32 @@ fn status(args: &[OsString]) -> Result<Command, String> {
     Ok(Command::Status { cli, json })
 }
 
+/// `--help`, `help [<command>]` and `<command> ... --help`. `<cli> --help` is not one: it goes to the CLI.
+fn help_request(rest: &[OsString]) -> Result<Option<Command>, String> {
+    let words: Vec<_> = rest.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
+    match words.first() {
+        Some(&("--help" | "-h")) => Ok(Some(Command::Help(None))),
+        Some(&"help") if words.len() == 1 => Ok(Some(Command::Help(None))),
+        Some(&"help") => help::page(&words[1..])
+            .map(|page| Some(Command::Help(Some(page))))
+            .ok_or_else(|| {
+                format!(
+                    "no help for `{}`; see harness-switch --help",
+                    words[1..].join(" ")
+                )
+            }),
+        _ if words.iter().any(|word| matches!(*word, "--help" | "-h")) => {
+            let leading: Vec<_> = words
+                .iter()
+                .copied()
+                .take_while(|word| !word.starts_with('-'))
+                .collect();
+            Ok(help::page(&leading).map(|page| Command::Help(Some(page))))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Parses `argv`. A program name of `harness-switch-<cli>` (a symlink) runs `<cli>` with every argument untouched.
 pub fn parse(argv: &[OsString]) -> Result<Command, String> {
     let program = argv
@@ -72,9 +86,11 @@ pub fn parse(argv: &[OsString]) -> Result<Command, String> {
             args: rest.to_vec(),
         });
     }
+    if let Some(help) = help_request(rest)? {
+        return Ok(help);
+    }
     match text(rest.first())?.as_deref() {
         None => Err(USAGE.to_owned()),
-        Some("--help" | "-h") => Ok(Command::Help),
         Some("--version" | "-V") => Ok(Command::Version),
         Some("status") => status(&rest[1..]),
         Some("account") => match text(rest.get(1))?.as_deref() {
@@ -150,10 +166,6 @@ mod tests {
             );
         }
         assert_eq!(
-            parse(&argv(&["harness-switch", "--help"])),
-            Ok(Command::Help)
-        );
-        assert_eq!(
             parse(&argv(&["harness-switch", "--version"])),
             Ok(Command::Version)
         );
@@ -174,6 +186,55 @@ mod tests {
             parse(&argv(&["harness-switch", "account", "list"])),
             Ok(Command::AccountList { cli: None })
         );
+    }
+
+    #[test]
+    fn help_is_answered_for_our_commands_and_passed_through_for_a_cli() {
+        for args in [&["--help"][..], &["-h"], &["help"]] {
+            let mut full = vec!["harness-switch"];
+            full.extend(args);
+            assert_eq!(parse(&argv(&full)), Ok(Command::Help(None)));
+        }
+        let page = |words: &[&str]| help::page(words).map(|page| Command::Help(Some(page)));
+        for (args, words) in [
+            (&["status", "--help"][..], &["status"][..]),
+            (&["status", "claude", "--json", "-h"], &["status"]),
+            (&["help", "status"], &["status"]),
+            (&["account", "--help"], &["account"]),
+            (&["account", "add", "--help"], &["account", "add"]),
+            (&["help", "account", "add"], &["account", "add"]),
+            (
+                &["account", "list", "claude", "--help"],
+                &["account", "list"],
+            ),
+        ] {
+            let mut full = vec!["harness-switch"];
+            full.extend(args);
+            assert_eq!(parse(&argv(&full)).ok(), page(words), "{args:?}");
+        }
+        assert!(parse(&argv(&["harness-switch", "help", "nope"])).is_err());
+        for cli in ["claude", "codex"] {
+            for full in [
+                vec!["harness-switch", cli, "--help"],
+                vec!["harness-switch", cli, "-p", "hi", "-h"],
+            ] {
+                assert_eq!(
+                    parse(&argv(&full)),
+                    Ok(Command::Run {
+                        cli: cli.into(),
+                        args: argv(&full[2..])
+                    })
+                );
+            }
+            let link = format!("harness-switch-{cli}");
+            assert_eq!(
+                parse(&argv(&[&link, "--help"])),
+                Ok(Command::Run {
+                    cli: cli.into(),
+                    args: argv(&["--help"])
+                })
+            );
+        }
     }
 
     #[test]

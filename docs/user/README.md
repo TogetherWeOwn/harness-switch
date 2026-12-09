@@ -9,3 +9,4 @@ It does not talk to the network, read your tokens, or touch your requests. It on
 1. [Install](./install.md) the binary.
 2. Add accounts with `harness-switch account add claude <name>`, which runs the CLI's own login. The wrapper learns each account's remaining usage from the CLI's own stream-json output. See [Set up accounts](../../README.md#set-up-accounts).
 3. Point your agent tool's Claude binary path at `harness-switch-claude` and leave its home folder unset. See [Use it](../../README.md#use-it).
+4. Run `harness-switch --help` for every command, config key and environment variable, and where your config, logs and state live.

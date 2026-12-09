@@ -16,7 +16,7 @@ harness-switch is a process wrapper, not a proxy. The wrapper never reads, copie
 
 ## Install
 
-Download the archive for your platform from the [releases page](https://github.com/TogetherWeOwn/harness-switch/releases), check it against `SHA256SUMS`, and put `harness-switch` on your `PATH`. Builds exist for Linux x86_64, macOS arm64 and Windows x86_64. [Install](./docs/user/install.md) has the details, the build-from-source steps, and how to update without stopping running sessions. `harness-switch --version` prints the installed version and `harness-switch --help` the commands.
+Download the archive for your platform from the [releases page](https://github.com/TogetherWeOwn/harness-switch/releases), check it against `SHA256SUMS`, and put `harness-switch` on your `PATH`. Builds exist for Linux x86_64, macOS arm64 and Windows x86_64. [Install](./docs/user/install.md) has the details, the build-from-source steps, and how to update without stopping running sessions. `harness-switch --version` prints the installed version. `harness-switch --help` is a short guide to every command, config key and environment variable, and shows where this machine keeps the config, data and state folders. `harness-switch help <command>` (or `<command> --help`) covers one command. `harness-switch claude --help` is still Claude Code's own help.
 
 ## Set up accounts
 
@@ -199,6 +199,8 @@ management_key_file = "/path/to/key-file"   # a file of yours that holds the key
 ```sh
 harness-switch-api                 # flags: --config, --listen, --management-key-file, --ui-path (flags win)
 ```
+
+`harness-switch-api --help` lists the flags, the `[api]` keys, the served routes and a systemd user unit to run it as a service.
 
 Point the tool at `http://127.0.0.1:8318` with that key (`Authorization: Bearer <key>` or `X-Management-Key`). Without a key, every management route answers an empty 404, as upstream does. The server refuses to start on a non-loopback address, and answers any non-loopback peer `403 remote management disabled`. Keep the key file readable by you only.
 

@@ -1,0 +1,319 @@
+//! The help pages: `harness-switch --help` and one page per command.
+//! `<cli> --help` is never answered here: it passes through to the CLI.
+
+use crate::adapter::Adapter;
+use crate::paths::{CONFIG_ENV, DATA_ENV, Paths, STATE_ENV};
+
+const STATUS: &str = "\
+Show each account's last known usage and which account the next start uses.
+
+Usage: harness-switch status [<cli>] [--json]
+
+  <cli>     only this CLI (default: every CLI)
+  --json    the same report as JSON (fields may be added; a renamed or
+            removed field raises `version`)
+
+The table lists, per account: its rank for a new session (- when it takes
+none: blocked, full, cordoned or ended), headroom on its tightest window,
+deadline (weekly reset or ends_at), sessions bound to it, and the short
+window's state (running, idle or unknown). Usage is known only for accounts
+that ran through harness-switch in stream-json mode.
+
+Examples:
+  harness-switch status
+  harness-switch status claude
+  harness-switch status codex --json
+";
+
+const ACCOUNT: &str = "\
+Add or list the accounts harness-switch picks from.
+
+Usage:
+  harness-switch account add <cli> <name>   add an account and sign it in
+  harness-switch account list [<cli>]       list accounts and their homes
+
+With no setup, the CLI's own default home is the one account, `default`.
+To use homes that already exist, list them in the config file instead:
+  [claude]
+  homes = [\"/srv/claude/a\", \"/srv/claude/b\"]
+
+See `harness-switch account add --help` and `harness-switch --help`.
+";
+
+const ACCOUNT_ADD: &str = "\
+Add an account and sign it in with the CLI's own login.
+
+Usage: harness-switch account add <cli> <name>
+
+  <cli>     the CLI, such as claude or codex
+  <name>    the account's name: letters, digits, `.`, `_` and `-`
+
+Creates the home <data>/accounts/<cli>/<name>/, links its session folder
+(projects/ for Claude Code, sessions/ for Codex) to the default home's so a
+session can resume on any account, and runs the CLI's login there (`claude
+auth login`, `codex login`). Run it again to sign the account in again.
+harness-switch never reads what the login writes.
+
+Examples:
+  harness-switch account add claude work
+  harness-switch account add codex personal
+";
+
+const ACCOUNT_LIST: &str = "\
+List the accounts and their home folders, one per line: <name> <home>.
+
+Usage: harness-switch account list [<cli>]
+
+  <cli>     only this CLI (default: every CLI)
+
+The list is what the next start picks from: the default home (unless
+default_account = false), the accounts `account add` made, or the config
+file's `homes` when that is set.
+
+Example:
+  harness-switch account list claude
+";
+
+/// Every command with its own help page, reachable as `help <command>` and `<command> --help`.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("status", STATUS),
+    ("account", ACCOUNT),
+    ("account add", ACCOUNT_ADD),
+    ("account list", ACCOUNT_LIST),
+];
+
+/// The page of the longest command that `words` starts with.
+pub fn page(words: &[&str]) -> Option<&'static str> {
+    COMMANDS
+        .iter()
+        .filter(|(name, _)| {
+            let name: Vec<_> = name.split(' ').collect();
+            words.starts_with(&name)
+        })
+        .max_by_key(|(name, _)| name.len())
+        .map(|(_, text)| *text)
+}
+
+fn files(paths: Option<&Paths>) -> String {
+    let Some(paths) = paths else {
+        return String::new();
+    };
+    format!(
+        "
+Files on this machine:
+  config  {}
+  data    {}
+  state   {}
+",
+        paths.config_file.display(),
+        paths.data_dir.display(),
+        paths.state_dir.display()
+    )
+}
+
+/// `harness-switch --help`. The CLI list comes from the adapters, so a new adapter shows up by itself.
+pub fn main_page(adapters: &[&Adapter], paths: Option<&Paths>) -> String {
+    let names: Vec<_> = adapters.iter().map(|adapter| adapter.name).collect();
+    let clis: String = adapters
+        .iter()
+        .map(|a| format!("  {:<12}default home from {}\n", a.name, a.home_env))
+        .collect();
+    let links: String = names
+        .iter()
+        .map(|name| format!("  ln -s harness-switch ~/.local/bin/harness-switch-{name}\n"))
+        .collect();
+    let homes = adapters
+        .iter()
+        .map(|adapter| adapter.home_env)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let files = files(paths);
+    let example = names.first().copied().unwrap_or("claude");
+    let examples: String = [
+        (
+            format!("{example} -p \"hello\""),
+            "one prompt on the best account",
+        ),
+        (
+            format!("account add {example} work"),
+            "add the account `work`",
+        ),
+        (
+            format!("status {example}"),
+            "who runs the next start, and why",
+        ),
+    ]
+    .iter()
+    .map(|(command, what)| format!("  {:<40}{what}\n", format!("harness-switch {command}")))
+    .collect();
+    format!(
+        "\
+harness-switch starts an AI harness CLI on the subscription account with the
+most usage left and keeps each session on its account. For Claude Code it
+moves a running session to the next account when one hits its limit.
+It never reads a token and opens no network connection.
+
+Usage:
+  harness-switch <cli> [args...]          run the CLI on the best account
+  harness-switch-<cli> [args...]          the same, through a link
+  harness-switch status [<cli>] [--json]  usage per account, next pick
+  harness-switch account add <cli> <name> add an account, sign it in
+  harness-switch account list [<cli>]     list accounts and their homes
+  harness-switch help [<command>]         this help, or a command's help
+  harness-switch --version                print the version
+
+`<command> --help` shows that command's help. Every argument after <cli>,
+--help included, goes to the CLI unchanged: `harness-switch {example} --help`
+is the CLI's own help.
+
+CLIs:
+{clis}
+Examples:
+{examples}
+Accounts:
+  With no setup, the CLI's default home is the only account, `default`.
+  `account add <cli> <name>` adds one under <data>/accounts/<cli>/<name>/.
+  Homes that already exist go in the config file as `homes`.
+
+Config file (TOML; every key is optional):
+  Linux    ~/.config/harness-switch/config.toml
+  macOS    ~/Library/Application Support/harness-switch/config.toml
+  Windows  %APPDATA%\\harness-switch\\config\\config.toml
+
+  [claude]                     one table per CLI, named after it
+  binary = \"claude\"            the CLI to start (default: <cli> on PATH)
+  homes = [\"/h/a\", \"/h/b\"]     account homes; replace the default and added
+                               accounts, and their order breaks ties
+  default_account = true       false leaves the CLI's default home out
+  strategy = \"drain-soonest\"   how a new session picks an account:
+                                 drain-soonest  the soonest weekly reset
+                                                (or ends_at) first
+                                 most-headroom  the most usage left
+                                 fill-first     config order
+  sticky_seconds = 3600        a session stays on its account this long
+                               after its last activity; 0 re-picks always
+  new_session_max_used = 0.95  new sessions avoid an account whose 5-hour
+                               window is this full (0 to 1; 1 = off)
+  storm_starts_per_minute = 4  an account that took this many starts in a
+                               minute goes last for new ones (0 = off)
+  prime_idle_windows = true    send a new session to an account whose
+                               5-hour window is idle, so it starts counting
+
+  [claude.accounts.work]       options for one account, by name
+  priority = 0                 lower is preferred
+  ends_at = 2026-12-20         the plan's last day (date or date-time; UTC
+                               when it has no offset)
+  cordon = false               true: no new sessions; current ones stay
+
+  [api]                        read only by harness-switch-api: listen,
+                               management_key, management_key_file, ui_path
+                               (see `harness-switch-api --help`)
+
+Environment:
+  {CONFIG_ENV}       the config file
+  {DATA_ENV}     the data folder (added accounts)
+  {STATE_ENV}    the state folder (usage, sessions, logs)
+  {homes}
+      the default account's home; each start sets it to the picked
+      account's home and drops variables that would route the CLI elsewhere
+
+State and logs (in the state folder):
+  <cli>.log                one line per pick, stay and switch, with reason
+  <cli>/<account>.json     each account's last usage reading
+  <cli>-sessions/          which account each session runs on
+{files}
+T3 Code: set the CLI's binary path to harness-switch-<cli> and leave its
+home folder unset. Make the links next to the binary:
+{links}
+More: README.md and docs/user/ in
+https://github.com/TogetherWeOwn/harness-switch
+"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::ADAPTERS;
+    use crate::config::{AccountSection, ApiSection, CliSection};
+    use crate::rank::Strategy;
+
+    /// The names serde expects for `T`, read from its unknown-name error, so the list is the parser's own.
+    fn expected_names<T: serde::de::DeserializeOwned + std::fmt::Debug>(toml: &str) -> Vec<String> {
+        let error = toml::from_str::<T>(toml)
+            .expect_err("unknown name")
+            .to_string();
+        let expected = error.split_once("expected").expect("a list").1;
+        let names: Vec<_> = expected
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect();
+        assert!(!names.is_empty(), "{error}");
+        names
+    }
+
+    fn rendered() -> String {
+        let paths = Paths {
+            config_file: "/home/user/.config/harness-switch/config.toml".into(),
+            data_dir: "/home/user/.local/share/harness-switch".into(),
+            state_dir: "/home/user/.local/state/harness-switch".into(),
+        };
+        main_page(ADAPTERS, Some(&paths))
+    }
+
+    #[test]
+    fn the_help_names_every_config_key_and_strategy() {
+        let help = rendered();
+        let mut names = expected_names::<CliSection>("not_a_key = 1");
+        names.extend(expected_names::<AccountSection>("not_a_key = 1"));
+        names.extend(expected_names::<ApiSection>("not_a_key = 1"));
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Pick {
+            strategy: Strategy,
+        }
+        names.extend(expected_names::<Pick>("strategy = 'not-a-strategy'"));
+        for name in names {
+            assert!(help.contains(&name), "help does not name `{name}`");
+        }
+    }
+
+    #[test]
+    fn the_help_names_every_command_cli_and_variable() {
+        let help = rendered();
+        for (command, _) in COMMANDS {
+            assert!(
+                help.contains(&format!("harness-switch {command}")),
+                "{command}"
+            );
+        }
+        for adapter in ADAPTERS {
+            assert!(help.contains(adapter.home_env), "{}", adapter.home_env);
+            assert!(help.contains(&format!("harness-switch-{}", adapter.name)));
+        }
+        for variable in [CONFIG_ENV, DATA_ENV, STATE_ENV] {
+            assert!(help.contains(variable), "{variable}");
+        }
+    }
+
+    #[test]
+    fn every_page_fits_80_columns() {
+        let main = main_page(ADAPTERS, None);
+        let pages = COMMANDS.iter().map(|(_, text)| *text);
+        for text in pages.chain([main.as_str()]) {
+            for line in text.lines() {
+                assert!(line.chars().count() <= 80, "too wide: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_longest_command_wins() {
+        assert_eq!(page(&["account", "add", "claude"]), Some(ACCOUNT_ADD));
+        assert_eq!(page(&["account"]), Some(ACCOUNT));
+        assert_eq!(page(&["status", "claude"]), Some(STATUS));
+        assert_eq!(page(&["claude"]), None);
+    }
+}

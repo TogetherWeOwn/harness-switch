@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use directories::ProjectDirs;
 
-const CONFIG_ENV: &str = "HARNESS_SWITCH_CONFIG";
-const DATA_ENV: &str = "HARNESS_SWITCH_DATA_DIR";
-const STATE_ENV: &str = "HARNESS_SWITCH_STATE_DIR";
+pub const CONFIG_ENV: &str = "HARNESS_SWITCH_CONFIG";
+pub const DATA_ENV: &str = "HARNESS_SWITCH_DATA_DIR";
+pub const STATE_ENV: &str = "HARNESS_SWITCH_STATE_DIR";
 
 /// Where the wrapper keeps its own files. None of these is ever inside an account home.
 #[derive(Debug, Clone, PartialEq)]
