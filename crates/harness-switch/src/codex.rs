@@ -26,7 +26,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::adapter::{Adapter, HomeVia, Signal};
-use crate::clock::{self, Civil, MONTHS};
+use crate::clock::{self, MONTHS};
 use crate::rewrite::{LazyView, Line, View, field, string, string_field};
 use crate::usage::{UsageUpdate, Window};
 
@@ -369,28 +369,34 @@ fn retry_text(message: &str, shown: i64, until: i64, now: i64) -> Option<(String
         }
         None => None,
     };
-    let offset = clock::offset_showing(shown, now, |local, today| {
-        local.date() == date.unwrap_or(today.date())
-            && local.hour12() == (hour, pm)
-            && local.minute == minute
-    })?;
-    let (local, today) = (Civil::at(until + offset), Civil::at(now + offset));
-    let (hour, pm) = local.hour12();
-    let time = format!(
-        "{hour}:{:02} {}",
-        local.minute,
-        if pm { "PM" } else { "AM" }
-    );
-    let new = match local.date() == today.date() {
-        true => time,
-        false => format!(
-            "{} {}{}, {} {time}",
-            local.month_name(),
-            local.day,
-            day_suffix(local.day),
-            local.year
-        ),
-    };
+    let new = clock::render_in_zone_showing(
+        shown,
+        now,
+        until,
+        |local, today| {
+            local.date() == date.unwrap_or(today.date())
+                && local.hour12() == (hour, pm)
+                && local.minute == minute
+        },
+        |local, today| {
+            let (hour, pm) = local.hour12();
+            let time = format!(
+                "{hour}:{:02} {}",
+                local.minute,
+                if pm { "PM" } else { "AM" }
+            );
+            match local.date() == today.date() {
+                true => time,
+                false => format!(
+                    "{} {}{}, {} {time}",
+                    local.month_name(),
+                    local.day,
+                    day_suffix(local.day),
+                    local.year
+                ),
+            }
+        },
+    )?;
     Some((old.to_owned(), new))
 }
 
@@ -611,5 +617,22 @@ mod tests {
             Some(("10:04 PM".to_owned(), "9:04 PM".to_owned()))
         );
         assert_eq!(retry_text("Try again later.", shown_at, 0, 0), None);
+    }
+
+    #[test]
+    fn a_dateless_retry_time_moves_at_utc_plus_12_and_minus_11() {
+        // With no date, 3:04 AM today fits both offsets a day apart; a reset also today reads the same in both.
+        let today = |hour: i64, offset: i64| {
+            clock::unix_from_date(2026, 12, 9) + hour * 3600 + 4 * 60 - offset * 3600
+        };
+        let message = "You’ve hit your usage limit. Try again at 3:04 AM.";
+        for offset in [12, -11] {
+            let (shown_at, now) = (today(3, offset), today(1, offset));
+            assert_eq!(
+                retry_text(message, shown_at, today(2, offset), now),
+                Some(("3:04 AM".to_owned(), "2:04 AM".to_owned()))
+            );
+            assert_eq!(retry_text(message, shown_at, today(30, offset), now), None);
+        }
     }
 }
