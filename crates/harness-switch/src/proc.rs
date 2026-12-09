@@ -1,8 +1,10 @@
 //! The parts of child-process handling that differ between Unix and Windows.
 
-use std::process::{Child, ExitStatus};
+use std::io::Read;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
+use std::time::{Duration, Instant};
 
 /// Exit code to report for a child that ended: its own code, or 128 plus the signal that killed it.
 pub fn exit_code(status: ExitStatus) -> i32 {
@@ -12,6 +14,33 @@ pub fn exit_code(status: ExitStatus) -> i32 {
 /// Stops a child and waits for it. Unix asks first with SIGTERM and kills after three seconds; Windows kills at once.
 pub fn terminate(child: &mut Child) {
     imp::terminate(child);
+}
+
+/// Runs `command` with no stdin and no stderr and returns its stdout, or `None` when it cannot start, fails to
+/// finish within `wait` (it is stopped then), or leaves its stdout open after it exits.
+pub fn stdout_within(command: &mut Command, wait: Duration) -> Option<Vec<u8>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        let _ = tx.send(bytes);
+    });
+    let deadline = Instant::now() + wait;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            terminate(&mut child);
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    rx.recv_timeout(Duration::from_secs(2)).ok()
 }
 
 /// Forwards termination signals to the process whose id is in `pid` (0 means none yet).

@@ -166,6 +166,54 @@ fn account_add_says_so_when_the_sign_in_did_not_land() {
     );
 }
 
+#[test]
+fn a_caller_that_names_its_own_agy_home_runs_untouched_with_no_pick() {
+    let sandbox = Sandbox::for_cli("agy-caller-home", "antigravity");
+    sandbox.install_fake_as("agy");
+    let home = sandbox.home_of("acctA");
+    fs::create_dir_all(&home).expect("home");
+    let agy = sandbox
+        .bin
+        .join(format!("agy{}", std::env::consts::EXE_SUFFIX));
+    sandbox.write_raw_config(&format!(
+        "[antigravity]\nbinary = '{}'\nhomes = ['{}']\n",
+        agy.display(),
+        home.display()
+    ));
+    let acp = [
+        "acp",
+        "--gemini-dir",
+        "/profile",
+        "--app-data-dir",
+        "antigravity-acp",
+    ];
+    let mut args = vec!["agy"];
+    args.extend(acp);
+    let output = run(&sandbox, &args);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(sandbox.fake_note("antigravity-cli.args"), acp.join("\n"));
+    assert!(
+        sandbox.fake_note("acctA.args").is_empty(),
+        "no refresh, no pick"
+    );
+    assert!(sandbox.decision_log().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_usage_read_is_not_retried_on_every_status() {
+    let sandbox = sandbox("agy-backoff");
+    sandbox.set_behavior("acctA", "signed-out");
+    assert_eq!(
+        run(&sandbox, &["status", "antigravity"]).status.code(),
+        Some(0)
+    );
+    assert!(sandbox.fake_note("acctA.args").contains("usage"));
+    fs::remove_file(sandbox.fake_dir.join("acctA.args")).expect("clear note");
+    run(&sandbox, &["status", "antigravity"]);
+    assert!(sandbox.fake_note("acctA.args").is_empty());
+}
+
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn outside_linux_a_second_antigravity_account_is_refused() {

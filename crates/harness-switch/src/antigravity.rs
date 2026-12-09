@@ -13,14 +13,15 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::adapter::{Adapter, HomeVia, Signal};
-use crate::clock;
 use crate::usage::{UsageUpdate, Window};
+use crate::{clock, proc};
 
 pub static ADAPTER: Adapter = Adapter {
     name: "antigravity",
@@ -48,11 +49,28 @@ fn default_home() -> Option<PathBuf> {
     gemini_root().map(|root| root.join("antigravity-cli"))
 }
 
+/// Flags with which a caller picks agy's home itself, as T3 Code does for `agy acp`. Such a start is the caller's own.
+const HOME_FLAGS: [&str; 4] = [
+    "--gemini-dir",
+    "--gemini_dir",
+    "--app-data-dir",
+    "--app_data_dir",
+];
+
 fn account_free(args: &[OsString]) -> bool {
-    matches!(
-        args.first().and_then(|arg| arg.to_str()),
-        Some("--version" | "update" | "changelog")
-    )
+    let names_its_home = args.iter().filter_map(|arg| arg.to_str()).any(|arg| {
+        HOME_FLAGS.iter().any(|flag| {
+            arg == *flag
+                || arg
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    });
+    names_its_home
+        || matches!(
+            args.first().and_then(|arg| arg.to_str()),
+            Some("--version" | "update" | "changelog" | "help" | "--help" | "-h")
+        )
 }
 
 /// `--app_data_dir` must be relative: `agy` resolves it against `~/.gemini`.
@@ -123,6 +141,7 @@ fn keyring_is_per_home() -> Result<(), String> {
 }
 
 const PROBE_CONVERSATION: &str = "00000000-0000-4000-8000-00000000a9e0";
+const PROBE_WAIT: Duration = Duration::from_secs(10);
 
 /// Plants a conversation in a scratch folder and asks `agy` (offline) to list that folder's conversations. If it
 /// lists another folder's instead, `--app_data_dir` stopped working and an account could run on the wrong sign-in.
@@ -152,15 +171,18 @@ fn probe_lists_planted(program: &OsStr, probe: &Path) -> Result<bool, String> {
     fs::create_dir_all(&conversations)
         .and_then(|()| fs::write(conversations.join(format!("{PROBE_CONVERSATION}.db")), b""))
         .map_err(|e| format!("cannot write {}: {e}", probe.display()))?;
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .arg(app_data_dir_flag(probe)?)
         .args(["conversations", "list"])
-        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot start {}: {e}", Path::new(program).display()))?;
-    Ok(String::from_utf8_lossy(&output.stdout).contains(PROBE_CONVERSATION))
+        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
+    let stdout = proc::stdout_within(&mut command, PROBE_WAIT).ok_or_else(|| {
+        format!(
+            "{} conversations list did not answer",
+            Path::new(program).display()
+        )
+    })?;
+    Ok(String::from_utf8_lossy(&stdout).contains(PROBE_CONVERSATION))
 }
 
 fn flag_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a str> {
@@ -238,20 +260,31 @@ fn usage_signal(groups: &Value) -> Signal {
                 .is_some_and(|id| id.starts_with("gemini-"))
                 && bucket["disabled"] != true
         });
-    let windows: std::collections::BTreeMap<String, Window> = buckets
-        .filter_map(|bucket| {
-            let name = match bucket["window"].as_str()? {
-                "5h" => "five_hour",
-                "weekly" => "seven_day",
-                _ => return None,
-            };
-            let window = Window {
-                used: (1.0 - bucket["remaining_fraction"].as_f64()?).clamp(0.0, 1.0),
-                resets_at: clock::parse_rfc3339_utc(bucket["reset_time"].as_str()?)?,
-            };
-            Some((name.to_owned(), window))
-        })
-        .collect();
+    let mut windows = std::collections::BTreeMap::<String, Window>::new();
+    for bucket in buckets {
+        let name = match bucket["window"].as_str() {
+            Some("5h") => "five_hour",
+            Some("weekly") => "seven_day",
+            _ => continue,
+        };
+        let (Some(remaining), Some(resets_at)) = (
+            bucket["remaining_fraction"].as_f64(),
+            bucket["reset_time"]
+                .as_str()
+                .and_then(clock::parse_rfc3339_utc),
+        ) else {
+            continue;
+        };
+        let window = Window {
+            used: (1.0 - remaining).clamp(0.0, 1.0),
+            resets_at,
+        };
+        // Two buckets on one window: the fuller one limits the account.
+        let fuller = windows.get(name).is_none_or(|seen| window.used > seen.used);
+        if fuller {
+            windows.insert(name.to_owned(), window);
+        }
+    }
     let spent = windows.values().any(|window| window.used >= 1.0);
     let update = UsageUpdate {
         windows,
@@ -351,6 +384,21 @@ mod tests {
             classify(br#"{"event":"init","conversation_id":"x"}"#),
             Signal::Pass
         );
+    }
+
+    #[test]
+    fn a_caller_that_names_agy_home_itself_runs_untouched() {
+        assert!(account_free(&args(&[
+            "acp",
+            "--gemini-dir",
+            "/p",
+            "--app-data-dir",
+            "antigravity-acp"
+        ])));
+        assert!(account_free(&args(&["--app_data_dir=x", "-p", "hi"])));
+        assert!(account_free(&args(&["--help"])));
+        assert!(!account_free(&args(&["acp"])));
+        assert!(!account_free(&args(&["-p", "--gemini-dirt"])));
     }
 
     #[test]
