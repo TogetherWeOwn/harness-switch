@@ -159,6 +159,7 @@ impl Sandbox {
             .env_remove("CODEX_HOME")
             .env_remove("FAKE_EXIT")
             .env_remove("FAKE_LOGIN_EXIT")
+            .env_remove("FAKE_IGNORE_APP_DATA_DIR")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_STATE_HOME")

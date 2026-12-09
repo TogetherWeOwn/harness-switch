@@ -244,7 +244,11 @@ mod strace {
             );
         }
         let homes = world.root.join("homes").display().to_string();
-        let touched: Vec<_> = calls.lines().filter(|l| l.contains(&homes)).collect();
+        // Config resolves each home's own path (readlink) to refuse two accounts in one folder; nothing inside is read.
+        let touched: Vec<_> = calls
+            .lines()
+            .filter(|l| l.contains(&homes) && !l.contains(" readlink(\""))
+            .collect();
         assert!(
             touched.is_empty(),
             "an account home was touched:\n{touched:#?}"

@@ -78,6 +78,19 @@ fn signals(cli: &str, usage: &Usage, now: i64) -> BTreeMap<String, String> {
                 signals.insert(format!("{prefix}-Reset-At"), recorded.resets_at.to_string());
             }
         }
+        "antigravity" => {
+            for (window, suffix) in [("five_hour", "5h"), ("seven_day", "7d")] {
+                let Some(recorded) = live(window) else {
+                    continue;
+                };
+                let prefix = format!("Antigravity-Quota-{suffix}");
+                signals.insert(
+                    format!("{prefix}-Remaining-Fraction"),
+                    (1.0 - recorded.used.clamp(0.0, 1.0)).to_string(),
+                );
+                signals.insert(format!("{prefix}-Reset"), recorded.resets_at.to_string());
+            }
+        }
         _ => {}
     }
     signals
@@ -218,6 +231,15 @@ mod tests {
         assert_eq!(signals["X-Codex-Primary-Used-Percent"], "73");
         assert_eq!(signals["X-Codex-Primary-Reset-At"], "500");
         assert_eq!(signals.len(), 2);
+    }
+
+    #[test]
+    fn antigravity_windows_become_remaining_fractions() {
+        let usage = usage(&[("five_hour", 0.25, 200), ("seven_day", 0.5, 300)], None);
+        let signals = signals("antigravity", &usage, 100);
+        assert_eq!(signals["Antigravity-Quota-5h-Remaining-Fraction"], "0.75");
+        assert_eq!(signals["Antigravity-Quota-7d-Reset"], "300");
+        assert_eq!(signals.len(), 4);
     }
 
     #[test]

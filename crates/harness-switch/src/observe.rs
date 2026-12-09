@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
@@ -32,7 +32,7 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
     Some(update)
 }
 
-fn record(store: &Store, account: &Account, signal: Signal) {
+pub fn record(store: &Store, account: &Account, signal: Signal) {
     let now = clock::now();
     let Some(update) = update_for(signal, &store.load(&account.id), now) else {
         return;
@@ -56,11 +56,14 @@ pub fn run(
     args: &[OsString],
     account: &Account,
 ) -> i32 {
-    let spawned = adapter
-        .on_account(Command::new(&setup.binary).args(args), &account.home)
-        .stdout(Stdio::piped())
-        .spawn();
-    let mut child = match spawned {
+    let mut command = match adapter.command(&setup.binary, &account.home, args) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("harness-switch: {error}");
+            return 1;
+        }
+    };
+    let mut child = match command.stdout(Stdio::piped()).spawn() {
         Ok(child) => child,
         Err(error) => {
             eprintln!(

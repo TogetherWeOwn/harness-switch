@@ -9,7 +9,7 @@ use crate::rank::{self, Candidate};
 use crate::sessions::{Census, Primes, Sessions};
 use crate::store::Store;
 use crate::usage::{self, AccountId, Usage};
-use crate::{observe, supervise};
+use crate::{observe, refresh, supervise};
 
 /// The ranking's view of every account: its usage, options and recent starts.
 pub fn candidates<'a>(
@@ -224,6 +224,7 @@ pub fn launch(
     if (adapter.account_free)(&args) {
         return run_in_place(Command::new(&setup.binary).args(&args), setup);
     }
+    refresh::stale(adapter, setup, store);
     let model = adapter::model_arg(&args);
     let account = choose(
         setup,
@@ -246,9 +247,13 @@ pub fn launch(
 }
 
 fn passthrough(adapter: &Adapter, setup: &CliSetup, account: &Account, args: &[OsString]) -> i32 {
-    let mut command = Command::new(&setup.binary);
-    adapter.on_account(command.args(args), &account.home);
-    run_in_place(&mut command, setup)
+    match adapter.command(&setup.binary, &account.home, args) {
+        Ok(mut command) => run_in_place(&mut command, setup),
+        Err(error) => {
+            eprintln!("harness-switch: {error}");
+            1
+        }
+    }
 }
 
 /// Unix replaces this process, so bytes, signals and exit code are the CLI's own.

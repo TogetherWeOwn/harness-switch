@@ -1,0 +1,243 @@
+//! Antigravity (`agy`) picks its account at launch from usage `agy usage --json` reports, like Codex never switches,
+//! and reaches a managed account's home only through the checked `--app_data_dir` override.
+
+use std::fs;
+use std::process::{Output, Stdio};
+
+use harness_switch::usage::{AccountId, UsageUpdate, Window};
+
+use crate::sandbox::Sandbox;
+
+const FAR_RESET: i64 = 4_102_444_800;
+
+fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
+    sandbox
+        .wrapper(&[])
+        .stderr(Stdio::piped())
+        .args(args)
+        .output()
+        .expect("run wrapper")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn sandbox(name: &str) -> Sandbox {
+    let sandbox = Sandbox::for_cli(name, "antigravity");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox
+}
+
+#[cfg(target_os = "linux")]
+fn nearly_full(sandbox: &Sandbox, account: &str) {
+    let update = UsageUpdate {
+        windows: [(
+            "five_hour".to_owned(),
+            Window {
+                used: 0.99,
+                resets_at: FAR_RESET,
+            },
+        )]
+        .into(),
+        blocked_until: None,
+    };
+    sandbox
+        .store()
+        .update(
+            &AccountId::new(account),
+            update,
+            harness_switch::clock::now(),
+        )
+        .expect("seed usage");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn launch_refreshes_usage_through_agy_and_starts_on_the_account_with_room() {
+    let sandbox = sandbox("agy-pick");
+    nearly_full(&sandbox, "acctA");
+    let output = run(&sandbox, &["antigravity", "-p", "hi"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).starts_with("acct=acctB\n"));
+
+    let usage = sandbox.usage_of("acctB");
+    assert!((usage.windows["five_hour"].used - 0.42).abs() < 1e-9);
+    assert_eq!(usage.windows["five_hour"].resets_at, FAR_RESET);
+    assert!(
+        sandbox.usage_of("acctA").windows["five_hour"].used > 0.98,
+        "a fresh record is not asked again"
+    );
+
+    let args = sandbox.fake_note("acctB.args");
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        ["--app_data_dir=../../homes/acctB", "-p", "hi"]
+    );
+    assert_eq!(
+        sandbox.fake_note("acctB.env"),
+        "DBUS_SESSION_BUS_ADDRESS=disabled:"
+    );
+    assert!(sandbox.decision_log().contains("pick account=acctB"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_quota_error_blocks_the_account_and_the_next_launch_uses_another() {
+    let sandbox = sandbox("agy-limited");
+    sandbox.set_behavior("acctA", "limited");
+    let output = run(
+        &sandbox,
+        &["agy", "-p", "hi", "--output-format", "stream-json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stdout).contains("exhausted your quota"));
+    let until = sandbox
+        .usage_of("acctA")
+        .blocked_until
+        .expect("the limit blocks the account");
+    assert!(until > harness_switch::clock::now());
+    assert!(sandbox.fake_note("acctB.args").contains("usage"));
+
+    let next = run(&sandbox, &["antigravity", "-p", "hi"]);
+    assert!(text(&next.stdout).starts_with("acct=acctB\n"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agy_that_ignores_the_home_override_is_refused() {
+    let sandbox = sandbox("agy-ignored");
+    let output = sandbox
+        .wrapper(&[])
+        .env("FAKE_IGNORE_APP_DATA_DIR", "1")
+        .stderr(Stdio::piped())
+        .args(["antigravity", "-p", "hi"])
+        .output()
+        .expect("run wrapper");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("ignores --app_data_dir"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(sandbox.fake_note("acctA.args").is_empty());
+    assert!(sandbox.fake_note("acctB.args").is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn account_add_signs_in_with_agy_shares_conversations_and_checks_the_sign_in() {
+    let sandbox = Sandbox::for_cli("agy-account-add", "antigravity");
+    sandbox.install_fake_as("agy");
+    let output = run(&sandbox, &["account", "add", "antigravity", "work"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("account work is signed in"));
+
+    let home = sandbox
+        .data
+        .join("accounts")
+        .join("antigravity")
+        .join("work");
+    let login = sandbox.fake_note("login.txt");
+    assert!(
+        login.contains(&format!("home={}", home.display())),
+        "{login}"
+    );
+    assert!(sandbox.usage_of("work").windows.contains_key("seven_day"));
+
+    let default = sandbox.home.join(".gemini").join("antigravity-cli");
+    for dir in ["conversations", "brain"] {
+        fs::write(default.join(dir).join("c.db"), b"").expect("write through shared dir");
+        assert!(home.join(dir).join("c.db").exists(), "{dir}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn account_add_says_so_when_the_sign_in_did_not_land() {
+    let sandbox = Sandbox::for_cli("agy-account-signed-out", "antigravity");
+    sandbox.install_fake_as("agy");
+    sandbox.set_behavior("work", "signed-out");
+    let output = run(&sandbox, &["account", "add", "antigravity", "work"]);
+    assert!(
+        text(&output.stderr).contains("reports no usage for account work"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+#[test]
+fn a_caller_that_names_its_own_agy_home_runs_untouched_with_no_pick() {
+    let sandbox = Sandbox::for_cli("agy-caller-home", "antigravity");
+    sandbox.install_fake_as("agy");
+    let home = sandbox.home_of("acctA");
+    fs::create_dir_all(&home).expect("home");
+    let agy = sandbox
+        .bin
+        .join(format!("agy{}", std::env::consts::EXE_SUFFIX));
+    sandbox.write_raw_config(&format!(
+        "[antigravity]\nbinary = '{}'\nhomes = ['{}']\n",
+        agy.display(),
+        home.display()
+    ));
+    let acp = [
+        "acp",
+        "--gemini-dir",
+        "/profile",
+        "--app-data-dir",
+        "antigravity-acp",
+    ];
+    let mut args = vec!["agy"];
+    args.extend(acp);
+    let output = run(&sandbox, &args);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(sandbox.fake_note("antigravity-cli.args"), acp.join("\n"));
+    assert!(
+        sandbox.fake_note("acctA.args").is_empty(),
+        "no refresh, no pick"
+    );
+    assert!(sandbox.decision_log().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_usage_read_is_not_retried_on_every_status() {
+    let sandbox = sandbox("agy-backoff");
+    sandbox.set_behavior("acctA", "signed-out");
+    assert_eq!(
+        run(&sandbox, &["status", "antigravity"]).status.code(),
+        Some(0)
+    );
+    assert!(sandbox.fake_note("acctA.args").contains("usage"));
+    fs::remove_file(sandbox.fake_dir.join("acctA.args")).expect("clear note");
+    run(&sandbox, &["status", "antigravity"]);
+    assert!(sandbox.fake_note("acctA.args").is_empty());
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn outside_linux_a_second_antigravity_account_is_refused() {
+    let sandbox = sandbox("agy-keychain");
+    let output = run(&sandbox, &["antigravity", "-p", "hi"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("system keychain"));
+}
+
+#[test]
+fn the_default_account_runs_agy_untouched_under_either_name() {
+    let sandbox = Sandbox::for_cli("agy-default", "antigravity");
+    sandbox.install_fake_as("agy");
+    for name in ["antigravity", "agy"] {
+        let output = run(&sandbox, &[name, "-p", "hi"]);
+        assert!(
+            text(&output.stdout).starts_with("acct=antigravity-cli\n"),
+            "{}",
+            text(&output.stderr)
+        );
+        assert_eq!(sandbox.fake_note("antigravity-cli.args"), "-p\nhi");
+        assert_ne!(
+            sandbox.fake_note("antigravity-cli.env"),
+            "DBUS_SESSION_BUS_ADDRESS=disabled:"
+        );
+    }
+}

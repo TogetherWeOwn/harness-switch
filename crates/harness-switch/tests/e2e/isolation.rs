@@ -77,16 +77,39 @@ fn run_codex_app_server(sandbox: &Sandbox, prefix: &[OsString]) {
     run_app_server(sandbox, prefix);
 }
 
+/// Antigravity: the usage refresh and the home-override probe run `agy` too, before the picked account starts.
+fn run_agy_passthrough(sandbox: &Sandbox, prefix: &[OsString]) {
+    let status = sandbox
+        .wrapper(prefix)
+        .args(["antigravity", "-p", "hi"])
+        .stdout(Stdio::null())
+        .status()
+        .expect("run wrapper under strace");
+    assert!(status.success());
+}
+
+fn run_agy_stream_json(sandbox: &Sandbox, prefix: &[OsString]) {
+    let status = sandbox
+        .wrapper(prefix)
+        .args(["antigravity", "-p", "hi", "--output-format", "stream-json"])
+        .stdout(Stdio::null())
+        .status()
+        .expect("run wrapper under strace");
+    assert_eq!(status.code(), Some(1), "the fake CLI exits 1 on a limit");
+}
+
 type Scenario = fn(&Sandbox, &[OsString]);
 
 /// Name, the CLI the sandbox is configured for, and what to run.
-fn scenarios() -> [(&'static str, &'static str, Scenario); 5] {
+fn scenarios() -> [(&'static str, &'static str, Scenario); 7] {
     [
         ("passthrough", "claude", run_passthrough),
         ("switch", "claude", run_switch),
         ("codex-passthrough", "codex", run_codex_passthrough),
         ("codex-exec-json", "codex", run_codex_exec_json),
         ("codex-app-server", "codex", run_codex_app_server),
+        ("agy-passthrough", "antigravity", run_agy_passthrough),
+        ("agy-stream-json", "antigravity", run_agy_stream_json),
     ]
 }
 
@@ -131,7 +154,12 @@ fn no_path_inside_an_account_home_is_ever_touched() {
         );
         for account in ["acctA", "acctB"] {
             let home = sandbox.home_of(account).display().to_string();
-            let touched: Vec<_> = calls.lines().filter(|l| l.contains(&home)).collect();
+            // Resolving the folder's own path (the same-folder check) reads nothing inside it.
+            let resolves_the_folder = |l: &str| l.contains(&format!("readlink(\"{home}\""));
+            let touched: Vec<_> = calls
+                .lines()
+                .filter(|l| l.contains(&home) && !resolves_the_folder(l))
+                .collect();
             assert!(
                 touched.is_empty(),
                 "{name}: {account} touched:\n{touched:#?}"

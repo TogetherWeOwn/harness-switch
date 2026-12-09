@@ -19,7 +19,7 @@ pub const HELP: &str = "\
 harness-switch starts a harness CLI on the subscription account with the most usage left.
 
 usage:
-  harness-switch <cli> [args...]       run the CLI (claude, codex); every argument passes through
+  harness-switch <cli> [args...]       run the CLI (claude, codex, antigravity); every argument passes through
   harness-switch-<cli> [args...]       the same, through a link named after the CLI
   harness-switch status [<cli>] [--json]
                                        each account's usage, rank and sessions, and the next pick

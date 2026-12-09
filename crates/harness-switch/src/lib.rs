@@ -6,6 +6,7 @@
 
 pub mod accounts;
 pub mod adapter;
+pub mod antigravity;
 pub mod app;
 pub mod claude;
 pub mod cli;
@@ -18,6 +19,7 @@ pub mod observe;
 pub mod paths;
 pub mod proc;
 pub mod rank;
+pub mod refresh;
 pub mod sessions;
 pub mod status;
 pub mod store;

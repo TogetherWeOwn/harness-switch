@@ -5,6 +5,9 @@
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `exit3` or `die`.
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out`.
+//! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `~/.gemini`; it
+//! answers `usage --json`, `conversations list` and print mode, and writes `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`.
+//! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
 
 use std::env;
 use std::ffi::OsString;
@@ -20,6 +23,9 @@ const CODEX_REACHED: &str = include_str!("../fixtures/codex_rate_limits_reached.
 const CODEX_ERROR_LIMIT: &str = include_str!("../fixtures/codex_error_usage_limit.json");
 const CODEX_EXEC_ERROR: &str = include_str!("../fixtures/codex_exec_error.json");
 const CODEX_EXEC_FAILED: &str = include_str!("../fixtures/codex_exec_turn_failed.json");
+const AGY_USAGE: &str = include_str!("../fixtures/antigravity_usage.json");
+const AGY_RESULT_LIMIT: &str = include_str!("../fixtures/antigravity_result_limit.json");
+const AGY_FLAG: &str = "--app_data_dir=";
 
 fn emit(line: &str) {
     let mut out = io::stdout().lock();
@@ -222,12 +228,102 @@ fn login(dir: &Path, home: &Path, args: &[String]) -> i32 {
         .unwrap_or(0)
 }
 
+/// `path` with `..` folded away, as the operating system would resolve it.
+fn folded(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The home `agy` would use, and the arguments after the home flag.
+fn agy_home(raw: &[String]) -> (PathBuf, Vec<String>) {
+    let gemini = PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".gemini");
+    match raw.first().and_then(|arg| arg.strip_prefix(AGY_FLAG)) {
+        Some(_) if env::var_os("FAKE_IGNORE_APP_DATA_DIR").is_some() => {
+            (gemini.join("antigravity-cli"), raw[1..].to_vec())
+        }
+        Some(relative) => (folded(&gemini.join(relative)), raw[1..].to_vec()),
+        None => (gemini.join("antigravity-cli"), raw.to_vec()),
+    }
+}
+
+/// Lists the home's conversations, which the wrapper's probe plants outside every account home.
+fn agy_conversations(home: &Path) -> i32 {
+    println!("ID  SIZE  MODIFIED  STATUS  TITLE");
+    for entry in fs::read_dir(home.join("conversations"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let path = entry.path();
+        if let Some(stem) = path.file_stem() {
+            println!("{}  0 B  -  idle  (untitled)", stem.to_string_lossy());
+        }
+    }
+    0
+}
+
+fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
+    let bus = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+    let _ = fs::write(
+        dir.join(format!("{name}.env")),
+        format!("DBUS_SESSION_BUS_ADDRESS={bus}"),
+    );
+    let behavior = behavior_of(name, dir);
+    match args.first().map(String::as_str) {
+        None => login(dir, home, args),
+        Some("conversations") => agy_conversations(home),
+        Some("usage") if behavior == "signed-out" => {
+            eprintln!("Error: Please sign in to view account usage.");
+            1
+        }
+        Some("usage") => {
+            emit(AGY_USAGE);
+            0
+        }
+        _ if args.iter().any(|arg| arg.contains("json")) => {
+            emit(r#"{"event":"init","conversation_id":"c"}"#);
+            if behavior == "limited" {
+                emit(AGY_RESULT_LIMIT);
+                return 1;
+            }
+            emit(&format!(
+                r#"{{"event":"result","result":{{"status":"SUCCESS","response":"ok from {name}"}}}}"#
+            ));
+            0
+        }
+        _ => plain(name),
+    }
+}
+
 fn main() {
     let raw: Vec<OsString> = env::args_os().skip(1).collect();
     let args: Vec<String> = raw
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    let dir = PathBuf::from(env::var_os("FAKE_DIR").unwrap_or_default());
+    let program = env::args_os().next().map(PathBuf::from).unwrap_or_default();
+    let is_agy = program.file_stem().is_some_and(|stem| stem == "agy")
+        || args.first().is_some_and(|arg| arg.starts_with(AGY_FLAG));
+    if is_agy {
+        let (home, rest) = agy_home(&args);
+        let name = home
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !dir.as_os_str().is_empty() {
+            let _ = fs::write(dir.join(format!("{name}.args")), args.join("\n"));
+        }
+        std::process::exit(agy(&name, &dir, &home, &rest));
+    }
     let codex_home = env::var_os("CODEX_HOME");
     let is_codex = codex_home.is_some();
     let home = PathBuf::from(
@@ -239,7 +335,6 @@ fn main() {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let dir = PathBuf::from(env::var_os("FAKE_DIR").unwrap_or_default());
     if !dir.as_os_str().is_empty() {
         let _ = fs::write(dir.join(format!("{name}.args")), args.join("\n"));
     }

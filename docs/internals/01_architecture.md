@@ -20,11 +20,15 @@ The wrapper opens no sockets at all and links no HTTP client. The usage API, `cr
 
 - The harness CLI is the official binary, started as a child process. Its output and exit status are data, never instructions.
 - Account folders belong to the user who runs the wrapper. The wrapper treats their contents as opaque.
-- Usage comes only from the CLI's own stdout (Claude Code's `rate_limit_event` and Codex's `account/rateLimits/updated`, plus each CLI's limit error), parsed into `usage::UsageUpdate` and stored per account. It is trusted to rank accounts and to trigger a switch, nothing else; a wrong number costs at worst one extra switch.
+- Usage comes only from the CLI's own stdout (Claude Code's `rate_limit_event` and Codex's `account/rateLimits/updated`, plus each CLI's limit error; for Antigravity, whose sessions report no quota, the stdout of its own `agy usage --json`, which `refresh.rs` runs per stale account), parsed into `usage::UsageUpdate` and stored per account. It is trusted to rank accounts and to trigger a switch, nothing else; a wrong number costs at worst one extra switch.
 
 ## Observe or switch is a property of the adapter
 
-An adapter with `switching: None` (Codex) is observed, never switched: its JSON-lines stdout is copied byte for byte while usage and limit lines are recorded, and its stdin and stderr are the CLI's own. A CLI gets `Some(Switching)` only after resuming a session on another account is proven for it. For Codex it is not, so a limit marks the account blocked and the next launch picks another.
+An adapter with `switching: None` (Codex, Antigravity) is observed, never switched: its JSON-lines stdout is copied byte for byte while usage and limit lines are recorded, and its stdin and stderr are the CLI's own. A CLI gets `Some(Switching)` only after resuming a session on another account is proven for it. For Codex it is not, so a limit marks the account blocked and the next launch picks another.
+
+## Antigravity's home is an undocumented flag, checked on every start
+
+`agy` reads no home variable, so `HomeVia::Custom` lets an adapter point the CLI at a home with arguments. `antigravity::point_at_home` is the one place that does it: the undocumented `--app_data_dir` (relative to `~/.gemini`), plus `DBUS_SESSION_BUS_ADDRESS=disabled:` because `agy` otherwise stores the sign-in in one system keyring entry shared by every folder ([#1610](https://github.com/google-antigravity/antigravity-cli/issues/1610)). An `agy` update could silently ignore the flag and run every account on one sign-in, so before each start on an added account it plants a conversation in a temp folder and asks `agy conversations list` (offline) to list it; if `agy` lists another folder, the start is refused. The probe lives outside every account home, so the wrapper still never looks inside one. macOS and Windows have a keychain no variable disables, so added accounts are refused there. A start that names agy's home itself (T3 Code's `agy acp --gemini-dir <profile> --app-data-dir …`) is account-free and runs untouched: adding our flag there would either lose to the caller's or resolve under the caller's folder. When [#155](https://github.com/google-antigravity/antigravity-cli/issues/155) ships a supported override, replace that function's body.
 
 ## Picking is pure, state is per file
 

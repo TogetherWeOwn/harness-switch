@@ -6,7 +6,7 @@ use crate::config::{self, CliSetup, Config};
 use crate::paths::Paths;
 use crate::sessions::Sessions;
 use crate::store::Store;
-use crate::{accounts, clock, launch, status};
+use crate::{accounts, clock, launch, refresh, status};
 
 fn fail(message: impl std::fmt::Display, code: i32) -> i32 {
     eprintln!("harness-switch: {message}");
@@ -41,6 +41,32 @@ fn selected(cli: Option<&str>) -> Result<Vec<&'static Adapter>, i32> {
     match cli {
         Some(name) => Ok(vec![adapter_named(name)?]),
         None => Ok(ADAPTERS.to_vec()),
+    }
+}
+
+/// Asks the CLI for the new account's usage, which works only once its sign-in landed in the account's own home.
+fn check_sign_in(adapter: &Adapter, paths: &Paths, config: &Config, name: &str) {
+    let Ok(setup) = setup_for(adapter, paths, config) else {
+        return;
+    };
+    let Some(account) = setup.accounts.iter().find(|a| a.id.as_str() == name) else {
+        eprintln!(
+            "harness-switch: account {name} is not in the [{}] pool; check `homes` in the config",
+            adapter.name
+        );
+        return;
+    };
+    let store = Store::new(&paths.state_dir, adapter.name);
+    if refresh::account_now(adapter, &setup, &store, account) {
+        eprintln!(
+            "harness-switch: account {name} is signed in; see `harness-switch status {}`",
+            adapter.name
+        );
+    } else {
+        eprintln!(
+            "harness-switch: {} reports no usage for account {name}; if the sign-in did not finish, run `harness-switch account add {} {name}` again",
+            adapter.program, adapter.name
+        );
     }
 }
 
@@ -79,6 +105,7 @@ fn dispatch(command: Command) -> Result<i32, i32> {
                 match setup_for(adapter, &paths, &config) {
                     Ok(setup) => {
                         let store = Store::new(&paths.state_dir, adapter.name);
+                        refresh::stale(adapter, &setup, &store);
                         let sessions = Sessions::new(&paths.state_dir, adapter.name);
                         reports.push(status::report(
                             adapter,
@@ -105,7 +132,11 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
             let config = load_config(&paths)?;
             let binary = config::binary(adapter, config.get(adapter.name));
-            accounts::add(adapter, &paths, &binary, &name).map_err(|e| fail(e, 1))
+            let code = accounts::add(adapter, &paths, &binary, &name).map_err(|e| fail(e, 1))?;
+            if code == 0 && adapter.usage_args.is_some() {
+                check_sign_in(adapter, &paths, &config, &name);
+            }
+            Ok(code)
         }
         Command::AccountList { cli } => {
             let adapters = selected(cli.as_deref())?;

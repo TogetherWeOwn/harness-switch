@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -74,7 +74,8 @@ fn spawn(
     args: &[OsString],
 ) -> io::Result<Spawned> {
     let mut child = adapter
-        .on_account(Command::new(&setup.binary).args(args), &account.home)
+        .command(&setup.binary, &account.home, args)
+        .map_err(io::Error::other)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

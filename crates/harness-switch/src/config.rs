@@ -159,7 +159,7 @@ pub fn load_file(path: &Path) -> Result<(Config, ApiSection), ConfigError> {
 pub fn binary(adapter: &Adapter, section: Option<&CliSection>) -> PathBuf {
     section
         .and_then(|section| section.binary.clone())
-        .unwrap_or_else(|| PathBuf::from(adapter.name))
+        .unwrap_or_else(|| PathBuf::from(adapter.program))
 }
 
 fn account_from_home(home: &Path) -> Result<Account, ConfigError> {
@@ -322,8 +322,23 @@ fn check_unique(adapter: &Adapter, accounts: &[Account]) -> Result<(), ConfigErr
                 adapter.name, account.id
             )));
         }
+        let folder = same_folder_key(&account.home);
+        if let Some(earlier) = accounts[..i]
+            .iter()
+            .find(|earlier| same_folder_key(&earlier.home) == folder)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{} accounts `{}` and `{}` are the same folder, so they would share one sign-in",
+                adapter.name, earlier.id, account.id
+            )));
+        }
     }
     Ok(())
+}
+
+/// Resolves symlinks and `..` on the folder path itself; nothing inside the folder is read.
+fn same_folder_key(home: &Path) -> PathBuf {
+    fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())
 }
 
 #[cfg(test)]
@@ -362,6 +377,24 @@ homes = ["/a/x", "/b/x"]"#,
         let err = resolve(&claude::ADAPTER, Some(&section), Path::new("/nowhere"))
             .expect_err("duplicate");
         assert!(matches!(err, ConfigError::Invalid(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_homes_that_are_one_folder_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("hs-config-alias-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("work")).expect("home");
+        std::os::unix::fs::symlink(dir.join("work"), dir.join("alias")).expect("link");
+        let section = section(&format!(
+            "[claude]\nhomes = ['{}', '{}']",
+            dir.join("work").display(),
+            dir.join("alias").display()
+        ));
+        let err = resolve(&claude::ADAPTER, Some(&section), Path::new("/nowhere"))
+            .expect_err("one folder");
+        fs::remove_dir_all(&dir).expect("clean up");
+        assert!(matches!(err, ConfigError::Invalid(text) if text.contains("same folder")));
     }
 
     #[test]

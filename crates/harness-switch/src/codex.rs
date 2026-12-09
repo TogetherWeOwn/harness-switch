@@ -24,12 +24,13 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::adapter::{Adapter, Signal};
+use crate::adapter::{Adapter, HomeVia, Signal};
 use crate::usage::{UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
     name: "codex",
-    home_env: "CODEX_HOME",
+    program: "codex",
+    home: HomeVia::Env("CODEX_HOME"),
     route_env: &["OPENAI_BASE_URL", "OPENAI_API_KEY", "CODEX_API_KEY"],
     default_home,
     shared_dirs: &["sessions"],
@@ -39,6 +40,7 @@ pub static ADAPTER: Adapter = Adapter {
     supervise,
     classify,
     switching: None,
+    usage_args: None,
 };
 
 fn account_free(args: &[OsString]) -> bool {

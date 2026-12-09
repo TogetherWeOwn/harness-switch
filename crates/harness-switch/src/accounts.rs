@@ -1,7 +1,7 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::Command;
 
 use crate::adapter::Adapter;
 use crate::config::{CliSetup, DEFAULT_ACCOUNT};
@@ -62,8 +62,9 @@ pub fn add(adapter: &Adapter, paths: &Paths, binary: &Path, name: &str) -> Resul
     share_dirs(adapter, paths, &home)
         .map_err(|e| format!("cannot link shared directories: {e}"))?;
     eprintln!("harness-switch: account {name} at {}", home.display());
+    let login: Vec<OsString> = adapter.login_args.iter().map(OsString::from).collect();
     let status = adapter
-        .on_account(Command::new(binary).args(adapter.login_args), &home)
+        .command(binary, &home, &login)?
         .status()
         .map_err(|e| format!("cannot start {}: {e}", binary.display()))?;
     Ok(proc::exit_code(status))

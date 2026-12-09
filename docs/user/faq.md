@@ -6,11 +6,15 @@ No. It never reads, copies, logs, or passes a token. It only chooses which per-a
 
 ## Does it make network connections?
 
-No. The wrapper opens no sockets and no connections.
+No. The wrapper opens no sockets and no connections. Only the official CLI talks to its vendor, including when harness-switch runs `agy usage --json` to learn an Antigravity account's quota.
 
 ## Which CLIs does it support?
 
-Claude Code and Codex. Antigravity, Muse and Devin are planned. Claude Code switches a running session on a limit; Codex picks its account at launch and records usage, with no mid-session switch ([why](../../README.md#harness-switch)).
+Claude Code, Codex and Antigravity (`agy`). Muse and Devin are planned. Claude Code switches a running session on a limit; Codex and Antigravity pick their account at launch and record usage, with no mid-session switch ([why](../../README.md#harness-switch)).
+
+## How do I add Antigravity accounts?
+
+Run `harness-switch account add antigravity <name>`, sign in with that Google account in the `agy` window that opens, leave it with `/exit`, and check `harness-switch status antigravity`. On macOS and Windows only `agy`'s default account works, because `agy` keeps its sign-in in the system keychain there ([details](../../README.md#antigravity-accounts)).
 
 ## What happens when an account hits its limit?
 
