@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::clock;
 use crate::config::Account;
+use crate::rewrite::View;
 use crate::usage::{self, AccountId, Usage, UsageUpdate};
 
 /// Per-account usage files plus the decision log for one CLI.
@@ -40,6 +41,22 @@ impl Store {
             .iter()
             .map(|account| (account.id.clone(), self.load(&account.id)))
             .collect()
+    }
+
+    /// What the host may see of `accounts` together, for a line from `own`. The pool holds the accounts new work can
+    /// go to, so a cordoned or ended account neither adds usage nor keeps the pool from being out.
+    pub fn view(&self, accounts: &[Account], own: &AccountId) -> View {
+        let now = clock::now();
+        let open: Vec<_> = accounts
+            .iter()
+            .filter(|account| !account.cordon && account.ends_at.is_none_or(|end| end > now))
+            .map(|account| (account.id.clone(), self.load(&account.id)))
+            .collect();
+        View {
+            pool: usage::pool(&open, now),
+            own: self.load(own),
+            now,
+        }
     }
 
     pub fn update(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {

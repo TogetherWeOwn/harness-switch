@@ -9,6 +9,8 @@ use harness_switch::usage::{AccountId, UsageUpdate, Window};
 use crate::sandbox::Sandbox;
 
 const FAR_RESET: i64 = 4_102_444_800;
+const FAR_WEEK: i64 = 4_103_049_600;
+const USAGE: &str = include_str!("../fixtures/antigravity_usage.json");
 
 fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
     sandbox
@@ -240,4 +242,35 @@ fn the_default_account_runs_agy_untouched_under_either_name() {
             "DBUS_SESSION_BUS_ADDRESS=disabled:"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agy_usage_shows_the_pool_across_accounts_with_the_soonest_reset() {
+    let sandbox = sandbox("agy-pooled");
+    sandbox.seed(
+        "acctB",
+        &[
+            ("five_hour", 0.9, FAR_RESET - 5 * 3600),
+            ("seven_day", 0.5, FAR_WEEK + 86_400),
+        ],
+        None,
+    );
+    let output = run(&sandbox, &["agy", "usage", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+
+    // Before, the host got acctA's own quota as agy printed it. Now the Gemini buckets show the mean over
+    // both accounts and acctB's sooner five-hour reset; every other byte is agy's.
+    let expected = USAGE
+        .trim_end()
+        .replace(
+            r#""window":"5h","remaining_fraction":0.58,"reset_time":"2100-01-01T00:00:00Z""#,
+            r#""window":"5h","remaining_fraction":0.34,"reset_time":"2099-12-31T19:00:00Z""#,
+        )
+        .replace(
+            r#""window":"weekly","remaining_fraction":0.39,"#,
+            r#""window":"weekly","remaining_fraction":0.445,"#,
+        );
+    assert_eq!(text(&output.stdout), format!("{expected}\n"));
+    assert!(sandbox.fake_note("acctA.args").contains("usage"));
 }

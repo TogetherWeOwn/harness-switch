@@ -23,8 +23,11 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::adapter::{Adapter, HomeVia, Signal};
+use crate::clock::{self, Civil, MONTHS};
+use crate::rewrite::{LazyView, Line, View, field, string, string_field};
 use crate::usage::{UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
@@ -39,6 +42,7 @@ pub static ADAPTER: Adapter = Adapter {
     account_free,
     supervise,
     classify,
+    rewrite,
     switching: None,
     usage_args: None,
 };
@@ -236,6 +240,160 @@ fn exec_error(message: Option<&str>) -> Signal {
     }
 }
 
+/// Rate-limit snapshots, pushed or read, show the pool. When every account is out, the limit message's
+/// "try again at" shows the soonest reset of any account instead of this account's.
+fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
+    // Classifying first keeps prose, other buckets and per-model limits from loading every account's usage.
+    if !matches!(
+        classify(bytes),
+        Signal::Usage(_) | Signal::Rejected(_) | Signal::LimitReached { .. }
+    ) {
+        return None;
+    }
+    let mut line = Line::new(bytes)?;
+    let root = line.root;
+    let view = view();
+    let message = match (
+        string_field(root, "method").as_deref(),
+        string_field(root, "type").as_deref(),
+    ) {
+        (Some("account/rateLimits/updated"), _) => {
+            let snapshot = field(root, "params").and_then(|p| field(p, "rateLimits"));
+            pool_snapshot(&mut line, snapshot, &view);
+            None
+        }
+        (Some("error"), _) => field(root, "params")
+            .and_then(|p| field(p, "error"))
+            .and_then(|e| field(e, "message")),
+        (None, None) => {
+            let result = field(root, "result")?;
+            pool_snapshot(&mut line, field(result, "rateLimits"), &view);
+            let by_bucket = field(result, "rateLimitsByLimitId");
+            pool_snapshot(
+                &mut line,
+                by_bucket.and_then(|b| field(b, ACCOUNT_BUCKET)),
+                &view,
+            );
+            None
+        }
+        (None, Some("error")) => field(root, "message"),
+        (None, Some("turn.failed")) => field(root, "error").and_then(|e| field(e, "message")),
+        _ => None,
+    };
+    if let Some(message) = message {
+        retime(&mut line, message, &view);
+    }
+    line.finish()
+}
+
+fn pool_snapshot(line: &mut Line, snapshot: Option<&RawValue>, view: &View) {
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    if string_field(snapshot, "limitId").is_some_and(|id| id != ACCOUNT_BUCKET) {
+        return;
+    }
+    for name in ["primary", "secondary"] {
+        if let (Some(window), Some(pooled)) = (field(snapshot, name), view.pool.windows.get(name)) {
+            line.set_integer(
+                field(window, "usedPercent"),
+                (pooled.used * 100.0).round() as i64,
+            );
+            line.set_integer(field(window, "resetsAt"), pooled.resets_at);
+        }
+    }
+}
+
+/// The time in an account-wide limit message reads this account's full window, the reset Codex itself reported.
+fn retime(line: &mut Line, raw: &RawValue, view: &View) {
+    let Some(until) = view.pool.all_out_until else {
+        return;
+    };
+    let shown = view
+        .own
+        .windows
+        .values()
+        .filter(|window| window.used >= 1.0 && window.resets_at > view.now)
+        .map(|window| window.resets_at)
+        .max();
+    let Some((shown, message)) = shown.zip(string(raw)) else {
+        return;
+    };
+    if is_per_model_limit(&message) || after_limit_prefix(&message).is_none() {
+        return;
+    }
+    if let Some((old, new)) = retry_text(&message, shown, until, view.now) {
+        line.replace_within(raw, &old, &new);
+    }
+}
+
+fn day_suffix(day: i64) -> &'static str {
+    match (day, day % 10) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    }
+}
+
+/// Codex's retry time in `message` ("try again at 3:04 AM." today, else "try again at Dec 9th, 2026 3:04 AM."),
+/// which reads `shown`, and the same text for `until` in the same time zone.
+fn retry_text(message: &str, shown: i64, until: i64, now: i64) -> Option<(String, String)> {
+    let rest = &message[message.find("ry again at ")? + "ry again at ".len()..];
+    let old = &rest[..rest.find('.')?];
+    let (date, time) = match old.split_once(", ") {
+        Some((month_day, year_time)) => {
+            let (year, time) = year_time.split_once(' ')?;
+            (Some((month_day, year.parse::<i64>().ok()?)), time)
+        }
+        None => (None, old),
+    };
+    let (hm, half) = time.split_once(' ')?;
+    let pm = match half {
+        "PM" => true,
+        "AM" => false,
+        _ => return None,
+    };
+    let (hour, minute) = hm.split_once(':')?;
+    let (hour, minute) = (hour.parse::<i64>().ok()?, minute.parse::<i64>().ok()?);
+    let date = match date {
+        Some((month_day, year)) => {
+            let (month, day) = month_day.split_once(' ')?;
+            let month = MONTHS.iter().position(|name| *name == month)? as i64 + 1;
+            let day = day
+                .trim_end_matches(char::is_alphabetic)
+                .parse::<i64>()
+                .ok()?;
+            Some((year, month, day))
+        }
+        None => None,
+    };
+    let offset = clock::offset_showing(shown, now, |local, today| {
+        local.date() == date.unwrap_or(today.date())
+            && local.hour12() == (hour, pm)
+            && local.minute == minute
+    })?;
+    let (local, today) = (Civil::at(until + offset), Civil::at(now + offset));
+    let (hour, pm) = local.hour12();
+    let time = format!(
+        "{hour}:{:02} {}",
+        local.minute,
+        if pm { "PM" } else { "AM" }
+    );
+    let new = match local.date() == today.date() {
+        true => time,
+        false => format!(
+            "{} {}{}, {} {time}",
+            local.month_name(),
+            local.day,
+            day_suffix(local.day),
+            local.year
+        ),
+    };
+    Some((old.to_owned(), new))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +532,84 @@ mod tests {
         assert!(!supervise(&args(&["--", "app-server"])));
         assert!(!supervise(&args(&["login", "status"])));
         assert!(!supervise(&args(&[])));
+    }
+
+    fn view_of(
+        windows: &[(&str, Window)],
+        all_out_until: Option<i64>,
+        own: &[(&str, Window)],
+    ) -> View {
+        let map =
+            |items: &[(&str, Window)]| items.iter().map(|(n, w)| ((*n).to_owned(), *w)).collect();
+        View {
+            pool: crate::usage::Pool {
+                windows: map(windows),
+                all_out_until,
+            },
+            own: crate::usage::Usage {
+                windows: map(own),
+                ..Default::default()
+            },
+            now: 0,
+        }
+    }
+
+    fn shown(line: &str, view: &LazyView) -> String {
+        rewrite(line.as_bytes(), view).map_or_else(
+            || line.to_owned(),
+            |bytes| String::from_utf8(bytes).expect("utf-8"),
+        )
+    }
+
+    #[test]
+    fn rate_limit_snapshots_show_the_pool_in_the_clis_own_shape() {
+        let pool = || {
+            view_of(
+                &[
+                    ("primary", window(0.26, 4_102_440_000)),
+                    ("secondary", window(0.41, 4_103_049_600)),
+                ],
+                None,
+                &[],
+            )
+        };
+        let pooled = |line: &str| {
+            line.replace(r#""usedPercent":42"#, r#""usedPercent":26"#)
+                .replace(r#""usedPercent":61"#, r#""usedPercent":41"#)
+                .replace("4102444800", "4102440000")
+        };
+        assert_eq!(shown(UPDATED, &pool), pooled(UPDATED));
+        assert_eq!(shown(READ_RESPONSE, &pool), pooled(READ_RESPONSE));
+        assert_eq!(shown(OTHER_BUCKET, &pool), OTHER_BUCKET);
+    }
+
+    #[test]
+    fn when_every_account_is_out_the_limit_message_shows_the_soonest_reset() {
+        let shown_at = clock::unix_from_date(2026, 12, 9) + 3 * 3600 + 4 * 60;
+        let full = [("primary", window(1.0, shown_at))];
+        let out = || view_of(&[], Some(shown_at + 36 * 3600), &full);
+        let moved = |line: &str| line.replace("Dec 9th, 2026 3:04 AM", "Dec 10th, 2026 3:04 PM");
+        assert_eq!(shown(ERROR_LIMIT, &out), moved(ERROR_LIMIT));
+        assert_eq!(shown(EXEC_ERROR, &out), moved(EXEC_ERROR));
+        assert_eq!(shown(EXEC_FAILED, &out), moved(EXEC_FAILED));
+        assert_eq!(shown(ERROR_PER_MODEL, &out), ERROR_PER_MODEL);
+        assert_eq!(shown(EXEC_PROSE, &out), EXEC_PROSE);
+        let free = || view_of(&[], None, &full);
+        assert_eq!(shown(ERROR_LIMIT, &free), ERROR_LIMIT);
+    }
+
+    #[test]
+    fn a_retry_time_is_moved_in_the_clis_own_time_zone() {
+        let shown_at = clock::unix_from_date(2026, 12, 9) + 3 * 3600 + 4 * 60;
+        let message = "You’ve hit your usage limit. Try again at 10:04 PM.";
+        assert_eq!(
+            retry_text(message, shown_at, shown_at + 2 * 3600, shown_at - 3600),
+            Some(("10:04 PM".to_owned(), "Dec 9th, 2026 12:04 AM".to_owned()))
+        );
+        assert_eq!(
+            retry_text(message, shown_at, shown_at - 3600, shown_at - 7200),
+            Some(("10:04 PM".to_owned(), "9:04 PM".to_owned()))
+        );
+        assert_eq!(retry_text("Try again later.", shown_at, 0, 0), None);
     }
 }

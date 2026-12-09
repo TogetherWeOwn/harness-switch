@@ -21,6 +21,7 @@ pub mod paths;
 pub mod proc;
 pub mod rank;
 pub mod refresh;
+pub mod rewrite;
 pub mod sessions;
 pub mod status;
 pub mod store;

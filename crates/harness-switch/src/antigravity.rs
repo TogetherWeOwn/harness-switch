@@ -20,6 +20,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::adapter::{Adapter, HomeVia, Signal};
+use crate::rewrite::{LazyView, Line, field, items, string_field};
 use crate::usage::{UsageUpdate, Window};
 use crate::{clock, proc};
 
@@ -36,6 +37,7 @@ pub static ADAPTER: Adapter = Adapter {
     account_free,
     supervise,
     classify,
+    rewrite,
     switching: None,
     usage_args: Some(&["usage", "--json"]),
 };
@@ -243,6 +245,56 @@ fn classify(line: &[u8]) -> Signal {
     }
 }
 
+/// The window a Gemini bucket counts toward, which gates `agy`'s default models. Other buckets are not ranked on.
+fn gemini_window(id: Option<&str>, window: Option<&str>) -> Option<&'static str> {
+    if !id.is_some_and(|id| id.starts_with("gemini-")) {
+        return None;
+    }
+    match window? {
+        "5h" => Some("five_hour"),
+        "weekly" => Some("seven_day"),
+        _ => None,
+    }
+}
+
+/// `agy usage --json` shows the pool in its Gemini buckets. agy's quota message names no reset time, so this is
+/// where the soonest reset shows when every account is out.
+fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
+    if !contains(bytes, b"remaining_fraction") {
+        return None;
+    }
+    let mut line = Line::new(bytes)?;
+    let root = match string_field(line.root, "event").as_deref() {
+        Some("result") => field(line.root, "result")?,
+        _ => line.root,
+    };
+    let groups = field(root, "command")
+        .and_then(|c| field(c, "data"))
+        .and_then(|d| field(d, "groups"))?;
+    let view = view();
+    for bucket in items(groups)
+        .into_iter()
+        .filter_map(|group| field(group, "buckets"))
+        .flat_map(items)
+        .filter(|bucket| field(bucket, "disabled").map(|d| d.get()) != Some("true"))
+    {
+        let name = gemini_window(
+            string_field(bucket, "id").as_deref(),
+            string_field(bucket, "window").as_deref(),
+        );
+        let Some(pooled) = name.and_then(|name| view.pool.windows.get(name)) else {
+            continue;
+        };
+        line.set_fraction(field(bucket, "remaining_fraction"), 1.0 - pooled.used);
+        line.set_string(
+            field(bucket, "reset_time"),
+            &clock::rfc3339(pooled.resets_at),
+            |old| clock::parse_rfc3339_utc(old) == Some(pooled.resets_at),
+        );
+    }
+    line.finish()
+}
+
 /// The Gemini buckets, which gate `agy`'s default models, as `five_hour` and `seven_day`.
 fn usage_signal(groups: &Value) -> Signal {
     let buckets = groups
@@ -251,18 +303,11 @@ fn usage_signal(groups: &Value) -> Signal {
         .flatten()
         .filter_map(|group| group["buckets"].as_array())
         .flatten()
-        .filter(|bucket| {
-            bucket["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("gemini-"))
-                && bucket["disabled"] != true
-        });
+        .filter(|bucket| bucket["disabled"] != true);
     let mut windows = std::collections::BTreeMap::<String, Window>::new();
     for bucket in buckets {
-        let name = match bucket["window"].as_str() {
-            Some("5h") => "five_hour",
-            Some("weekly") => "seven_day",
-            _ => continue,
+        let Some(name) = gemini_window(bucket["id"].as_str(), bucket["window"].as_str()) else {
+            continue;
         };
         let (Some(remaining), Some(resets_at)) = (
             bucket["remaining_fraction"].as_f64(),
@@ -442,5 +487,41 @@ mod tests {
         point_at_home(&mut command, &home).expect("default home");
         assert_eq!(command.get_args().count(), 0);
         assert_eq!(command.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn usage_json_shows_the_pool_in_its_gemini_buckets_only() {
+        let early = FAR_RESET - 5 * 3600;
+        let pool = || crate::rewrite::View {
+            pool: crate::usage::Pool {
+                windows: [
+                    (
+                        "five_hour".to_owned(),
+                        Window {
+                            used: 0.66,
+                            resets_at: early,
+                        },
+                    ),
+                    (
+                        "seven_day".to_owned(),
+                        Window {
+                            used: 0.61,
+                            resets_at: FAR_WEEK,
+                        },
+                    ),
+                ]
+                .into(),
+                all_out_until: None,
+            },
+            own: Default::default(),
+            now: 0,
+        };
+        let rewritten = rewrite(USAGE.as_bytes(), &pool).expect("changed");
+        let expected = USAGE.replace(
+            r#""window":"5h","remaining_fraction":0.58,"reset_time":"2100-01-01T00:00:00Z""#,
+            r#""window":"5h","remaining_fraction":0.34,"reset_time":"2099-12-31T19:00:00Z""#,
+        );
+        assert_eq!(String::from_utf8(rewritten).expect("utf-8"), expected);
+        assert_eq!(rewrite(RESULT_LIMIT.as_bytes(), &pool), None);
     }
 }

@@ -3,6 +3,7 @@
 //! It names itself after the last component of `CLAUDE_CONFIG_DIR` or `CODEX_HOME` and keeps notes in `$FAKE_DIR`:
 //! `<name>.args` (its arguments, one per line), `<name>.stdin` (every stdin line) and `login.txt`.
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `exit3` or `die`.
+//! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out`.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `~/.gemini`; it
@@ -62,6 +63,10 @@ fn finish_ok(name: &str, session: &str) {
     ));
 }
 
+fn script_of(name: &str, dir: &Path) -> Option<String> {
+    fs::read_to_string(dir.join(format!("{name}.script"))).ok()
+}
+
 fn behavior_of(name: &str, dir: &Path) -> String {
     fs::read_to_string(dir.join(format!("{name}.behavior")))
         .map(|text| text.trim().to_owned())
@@ -101,11 +106,14 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     .to_string(),
             ),
             Some("turn/start") => {
-                put_line(name, dir, CODEX_UPDATED);
-                if behavior == "limited" {
+                if let Some(script) = script_of(name, dir) {
+                    script.lines().for_each(|line| put_line(name, dir, line));
+                } else if behavior == "limited" {
+                    put_line(name, dir, CODEX_UPDATED);
                     put_line(name, dir, CODEX_REACHED);
                     put_line(name, dir, CODEX_ERROR_LIMIT);
                 } else {
+                    put_line(name, dir, CODEX_UPDATED);
                     put_line(
                         name,
                         dir,
@@ -170,6 +178,10 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
             emit(&format!(
                 r#"{{"type":"system","subtype":"init","session_id":"{session}","model":"fake"}}"#
             ));
+            if let Some(script) = script_of(name, dir) {
+                script.lines().for_each(emit);
+                continue;
+            }
             match behavior.as_str() {
                 "limited" => {
                     emit(REJECTED);

@@ -141,6 +141,78 @@ fn after_switching_through_every_account_the_last_limit_is_shown_to_the_host() {
     assert!(sandbox.usage_of("acctB").blocked_until.is_some());
 }
 
+/// 2100-01-01T00:00:00Z, far enough ahead that no test outlives it.
+const FAR: i64 = 4_102_444_800;
+
+#[test]
+fn when_every_account_is_out_the_host_sees_the_soonest_reset_of_any_account() {
+    let sandbox = Sandbox::new("all-out-soonest");
+    sandbox.write_config(&["acctA", "acctB"]);
+    // acctB ran out earlier and comes back at 2099-12-31T18:30Z, 5.5 hours before acctA.
+    let sooner = FAR - 19_800;
+    sandbox.seed("acctB", &[("seven_day", 1.0, sooner)], Some(sooner));
+    let printed: Vec<String> = [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT]
+        .map(|fixture| {
+            line_of(fixture)
+                .replace("1796968800", &FAR.to_string())
+                .replace("Dec 11, 6am", "Jan 1, 2100, 12am")
+        })
+        .to_vec();
+    sandbox.set_script("acctA", &printed);
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    let (lines, _) = host.finish();
+
+    // Before, the host got `printed` as is: acctA's own reset. Now the same bytes carry acctB's.
+    let expected: Vec<String> = printed
+        .iter()
+        .map(|line| {
+            line.replace(&FAR.to_string(), &sooner.to_string())
+                .replace("Jan 1, 2100, 12am", "Dec 31, 2099, 6:30pm")
+        })
+        .collect();
+    let at = lines
+        .iter()
+        .position(|line| type_of(line) == "rate_limit_event")
+        .expect("the limit event");
+    assert_eq!(lines[at..at + 3], expected, "{lines:#?}");
+    assert!(sandbox.decision_log().contains("no-account-left"));
+}
+
+#[test]
+fn rate_limit_events_show_the_pool_across_accounts() {
+    let sandbox = Sandbox::new("pooled-usage");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let week = FAR + 604_800;
+    sandbox.seed("acctA", &[("seven_day", 0.1, week)], None);
+    sandbox.seed(
+        "acctB",
+        &[
+            ("five_hour", 0.6, FAR - 14_400),
+            ("seven_day", 0.8, week + 3_600),
+        ],
+        None,
+    );
+    let event = |five_used: f64, five_reset: i64, week_used: f64| {
+        format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","unifiedWindows":{{"five_hour":{{"utilization":{five_used},"resetsAt":{five_reset},"status":"allowed"}},"seven_day":{{"utilization":{week_used},"resetsAt":{week},"status":"allowed"}}}}}},"session_id":"{SESSION}"}}"#
+        )
+    };
+    let result = format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"{SESSION}"}}"#
+    );
+    sandbox.set_script("acctA", &[event(0.2, FAR, 0.4), result]);
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    let (lines, _) = host.finish();
+
+    // Before, the host got acctA's own 20% and 40%. Now it gets the mean over both accounts and
+    // acctB's sooner five-hour reset, in the same line.
+    assert!(lines.contains(&event(0.4, FAR - 14_400, 0.6)), "{lines:#?}");
+    assert!(sandbox.decision_log().contains("account=acctA"));
+    assert_eq!(sandbox.usage_of("acctA").windows["five_hour"].used, 0.2);
+}
+
 #[test]
 fn a_session_that_never_hits_a_limit_is_forwarded_untouched() {
     let sandbox = Sandbox::new("no-limit");

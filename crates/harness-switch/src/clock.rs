@@ -21,6 +21,60 @@ pub fn rfc3339(unix_seconds: i64) -> String {
     )
 }
 
+pub const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// A wall-clock reading, to the minute.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Civil {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+}
+
+impl Civil {
+    pub fn at(unix_seconds: i64) -> Self {
+        let (year, month, day) = civil_from_days(unix_seconds.div_euclid(86_400));
+        let secs = unix_seconds.rem_euclid(86_400);
+        Self {
+            year,
+            month,
+            day,
+            hour: secs / 3600,
+            minute: secs % 3600 / 60,
+        }
+    }
+
+    pub fn date(self) -> (i64, i64, i64) {
+        (self.year, self.month, self.day)
+    }
+
+    pub fn month_name(self) -> &'static str {
+        MONTHS[(self.month - 1).clamp(0, 11) as usize]
+    }
+
+    /// The hour on a 12-hour clock and whether it is after noon.
+    pub fn hour12(self) -> (i64, bool) {
+        ((self.hour + 11) % 12 + 1, self.hour >= 12)
+    }
+}
+
+/// The UTC offset, to the quarter hour, under which `utc` reads as a time `shows` accepts, given the local `now` too.
+/// A CLI prints reset times in its own local zone; reading the offset back from its text means the wrapper never
+/// looks up a time zone itself. A time with no date fits both +12:00 and -12:00 and the like; then there is no answer.
+pub fn offset_showing(utc: i64, now: i64, shows: impl Fn(Civil, Civil) -> bool) -> Option<i64> {
+    let mut fits = (-48..=56)
+        .map(|quarter| quarter * 900)
+        .filter(|offset| shows(Civil::at(utc + offset), Civil::at(now + offset)));
+    match (fits.next(), fits.next()) {
+        (Some(offset), None) => Some(offset),
+        _ => None,
+    }
+}
+
 /// Unix seconds of a UTC timestamp such as `2026-12-16T13:31:04Z`, with optional fractional seconds.
 pub fn parse_rfc3339_utc(text: &str) -> Option<i64> {
     let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
@@ -73,6 +127,28 @@ mod tests {
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(rfc3339(1_796_706_000), "2026-12-08T05:00:00Z");
         assert_eq!(rfc3339(1_797_069_600), "2026-12-12T10:00:00Z");
+    }
+
+    #[test]
+    fn a_local_reading_gives_back_its_offset() {
+        // 2100-01-01T00:00:00Z read as 7:30pm on Dec 31 is UTC-4:30.
+        let utc = 4_102_444_800;
+        let shown = |local: Civil, _| {
+            local.date() == (2099, 12, 31) && (local.hour, local.minute) == (19, 30)
+        };
+        assert_eq!(offset_showing(utc, utc, shown), Some(-16_200));
+        assert_eq!(Civil::at(utc - 16_200).hour12(), (7, true));
+        assert_eq!(Civil::at(utc).hour12(), (12, false));
+        assert_eq!(offset_showing(utc, utc, |_, _| false), None);
+        // 03:04 today without a date reads the same at +13:00 and -11:00, a day apart.
+        let shown_at = unix_from_date(2026, 12, 9) + 14 * 3600 + 4 * 60;
+        let today_at_3_04 = |local: Civil, today: Civil| {
+            local.date() == today.date() && (local.hour, local.minute) == (3, 4)
+        };
+        assert_eq!(
+            offset_showing(shown_at, shown_at - 3600, today_at_3_04),
+            None
+        );
     }
 
     #[test]

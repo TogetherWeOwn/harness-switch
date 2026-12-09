@@ -6,6 +6,9 @@ use std::fs;
 use crate::sandbox::{Host, Sandbox};
 
 const FAR_RESET: i64 = 4_102_444_800;
+const FAR_WEEK: i64 = 4_103_049_600;
+const UPDATED: &str = include_str!("../fixtures/codex_rate_limits_updated.json");
+const REACHED: &str = include_str!("../fixtures/codex_rate_limits_reached.json");
 const INITIALIZE: &str =
     r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"t","version":"0"}}}"#;
 const TURN_START: &str = r#"{"id":2,"method":"turn/start","params":{"threadId":"t","input":[]}}"#;
@@ -196,4 +199,34 @@ fn the_default_account_is_the_codex_home_the_cli_itself_would_use() {
     };
     assert!(run(None).starts_with("acct=.codex\n"));
     assert!(run(Some(&sandbox.root.join("elsewhere"))).starts_with("acct=elsewhere\n"));
+}
+
+#[test]
+fn app_server_shows_the_pool_and_when_every_account_is_out_the_soonest_reset() {
+    let sandbox = sandbox("app-server-pooled");
+    // acctB ran out earlier and comes back at 2099-12-31T19:00Z, 5 hours before acctA.
+    let sooner = FAR_RESET - 5 * 3600;
+    sandbox.seed(
+        "acctB",
+        &[("primary", 1.0, sooner), ("secondary", 0.21, FAR_WEEK)],
+        Some(sooner),
+    );
+    let limit = r#"{"method":"error","params":{"error":{"message":"You’ve hit your usage limit. Try again at Jan 1st, 2100 12:00 AM.","codexErrorInfo":"usageLimitExceeded","additionalDetails":null,"misalignment":null},"willRetry":false,"threadId":"t","turnId":"u"}}"#;
+    sandbox.set_script(
+        "acctA",
+        &[UPDATED.trim_end(), REACHED.trim_end(), limit].map(str::to_owned),
+    );
+    let lines = run_app_server(&sandbox, &[]);
+
+    // Before, the host got exactly what acctA's CLI wrote. Now the same bytes carry the mean over both accounts
+    // and, once both are out, acctB's sooner reset.
+    let printed = String::from_utf8(written_by(&sandbox, "acctA")).expect("utf-8");
+    let expected = printed
+        .replace(r#""usedPercent":42"#, r#""usedPercent":71"#)
+        .replace(r#""usedPercent":61"#, r#""usedPercent":41"#)
+        .replace(&FAR_RESET.to_string(), &sooner.to_string())
+        .replace("Jan 1st, 2100 12:00 AM", "Dec 31st, 2099 7:00 PM");
+    assert_ne!(expected, printed);
+    assert_eq!(format!("{}\n", lines.join("\n")), expected);
+    assert_eq!(sandbox.usage_of("acctA").blocked_until, Some(FAR_RESET));
 }

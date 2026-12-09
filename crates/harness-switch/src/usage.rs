@@ -78,6 +78,50 @@ pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now:
         .unwrap_or(now + UNKNOWN_RESET_WAIT)
 }
 
+/// Every account of one CLI taken together.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pool {
+    /// Per window: the mean use over the accounts that report it, and its soonest reset still ahead.
+    pub windows: BTreeMap<String, Window>,
+    /// When every account is blocked: when the first one unblocks.
+    pub all_out_until: Option<i64>,
+}
+
+pub fn pool(accounts: &[(AccountId, Usage)], now: i64) -> Pool {
+    let mut seen = BTreeMap::<&str, Vec<Window>>::new();
+    for (_, usage) in accounts {
+        for (name, window) in &usage.windows {
+            seen.entry(name).or_default().push(*window);
+        }
+    }
+    let windows = seen
+        .into_iter()
+        .filter_map(|(name, windows)| {
+            let ahead: Vec<_> = windows.iter().filter(|w| w.resets_at > now).collect();
+            let used = ahead.iter().map(|w| w.used).sum::<f64>() / windows.len() as f64;
+            // The soonest reset that gives usage back, else the soonest at all.
+            let soonest = |used_only: bool| {
+                ahead
+                    .iter()
+                    .filter(|w| !used_only || w.used > 0.0)
+                    .map(|w| w.resets_at)
+                    .min()
+            };
+            let resets_at = soonest(true).or_else(|| soonest(false))?;
+            Some((name.to_owned(), Window { used, resets_at }))
+        })
+        .collect();
+    let all_out_until = accounts
+        .iter()
+        .map(|(_, usage)| usage.blocked_until.filter(|&until| until > now))
+        .collect::<Option<Vec<_>>>()
+        .and_then(|until| until.into_iter().min());
+    Pool {
+        windows,
+        all_out_until,
+    }
+}
+
 /// When every account is blocked: the one that unblocks first, so the user sees the real limit message.
 pub fn soonest_unblocked(accounts: &[(AccountId, Usage)]) -> Option<AccountId> {
     let mut best: Option<(&AccountId, i64)> = None;
@@ -167,6 +211,49 @@ mod tests {
             ("b", usage_with(&[], Some(NOW + 100))),
         ]);
         assert_eq!(soonest_unblocked(&all), Some(id("b")));
+    }
+
+    #[test]
+    fn pool_averages_each_window_over_the_accounts_that_report_it() {
+        let all = accounts(&[
+            (
+                "a",
+                usage_with(
+                    &[
+                        ("five_hour", window(0.8, NOW + 300)),
+                        ("seven_day", window(0.6, NOW + 9_000)),
+                    ],
+                    None,
+                ),
+            ),
+            (
+                "b",
+                usage_with(
+                    &[
+                        ("five_hour", window(0.0, NOW + 100)),
+                        ("seven_day", window(0.9, NOW - 5)),
+                    ],
+                    None,
+                ),
+            ),
+            ("unknown", Usage::default()),
+        ]);
+        let pooled = pool(&all, NOW);
+        // b's empty five-hour window gives nothing back at its reset, so a's reset is the one that counts.
+        assert_eq!(pooled.windows["five_hour"], window(0.4, NOW + 300));
+        // b's week already reset: it counts as unused, and its old reset time is not shown.
+        assert_eq!(pooled.windows["seven_day"], window(0.3, NOW + 9_000));
+        assert_eq!(pooled.all_out_until, None);
+    }
+
+    #[test]
+    fn pool_is_out_only_when_every_account_is_blocked_and_then_shows_the_soonest_unblock() {
+        let blocked = |until| usage_with(&[], Some(until));
+        let all_out = accounts(&[("a", blocked(NOW + 900)), ("b", blocked(NOW + 100))]);
+        assert_eq!(pool(&all_out, NOW).all_out_until, Some(NOW + 100));
+        let one_free = accounts(&[("a", blocked(NOW + 900)), ("b", blocked(NOW - 1))]);
+        assert_eq!(pool(&one_free, NOW).all_out_until, None);
+        assert_eq!(pool(&[], NOW), Pool::default());
     }
 
     #[test]

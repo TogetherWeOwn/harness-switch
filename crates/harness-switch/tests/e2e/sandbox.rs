@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use harness_switch::store::Store;
-use harness_switch::usage::{AccountId, Usage};
+use harness_switch::usage::{AccountId, Usage, UsageUpdate, Window};
 
 pub const SESSION: &str = "0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30";
 pub const INITIALIZE: &str = include_str!("../fixtures/initialize_request.json");
@@ -113,6 +113,34 @@ impl Sandbox {
 
     pub fn set_behavior(&self, account: &str, behavior: &str) {
         fs::write(self.fake_dir.join(format!("{account}.behavior")), behavior).expect("behavior");
+    }
+
+    /// The stdout lines the fake CLI prints for a turn on `account`.
+    pub fn set_script(&self, account: &str, lines: &[String]) {
+        fs::write(
+            self.fake_dir.join(format!("{account}.script")),
+            lines.join("\n"),
+        )
+        .expect("script");
+    }
+
+    /// Records usage for `account` as if its CLI had just reported it.
+    pub fn seed(&self, account: &str, windows: &[(&str, f64, i64)], blocked_until: Option<i64>) {
+        let windows = windows
+            .iter()
+            .map(|&(name, used, resets_at)| (name.to_owned(), Window { used, resets_at }))
+            .collect();
+        let update = UsageUpdate {
+            windows,
+            blocked_until,
+        };
+        self.store()
+            .update(
+                &AccountId::new(account),
+                update,
+                harness_switch::clock::now(),
+            )
+            .expect("seed usage");
     }
 
     pub fn fake_note(&self, file: &str) -> String {
