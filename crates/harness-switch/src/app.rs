@@ -6,7 +6,7 @@ use crate::config::{self, CliSetup, Config};
 use crate::paths::Paths;
 use crate::sessions::Sessions;
 use crate::store::Store;
-use crate::{accounts, clock, launch, refresh, status};
+use crate::{accounts, clock, help, launch, refresh, status};
 
 fn fail(message: impl std::fmt::Display, code: i32) -> i32 {
     eprintln!("harness-switch: {message}");
@@ -87,8 +87,15 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let sessions = Sessions::new(&paths.state_dir, adapter.name);
             Ok(launch::launch(adapter, &setup, &store, &sessions, args))
         }
-        Command::Help => {
-            print!("{}", cli::HELP);
+        Command::Help(Some(page)) => {
+            print!("{page}");
+            Ok(0)
+        }
+        Command::Help(None) => {
+            print!(
+                "{}",
+                help::main_page(ADAPTERS, Paths::from_env().ok().as_ref())
+            );
             Ok(0)
         }
         Command::Version => {
