@@ -88,6 +88,7 @@ fn run_agy_passthrough(sandbox: &Sandbox, prefix: &[OsString]) {
     assert!(status.success());
 }
 
+/// Switched: the limit on acctA reruns the conversation on acctB.
 fn run_agy_stream_json(sandbox: &Sandbox, prefix: &[OsString]) {
     let status = sandbox
         .wrapper(prefix)
@@ -95,7 +96,7 @@ fn run_agy_stream_json(sandbox: &Sandbox, prefix: &[OsString]) {
         .stdout(Stdio::null())
         .status()
         .expect("run wrapper under strace");
-    assert_eq!(status.code(), Some(1), "the fake CLI exits 1 on a limit");
+    assert!(status.success());
 }
 
 type Scenario = fn(&Sandbox, &[OsString]);

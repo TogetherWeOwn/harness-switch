@@ -225,7 +225,10 @@ fn snapshot_signal(snapshot: &Value) -> Signal {
 fn app_server_error(error: &Value) -> Signal {
     let message = error["message"].as_str().unwrap_or_default();
     if error["codexErrorInfo"] == "usageLimitExceeded" && !is_per_model_limit(message) {
-        Signal::LimitReached { resets_at: None }
+        Signal::LimitReached {
+            resets_at: None,
+            session: None,
+        }
     } else {
         Signal::Pass
     }
@@ -234,7 +237,10 @@ fn app_server_error(error: &Value) -> Signal {
 /// `codex exec --json` gives no error code, so the CLI's own limit message is the only signal.
 fn exec_error(message: Option<&str>) -> Signal {
     if message.is_some_and(|m| after_limit_prefix(m).is_some() && !is_per_model_limit(m)) {
-        Signal::LimitReached { resets_at: None }
+        Signal::LimitReached {
+            resets_at: None,
+            session: None,
+        }
     } else {
         Signal::Pass
     }
@@ -481,7 +487,10 @@ mod tests {
     fn app_server_limit_error_blocks_without_a_reset_time() {
         assert_eq!(
             classify(ERROR_LIMIT.as_bytes()),
-            Signal::LimitReached { resets_at: None }
+            Signal::LimitReached {
+                resets_at: None,
+                session: None,
+            }
         );
     }
 
@@ -499,7 +508,10 @@ mod tests {
 
     #[test]
     fn exec_json_limit_is_read_from_the_error_and_turn_failed_messages() {
-        let limit = Signal::LimitReached { resets_at: None };
+        let limit = Signal::LimitReached {
+            resets_at: None,
+            session: None,
+        };
         assert_eq!(classify(EXEC_ERROR.as_bytes()), limit);
         assert_eq!(classify(EXEC_FAILED.as_bytes()), limit);
     }

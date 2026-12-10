@@ -1,5 +1,5 @@
-//! The Antigravity CLI (`agy`) adapter. It picks its account at launch, like Codex: a session is never moved to
-//! another account, because resuming a conversation on a second account is unproven.
+//! The Antigravity CLI (`agy`) adapter. Every account shares `conversations` and `brain`, so when an account runs out
+//! of quota, the conversation reruns on the next account with `--conversation <id>`.
 //!
 //! `agy` has no documented way to use another home folder. Until google-antigravity/antigravity-cli#155 ships one,
 //! [`point_at_home`] uses the undocumented `--app_data_dir` flag, and checks before every start that `agy` still
@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::adapter::{Adapter, HomeVia, Signal};
+use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching};
 use crate::rewrite::{LazyView, Line, field, items, string_field};
 use crate::usage::{UsageUpdate, Window};
 use crate::{clock, proc};
@@ -38,7 +38,13 @@ pub static ADAPTER: Adapter = Adapter {
     supervise,
     classify,
     rewrite,
-    switching: None,
+    switching: Some(Switching {
+        session_id_arg,
+        continues,
+        resume_args,
+        continue_line,
+        replay,
+    }),
     usage_args: Some(&["usage", "--json"]),
 };
 
@@ -217,9 +223,25 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 const LIMIT_MESSAGE: &str = "You have exhausted your quota on this model.";
 const PARSE_MARKERS: [&[u8]; 2] = [b"remaining_fraction", LIMIT_MESSAGE.as_bytes()];
+/// Lines that name the conversation: stream-json's first and last events, and the bare json result.
+const SESSION_PREFIXES: [&[u8]; 3] = [
+    br#"{"event":"init""#,
+    br#"{"event":"result""#,
+    br#"{"conversation_id""#,
+];
+
+fn conversation(value: &Value) -> Option<String> {
+    value["conversation_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
 
 fn classify(line: &[u8]) -> Signal {
-    if !PARSE_MARKERS.iter().any(|marker| contains(line, marker)) {
+    let names_session = SESSION_PREFIXES
+        .iter()
+        .any(|prefix| line.starts_with(prefix));
+    if !names_session && !PARSE_MARKERS.iter().any(|marker| contains(line, marker)) {
         return Signal::Pass;
     }
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
@@ -239,9 +261,82 @@ fn classify(line: &[u8]) -> Signal {
             .as_str()
             .is_some_and(|error| error.contains(LIMIT_MESSAGE));
     if limited {
-        Signal::LimitReached { resets_at: None }
+        return Signal::LimitReached {
+            resets_at: None,
+            session: conversation(result),
+        };
+    }
+    conversation(result)
+        .or_else(|| conversation(&value))
+        .map_or(Signal::Pass, Signal::SessionId)
+}
+
+/// agy reads flags Go-style: one or two dashes, and a value after `=` or as the next argument.
+fn flag_name(arg: &str) -> Option<(&str, Option<&str>)> {
+    let name = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    Some(match name.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (name, None),
+    })
+}
+
+const CONVERSATION_FLAGS: [&str; 3] = ["conversation", "resume", "r"];
+const CONTINUE_FLAGS: [&str; 2] = ["continue", "c"];
+
+/// The arguments without any flag that picks a conversation, and the conversation id one of them named.
+fn strip_conversation_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
+    let mut rest = Vec::new();
+    let mut session = None;
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        match arg.to_str().and_then(flag_name) {
+            Some((name, value)) if CONVERSATION_FLAGS.contains(&name) => {
+                let value = value.map(str::to_owned).or_else(|| {
+                    iter.next_if(|next| !next.to_str().is_some_and(|n| n.starts_with('-')))
+                        .and_then(|next| next.to_str())
+                        .map(str::to_owned)
+                });
+                session = value.or(session);
+            }
+            Some((name, _)) if CONTINUE_FLAGS.contains(&name) => {}
+            _ => rest.push(arg.clone()),
+        }
+    }
+    (rest, session)
+}
+
+fn session_id_arg(args: &[OsString]) -> Option<String> {
+    strip_conversation_flags(args).1
+}
+
+fn continues(args: &[OsString]) -> bool {
+    args.iter()
+        .filter_map(|arg| arg.to_str().and_then(flag_name))
+        .any(|(name, _)| CONVERSATION_FLAGS.contains(&name) || CONTINUE_FLAGS.contains(&name))
+}
+
+/// The same start, prompt included, on the stopped conversation: the turn that hit the limit runs again.
+fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
+    let mut resumed = strip_conversation_flags(args).0;
+    resumed.push("--conversation".into());
+    resumed.push(session_id.into());
+    resumed
+}
+
+/// The prompt is an argument, or with `--input-format stream-json` the replayed host message, so nothing more is sent.
+fn continue_line(_session_id: &str) -> Vec<u8> {
+    Vec::new()
+}
+
+/// With `--input-format stream-json` each host line is one turn: the latest is the one the limit stopped.
+fn replay(line: &[u8]) -> Replay {
+    if serde_json::from_slice::<Value>(line).is_ok_and(|value| value.is_object()) {
+        Replay::Keep {
+            slot: "turn",
+            request_id: String::new(),
+        }
     } else {
-        Signal::Pass
+        Replay::No
     }
 }
 
@@ -348,6 +443,7 @@ mod tests {
     const USAGE: &str = include_str!("../tests/fixtures/antigravity_usage.json");
     const RESULT_LIMIT: &str = include_str!("../tests/fixtures/antigravity_result_limit.json");
     const RESULT_PROSE: &str = include_str!("../tests/fixtures/antigravity_result_prose.json");
+    const CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
     const FAR_RESET: i64 = 4_102_444_800;
     const FAR_WEEK: i64 = 4_103_049_600;
 
@@ -409,23 +505,57 @@ mod tests {
     }
 
     #[test]
-    fn the_quota_error_result_is_a_limit_and_prose_about_it_is_not() {
-        assert_eq!(
-            classify(RESULT_LIMIT.as_bytes()),
-            Signal::LimitReached { resets_at: None }
-        );
+    fn the_quota_error_names_its_conversation_and_prose_about_it_is_not_a_limit() {
+        let limit = || Signal::LimitReached {
+            resets_at: None,
+            session: Some(CONVERSATION.to_owned()),
+        };
+        assert_eq!(classify(RESULT_LIMIT.as_bytes()), limit());
         let bare =
             serde_json::from_str::<Value>(RESULT_LIMIT).expect("fixture")["result"].to_string();
+        assert_eq!(classify(bare.as_bytes()), limit());
+        let session = || Signal::SessionId(CONVERSATION.to_owned());
+        assert_eq!(classify(RESULT_PROSE.as_bytes()), session());
         assert_eq!(
-            classify(bare.as_bytes()),
-            Signal::LimitReached { resets_at: None }
+            classify(
+                format!(r#"{{"event":"init","conversation_id":"{CONVERSATION}"}}"#).as_bytes()
+            ),
+            session()
         );
-        assert_eq!(classify(RESULT_PROSE.as_bytes()), Signal::Pass);
         assert_eq!(classify(b"remaining_fraction but not json"), Signal::Pass);
         assert_eq!(
-            classify(br#"{"event":"init","conversation_id":"x"}"#),
+            classify(br#"{"event":"step_update","step_update":{"conversation_id":"x"}}"#),
             Signal::Pass
         );
+    }
+
+    #[test]
+    fn a_resumed_start_keeps_the_prompt_and_names_only_the_stopped_conversation() {
+        let original = args(&[
+            "-p",
+            "hi",
+            "--conversation",
+            "old",
+            "-c",
+            "--continue=true",
+            "-r=older",
+            "--output-format",
+            "stream-json",
+        ]);
+        assert!(continues(&original));
+        assert_eq!(session_id_arg(&original).as_deref(), Some("older"));
+        assert_eq!(
+            resume_args(&original, CONVERSATION),
+            args(&[
+                "-p",
+                "hi",
+                "--output-format",
+                "stream-json",
+                "--conversation",
+                CONVERSATION
+            ])
+        );
+        assert!(!continues(&args(&["-p", "hi"])));
     }
 
     #[test]

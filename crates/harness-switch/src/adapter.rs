@@ -14,6 +14,8 @@ pub enum Signal {
     Rejected(UsageUpdate),
     LimitReached {
         resets_at: Option<i64>,
+        /// The session the limit stopped, when the limit line names it.
+        session: Option<String>,
     },
     SessionId(String),
     ReplayResponse(String),

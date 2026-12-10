@@ -10,11 +10,12 @@ use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch;
 use crate::machine::{Machine, Step};
+use crate::observe;
 use crate::proc;
 use crate::rank;
 use crate::sessions::Sessions;
 use crate::store::Store;
-use crate::usage::{AccountId, UsageUpdate};
+use crate::usage::{self, AccountId, UsageUpdate};
 
 struct ReplayEntry {
     slot: &'static str,
@@ -247,7 +248,11 @@ impl Supervisor<'_> {
                 self.bind();
             }
             Signal::Rejected(update) => self.update_usage(update.clone()),
-            Signal::SessionId(session) => {
+            Signal::SessionId(session)
+            | Signal::LimitReached {
+                session: Some(session),
+                ..
+            } => {
                 self.session = Some(session.clone());
                 self.bind();
             }
@@ -275,11 +280,12 @@ impl Supervisor<'_> {
     /// Moves the session to the best account not yet tried. `None` leaves the current child running.
     fn switch(&mut self, resets_at: Option<i64>) -> Option<Switched> {
         let now = clock::now();
-        if resets_at.is_some() {
-            self.update_usage(UsageUpdate {
-                blocked_until: resets_at,
-                ..UsageUpdate::default()
-            });
+        if let Some(current) = self.setup.accounts.iter().find(|a| a.id == self.account) {
+            let limit = Signal::LimitReached {
+                resets_at,
+                session: None,
+            };
+            observe::record(self.store, current, limit);
         }
         let Some(session) = self.session.clone() else {
             self.store.log(
@@ -300,6 +306,15 @@ impl Supervisor<'_> {
         );
         let Some(next_id) = picked.cloned() else {
             self.store.log(now, "no-account-left");
+            let free_at = usage::pool(&usages, now)
+                .all_out_until
+                .map_or_else(String::new, |at| {
+                    format!("; the first account frees up at {}", clock::rfc3339(at))
+                });
+            eprintln!(
+                "harness-switch: no other {} account has usage left, so the session stops here{free_at}",
+                self.adapter.name
+            );
             return None;
         };
         let next = self
