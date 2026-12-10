@@ -24,7 +24,7 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
             let reported = update.blocked_until;
             (update, reported)
         }
-        Signal::LimitReached { resets_at } => (UsageUpdate::default(), resets_at),
+        Signal::LimitReached { resets_at, .. } => (UsageUpdate::default(), resets_at),
         _ => return None,
     };
     let mut windows = current.windows.clone();
@@ -142,6 +142,7 @@ mod tests {
         let update = update_for(
             Signal::LimitReached {
                 resets_at: Some(NOW + 50),
+                session: None,
             },
             &Usage::default(),
             NOW,
@@ -155,7 +156,14 @@ mod tests {
             ("primary", window(1.0, NOW + 400)),
             ("secondary", window(0.2, NOW + 9_000)),
         ]);
-        let update = update_for(Signal::LimitReached { resets_at: None }, &seen, NOW);
+        let update = update_for(
+            Signal::LimitReached {
+                resets_at: None,
+                session: None,
+            },
+            &seen,
+            NOW,
+        );
         assert_eq!(update.and_then(|u| u.blocked_until), Some(NOW + 400));
     }
 
@@ -174,7 +182,10 @@ mod tests {
     #[test]
     fn a_limit_with_nothing_known_waits_a_short_while() {
         let update = update_for(
-            Signal::LimitReached { resets_at: None },
+            Signal::LimitReached {
+                resets_at: None,
+                session: None,
+            },
             &Usage::default(),
             NOW,
         );

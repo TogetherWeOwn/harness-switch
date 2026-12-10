@@ -301,13 +301,20 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             0
         }
         _ if args.iter().any(|arg| arg.contains("json")) => {
-            emit(r#"{"event":"init","conversation_id":"c"}"#);
+            // The limit fixture's conversation, so a resumed run continues the one that hit the limit.
+            let conversation = flag_value(args, "--conversation")
+                .unwrap_or_else(|| "5f4f5ae2-9519-40ca-add4-f76886ed463d".to_owned());
+            if args.iter().any(|arg| arg == "stream-json") {
+                emit(&format!(
+                    r#"{{"event":"init","conversation_id":"{conversation}"}}"#
+                ));
+            }
             if behavior == "limited" {
                 emit(AGY_RESULT_LIMIT);
                 return 1;
             }
             emit(&format!(
-                r#"{{"event":"result","result":{{"status":"SUCCESS","response":"ok from {name}"}}}}"#
+                r#"{{"event":"result","result":{{"conversation_id":"{conversation}","status":"SUCCESS","response":"ok from {name}"}}}}"#
             ));
             0
         }

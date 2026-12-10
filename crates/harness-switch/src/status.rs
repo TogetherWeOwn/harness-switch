@@ -112,7 +112,7 @@ pub fn report(
     let primes = sessions.primes(now);
     let cands = launch::candidates(setup, &usages, &census);
     let order = rank::order(&cands, &setup.rules, None, now);
-    let primes_here = adapter.switching.is_some();
+    let primes_here = adapter.switching.is_some() && adapter.usage_args.is_none();
     let prime = primes_here
         .then(|| launch::prime_candidate(setup, &cands, &primes, None, now))
         .flatten();

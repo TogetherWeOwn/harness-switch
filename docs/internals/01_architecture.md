@@ -24,7 +24,7 @@ The wrapper opens no sockets at all and links no HTTP client. The usage API, `cr
 
 ## Observe or switch is a property of the adapter
 
-An adapter with `switching: None` (Codex, Antigravity) is observed, never switched: its JSON-lines stdout is copied line for line while usage and limit lines are recorded, and its stdin and stderr are the CLI's own. A CLI gets `Some(Switching)` only after resuming a session on another account is proven for it. For Codex it is not, so a limit marks the account blocked and the next launch picks another.
+An adapter with `switching: None` (Codex) is observed, never switched: its JSON-lines stdout is copied line for line while usage and limit lines are recorded, and its stdin and stderr are the CLI's own. A CLI gets `Some(Switching)` only after resuming a session on another account is proven for it. For Codex it is not, so a limit marks the account blocked and the next launch picks another.
 
 ## The host sees the pool, in the CLI's own bytes
 

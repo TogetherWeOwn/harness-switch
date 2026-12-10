@@ -1,5 +1,6 @@
-//! Antigravity (`agy`) picks its account at launch from usage `agy usage --json` reports, like Codex never switches,
-//! and reaches a managed account's home only through the checked `--app_data_dir` override.
+//! Antigravity (`agy`) picks its account at launch from usage `agy usage --json` reports, reruns a conversation on
+//! the next account when one runs out of quota, and reaches a managed account's home only through the checked
+//! `--app_data_dir` override.
 
 use std::fs;
 use std::process::{Output, Stdio};
@@ -83,26 +84,77 @@ fn launch_refreshes_usage_through_agy_and_starts_on_the_account_with_room() {
     assert!(sandbox.decision_log().contains("pick account=acctB"));
 }
 
+const CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
+
 #[cfg(target_os = "linux")]
 #[test]
-fn a_quota_error_blocks_the_account_and_the_next_launch_uses_another() {
-    let sandbox = sandbox("agy-limited");
-    sandbox.set_behavior("acctA", "limited");
+fn a_quota_error_reruns_the_conversation_on_the_next_account() {
+    for format in ["stream-json", "json"] {
+        let sandbox = sandbox(&format!("agy-switch-{format}"));
+        sandbox.set_behavior("acctA", "limited");
+        let output = run(&sandbox, &["agy", "-p", "hi", "--output-format", format]);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        let stdout = text(&output.stdout);
+        assert!(stdout.contains("ok from acctB"), "{stdout}");
+        assert!(!stdout.contains("exhausted your quota"), "{stdout}");
+
+        assert_eq!(
+            sandbox.fake_note("acctB.args").lines().collect::<Vec<_>>(),
+            [
+                "--app_data_dir=../../homes/acctB",
+                "-p",
+                "hi",
+                "--output-format",
+                format,
+                "--conversation",
+                CONVERSATION
+            ]
+        );
+        let log = sandbox.decision_log();
+        assert!(
+            log.contains(&format!(
+                "switch from=acctA to=acctB session={CONVERSATION}"
+            )),
+            "{log}"
+        );
+        let until = sandbox.usage_of("acctA").blocked_until;
+        assert!(until.is_some_and(|until| until > harness_switch::clock::now()));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn with_every_account_out_the_run_stops_and_says_so_without_the_left_out_default() {
+    let sandbox = Sandbox::for_cli("agy-all-out", "antigravity");
+    let accounts = sandbox.data.join("accounts").join("antigravity");
+    for name in ["acctA", "acctB"] {
+        fs::create_dir_all(accounts.join(name)).expect("account home");
+        sandbox.set_behavior(name, "limited");
+    }
+    fs::create_dir_all(sandbox.home.join(".gemini").join("antigravity-cli")).expect("default home");
+    sandbox.write_raw_config(&format!(
+        "[antigravity]\nbinary = '{}'\ndefault_account = false\n",
+        crate::sandbox::fake_exe().display()
+    ));
     let output = run(
         &sandbox,
         &["agy", "-p", "hi", "--output-format", "stream-json"],
     );
     assert_eq!(output.status.code(), Some(1));
-    assert!(text(&output.stdout).contains("exhausted your quota"));
-    let until = sandbox
-        .usage_of("acctA")
-        .blocked_until
-        .expect("the limit blocks the account");
-    assert!(until > harness_switch::clock::now());
-    assert!(sandbox.fake_note("acctB.args").contains("usage"));
-
-    let next = run(&sandbox, &["antigravity", "-p", "hi"]);
-    assert!(text(&next.stdout).starts_with("acct=acctB\n"));
+    assert_eq!(
+        text(&output.stdout).matches("exhausted your quota").count(),
+        1
+    );
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("no other antigravity account can take this session"),
+        "{stderr}"
+    );
+    for name in ["acctA", "acctB"] {
+        assert!(sandbox.fake_note(&format!("{name}.args")).contains("-p"));
+    }
+    assert!(sandbox.fake_note("antigravity-cli.args").is_empty());
+    assert!(sandbox.decision_log().contains("no-account-left"));
 }
 
 #[cfg(target_os = "linux")]

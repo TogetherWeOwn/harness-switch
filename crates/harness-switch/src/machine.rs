@@ -60,7 +60,7 @@ impl Machine {
                     self.phase = Phase::Holding { held: vec![line] };
                     Step::Hold
                 }
-                Signal::LimitReached { resets_at } => Step::Switch {
+                Signal::LimitReached { resets_at, .. } => Step::Switch {
                     held: vec![line],
                     resets_at,
                 },
@@ -73,7 +73,7 @@ impl Machine {
                         self.phase = Phase::Holding { held };
                         Step::Hold
                     }
-                    Signal::LimitReached { resets_at } => Step::Switch { held, resets_at },
+                    Signal::LimitReached { resets_at, .. } => Step::Switch { held, resets_at },
                     _ => Step::Forward(held),
                 }
             }
@@ -103,7 +103,10 @@ mod tests {
     }
 
     fn limit() -> Signal {
-        Signal::LimitReached { resets_at: Some(7) }
+        Signal::LimitReached {
+            resets_at: Some(7),
+            session: None,
+        }
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub static ADAPTER: Adapter = Adapter {
     classify,
     rewrite,
     switching: Some(Switching {
+        moves: |_| true,
         session_id_arg,
         continues,
         resume_args,
@@ -317,6 +318,7 @@ fn classify(line: &[u8]) -> Signal {
                     .api_error_params
                     .and_then(|params| params.rate_limit_info)
                     .and_then(|info| info.blocked_until()),
+                session: None,
             }
         }
         "system" if parsed.subtype.as_deref() == Some("init") => {
@@ -541,7 +543,8 @@ mod tests {
         assert_eq!(
             classify(ASSISTANT_LIMIT.as_bytes()),
             Signal::LimitReached {
-                resets_at: Some(1_796_968_800)
+                resets_at: Some(1_796_968_800),
+                session: None,
             }
         );
     }

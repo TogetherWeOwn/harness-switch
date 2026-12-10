@@ -77,7 +77,7 @@ enum Priming {
 
 fn priming(adapter: &Adapter, args: &[OsString]) -> Priming {
     let reads_usage_and_binds_the_session =
-        adapter.switching.is_some() && (adapter.supervise)(args);
+        adapter.switching.is_some() && adapter.usage_args.is_none() && (adapter.supervise)(args);
     let continues = adapter
         .switching
         .as_ref()
@@ -236,7 +236,7 @@ pub fn launch(
         clock::now(),
     );
     if (adapter.supervise)(&args) {
-        return match &adapter.switching {
+        return match adapter.switching.as_ref().filter(|s| (s.moves)(&args)) {
             Some(switching) => {
                 supervise::run(adapter, switching, setup, store, sessions, args, account)
             }
