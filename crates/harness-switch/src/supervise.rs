@@ -277,7 +277,8 @@ impl Supervisor<'_> {
         }
     }
 
-    /// Moves the session to the best account not yet tried. `None` leaves the current child running.
+    /// Moves the session to the best account not yet tried. `None` before a pick leaves the current child running;
+    /// a new child that fails to start leaves none, and the host gets the held limit lines.
     fn switch(&mut self, resets_at: Option<i64>) -> Option<Switched> {
         let now = clock::now();
         if let Some(current) = self.setup.accounts.iter().find(|a| a.id == self.account) {
