@@ -6,8 +6,9 @@
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out`.
-//! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `~/.gemini`; it
-//! answers `usage --json`, `conversations list` and print mode, and writes `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`.
+//! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
+//! `~/.gemini`; it answers `usage --json`, `conversations list`, print mode and `acp`, and writes
+//! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`.
 //! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
 
 use std::env;
@@ -27,6 +28,7 @@ const CODEX_EXEC_FAILED: &str = include_str!("../fixtures/codex_exec_turn_failed
 const AGY_USAGE: &str = include_str!("../fixtures/antigravity_usage.json");
 const AGY_RESULT_LIMIT: &str = include_str!("../fixtures/antigravity_result_limit.json");
 const AGY_FLAG: &str = "--app_data_dir=";
+const AGY_CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
 
 fn emit(line: &str) {
     let mut out = io::stdout().lock();
@@ -256,7 +258,10 @@ fn folded(path: &Path) -> PathBuf {
 
 /// The home `agy` would use, and the arguments after the home flag.
 fn agy_home(raw: &[String]) -> (PathBuf, Vec<String>) {
-    let gemini = PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".gemini");
+    let gemini = flag_value(raw, "--gemini-dir").map_or_else(
+        || PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".gemini"),
+        PathBuf::from,
+    );
     match raw.first().and_then(|arg| arg.strip_prefix(AGY_FLAG)) {
         Some(_) if env::var_os("FAKE_IGNORE_APP_DATA_DIR").is_some() => {
             (gemini.join("antigravity-cli"), raw[1..].to_vec())
@@ -282,6 +287,49 @@ fn agy_conversations(home: &Path) -> i32 {
     0
 }
 
+/// `agy acp`: answers every request. A prompt streams one update, then ends the turn, or with `limited` fails with
+/// the quota error as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own error, such as quota).
+fn agy_acp(name: &str, dir: &Path) -> i32 {
+    let behavior = behavior_of(name, dir);
+    for line in io::stdin().lock().lines().map_while(Result::ok) {
+        append(&dir.join(format!("{name}.stdin")), &line);
+        let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
+        let id = request["id"].clone();
+        let reply = |result: serde_json::Value| {
+            emit(&serde_json::json!({"jsonrpc": "2.0", "result": result, "id": id}).to_string());
+        };
+        match request["method"].as_str() {
+            Some("session/new") => reply(serde_json::json!({"sessionId": AGY_CONVERSATION})),
+            Some("session/resume") => {
+                reply(serde_json::json!({"sessionId": request["params"]["sessionId"]}));
+            }
+            Some("session/prompt") => {
+                let limited = behavior == "limited";
+                let text = if limited { "partial" } else { "ok" };
+                emit(
+                    &serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": request["params"]["sessionId"],
+                        "update": {"sessionUpdate": "agent_message_chunk",
+                                   "content": {"type": "text", "text": format!("{text} from {name}")}}}})
+                    .to_string(),
+                );
+                if limited {
+                    emit(
+                        &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+                        "code": -32603, "message": "You have exhausted your quota on this model."}})
+                        .to_string(),
+                    );
+                } else {
+                    reply(serde_json::json!({"stopReason": "end_turn"}));
+                }
+            }
+            Some(_) if !id.is_null() => reply(serde_json::json!({})),
+            _ => {}
+        }
+    }
+    0
+}
+
 fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
     let bus = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
     let _ = fs::write(
@@ -292,6 +340,7 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         None => login(dir, home, args),
         Some("conversations") => agy_conversations(home),
+        Some("acp") => agy_acp(name, dir),
         Some("usage") if behavior == "signed-out" => {
             eprintln!("Error: Please sign in to view account usage.");
             1
@@ -302,8 +351,8 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
         }
         _ if args.iter().any(|arg| arg.contains("json")) => {
             // The limit fixture's conversation, so a resumed run continues the one that hit the limit.
-            let conversation = flag_value(args, "--conversation")
-                .unwrap_or_else(|| "5f4f5ae2-9519-40ca-add4-f76886ed463d".to_owned());
+            let conversation =
+                flag_value(args, "--conversation").unwrap_or_else(|| AGY_CONVERSATION.to_owned());
             if args.iter().any(|arg| arg == "stream-json") {
                 emit(&format!(
                     r#"{{"event":"init","conversation_id":"{conversation}"}}"#

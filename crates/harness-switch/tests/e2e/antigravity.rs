@@ -7,7 +7,7 @@ use std::process::{Output, Stdio};
 
 use harness_switch::usage::{AccountId, UsageUpdate, Window};
 
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Host, Sandbox};
 
 const FAR_RESET: i64 = 4_102_444_800;
 const FAR_WEEK: i64 = 4_103_049_600;
@@ -220,37 +220,86 @@ fn account_add_says_so_when_the_sign_in_did_not_land() {
     );
 }
 
+/// The JSON-RPC id of a host line, or null.
+fn id_of(line: &str) -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(line).unwrap_or_default()["id"].clone()
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn a_caller_that_names_its_own_agy_home_runs_untouched_with_no_pick() {
-    let sandbox = Sandbox::for_cli("agy-caller-home", "antigravity");
-    sandbox.install_fake_as("agy");
-    let home = sandbox.home_of("acctA");
-    fs::create_dir_all(&home).expect("home");
-    let agy = sandbox
-        .bin
-        .join(format!("agy{}", std::env::consts::EXE_SUFFIX));
-    sandbox.write_raw_config(&format!(
-        "[antigravity]\nbinary = '{}'\nhomes = ['{}']\n",
-        agy.display(),
-        home.display()
-    ));
-    let acp = [
-        "acp",
-        "--gemini-dir",
-        "/profile",
-        "--app-data-dir",
-        "antigravity-acp",
-    ];
-    let mut args = vec!["agy"];
-    args.extend(acp);
-    let output = run(&sandbox, &args);
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
-    assert_eq!(sandbox.fake_note("antigravity-cli.args"), acp.join("\n"));
-    assert!(
-        sandbox.fake_note("acctA.args").is_empty(),
-        "no refresh, no pick"
+fn an_acp_turn_that_runs_out_carries_on_on_the_next_account_in_the_apps_own_folder() {
+    let sandbox = sandbox("agy-acp");
+    sandbox.set_behavior("acctA", "limited");
+    let profile = sandbox.home.join("profile");
+    let mut command = sandbox.wrapper(&[]);
+    command
+        .args(["agy", "acp", "--gemini-dir"])
+        .arg(&profile)
+        .args(["--app-data-dir", "antigravity-acp"]);
+    let mut host = Host::start(command);
+    let initialize =
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#;
+    let prompt = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{{"sessionId":"{CONVERSATION}","prompt":[]}}}}"#
     );
-    assert!(sandbox.decision_log().is_empty());
+    host.send(initialize);
+    host.send(
+        r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#,
+    );
+    host.send(&prompt);
+    host.read_until("the prompt's answer", |line| id_of(line) == 2);
+    let (lines, status) = host.finish();
+
+    assert_eq!(status.code(), Some(0), "{lines:#?}");
+    for id in 0..=2 {
+        assert_eq!(
+            lines.iter().filter(|line| id_of(line) == id).count(),
+            1,
+            "{lines:#?}"
+        );
+    }
+    let answer = lines.iter().find(|line| id_of(line) == 2).expect("answer");
+    assert!(answer.contains("end_turn"), "{answer}");
+    assert!(
+        lines.iter().any(|line| line.contains("ok from acctB")),
+        "{lines:#?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("exhausted your quota")),
+        "{lines:#?}"
+    );
+
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    let b_lines: Vec<_> = b_stdin.lines().collect();
+    assert_eq!(b_lines.len(), 3, "{b_lines:#?}");
+    assert_eq!(b_lines[0], initialize);
+    let resume: serde_json::Value = serde_json::from_str(b_lines[1]).expect("json");
+    assert_eq!(resume["method"], "session/resume");
+    assert_eq!(resume["params"]["sessionId"], CONVERSATION);
+    assert_eq!(resume["params"]["cwd"], "/w");
+    assert_eq!(b_lines[2], prompt);
+    let profile = profile.display().to_string();
+    assert_eq!(
+        sandbox.fake_note("acctB.args").lines().collect::<Vec<_>>(),
+        [
+            "--app_data_dir=../../homes/acctB",
+            "acp",
+            "--gemini-dir",
+            &profile
+        ]
+    );
+
+    let log = sandbox.decision_log();
+    assert!(
+        log.contains(&format!(
+            "switch from=acctA to=acctB session={CONVERSATION}"
+        )),
+        "{log}"
+    );
+    let until = sandbox.usage_of("acctA").blocked_until;
+    assert!(until.is_some_and(|until| until > harness_switch::clock::now()));
 }
 
 #[cfg(target_os = "linux")]

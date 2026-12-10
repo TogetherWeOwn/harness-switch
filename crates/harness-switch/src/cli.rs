@@ -75,7 +75,8 @@ fn help_request(rest: &[OsString]) -> Result<Option<Command>, String> {
     }
 }
 
-/// Parses `argv`. A program name of `harness-switch-<cli>` (a symlink) runs `<cli>` with every argument untouched.
+/// Parses `argv`. A program name of `harness-switch-<cli>`, or the CLI's own name (`agy` for apps that accept only
+/// that name), runs `<cli>` with every argument untouched.
 pub fn parse(argv: &[OsString]) -> Result<Command, String> {
     let program = argv
         .first()
@@ -84,7 +85,10 @@ pub fn parse(argv: &[OsString]) -> Result<Command, String> {
         .and_then(|stem| stem.to_str())
         .unwrap_or_default();
     let rest = argv.get(1..).unwrap_or_default();
-    if let Some(cli) = program.strip_prefix(SYMLINK_PREFIX)
+    let cli = program
+        .strip_prefix(SYMLINK_PREFIX)
+        .or_else(|| adapter::lookup(program).map(|_| program));
+    if let Some(cli) = cli
         && !cli.is_empty()
     {
         return Ok(Command::Run {
@@ -146,6 +150,13 @@ mod tests {
             Ok(Command::Run {
                 cli: "claude".into(),
                 args: argv(&["status", "account"])
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["/opt/hs/bin/agy", "acp", "--help"])),
+            Ok(Command::Run {
+                cli: "agy".into(),
+                args: argv(&["acp", "--help"])
             })
         );
     }

@@ -18,17 +18,26 @@ pub enum Signal {
         session: Option<String>,
     },
     SessionId(String),
-    ReplayResponse(String),
+    /// The answer to a host request, and the session it names.
+    Response {
+        id: String,
+        session: Option<String>,
+    },
     /// A turn finished: the session is active, so its account binding stays fresh.
     TurnEnd,
 }
 
 /// Whether a stdin line must be replayed to a new child after a switch.
-/// Only the latest line per `slot` is kept, in first-seen order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Replay {
+    /// Setup the new child needs too. Only the latest line per `slot` is kept, in first-seen order, and the new
+    /// child's answer is not shown to the host, which already has one.
     Keep {
-        slot: &'static str,
+        slot: String,
+        request_id: String,
+    },
+    /// A request the host still waits on. Sent again as it is until its answer reaches the host.
+    Pending {
         request_id: String,
     },
     No,
@@ -44,14 +53,17 @@ pub struct Switching {
     pub resume_args: fn(&[OsString], &str) -> Vec<OsString>,
     pub continue_line: fn(&str) -> Vec<u8>,
     pub replay: fn(&[u8]) -> Replay,
+    /// A kept line as the new child gets it, given the session it moves.
+    pub reopen: fn(&[u8], &str) -> Vec<u8>,
 }
 
 /// How a CLI is pointed at an account home.
 pub enum HomeVia {
     /// The CLI reads its home from this environment variable.
     Env(&'static str),
-    /// The CLI has no such variable: this sets whatever arguments and environment do the same, or says why it cannot.
-    Custom(fn(&mut Command, &Path) -> Result<(), String>),
+    /// The CLI has no such variable: this adds the caller's arguments with whatever arguments and environment pick
+    /// the home, or says why it cannot.
+    Custom(fn(&mut Command, &Path, &[OsString]) -> Result<(), String>),
 }
 
 /// Everything that differs between vendor CLIs. One static entry per CLI.
@@ -95,11 +107,10 @@ impl Adapter {
         }
         match self.home {
             HomeVia::Env(name) => {
-                command.env(name, home);
+                command.env(name, home).args(args);
             }
-            HomeVia::Custom(point) => point(&mut command, home)?,
+            HomeVia::Custom(point) => point(&mut command, home, args)?,
         }
-        command.args(args);
         Ok(command)
     }
 }
