@@ -312,7 +312,7 @@ impl Supervisor<'_> {
                     format!("; the first account frees up at {}", clock::rfc3339(at))
                 });
             eprintln!(
-                "harness-switch: no other {} account has usage left, so the session stops here{free_at}",
+                "harness-switch: no other {} account can take this session, so it stops here{free_at}",
                 self.adapter.name
             );
             return None;
@@ -332,6 +332,9 @@ impl Supervisor<'_> {
         );
         self.tried.push(next_id.clone());
         let resumed = (self.switching.resume_args)(&self.args, &session);
+        // The old CLI stops first: both share the session's files, and it may still be writing them.
+        self.shared.pid.store(0, Ordering::SeqCst);
+        proc::terminate(&mut self.child);
         let spawned = match spawn(self.adapter, self.setup, next, &resumed) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -342,9 +345,6 @@ impl Supervisor<'_> {
                 return None;
             }
         };
-
-        self.shared.pid.store(0, Ordering::SeqCst);
-        proc::terminate(&mut self.child);
 
         let mut link = lock(&self.shared.link);
         let mut replayed = Vec::new();

@@ -39,6 +39,7 @@ pub static ADAPTER: Adapter = Adapter {
     classify,
     rewrite,
     switching: Some(Switching {
+        moves,
         session_id_arg,
         continues,
         resume_args,
@@ -323,21 +324,19 @@ fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
     resumed
 }
 
-/// The prompt is an argument, or with `--input-format stream-json` the replayed host message, so nothing more is sent.
+/// A prompt given as an argument reruns with the resumed start. With `--input-format stream-json` the host sends its
+/// turns on stdin, and which one the limit stopped is unknown, so that start is only observed.
+fn moves(args: &[OsString]) -> bool {
+    flag_value(args, "--input-format") != Some("stream-json")
+}
+
+/// The prompt is an argument of the resumed start, so nothing more is sent.
 fn continue_line(_session_id: &str) -> Vec<u8> {
     Vec::new()
 }
 
-/// With `--input-format stream-json` each host line is one turn: the latest is the one the limit stopped.
-fn replay(line: &[u8]) -> Replay {
-    if serde_json::from_slice::<Value>(line).is_ok_and(|value| value.is_object()) {
-        Replay::Keep {
-            slot: "turn",
-            request_id: String::new(),
-        }
-    } else {
-        Replay::No
-    }
+fn replay(_line: &[u8]) -> Replay {
+    Replay::No
 }
 
 /// The window a Gemini bucket counts toward, which gates `agy`'s default models. Other buckets are not ranked on.
@@ -556,6 +555,14 @@ mod tests {
             ])
         );
         assert!(!continues(&args(&["-p", "hi"])));
+        assert!(moves(&original));
+        assert!(!moves(&args(&[
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json"
+        ])));
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub static ADAPTER: Adapter = Adapter {
     classify,
     rewrite,
     switching: Some(Switching {
+        moves: |_| true,
         session_id_arg,
         continues,
         resume_args,

@@ -169,9 +169,9 @@ Switching needs `--input-format stream-json` and `--output-format stream-json`, 
 3. It replays your tool's setup messages (`initialize` and later model or permission changes), drops the duplicate replies, and sends the message `continue`.
 4. The answer streams to your tool as if nothing happened, in the same session.
 
-If no account is left, your tool gets the CLI's own limit message, with the time the first account comes back, and harness-switch says on stderr that no other account has usage left.
+If no account is left, your tool gets the CLI's own limit message, with the time the first account comes back, and harness-switch says on stderr that no other account can take the session.
 
-Antigravity switches in print mode with json or stream-json output (`agy -p <prompt> --output-format stream-json`). Every account shares `conversations/` and `brain/`, so on `agy`'s quota message harness-switch stops `agy`, marks the account blocked, and starts the same command on the best account not yet tried with `--conversation <id>`: the turn that hit the limit runs again in the same conversation. With `--input-format stream-json` it sends your tool's latest message again instead.
+Antigravity switches in print mode with json or stream-json output (`agy -p <prompt> --output-format stream-json`). Every account shares `conversations/` and `brain/`, so on `agy`'s quota message harness-switch stops `agy`, marks the account blocked, and starts the same command on the best account not yet tried with `--conversation <id>`: the turn that hit the limit runs again in the same conversation. Your tool sees the cut-off output, then a second `init` event and the rerun. With `--input-format stream-json` harness-switch cannot tell which message the limit stopped, so that mode only marks the account blocked, as a text-output start does.
 
 ## What your tool sees
 
@@ -184,7 +184,7 @@ Your tool talks to harness-switch as it would to the CLI: the same commands, fla
 ## Known limits
 
 - The reply that hits the limit is cut off. The next account continues from the saved session after the message `continue`, so the model sees the cut and picks up from there.
-- Any other mode (the interactive terminal UI, `-p` with text output, `agy acp`) picks the account at start only and cannot switch mid-session.
+- Any other mode (the interactive terminal UI, `-p` with text output, `agy acp`, `agy` with `--input-format stream-json`) picks the account at start only and cannot switch mid-session.
 - Codex never switches mid-session. When an account hits its limit the turn ends with Codex's own limit message, and the next launch uses another account. Only the account-wide limit blocks an account; a limit on a single model does not.
 - Usage is known only for accounts that have run through harness-switch in stream-json mode (Codex: `app-server` or `exec --json`). A fresh account shows no data until its first run. Antigravity is the exception: harness-switch asks `agy usage --json` before a launch and on `status`.
 - Antigravity ranks only on the Gemini quota. A session on a Claude or GPT model in `agy` is ranked by the Gemini buckets, and its own quota message still blocks the account.

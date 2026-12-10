@@ -147,7 +147,7 @@ fn with_every_account_out_the_run_stops_and_says_so_without_the_left_out_default
     );
     let stderr = text(&output.stderr);
     assert!(
-        stderr.contains("no other antigravity account has usage left"),
+        stderr.contains("no other antigravity account can take this session"),
         "{stderr}"
     );
     for name in ["acctA", "acctB"] {
