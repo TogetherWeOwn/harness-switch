@@ -211,13 +211,21 @@ fn record(sessions: &Sessions, session: Option<&str>, account: &AccountId, now: 
 }
 
 /// Where `binary` resolves the way a spawn finds it: as given when it names a folder, else the first match on `PATH`.
+/// Windows looks in the running program's own folder before `PATH`.
 fn resolve(binary: &Path) -> Option<PathBuf> {
     if binary.components().count() > 1 {
         return Some(binary.to_path_buf());
     }
     let mut named = binary.as_os_str().to_owned();
     named.push(std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(&std::env::var_os("PATH")?)
+    let own_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .filter(|_| cfg!(windows));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    own_dir
+        .into_iter()
+        .chain(std::env::split_paths(&path))
         .flat_map(|dir| [dir.join(binary), dir.join(&named)])
         .find(|candidate| candidate.is_file())
 }

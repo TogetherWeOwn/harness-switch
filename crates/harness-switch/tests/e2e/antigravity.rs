@@ -2,12 +2,15 @@
 //! the next account when one runs out of quota, and reaches a managed account's home only through the checked
 //! `--app_data_dir` override.
 
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::process::{Output, Stdio};
 
 use harness_switch::usage::{AccountId, UsageUpdate, Window};
 
-use crate::sandbox::{Host, Sandbox};
+#[cfg(target_os = "linux")]
+use crate::sandbox::Host;
+use crate::sandbox::Sandbox;
 
 const FAR_RESET: i64 = 4_102_444_800;
 const FAR_WEEK: i64 = 4_103_049_600;
@@ -221,6 +224,7 @@ fn account_add_says_so_when_the_sign_in_did_not_land() {
 }
 
 /// The JSON-RPC id of a host line, or null.
+#[cfg(target_os = "linux")]
 fn id_of(line: &str) -> serde_json::Value {
     serde_json::from_str::<serde_json::Value>(line).unwrap_or_default()["id"].clone()
 }

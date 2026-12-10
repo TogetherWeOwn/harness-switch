@@ -189,7 +189,7 @@ It never reads a token and opens no network connection.
 Usage:
   harness-switch <cli> [args...]          run the CLI on the best account
   harness-switch-<cli> [args...]          the same, through a link
-  agy [args...]                           the same, through a link named agy
+  <cli> [args...]                         the same, through a link named <cli>
   harness-switch status [<cli>] [--json]  usage per account, next pick
   harness-switch account add <cli> <name> add an account, sign it in
   harness-switch account list [<cli>]     list accounts and their homes
