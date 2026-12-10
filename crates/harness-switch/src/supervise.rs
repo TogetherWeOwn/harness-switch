@@ -18,19 +18,21 @@ use crate::store::Store;
 use crate::usage::{self, AccountId, UsageUpdate};
 
 struct ReplayEntry {
-    slot: &'static str,
+    slot: String,
     request_id: String,
     line: Vec<u8>,
 }
 
-/// The latest host line of each replayable kind, in the order the kinds first appeared.
+/// The latest host line of each replayable kind, in the order the kinds first appeared, and the host requests
+/// still waiting on an answer.
 #[derive(Default)]
 struct ReplayLog {
     entries: Vec<ReplayEntry>,
+    pending: Vec<(String, Vec<u8>)>,
 }
 
 impl ReplayLog {
-    fn record(&mut self, slot: &'static str, request_id: String, line: Vec<u8>) {
+    fn record(&mut self, slot: String, request_id: String, line: Vec<u8>) {
         match self.entries.iter_mut().find(|entry| entry.slot == slot) {
             Some(entry) => {
                 entry.request_id = request_id;
@@ -109,8 +111,14 @@ fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
         }
         let replay = replay_of(&line);
         let mut link = lock(&shared.link);
-        if let Replay::Keep { slot, request_id } = replay {
-            link.replay.record(slot, request_id, with_newline(&line));
+        match replay {
+            Replay::Keep { slot, request_id } => {
+                link.replay.record(slot, request_id, with_newline(&line));
+            }
+            Replay::Pending { request_id } => {
+                link.replay.pending.push((request_id, with_newline(&line)))
+            }
+            Replay::No => {}
         }
         if let Some(stdin) = link.stdin.as_mut() {
             // A failed write means the child is gone or being replaced; a switch replays what matters.
@@ -205,8 +213,20 @@ impl Supervisor<'_> {
             }
             let signal = (self.adapter.classify)(&line);
             self.record(&signal);
+            let answered = match &signal {
+                Signal::Response { id, .. } => Some(id.clone()),
+                _ => None,
+            };
             let delivered = match self.machine.step(signal, std::mem::take(&mut line)) {
-                Step::Forward(lines) => self.emit(&mut out, &lines),
+                Step::Forward(lines) => {
+                    if let Some(id) = answered {
+                        lock(&self.shared.link)
+                            .replay
+                            .pending
+                            .retain(|(pending, _)| *pending != id);
+                    }
+                    self.emit(&mut out, &lines)
+                }
                 Step::Hold | Step::Drop => Ok(()),
                 Step::Switch { held, resets_at } => match self.switch(resets_at) {
                     Some(switched) => {
@@ -214,7 +234,11 @@ impl Supervisor<'_> {
                         reader = switched.reader;
                         Ok(())
                     }
-                    None => self.emit(&mut out, &held),
+                    None => {
+                        // The limit answered what the host waited on, so nothing is left to send again.
+                        lock(&self.shared.link).replay.pending.clear();
+                        self.emit(&mut out, &held)
+                    }
                 },
             };
             if delivered.is_err() {
@@ -256,7 +280,14 @@ impl Supervisor<'_> {
                 self.session = Some(session.clone());
                 self.bind();
             }
-            Signal::TurnEnd => self.bind(),
+            Signal::Response {
+                session: Some(session),
+                ..
+            } => {
+                self.session = Some(session.clone());
+                self.bind();
+            }
+            Signal::TurnEnd | Signal::Response { .. } => self.bind(),
             _ => {}
         }
     }
@@ -351,12 +382,14 @@ impl Supervisor<'_> {
         let mut replayed = Vec::new();
         let mut stdin = spawned.stdin;
         for entry in &link.replay.entries {
-            let _ = stdin.write_all(&entry.line);
+            let _ = stdin.write_all(&(self.switching.reopen)(&entry.line, &session));
             replayed.push(entry.request_id.clone());
         }
-        let _ = stdin
-            .write_all(&(self.switching.continue_line)(&session))
-            .and_then(|()| stdin.flush());
+        let _ = stdin.write_all(&(self.switching.continue_line)(&session));
+        for (_, line) in &link.replay.pending {
+            let _ = stdin.write_all(line);
+        }
+        let _ = stdin.flush();
         // Dropping stdin tells the child the host is done, as the host already told the old one.
         link.stdin = (!link.host_closed).then_some(stdin);
         drop(link);
@@ -382,9 +415,9 @@ mod tests {
     #[test]
     fn replay_log_keeps_the_latest_line_per_slot_in_first_seen_order() {
         let mut log = ReplayLog::default();
-        log.record("initialize", "1".into(), b"init\n".to_vec());
-        log.record("set_model", "2".into(), b"model-a\n".to_vec());
-        log.record("set_model", "3".into(), b"model-b\n".to_vec());
+        log.record("initialize".into(), "1".into(), b"init\n".to_vec());
+        log.record("set_model".into(), "2".into(), b"model-a\n".to_vec());
+        log.record("set_model".into(), "3".into(), b"model-b\n".to_vec());
         let lines: Vec<_> = log
             .entries
             .iter()

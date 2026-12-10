@@ -49,7 +49,7 @@ impl Machine {
     }
 
     pub fn step(&mut self, signal: Signal, line: Vec<u8>) -> Step {
-        if let Signal::ReplayResponse(id) = &signal
+        if let Signal::Response { id, .. } = &signal
             && self.swallow.remove(id)
         {
             return Step::Drop;
@@ -188,7 +188,10 @@ mod tests {
     fn responses_to_replayed_requests_are_dropped_once() {
         let mut machine = Machine::new();
         machine.swallow(["init-1".to_owned()]);
-        let response = || Signal::ReplayResponse("init-1".to_owned());
+        let response = || Signal::Response {
+            id: "init-1".to_owned(),
+            session: None,
+        };
         assert_eq!(machine.step(response(), line("x")), Step::Drop);
         assert_eq!(
             machine.step(response(), line("y")),
@@ -202,7 +205,13 @@ mod tests {
         machine.swallow(["init-1".to_owned()]);
         machine.step(rejected(), line("r"));
         assert_eq!(
-            machine.step(Signal::ReplayResponse("init-1".to_owned()), line("x")),
+            machine.step(
+                Signal::Response {
+                    id: "init-1".to_owned(),
+                    session: None
+                },
+                line("x")
+            ),
             Step::Drop
         );
         assert_eq!(

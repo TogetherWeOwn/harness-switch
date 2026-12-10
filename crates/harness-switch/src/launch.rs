@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::adapter::{self, Adapter};
@@ -209,6 +210,33 @@ fn record(sessions: &Sessions, session: Option<&str>, account: &AccountId, now: 
     }
 }
 
+/// Where `binary` resolves the way a spawn finds it: as given when it names a folder, else the first match on `PATH`.
+/// Windows looks in the running program's own folder before `PATH`.
+fn resolve(binary: &Path) -> Option<PathBuf> {
+    if binary.components().count() > 1 {
+        return Some(binary.to_path_buf());
+    }
+    let mut named = binary.as_os_str().to_owned();
+    named.push(std::env::consts::EXE_SUFFIX);
+    let own_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .filter(|_| cfg!(windows));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    own_dir
+        .into_iter()
+        .chain(std::env::split_paths(&path))
+        .flat_map(|dir| [dir.join(binary), dir.join(&named)])
+        .find(|candidate| candidate.is_file())
+}
+
+/// A launcher named like the CLI (`agy`) that finds itself as the CLI would start itself without end.
+fn is_self(binary: &Path) -> bool {
+    let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+    let me = std::env::current_exe().ok().and_then(|exe| canonical(&exe));
+    me.is_some() && resolve(binary).and_then(|found| canonical(&found)) == me
+}
+
 /// Starts the real CLI on the chosen account and returns the exit code to use.
 pub fn launch(
     adapter: &'static Adapter,
@@ -217,6 +245,15 @@ pub fn launch(
     sessions: &Sessions,
     args: Vec<OsString>,
 ) -> i32 {
+    if is_self(&setup.binary) {
+        eprintln!(
+            "harness-switch: `{}` is harness-switch itself; set `binary` under [{}] to the real {}",
+            setup.binary.display(),
+            adapter.name,
+            adapter.program
+        );
+        return 1;
+    }
     let session = adapter
         .switching
         .as_ref()

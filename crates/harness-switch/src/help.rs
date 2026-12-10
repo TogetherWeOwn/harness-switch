@@ -189,6 +189,7 @@ It never reads a token and opens no network connection.
 Usage:
   harness-switch <cli> [args...]          run the CLI on the best account
   harness-switch-<cli> [args...]          the same, through a link
+  <cli> [args...]                         the same, through a link named <cli>
   harness-switch status [<cli>] [--json]  usage per account, next pick
   harness-switch account add <cli> <name> add an account, sign it in
   harness-switch account list [<cli>]     list accounts and their homes
@@ -264,8 +265,10 @@ T3 Code: set the CLI's binary path to harness-switch-<cli> and leave its
 home folder unset. Make the links next to the binary:
 {links}With a native Claude Code install, see the README's \"Use it\" section so
 T3 Code checks and updates the right install.
-T3 Code starts `agy` with its own profile folder, so harness-switch-agy only
-passes through there: add one T3 Code Antigravity instance per Google account.
+T3 Code takes Antigravity only as a program named agy: link
+~/.local/lib/harness-switch/bin/agy to harness-switch, in a folder off PATH,
+and set it as the binary path. T3 Code's --gemini-dir stays; the picked
+account replaces its --app-data-dir.
 
 More: README.md and docs/user/ in
 https://github.com/TogetherWeOwn/harness-switch

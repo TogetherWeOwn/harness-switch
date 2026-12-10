@@ -79,7 +79,16 @@ and set T3 Code's Claude binary path to that link. Keep the link outside `~/.loc
 
 The same works for Codex: point the Codex entry's binary path at `harness-switch-codex` (T3 Code starts `codex app-server`, one process for all threads, so the account is chosen when that process starts).
 
-For Antigravity, link `harness-switch-agy` (`ln -sf ~/.local/bin/harness-switch ~/.local/bin/harness-switch-agy`) and use it where you would run `agy`. `--version`, `update`, `changelog` and `help` skip the account pick. So does any start that names agy's home itself (`--gemini-dir`, `--app-data-dir` or `--app_data_dir`): it runs exactly as given, because that caller has already chosen its account. T3 Code is such a caller: it runs `agy acp` with its own profile folder for each Antigravity provider instance and signs each one in itself, so in T3 Code you add one Antigravity instance per Google account, and `harness-switch-agy` there only passes through.
+For Antigravity, link `harness-switch-agy` (`ln -sf ~/.local/bin/harness-switch ~/.local/bin/harness-switch-agy`) and use it where you would run `agy`, including `agy acp`. `--version`, `update`, `changelog`, `help` and `agy acp --login` skip the account pick.
+
+T3 Code accepts only a program named `agy`, so give it a link with that name in a folder of its own and set the Antigravity instance's binary path to it:
+
+```sh
+mkdir -p ~/.local/lib/harness-switch/bin
+ln -sf ~/.local/bin/harness-switch ~/.local/lib/harness-switch/bin/agy
+```
+
+Keep that folder off your `PATH`, or set `binary` under `[antigravity]` to the real `agy`: a link named `agy` that finds itself as `agy` refuses to start. T3 Code runs `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp`. harness-switch keeps `--gemini-dir`, where T3 Code keeps that instance's settings and MCP servers, and puts the picked account in place of `--app-data-dir`, where the sign-in and conversations live. That T3 Code instance needs no sign-in of its own. OpenMausBot does the same and accepts the same link as its Antigravity program path; a link named `antigravity` works too.
 
 ## How the account is chosen
 
@@ -184,7 +193,9 @@ Your tool talks to harness-switch as it would to the CLI: the same commands, fla
 ## Known limits
 
 - The reply that hits the limit is cut off. The next account continues from the saved session after the message `continue`, so the model sees the cut and picks up from there.
-- Any other mode (the interactive terminal UI, `-p` with text output, `agy acp`, `agy` with `--input-format stream-json`) picks the account at start only and cannot switch mid-session.
+- In `agy acp`, the turn that hit the limit runs again on the next account: the session resumes there and gets the same prompt, so the reply starts over after the part your tool already showed. Only the latest session of one `agy acp` process moves.
+- Any other mode (the interactive terminal UI, `-p` with text output, `agy` with `--input-format stream-json`) picks the account at start only and cannot switch mid-session.
+- T3 Code reads some Antigravity files straight from its own profile folder (subagent transcripts, the model a turn ran on). Through harness-switch those files are in the shared account folders, so T3 Code shows none of them, and it shows no Antigravity usage for that instance; `harness-switch status antigravity` and the usage API do.
 - Codex never switches mid-session. When an account hits its limit the turn ends with Codex's own limit message, and the next launch uses another account. Only the account-wide limit blocks an account; a limit on a single model does not.
 - Usage is known only for accounts that have run through harness-switch in stream-json mode (Codex: `app-server` or `exec --json`). A fresh account shows no data until its first run. Antigravity is the exception: harness-switch asks `agy usage --json` before a launch and on `status`.
 - Antigravity ranks only on the Gemini quota. A session on a Claude or GPT model in `agy` is ranked by the Gemini buckets, and its own quota message still blocks the account.

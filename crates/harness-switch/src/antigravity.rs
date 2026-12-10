@@ -9,6 +9,9 @@
 //! `command.data.groups[].buckets[]` with `remaining_fraction` 0..1 and `reset_time` RFC 3339 UTC), and the
 //! `-p --output-format stream-json` result line (`{"event":"result","result":{"status":"ERROR","error":…}}`).
 //! The quota message is the CLI's own text ("You have exhausted your quota on this model.").
+//!
+//! `agy acp` speaks JSON-RPC on stdio. A move there resumes the session on the next account with `session/resume`,
+//! which `agy` 1.5.27 advertises and which restores a session without replaying its history.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -45,6 +48,7 @@ pub static ADAPTER: Adapter = Adapter {
         resume_args,
         continue_line,
         replay,
+        reopen,
     }),
     usage_args: Some(&["usage", "--json"]),
 };
@@ -58,33 +62,78 @@ fn default_home() -> Option<PathBuf> {
     gemini_root().map(|root| root.join("antigravity-cli"))
 }
 
-/// Flags with which a caller picks agy's home itself, as T3 Code does for `agy acp`. Such a start is the caller's own.
-/// agy parses flags Go-style, so each also works with a single dash.
-const HOME_FLAGS: [&str; 4] = ["gemini-dir", "gemini_dir", "app-data-dir", "app_data_dir"];
+fn is_acp(args: &[OsString]) -> bool {
+    args.first().is_some_and(|arg| arg == "acp")
+}
 
+/// `agy acp --login` signs in whatever home the caller named, so it stays the caller's own, never an account's.
 fn account_free(args: &[OsString]) -> bool {
-    let names_its_home = args.iter().filter_map(|arg| arg.to_str()).any(|arg| {
-        let Some(name) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
-            return false;
-        };
-        let name = name.split_once('=').map_or(name, |(name, _)| name);
-        HOME_FLAGS.contains(&name)
-    });
-    names_its_home
+    let flagged = |wanted: &[&str]| {
+        args.iter()
+            .filter_map(|arg| arg.to_str().and_then(flag_name))
+            .any(|(name, _)| wanted.contains(&name))
+    };
+    (is_acp(args) && flagged(&["login", "help", "h"]))
         || matches!(
             args.first().and_then(|arg| arg.to_str()),
             Some("--version" | "update" | "changelog" | "help" | "--help" | "-h")
         )
 }
 
-/// `--app_data_dir` must be relative: `agy` resolves it against `~/.gemini`.
-fn app_data_dir_flag(home: &Path) -> Result<OsString, String> {
-    let relative = gemini_root()
+/// The folder an app names for agy's own files, as T3 Code does with `acp --gemini-dir <profile> --app-data-dir
+/// antigravity-acp`. The app's settings and MCP servers live under `--gemini-dir`, so it stays. `--app-data-dir` holds
+/// the sign-in and conversations, so the account's home replaces it.
+struct CallerHome {
+    rest: Vec<OsString>,
+    gemini_dir: Option<PathBuf>,
+    named: bool,
+}
+
+const APP_DATA_FLAGS: [&str; 2] = ["app-data-dir", "app_data_dir"];
+const GEMINI_DIR_FLAGS: [&str; 2] = ["gemini-dir", "gemini_dir"];
+
+fn caller_home(args: &[OsString]) -> CallerHome {
+    let mut home = CallerHome {
+        rest: Vec::new(),
+        gemini_dir: None,
+        named: false,
+    };
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        let flag = arg.to_str().and_then(flag_name);
+        let Some((name, inline)) = flag
+            .filter(|(name, _)| APP_DATA_FLAGS.contains(name) || GEMINI_DIR_FLAGS.contains(name))
+        else {
+            home.rest.push(arg.clone());
+            continue;
+        };
+        home.named = true;
+        let value = inline.map(OsString::from).or_else(|| {
+            iter.next_if(|next| !next.to_str().is_some_and(|n| n.starts_with('-')))
+                .cloned()
+        });
+        if GEMINI_DIR_FLAGS.contains(&name) {
+            home.rest.push(arg.clone());
+            if inline.is_none() {
+                home.rest.extend(value.clone());
+            }
+            home.gemini_dir = value.map(PathBuf::from);
+        }
+    }
+    home
+}
+
+/// `--app_data_dir` must be relative: `agy` resolves it against its Gemini folder.
+fn app_data_dir_flag(root: Option<&Path>, home: &Path) -> Result<OsString, String> {
+    let root = root
+        .and_then(|root| std::path::absolute(root).ok())
+        .or_else(gemini_root);
+    let relative = root
         .zip(std::path::absolute(home).ok())
         .and_then(|(root, home)| relative_path(&root, &home))
         .ok_or_else(|| {
             format!(
-                "cannot reach {} from agy's ~/.gemini folder; keep Antigravity accounts on the same drive",
+                "cannot reach {} from agy's Gemini folder; keep Antigravity accounts on the same drive",
                 home.display()
             )
         })?;
@@ -113,23 +162,30 @@ fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
     Some(relative)
 }
 
-/// Points `agy` at an account home. The default home runs untouched, so `agy`'s own default sign-in stays as it is.
+/// Points `agy` at an account home. The default home, when the caller names no folder, runs untouched, so `agy`'s own
+/// default sign-in stays as it is.
 ///
 /// Every other home gets the undocumented `--app_data_dir` (until google-antigravity/antigravity-cli#155) and a
 /// disabled session bus: `agy` then keeps the sign-in in a file inside that home instead of the one system
 /// keyring entry it shares across folders (google-antigravity/antigravity-cli#1610).
-fn point_at_home(command: &mut Command, home: &Path) -> Result<(), String> {
+fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Result<(), String> {
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if default_home().is_some_and(|default| canonical(&default) == canonical(home)) {
+    let caller = caller_home(args);
+    let default = default_home().is_some_and(|default| canonical(&default) == canonical(home));
+    if default && !caller.named {
+        command.args(args);
         return Ok(());
     }
-    keyring_is_per_home()?;
-    let flag = app_data_dir_flag(home)?;
-    override_still_works(command.get_program())?;
-    command
-        .arg(flag)
-        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
+    if !default {
+        keyring_is_per_home()?;
+    }
+    let flag = app_data_dir_flag(caller.gemini_dir.as_deref(), home)?;
+    if !default {
+        override_still_works(command.get_program())?;
+        command.env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
+    }
+    command.arg(flag).args(caller.rest);
     Ok(())
 }
 
@@ -179,7 +235,7 @@ fn probe_lists_planted(program: &OsStr, probe: &Path) -> Result<bool, String> {
         .map_err(|e| format!("cannot write {}: {e}", probe.display()))?;
     let mut command = Command::new(program);
     command
-        .arg(app_data_dir_flag(probe)?)
+        .arg(app_data_dir_flag(None, probe)?)
         .args(["conversations", "list"])
         .env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
     let stdout = proc::stdout_within(&mut command, PROBE_WAIT).ok_or_else(|| {
@@ -207,9 +263,11 @@ fn flag_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a str> {
     None
 }
 
-/// JSON output (print mode, and `agy usage --json`) is piped and read. Every other mode keeps its stdio untouched.
+/// JSON output (print mode, `agy usage --json` and `agy acp`) is piped and read. Every other mode keeps its stdio
+/// untouched.
 fn supervise(args: &[OsString]) -> bool {
-    args.iter().any(|arg| arg == "--json")
+    is_acp(args)
+        || args.iter().any(|arg| arg == "--json")
         || matches!(
             flag_value(args, "--output-format"),
             Some("json" | "stream-json")
@@ -238,7 +296,41 @@ fn conversation(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// An `agy acp` line: an answer, the session it names, or the quota error that ends a turn.
+fn classify_acp(line: &[u8]) -> Signal {
+    let Ok(value) = serde_json::from_slice::<Value>(line) else {
+        return Signal::Pass;
+    };
+    let Some(id) = value
+        .get("id")
+        .filter(|id| !id.is_null() && value.get("method").is_none())
+    else {
+        return Signal::Pass;
+    };
+    if value
+        .get("error")
+        .is_some_and(|error| error.to_string().contains(LIMIT_MESSAGE))
+    {
+        return Signal::LimitReached {
+            resets_at: None,
+            session: None,
+        };
+    }
+    Signal::Response {
+        id: id.to_string(),
+        session: value["result"]["sessionId"].as_str().map(str::to_owned),
+    }
+}
+
 fn classify(line: &[u8]) -> Signal {
+    // Notifications and agy's own requests open with their method; only answers are read.
+    if contains(line, br#""jsonrpc""#) {
+        return if line.starts_with(br#"{"jsonrpc":"2.0","method""#) {
+            Signal::Pass
+        } else {
+            classify_acp(line)
+        };
+    }
     let names_session = SESSION_PREFIXES
         .iter()
         .any(|prefix| line.starts_with(prefix));
@@ -316,8 +408,12 @@ fn continues(args: &[OsString]) -> bool {
         .any(|(name, _)| CONVERSATION_FLAGS.contains(&name) || CONTINUE_FLAGS.contains(&name))
 }
 
-/// The same start, prompt included, on the stopped conversation: the turn that hit the limit runs again.
+/// The same start, prompt included, on the stopped conversation: the turn that hit the limit runs again. `agy acp`
+/// starts as it did and resumes the session in its protocol instead.
 fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
+    if is_acp(args) {
+        return args.to_vec();
+    }
     let mut resumed = strip_conversation_flags(args).0;
     resumed.push("--conversation".into());
     resumed.push(session_id.into());
@@ -335,8 +431,53 @@ fn continue_line(_session_id: &str) -> Vec<u8> {
     Vec::new()
 }
 
-fn replay(_line: &[u8]) -> Replay {
-    Replay::No
+/// `agy acp` requests: the setup a new account needs too, and the prompts still running. Print mode has none.
+fn replay(line: &[u8]) -> Replay {
+    if !contains(line, br#""method""#) {
+        return Replay::No;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(line) else {
+        return Replay::No;
+    };
+    let (Some(method), Some(id)) = (
+        value["method"].as_str(),
+        value.get("id").filter(|id| !id.is_null()),
+    ) else {
+        return Replay::No;
+    };
+    let request_id = id.to_string();
+    let slot = match method {
+        "session/prompt" => return Replay::Pending { request_id },
+        "initialize" | "authenticate" | "session/set_mode" | "session/set_model" => {
+            method.to_owned()
+        }
+        "session/new" | "session/load" | "session/resume" => "session".to_owned(),
+        "session/set_config_option" => format!("{method}:{}", value["params"]["configId"]),
+        _ => return Replay::No,
+    };
+    Replay::Keep { slot, request_id }
+}
+
+/// The session's opening request becomes `session/resume` of that session: the new account picks it up from the
+/// shared conversations without replaying its history to the host.
+fn reopen(line: &[u8], session: &str) -> Vec<u8> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(line) else {
+        return line.to_vec();
+    };
+    if !matches!(
+        value["method"].as_str(),
+        Some("session/new" | "session/load")
+    ) {
+        return line.to_vec();
+    }
+    let Some(params) = value.get_mut("params").and_then(Value::as_object_mut) else {
+        return line.to_vec();
+    };
+    params.insert("sessionId".to_owned(), session.into());
+    value["method"] = "session/resume".into();
+    let mut reopened = value.to_string().into_bytes();
+    reopened.push(b'\n');
+    reopened
 }
 
 /// The window a Gemini bucket counts toward, which gates `agy`'s default models. Other buckets are not ranked on.
@@ -566,20 +707,127 @@ mod tests {
     }
 
     #[test]
-    fn a_caller_that_names_agy_home_itself_runs_untouched() {
-        assert!(account_free(&args(&[
+    fn a_caller_keeps_its_gemini_folder_and_loses_its_app_data_folder() {
+        let t3 = caller_home(&args(&[
             "acp",
             "--gemini-dir",
             "/p",
             "--app-data-dir",
-            "antigravity-acp"
+            "antigravity-acp",
+        ]));
+        assert!(t3.named);
+        assert_eq!(t3.rest, args(&["acp", "--gemini-dir", "/p"]));
+        assert_eq!(t3.gemini_dir, Some(PathBuf::from("/p")));
+        let flat = caller_home(&args(&["-app_data_dir=x", "-p", "hi", "-gemini_dir=/g"]));
+        assert_eq!(flat.rest, args(&["-p", "hi", "-gemini_dir=/g"]));
+        assert_eq!(flat.gemini_dir, Some(PathBuf::from("/g")));
+        assert!(!caller_home(&args(&["-p", "--gemini-dirt"])).named);
+
+        assert!(!account_free(&args(&["acp", "--gemini-dir", "/p"])));
+        assert!(account_free(&args(&[
+            "acp",
+            "--login",
+            "--gemini-dir",
+            "/p"
         ])));
-        assert!(account_free(&args(&["--app_data_dir=x", "-p", "hi"])));
-        assert!(account_free(&args(&["-app_data_dir=x", "-p", "hi"])));
-        assert!(account_free(&args(&["-p", "hi", "-gemini_dir", "/g"])));
         assert!(account_free(&args(&["--help"])));
-        assert!(!account_free(&args(&["acp"])));
-        assert!(!account_free(&args(&["-p", "--gemini-dirt"])));
+    }
+
+    #[test]
+    fn acp_keeps_its_setup_and_running_prompts_and_reopens_the_session() {
+        let line = |text: &str| text.as_bytes().to_vec();
+        let keep = |slot: &str, id: &str| Replay::Keep {
+            slot: slot.to_owned(),
+            request_id: id.to_owned(),
+        };
+        assert_eq!(
+            replay(&line(
+                r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#
+            )),
+            keep("initialize", "0")
+        );
+        assert_eq!(
+            replay(&line(
+                r#"{"jsonrpc":"2.0","id":"n","method":"session/new","params":{"cwd":"/w"}}"#
+            )),
+            keep("session", r#""n""#)
+        );
+        assert_eq!(
+            replay(&line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"configId":"model"}}"#
+            )),
+            keep(r#"session/set_config_option:"model""#, "4")
+        );
+        assert_eq!(
+            replay(&line(
+                r#"{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{}}"#
+            )),
+            Replay::Pending {
+                request_id: "5".to_owned()
+            }
+        );
+        assert_eq!(
+            replay(&line(
+                r#"{"jsonrpc":"2.0","method":"session/cancel","params":{}}"#
+            )),
+            Replay::No
+        );
+        assert_eq!(
+            replay(&line(r#"{"jsonrpc":"2.0","id":9,"result":{"outcome":{}}}"#)),
+            Replay::No
+        );
+
+        let reopened = reopen(
+            br#"{"jsonrpc":"2.0","id":"n","method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#,
+            CONVERSATION,
+        );
+        let value: Value = serde_json::from_slice(&reopened).expect("json");
+        assert_eq!(value["method"], "session/resume");
+        assert_eq!(value["id"], "n");
+        assert_eq!(value["params"]["sessionId"], CONVERSATION);
+        assert_eq!(value["params"]["cwd"], "/w");
+        assert!(reopened.ends_with(b"\n"));
+        let init = br#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#;
+        assert_eq!(reopen(init, CONVERSATION), init.to_vec());
+        assert_eq!(resume_args(&args(&["acp"]), CONVERSATION), args(&["acp"]));
+    }
+
+    #[test]
+    fn acp_answers_name_their_request_and_the_quota_error_is_a_limit() {
+        let response = |id: &str, session: Option<&str>| Signal::Response {
+            id: id.to_owned(),
+            session: session.map(str::to_owned),
+        };
+        assert_eq!(
+            classify(
+                format!(
+                    r#"{{"jsonrpc":"2.0","result":{{"sessionId":"{CONVERSATION}"}},"id":"n"}}"#
+                )
+                .as_bytes()
+            ),
+            response(r#""n""#, Some(CONVERSATION))
+        );
+        assert_eq!(
+            classify(br#"{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":3}"#),
+            response("3", None)
+        );
+        assert_eq!(
+            classify(
+                br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Internal error","data":"You have exhausted your quota on this model."}}"#
+            ),
+            Signal::LimitReached {
+                resets_at: None,
+                session: None
+            }
+        );
+        assert_eq!(
+            classify(br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"Session not found"}}"#),
+            response("3", None)
+        );
+        let prose = br#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"content":{"text":"You have exhausted your quota on this model."}}}}"#;
+        assert_eq!(classify(prose), Signal::Pass);
+        let asks = br#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{}}"#;
+        assert_eq!(classify(asks), Signal::Pass);
     }
 
     #[test]
@@ -593,7 +841,7 @@ mod tests {
         ])));
         assert!(supervise(&args(&["-p", "hi", "--output-format=json"])));
         assert!(!supervise(&args(&["-p", "hi"])));
-        assert!(!supervise(&args(&["acp"])));
+        assert!(supervise(&args(&["acp", "--gemini-dir", "/p"])));
         assert!(!supervise(&args(&["-p", "hi", "--json-schema", "{}"])));
     }
 
@@ -621,7 +869,7 @@ mod tests {
     fn the_default_home_runs_untouched() {
         let home = default_home().expect("a home directory");
         let mut command = Command::new("agy");
-        point_at_home(&mut command, &home).expect("default home");
+        point_at_home(&mut command, &home, &[]).expect("default home");
         assert_eq!(command.get_args().count(), 0);
         assert_eq!(command.get_envs().count(), 0);
     }

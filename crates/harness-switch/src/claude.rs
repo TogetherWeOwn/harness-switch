@@ -39,6 +39,7 @@ pub static ADAPTER: Adapter = Adapter {
         resume_args,
         continue_line,
         replay,
+        reopen: |line, _| line.to_vec(),
     }),
     usage_args: None,
 };
@@ -194,7 +195,10 @@ fn replay(line: &[u8]) -> Replay {
         .iter()
         .find(|&&subtype| subtype == body.subtype);
     match (parsed.r#type.as_str(), slot) {
-        ("control_request", Some(&slot)) => Replay::Keep { slot, request_id },
+        ("control_request", Some(&slot)) => Replay::Keep {
+            slot: slot.to_owned(),
+            request_id,
+        },
         _ => Replay::No,
     }
 }
@@ -327,7 +331,7 @@ fn classify(line: &[u8]) -> Signal {
         "control_response" => parsed
             .response
             .and_then(|response| response.request_id)
-            .map_or(Signal::Pass, Signal::ReplayResponse),
+            .map_or(Signal::Pass, |id| Signal::Response { id, session: None }),
         _ => Signal::Pass,
     }
 }
@@ -566,7 +570,10 @@ mod tests {
     fn control_response_yields_its_request_id() {
         assert_eq!(
             classify(INITIALIZE_RESPONSE.as_bytes()),
-            Signal::ReplayResponse("zm3zhbwdpx".to_owned())
+            Signal::Response {
+                id: "zm3zhbwdpx".to_owned(),
+                session: None
+            }
         );
     }
 
@@ -600,7 +607,7 @@ mod tests {
         assert_eq!(
             replay(INITIALIZE_REQUEST.as_bytes()),
             Replay::Keep {
-                slot: "initialize",
+                slot: "initialize".to_owned(),
                 request_id: "zm3zhbwdpx".to_owned()
             }
         );
@@ -608,7 +615,7 @@ mod tests {
         assert_eq!(
             replay(set_model),
             Replay::Keep {
-                slot: "set_model",
+                slot: "set_model".to_owned(),
                 request_id: "r2".to_owned()
             }
         );
