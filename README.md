@@ -88,7 +88,7 @@ mkdir -p ~/.local/lib/harness-switch/bin
 ln -sf ~/.local/bin/harness-switch ~/.local/lib/harness-switch/bin/agy
 ```
 
-Keep that folder off your `PATH`, or set `binary` under `[antigravity]` to the real `agy`: a link named `agy` that finds itself as `agy` refuses to start. T3 Code runs `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp`. harness-switch keeps `--gemini-dir`, where T3 Code keeps that instance's settings and MCP servers, and puts the picked account in place of `--app-data-dir`, where the sign-in and conversations live. That T3 Code instance needs no sign-in of its own.
+Keep that folder off your `PATH`, or set `binary` under `[antigravity]` to the real `agy`: a link named `agy` that finds itself as `agy` refuses to start. T3 Code runs `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp`. harness-switch keeps `--gemini-dir`, where T3 Code keeps that instance's settings and MCP servers, and puts the picked account in place of `--app-data-dir`, where the sign-in and conversations live. That T3 Code instance needs no sign-in of its own. OpenMausBot does the same and accepts the same link as its Antigravity program path; a link named `antigravity` works too.
 
 ## How the account is chosen
 
