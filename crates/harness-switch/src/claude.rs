@@ -24,7 +24,7 @@ pub static ADAPTER: Adapter = Adapter {
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
     ],
-    default_home,
+    builtin_home,
     shared_dirs: &["projects"],
     // Checked against `claude --help`: 2.1.x has the `auth` command with a `login` subcommand.
     login_args: &["auth", "login"],
@@ -52,12 +52,8 @@ fn account_free(args: &[OsString]) -> bool {
     )
 }
 
-/// Where the CLI keeps its state when `CLAUDE_CONFIG_DIR` is unset.
-fn default_home() -> Option<PathBuf> {
-    match std::env::var_os("CLAUDE_CONFIG_DIR") {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => std::env::home_dir().map(|home| home.join(".claude")),
-    }
+fn builtin_home() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.join(".claude"))
 }
 
 fn flag_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a OsStr> {

@@ -214,7 +214,7 @@ pub fn resolve(
         None => {
             let use_default = section.and_then(|s| s.default_account).unwrap_or(true);
             let default = use_default
-                .then(|| (adapter.default_home)())
+                .then(|| adapter.default_home())
                 .flatten()
                 .map(|home| Account::new(AccountId::new(DEFAULT_ACCOUNT), home));
             default

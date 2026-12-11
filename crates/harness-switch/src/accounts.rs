@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::adapter::Adapter;
 use crate::config::{CliSetup, DEFAULT_ACCOUNT};
@@ -29,23 +29,39 @@ fn link_dir(target: &Path, link: &Path) -> io::Result<()> {
     junction::create(target, link)
 }
 
-/// Session directories link into the CLI's own default home, so sessions move freely between the default
-/// account and every managed one without writing anything inside the default home except the shared directory itself.
+/// Every account links a session directory to one place: where the other accounts already link it, else the CLI's
+/// built-in home, so sessions also move to and from the default account. Never the caller's home variable, which
+/// differs between a terminal, T3 Code and a bot.
 fn share_dirs(adapter: &Adapter, paths: &Paths, home: &Path) -> io::Result<()> {
-    let default_home = (adapter.default_home)();
+    let root = paths.accounts_root(adapter.name);
     for dir in adapter.shared_dirs {
-        let target = default_home
-            .as_ref()
-            .map_or_else(|| paths.shared_dir(adapter.name, dir), |h| h.join(dir));
-        fs::create_dir_all(&target)?;
         let link = home.join(dir);
         match fs::symlink_metadata(&link) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => link_dir(&target, &link)?,
-            Err(error) => return Err(error),
+            Ok(_) => continue,
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            Err(_) => {}
         }
+        let target = linked_by_another_account(&root, dir).unwrap_or_else(|| {
+            (adapter.builtin_home)()
+                .map_or_else(|| paths.shared_dir(adapter.name, dir), |h| h.join(dir))
+        });
+        fs::create_dir_all(&target)?;
+        link_dir(&target, &link)?;
     }
     Ok(())
+}
+
+fn linked_by_another_account(root: &Path, dir: &str) -> Option<PathBuf> {
+    let mut homes: Vec<_> = fs::read_dir(root)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .collect();
+    homes.sort();
+    homes.into_iter().find_map(|home| {
+        let link = home.join(dir);
+        let is_link = fs::symlink_metadata(&link).ok()?.file_type().is_symlink();
+        is_link.then(|| fs::canonicalize(&link).ok()).flatten()
+    })
 }
 
 /// Creates `<data>/accounts/<cli>/<name>/`, shares the session directories with every other account,

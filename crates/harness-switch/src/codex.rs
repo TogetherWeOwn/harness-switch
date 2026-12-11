@@ -35,7 +35,7 @@ pub static ADAPTER: Adapter = Adapter {
     program: "codex",
     home: HomeVia::Env("CODEX_HOME"),
     route_env: &["OPENAI_BASE_URL", "OPENAI_API_KEY", "CODEX_API_KEY"],
-    default_home,
+    builtin_home,
     shared_dirs: &["sessions"],
     // Checked against `codex login --help`: `codex login` signs in, `status` is its only subcommand.
     login_args: &["login"],
@@ -54,12 +54,8 @@ fn account_free(args: &[OsString]) -> bool {
     )
 }
 
-/// Where the CLI keeps its state when `CODEX_HOME` is unset.
-fn default_home() -> Option<PathBuf> {
-    match std::env::var_os("CODEX_HOME") {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => std::env::home_dir().map(|home| home.join(".codex")),
-    }
+fn builtin_home() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.join(".codex"))
 }
 
 /// Options that take a separate value, from `codex --help` and `codex exec --help`.
