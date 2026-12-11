@@ -24,6 +24,8 @@ With no setup at all, harness-switch knows one account: the CLI's own default ho
 
 When it starts a CLI on an account it removes, by name and without reading them, the variables that would send that CLI to another endpoint or credential instead (for Claude Code `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`; for Codex `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `CODEX_API_KEY`; for Antigravity `GEMINI_API_KEY`, `AGY_ADC_AUTH`), so the account it picked is the one that runs.
 
+A Claude Code account changes only the sign-in. Settings, hooks, plugins, skills, `CLAUDE.md`, MCP servers and session transcripts come from your own config (`$CLAUDE_CONFIG_DIR`, else `~/.claude`), exactly as without harness-switch, so a bot with its own config folder and flags keeps them on every account. On an added account harness-switch sets `CLAUDE_SECURESTORAGE_CONFIG_DIR` to that account's home, where Claude Code 2.1.144 and newer look for the sign-in and nothing else; with an older Claude Code it refuses to start an added account rather than run it on your own sign-in. Codex has no such setting, so a Codex account still runs on its home's whole config.
+
 Add more accounts with the CLI's own login:
 
 ```sh
@@ -56,7 +58,7 @@ homes = ["/srv/claude/a", "/srv/claude/b"]
 # default_account = false          # drop the CLI's default home from the pool
 ```
 
-Codex and Antigravity have the same table, `[codex]` and `[antigravity]`. For sessions to move between accounts, the homes must share one `projects/` folder (Claude Code), `sessions/` folder (Codex) or `conversations/` and `brain/` folders (Antigravity), a symlink or junction to the same place. `account add` does this for you; for explicit homes, link them yourself.
+Codex and Antigravity have the same table, `[codex]` and `[antigravity]`. For sessions to move between Codex or Antigravity accounts, the homes must share one `sessions/` folder (Codex) or `conversations/` and `brain/` folders (Antigravity), a symlink or junction to the same place. `account add` does this for you; for explicit homes, link them yourself.
 
 `HARNESS_SWITCH_CONFIG`, `HARNESS_SWITCH_DATA_DIR` and `HARNESS_SWITCH_STATE_DIR` override the config file, data folder and state folder.
 

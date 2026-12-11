@@ -263,3 +263,63 @@ fn a_termination_signal_sent_to_the_wrapper_reaches_the_cli() {
     let (_, status) = host.wait();
     assert_eq!(status.code(), Some(128 + 15));
 }
+
+/// The account moves from acctA to acctB while every start keeps the caller's own config, for the callers the
+/// wrapper serves: a bot with its own config folder and flags, T3 Code with nothing set, and a terminal.
+#[test]
+fn the_callers_own_config_reaches_every_account() {
+    let bot_flags = [
+        "--setting-sources",
+        "project",
+        "--strict-mcp-config",
+        "--settings",
+        "/bot/settings.json",
+    ];
+    for (shape, config_dir, extra) in [
+        ("bot", Some("bot-config"), &bot_flags[..]),
+        ("t3", None, &[][..]),
+        ("terminal", None, &[][..]),
+    ] {
+        let sandbox = Sandbox::new(&format!("caller-config-{shape}"));
+        sandbox.write_config(&["acctA", "acctB"]);
+        let config_dir = config_dir.map(|dir| sandbox.root.join(dir));
+        let mut command = sandbox.wrapper(&[]);
+        if let Some(dir) = &config_dir {
+            command.env("CLAUDE_CONFIG_DIR", dir);
+        }
+        if shape == "terminal" {
+            sandbox.seed("acctA", &[], Some(harness_switch::clock::now() + 3600));
+            let output = command.args(["claude", "-p", "hi"]).output().expect("run");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).starts_with("acct=acctB\n"),
+                "{shape}"
+            );
+        } else {
+            sandbox.set_behavior("acctA", "limited");
+            command.args(sandbox.stream_args()).args(extra);
+            let mut host = Host::start(command);
+            host.send(&line_of(INITIALIZE));
+            host.send(&user_message("Reply with just: ok"));
+            host.read_until_type("result");
+            let (lines, _) = host.finish();
+            assert_eq!(result_text(&lines), "ok from acctB", "{shape}");
+        }
+        let expected = config_dir.map_or_else(|| "unset".to_owned(), |d| d.display().to_string());
+        let started: &[&str] = if shape == "terminal" {
+            &["acctB"]
+        } else {
+            &["acctA", "acctB"]
+        };
+        for account in started {
+            assert_eq!(
+                sandbox.fake_note(&format!("{account}.config")),
+                expected,
+                "{shape} on {account}"
+            );
+            let args = sandbox.fake_note(&format!("{account}.args"));
+            for flag in extra {
+                assert!(args.lines().any(|arg| arg == *flag), "{shape}: {args}");
+            }
+        }
+    }
+}

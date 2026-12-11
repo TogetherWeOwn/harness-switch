@@ -135,7 +135,7 @@ pub fn main_page(adapters: &[&Adapter], paths: Option<&Paths>) -> String {
             };
             let home = match a.home {
                 HomeVia::Env(variable) => format!("home from {variable}"),
-                HomeVia::Custom(_) => "home set per account by a CLI flag".to_owned(),
+                HomeVia::Custom(_) => "account sign-in per start; your settings stay".to_owned(),
             };
             format!("  {name:<20}{home}\n")
         })
@@ -249,12 +249,17 @@ Environment:
   {CONFIG_ENV}       the config file
   {DATA_ENV}     the data folder (added accounts)
   {STATE_ENV}    the state folder (usage, sessions, logs)
+  CLAUDE_CONFIG_DIR
+      the default Claude Code account's home, and your config on every start
+  CLAUDE_SECURESTORAGE_CONFIG_DIR
+      set to an added Claude Code account's home: only the sign-in moves
   {homes}
       the default account's home; each start sets it to the picked
-      account's home and drops variables that would route the CLI elsewhere
+      account's home
   DBUS_SESSION_BUS_ADDRESS
       set to `disabled:` for an added Antigravity account, so `agy` keeps
       that account's sign-in in its own folder
+  Each start drops variables that would route the CLI elsewhere.
 
 State and logs (in the state folder):
   <cli>.log                one line per pick, stay and switch, with reason

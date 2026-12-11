@@ -184,6 +184,8 @@ impl Sandbox {
             .env("USERPROFILE", &self.home)
             .env("PATH", &self.bin)
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+            .env_remove("FAKE_CLAUDE_VERSION")
             .env_remove("CODEX_HOME")
             .env_remove("FAKE_EXIT")
             .env_remove("FAKE_LOGIN_EXIT")

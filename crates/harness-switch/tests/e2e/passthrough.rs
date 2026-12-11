@@ -164,6 +164,7 @@ fn no_config_uses_the_clis_own_default_home() {
         .expect("run wrapper");
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=.claude\n"));
     assert!(sandbox.decision_log().contains("pick account=default"));
+    assert_eq!(sandbox.fake_note(".claude.config"), "unset");
 }
 
 #[test]
@@ -286,4 +287,20 @@ fn an_inherited_route_override_does_not_reach_the_cli() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.starts_with("acct=.claude\n"));
     assert!(!stdout.contains("route=inherited"));
+}
+
+#[test]
+fn a_claude_too_old_to_keep_the_sign_in_apart_is_not_started_on_an_added_account() {
+    let sandbox = Sandbox::new("old-claude");
+    sandbox.write_config(&["acctA"]);
+    let output = sandbox
+        .wrapper(&[])
+        .env("FAKE_CLAUDE_VERSION", "2.1.143")
+        .stderr(std::process::Stdio::piped())
+        .args(["claude", "-p", "hi"])
+        .output()
+        .expect("run wrapper");
+    assert_ne!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("2.1.144 or newer"));
+    assert!(sandbox.fake_note("acctA.args").is_empty());
 }

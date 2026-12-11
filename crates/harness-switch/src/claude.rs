@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching};
 use crate::clock::{self, MONTHS};
+use crate::proc;
 use crate::rewrite::{
     LazyView, Line, View, entries, field, items, number_field, string, string_field,
 };
@@ -15,7 +19,7 @@ use crate::usage::{UsageUpdate, Window};
 pub static ADAPTER: Adapter = Adapter {
     name: "claude",
     program: "claude",
-    home: HomeVia::Env("CLAUDE_CONFIG_DIR"),
+    home: HomeVia::Custom(point_at_home),
     route_env: &[
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",
@@ -54,6 +58,65 @@ fn account_free(args: &[OsString]) -> bool {
 
 fn builtin_home() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".claude"))
+}
+
+/// Where Claude Code 2.1.144 and newer look for the sign-in only: the folder of its sign-in file and the name of
+/// its macOS keychain entry. Everything else still comes from `CLAUDE_CONFIG_DIR` or `~/.claude`.
+const SIGN_IN_ENV: &str = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
+const SIGN_IN_SINCE: (u32, u32, u32) = (2, 1, 144);
+const VERSION_WAIT: Duration = Duration::from_secs(10);
+
+/// Moves only the sign-in to the account's home, so settings, hooks, plugins, skills, MCP servers and session
+/// transcripts stay the caller's own and a session resumes on any account. The caller's default home runs untouched.
+fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Result<(), String> {
+    command.args(args);
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if ADAPTER
+        .default_home()
+        .is_some_and(|default| canonical(&default) == canonical(home))
+    {
+        return Ok(());
+    }
+    sign_in_env_works(command.get_program())?;
+    command.env(SIGN_IN_ENV, home);
+    Ok(())
+}
+
+/// An older CLI ignores the variable and would run every account on the caller's own sign-in.
+fn sign_in_env_works(program: &OsStr) -> Result<(), String> {
+    static VERDICT: OnceLock<Result<(), String>> = OnceLock::new();
+    VERDICT
+        .get_or_init(|| {
+            let mut command = Command::new(program);
+            command.arg("--version");
+            let stdout = proc::stdout_within(&mut command, VERSION_WAIT).ok_or_else(|| {
+                format!("{} --version did not answer", Path::new(program).display())
+            })?;
+            let text = String::from_utf8_lossy(&stdout);
+            match version(&text) {
+                Some(found) if found >= SIGN_IN_SINCE => Ok(()),
+                _ => {
+                    let (major, minor, patch) = SIGN_IN_SINCE;
+                    Err(format!(
+                        "added accounts need Claude Code {major}.{minor}.{patch} or newer, which keeps the \
+                         sign-in apart from your own config; this one reports `{}`. Run `claude update`",
+                        text.trim()
+                    ))
+                }
+            }
+        })
+        .clone()
+}
+
+/// `2.1.144 (Claude Code)` as `(2, 1, 144)`.
+fn version(text: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = text.split_whitespace().next()?.split('.').map(|part| {
+        part.split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|digits| digits.parse().ok())
+    });
+    Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
 fn flag_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a OsStr> {
