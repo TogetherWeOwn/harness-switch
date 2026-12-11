@@ -12,6 +12,10 @@ pub enum Signal {
     Pass,
     Usage(UsageUpdate),
     Rejected(UsageUpdate),
+    BillingSuspended {
+        session: Option<String>,
+        turn_end: bool,
+    },
     LimitReached {
         resets_at: Option<i64>,
         /// The session the limit stopped, when the limit line names it.
