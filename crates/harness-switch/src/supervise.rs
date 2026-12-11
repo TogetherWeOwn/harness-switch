@@ -45,6 +45,8 @@ impl ReplayLog {
     }
 }
 
+/// What the host-stdin thread and the switch share. One lock covers the child's stdin and the replay log,
+/// so a host line is either recorded and written to the old child before a switch, or written to the new child after it.
 struct Link {
     stdin: Option<ChildStdin>,
     replay: ReplayLog,
@@ -117,6 +119,7 @@ fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
             Replay::No => {}
         }
         if let Some(stdin) = link.stdin.as_mut() {
+            // A failed write means the child is gone or being replaced; a switch replays what matters.
             let _ = stdin.write_all(&line).and_then(|()| stdin.flush());
         }
     }
