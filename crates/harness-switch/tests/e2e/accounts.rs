@@ -74,6 +74,52 @@ fn every_added_account_shares_one_session_directory() {
 }
 
 #[test]
+fn the_callers_config_dir_does_not_move_the_shared_session_directory() {
+    let sandbox = Sandbox::new("account-shared-env");
+    sandbox.install_fake_as_claude();
+    let bot = sandbox.home.join("bot");
+    for (name, config_dir) in [("one", Some(&bot)), ("two", None)] {
+        let mut add = sandbox.wrapper(&[]);
+        if let Some(dir) = config_dir {
+            add.env("CLAUDE_CONFIG_DIR", dir);
+        }
+        let output = add
+            .args(["account", "add", "claude", name])
+            .output()
+            .expect("run wrapper");
+        assert_eq!(output.status.code(), Some(0), "{name}");
+    }
+    let shared = fs::canonicalize(sandbox.home.join(".claude").join("projects")).expect("shared");
+    for name in ["one", "two"] {
+        let projects = account_home(&sandbox, name).join("projects");
+        assert_eq!(fs::canonicalize(projects).expect("link"), shared, "{name}");
+    }
+    assert!(!bot.join("projects").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_account_links_where_the_existing_accounts_already_do() {
+    let sandbox = Sandbox::new("account-shared-existing");
+    sandbox.install_fake_as_claude();
+    let earlier = sandbox.data.join("shared").join("claude").join("projects");
+    let old = account_home(&sandbox, "old");
+    fs::create_dir_all(&earlier).expect("earlier shared dir");
+    fs::create_dir_all(&old).expect("old home");
+    std::os::unix::fs::symlink(&earlier, old.join("projects")).expect("old link");
+    assert_eq!(
+        run(&sandbox, &["account", "add", "claude", "new"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        fs::canonicalize(account_home(&sandbox, "new").join("projects")).expect("link"),
+        fs::canonicalize(&earlier).expect("earlier")
+    );
+}
+
+#[test]
 fn adding_the_same_account_again_repeats_the_login_without_error() {
     let sandbox = Sandbox::new("account-again");
     sandbox.install_fake_as_claude();

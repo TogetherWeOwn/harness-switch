@@ -34,7 +34,7 @@ harness-switch account add antigravity work
 harness-switch account list claude
 ```
 
-`account add` creates a home under the app's data folder (`accounts/<cli>/<name>/`), links one folder of it to the same folder in the default home so every account sees the same sessions (`projects/` for Claude Code, `sessions/` for Codex, `conversations/` and `brain/` for Antigravity, nothing else), and runs the CLI's own login with that home (`claude auth login`, `codex login`, `agy` with no arguments). Run it again to sign the account in again.
+`account add` creates a home under the app's data folder (`accounts/<cli>/<name>/`), links one folder of it to the folder the other accounts already share, or for the first account to that folder in the CLI's built-in home (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, even when `CLAUDE_CONFIG_DIR` or `CODEX_HOME` points elsewhere), so every account sees the same sessions (`projects/` for Claude Code, `sessions/` for Codex, `conversations/` and `brain/` for Antigravity, nothing else), and runs the CLI's own login with that home (`claude auth login`, `codex login`, `agy` with no arguments). Run it again to sign the account in again.
 
 ### Antigravity accounts
 
