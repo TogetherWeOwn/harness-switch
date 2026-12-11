@@ -75,6 +75,8 @@ pub struct Adapter {
     /// Variables that send the CLI to another endpoint or credential instead of the account's own
     /// sign-in. Removed by name at launch, never read, so the picked account is the one that runs.
     pub route_env: &'static [&'static str],
+    /// The variable a caller sets to give the CLI another home, if the CLI has one.
+    pub home_env: Option<&'static str>,
     /// Where the CLI keeps its state when nothing in the environment says otherwise.
     pub builtin_home: fn() -> Option<PathBuf>,
     /// Directories inside an account home that every account shares, so a session can resume on another account.
@@ -97,13 +99,11 @@ pub struct Adapter {
 impl Adapter {
     /// The caller's own home: the home variable when it is set, else the built-in one.
     pub fn default_home(&self) -> Option<PathBuf> {
-        match self.home {
-            HomeVia::Env(name) => std::env::var_os(name)
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from)
-                .or_else(self.builtin_home),
-            HomeVia::Custom(_) => (self.builtin_home)(),
-        }
+        self.home_env
+            .and_then(std::env::var_os)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(self.builtin_home)
     }
 
     /// `binary args` on the account at `home`, with inherited route overrides dropped.

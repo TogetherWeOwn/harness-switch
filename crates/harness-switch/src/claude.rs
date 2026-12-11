@@ -28,8 +28,9 @@ pub static ADAPTER: Adapter = Adapter {
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
     ],
+    home_env: Some("CLAUDE_CONFIG_DIR"),
     builtin_home,
-    shared_dirs: &["projects"],
+    shared_dirs: &[],
     // Checked against `claude --help`: 2.1.x has the `auth` command with a `login` subcommand.
     login_args: &["auth", "login"],
     account_free,

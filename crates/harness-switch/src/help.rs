@@ -53,12 +53,12 @@ Usage: harness-switch account add <cli> <name>
   <name>    up to 64 letters, digits, `.`, `_` and `-`; not starting with
             `.` and not `default`
 
-Creates the home <data>/accounts/<cli>/<name>/, links its session folders
-(projects/ for Claude Code, sessions/ for Codex, conversations/ and brain/
-for Antigravity) to the default home's so a session can resume on any
-account, and runs the CLI's login there (`claude auth login`, `codex
-login`). Run it again to sign the account in again. harness-switch never
-reads what the login writes.
+Creates the home <data>/accounts/<cli>/<name>/ and runs the CLI's login
+there (`claude auth login`, `codex login`). For Codex and Antigravity it
+first links the session folders (sessions/, conversations/ and brain/) to
+the ones every account shares, so a session can resume on any account;
+Claude Code keeps sessions in your own config. Run it again to sign the
+account in again. harness-switch never reads what the login writes.
 
 Antigravity: `agy` starts with no arguments. Pick Google OAuth, sign in with
 that account, then leave with /exit. harness-switch then runs `agy usage

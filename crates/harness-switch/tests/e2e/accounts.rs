@@ -13,11 +13,11 @@ fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
 }
 
 fn account_home(sandbox: &Sandbox, name: &str) -> std::path::PathBuf {
-    sandbox.data.join("accounts").join("claude").join(name)
+    sandbox.data.join("accounts").join(sandbox.cli).join(name)
 }
 
 #[test]
-fn account_add_creates_the_home_links_shared_sessions_and_runs_the_clis_login() {
+fn account_add_creates_the_home_and_runs_the_clis_login() {
     let sandbox = Sandbox::new("account-add");
     sandbox.install_fake_as_claude();
     let output = run(&sandbox, &["account", "add", "claude", "work"]);
@@ -30,13 +30,6 @@ fn account_add_creates_the_home_links_shared_sessions_and_runs_the_clis_login() 
 
     let home = account_home(&sandbox, "work");
     assert!(home.is_dir());
-    let shared = sandbox.home.join(".claude").join("projects");
-    assert!(shared.is_dir());
-    fs::write(shared.join("session.jsonl"), b"{}").expect("write through shared dir");
-    assert!(
-        home.join("projects").join("session.jsonl").exists(),
-        "projects/ must resolve to the shared directory"
-    );
 
     let login = sandbox.fake_note("login.txt");
     assert!(
@@ -48,11 +41,11 @@ fn account_add_creates_the_home_links_shared_sessions_and_runs_the_clis_login() 
 
 #[test]
 fn every_added_account_shares_one_session_directory() {
-    let sandbox = Sandbox::new("account-shared");
-    sandbox.install_fake_as_claude();
+    let sandbox = Sandbox::for_cli("account-shared", "codex");
+    sandbox.install_fake_as("codex");
     for name in ["one", "two"] {
         assert_eq!(
-            run(&sandbox, &["account", "add", "claude", name])
+            run(&sandbox, &["account", "add", "codex", name])
                 .status
                 .code(),
             Some(0)
@@ -60,14 +53,14 @@ fn every_added_account_shares_one_session_directory() {
     }
     fs::write(
         account_home(&sandbox, "one")
-            .join("projects")
+            .join("sessions")
             .join("s.jsonl"),
         b"{}",
     )
     .expect("write via first account");
     assert!(
         account_home(&sandbox, "two")
-            .join("projects")
+            .join("sessions")
             .join("s.jsonl")
             .exists()
     );
@@ -75,46 +68,46 @@ fn every_added_account_shares_one_session_directory() {
 
 #[test]
 fn the_callers_config_dir_does_not_move_the_shared_session_directory() {
-    let sandbox = Sandbox::new("account-shared-env");
-    sandbox.install_fake_as_claude();
+    let sandbox = Sandbox::for_cli("account-shared-env", "codex");
+    sandbox.install_fake_as("codex");
     let bot = sandbox.home.join("bot");
     for (name, config_dir) in [("one", Some(&bot)), ("two", None)] {
         let mut add = sandbox.wrapper(&[]);
         if let Some(dir) = config_dir {
-            add.env("CLAUDE_CONFIG_DIR", dir);
+            add.env("CODEX_HOME", dir);
         }
         let output = add
-            .args(["account", "add", "claude", name])
+            .args(["account", "add", "codex", name])
             .output()
             .expect("run wrapper");
         assert_eq!(output.status.code(), Some(0), "{name}");
     }
-    let shared = fs::canonicalize(sandbox.home.join(".claude").join("projects")).expect("shared");
+    let shared = fs::canonicalize(sandbox.home.join(".codex").join("sessions")).expect("shared");
     for name in ["one", "two"] {
-        let projects = account_home(&sandbox, name).join("projects");
-        assert_eq!(fs::canonicalize(projects).expect("link"), shared, "{name}");
+        let sessions = account_home(&sandbox, name).join("sessions");
+        assert_eq!(fs::canonicalize(sessions).expect("link"), shared, "{name}");
     }
-    assert!(!bot.join("projects").exists());
+    assert!(!bot.join("sessions").exists());
 }
 
 #[cfg(unix)]
 #[test]
 fn a_new_account_links_where_the_existing_accounts_already_do() {
-    let sandbox = Sandbox::new("account-shared-existing");
-    sandbox.install_fake_as_claude();
-    let earlier = sandbox.data.join("shared").join("claude").join("projects");
+    let sandbox = Sandbox::for_cli("account-shared-existing", "codex");
+    sandbox.install_fake_as("codex");
+    let earlier = sandbox.data.join("shared").join("codex").join("sessions");
     let old = account_home(&sandbox, "old");
     fs::create_dir_all(&earlier).expect("earlier shared dir");
     fs::create_dir_all(&old).expect("old home");
-    std::os::unix::fs::symlink(&earlier, old.join("projects")).expect("old link");
+    std::os::unix::fs::symlink(&earlier, old.join("sessions")).expect("old link");
     assert_eq!(
-        run(&sandbox, &["account", "add", "claude", "new"])
+        run(&sandbox, &["account", "add", "codex", "new"])
             .status
             .code(),
         Some(0)
     );
     assert_eq!(
-        fs::canonicalize(account_home(&sandbox, "new").join("projects")).expect("link"),
+        fs::canonicalize(account_home(&sandbox, "new").join("sessions")).expect("link"),
         fs::canonicalize(&earlier).expect("earlier")
     );
 }
@@ -247,7 +240,6 @@ fn with_only_a_fresh_home_directory_accounts_live_under_the_platform_app_dir() {
         "{home}"
     );
     assert!(home.ends_with("accounts/claude/work"), "{home}");
-    assert!(std::path::Path::new(home).join("projects").is_dir());
     assert!(
         text.contains(&format!(
             "default\t{}",
@@ -255,4 +247,53 @@ fn with_only_a_fresh_home_directory_accounts_live_under_the_platform_app_dir() {
         )),
         "{text}"
     );
+}
+
+/// A bot that sets its own `CLAUDE_CONFIG_DIR` keeps that folder as its `default` account and as the home of its
+/// transcripts, even when its session moves to an added account.
+#[test]
+fn a_bots_own_config_dir_stays_its_default_home_and_keeps_its_transcripts() {
+    use crate::sandbox::{Host, INITIALIZE, SESSION, line_of, user_message};
+
+    let sandbox = Sandbox::new("bot-default-home");
+    sandbox.install_fake_as_claude();
+    let bot = sandbox.root.join("bot-config");
+    let wrapper = || {
+        let mut command = sandbox.wrapper(&[]);
+        command
+            .env("CLAUDE_CONFIG_DIR", &bot)
+            .stderr(std::process::Stdio::piped());
+        command
+    };
+    let added = wrapper()
+        .args(["account", "add", "claude", "work"])
+        .output()
+        .expect("add");
+    assert_eq!(added.status.code(), Some(0));
+    assert!(!account_home(&sandbox, "work").join("projects").exists());
+
+    let listed = wrapper()
+        .args(["account", "list", "claude"])
+        .output()
+        .expect("list");
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(
+        listed.contains(&format!("default\t{}\n", bot.display())),
+        "{listed}"
+    );
+
+    sandbox.set_behavior("bot-config", "limited");
+    let mut command = wrapper();
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.send(&user_message("Reply with just: ok"));
+    host.read_until_type("result");
+    host.finish();
+
+    assert!(sandbox.fake_note("work.args").contains("--resume"));
+    let transcript = fs::read_to_string(bot.join("projects").join(format!("{SESSION}.jsonl")))
+        .unwrap_or_default();
+    assert_eq!(transcript.lines().count(), 2, "{transcript}");
+    assert!(!sandbox.home.join(".claude").join("projects").exists());
 }

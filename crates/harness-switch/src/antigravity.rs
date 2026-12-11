@@ -33,6 +33,7 @@ pub static ADAPTER: Adapter = Adapter {
     home: HomeVia::Custom(point_at_home),
     // Documented in the agy changelog: an API key or Application Default Credentials replace the account's sign-in.
     route_env: &["GEMINI_API_KEY", "AGY_ADC_AUTH"],
+    home_env: None,
     builtin_home: default_home,
     shared_dirs: &["conversations", "brain"],
     // `agy usage` answers "Launch the CLI without arguments to sign in".

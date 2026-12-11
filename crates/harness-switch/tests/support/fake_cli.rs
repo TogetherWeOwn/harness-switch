@@ -3,7 +3,8 @@
 //! It names itself after the last component of its sign-in folder (`CODEX_HOME`; for Claude Code
 //! `CLAUDE_SECURESTORAGE_CONFIG_DIR`, else `CLAUDE_CONFIG_DIR`, else `~/.claude`) and keeps notes in `$FAKE_DIR`:
 //! `<name>.args` (its arguments, one per line), `<name>.config` (the `CLAUDE_CONFIG_DIR` it saw, or `unset`),
-//! `<name>.stdin` (every stdin line) and `login.txt`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
+//! `<name>.stdin` (every stdin line) and `login.txt`. Like Claude Code, a stream-json turn appends its user line to
+//! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `exit3` or `die`.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
@@ -179,6 +180,15 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{request_id}","response":{{}}}}}}"#
             ));
         } else if line.contains(r#""type":"user""#) {
+            if let Some(config) = env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| env::home_dir().map(|home| home.join(".claude")))
+            {
+                let projects = config.join("projects");
+                let _ = fs::create_dir_all(&projects);
+                append(&projects.join(format!("{session}.jsonl")), &line);
+            }
             emit(&format!(
                 r#"{{"type":"system","subtype":"init","session_id":"{session}","model":"fake"}}"#
             ));
