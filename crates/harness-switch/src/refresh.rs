@@ -11,7 +11,6 @@ use crate::store::Store;
 use crate::usage::UsageUpdate;
 use crate::{clock, observe, proc};
 
-/// A record younger than this is fresh enough to rank on. A failed attempt also waits this long before the next.
 pub const STALE_AFTER: i64 = 600;
 const WAIT: Duration = Duration::from_secs(20);
 

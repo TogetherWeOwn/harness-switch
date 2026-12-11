@@ -13,8 +13,6 @@ use crate::usage::AccountId;
 
 pub const DEFAULT_ACCOUNT: &str = "default";
 
-/// How long a session stays on its account after its last activity: Claude Code's prompt-cache lifetime on a
-/// subscription. After that the cache is cold, so the next launch may pick afresh.
 pub const DEFAULT_STICKY_SECONDS: i64 = 3600;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -292,7 +290,6 @@ fn apply_account_options(
     Ok(())
 }
 
-/// A TOML date or date-time as unix seconds. A missing offset means UTC.
 fn unix_seconds(when: &toml::value::Datetime) -> Option<i64> {
     let date = when.date?;
     let midnight = clock::unix_from_date(date.year.into(), date.month.into(), date.day.into());
@@ -336,7 +333,6 @@ fn check_unique(adapter: &Adapter, accounts: &[Account]) -> Result<(), ConfigErr
     Ok(())
 }
 
-/// Resolves symlinks and `..` on the folder path itself; nothing inside the folder is read.
 fn same_folder_key(home: &Path) -> PathBuf {
     fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())
 }

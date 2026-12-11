@@ -23,8 +23,6 @@ struct ReplayEntry {
     line: Vec<u8>,
 }
 
-/// The latest host line of each replayable kind, in the order the kinds first appeared, and the host requests
-/// still waiting on an answer.
 #[derive(Default)]
 struct ReplayLog {
     entries: Vec<ReplayEntry>,
@@ -47,8 +45,6 @@ impl ReplayLog {
     }
 }
 
-/// What the host-stdin thread and the switch share. One lock covers the child's stdin and the replay log,
-/// so a host line is either recorded and written to the old child before a switch, or written to the new child after it.
 struct Link {
     stdin: Option<ChildStdin>,
     replay: ReplayLog,
@@ -121,7 +117,6 @@ fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
             Replay::No => {}
         }
         if let Some(stdin) = link.stdin.as_mut() {
-            // A failed write means the child is gone or being replaced; a switch replays what matters.
             let _ = stdin.write_all(&line).and_then(|()| stdin.flush());
         }
     }
@@ -235,7 +230,6 @@ impl Supervisor<'_> {
                         Ok(())
                     }
                     None => {
-                        // The limit answered what the host waited on, so nothing is left to send again.
                         lock(&self.shared.link).replay.pending.clear();
                         self.emit(&mut out, &held)
                     }
@@ -254,7 +248,6 @@ impl Supervisor<'_> {
         self.child.wait().map_or(1, proc::exit_code)
     }
 
-    /// Writes lines to the host, with usage numbers and reset times shown for the pool across accounts.
     fn emit(&self, out: &mut impl Write, lines: &[Vec<u8>]) -> io::Result<()> {
         let view = || self.store.view(&self.setup.accounts, &self.account);
         for line in lines {
@@ -292,8 +285,6 @@ impl Supervisor<'_> {
         }
     }
 
-    /// Binds the session to the account it now runs on and marks it active, so its next launch comes back here.
-    /// Re-binding to the same account keeps the start time, and brings back a binding a cleanup removed.
     fn bind(&self) {
         if let Some(session) = &self.session
             && let Err(error) = self.sessions.bind(session, &self.account, clock::now())
@@ -308,8 +299,6 @@ impl Supervisor<'_> {
         }
     }
 
-    /// Moves the session to the best account not yet tried. `None` before a pick leaves the current child running;
-    /// a new child that fails to start leaves none, and the host gets the held limit lines.
     fn switch(&mut self, resets_at: Option<i64>) -> Option<Switched> {
         let now = clock::now();
         if let Some(current) = self.setup.accounts.iter().find(|a| a.id == self.account) {
@@ -390,7 +379,6 @@ impl Supervisor<'_> {
             let _ = stdin.write_all(line);
         }
         let _ = stdin.flush();
-        // Dropping stdin tells the child the host is done, as the host already told the old one.
         link.stdin = (!link.host_closed).then_some(stdin);
         drop(link);
 

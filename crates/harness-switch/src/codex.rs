@@ -38,7 +38,6 @@ pub static ADAPTER: Adapter = Adapter {
     home_env: Some("CODEX_HOME"),
     builtin_home,
     shared_dirs: &["sessions"],
-    // Checked against `codex login --help`: `codex login` signs in, `status` is its only subcommand.
     login_args: &["login"],
     account_free,
     supervise,
@@ -59,7 +58,6 @@ fn builtin_home() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".codex"))
 }
 
-/// Options that take a separate value, from `codex --help` and `codex exec --help`.
 const VALUE_FLAGS: [&str; 27] = [
     "-c",
     "--config",
@@ -90,7 +88,6 @@ const VALUE_FLAGS: [&str; 27] = [
     "--output-last-message",
 ];
 
-/// The subcommand and the arguments after it. Options before it may carry values.
 fn subcommand(args: &[OsString]) -> Option<(&str, &[OsString])> {
     let mut at = 0;
     while let Some(arg) = args.get(at) {
@@ -106,7 +103,6 @@ fn subcommand(args: &[OsString]) -> Option<(&str, &[OsString])> {
     None
 }
 
-/// Only the two JSON-lines modes are piped. Every other mode keeps its terminal and stdio untouched.
 fn supervise(args: &[OsString]) -> bool {
     match subcommand(args) {
         Some(("app-server", _)) => true,
@@ -123,7 +119,6 @@ const LIMIT_MESSAGE_PREFIXES: [&str; 2] = [
     "You've hit your usage limit",
 ];
 
-/// What follows the account-wide limit message's opening words, if `message` is one.
 fn after_limit_prefix(message: &str) -> Option<&str> {
     LIMIT_MESSAGE_PREFIXES
         .iter()
@@ -231,7 +226,6 @@ fn app_server_error(error: &Value) -> Signal {
     }
 }
 
-/// `codex exec --json` gives no error code, so the CLI's own limit message is the only signal.
 fn exec_error(message: Option<&str>) -> Signal {
     if message.is_some_and(|m| after_limit_prefix(m).is_some() && !is_per_model_limit(m)) {
         Signal::LimitReached {
@@ -243,10 +237,7 @@ fn exec_error(message: Option<&str>) -> Signal {
     }
 }
 
-/// Rate-limit snapshots, pushed or read, show the pool. When every account is out, the limit message's
-/// "try again at" shows the soonest reset of any account instead of this account's.
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
-    // Classifying first keeps prose, other buckets and per-model limits from loading every account's usage.
     if !matches!(
         classify(bytes),
         Signal::Usage(_) | Signal::Rejected(_) | Signal::LimitReached { .. }
@@ -340,8 +331,6 @@ fn day_suffix(day: i64) -> &'static str {
     }
 }
 
-/// Codex's retry time in `message` ("try again at 3:04 AM." today, else "try again at Dec 9th, 2026 3:04 AM."),
-/// which reads `shown`, and the same text for `until` in the same time zone.
 fn retry_text(message: &str, shown: i64, until: i64, now: i64) -> Option<(String, String)> {
     let rest = &message[message.find("ry again at ")? + "ry again at ".len()..];
     let old = &rest[..rest.find('.')?];
@@ -630,7 +619,6 @@ mod tests {
 
     #[test]
     fn a_dateless_retry_time_moves_at_utc_plus_12_and_minus_11() {
-        // With no date, 3:04 AM today fits both offsets a day apart; a reset also today reads the same in both.
         let today = |hour: i64, offset: i64| {
             clock::unix_from_date(2026, 12, 9) + hour * 3600 + 4 * 60 - offset * 3600
         };

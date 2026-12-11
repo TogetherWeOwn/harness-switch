@@ -137,7 +137,6 @@ mod tests {
 
     #[test]
     fn a_local_reading_renders_in_its_own_offset() {
-        // 2100-01-01T00:00:00Z read as 7:30pm on Dec 31 is UTC-4:30.
         let utc = 4_102_444_800;
         let shown = |local: Civil, _| {
             local.date() == (2099, 12, 31) && (local.hour, local.minute) == (19, 30)

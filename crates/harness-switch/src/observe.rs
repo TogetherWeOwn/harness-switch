@@ -16,7 +16,6 @@ use crate::proc;
 use crate::store::Store;
 use crate::usage::{self, Usage, UsageUpdate};
 
-/// What a line tells the store. A limit blocks the account until the limit lifts.
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
     let (mut update, reported) = match signal {
         Signal::Usage(update) => return Some(update),

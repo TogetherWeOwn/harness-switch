@@ -58,7 +58,6 @@ fn gemini_root() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".gemini"))
 }
 
-/// Where `agy` keeps its state when it is not told otherwise.
 fn default_home() -> Option<PathBuf> {
     gemini_root().map(|root| root.join("antigravity-cli"))
 }
@@ -143,7 +142,6 @@ fn app_data_dir_flag(root: Option<&Path>, home: &Path) -> Result<OsString, Strin
     Ok(flag)
 }
 
-/// `to` relative to `from`, for two absolute paths on the same root (the same drive on Windows).
 fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
     let (from, to): (Vec<_>, Vec<_>) = (from.components().collect(), to.components().collect());
     if from.first() != to.first()
@@ -163,9 +161,6 @@ fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
     Some(relative)
 }
 
-/// Points `agy` at an account home. The default home, when the caller names no folder, runs untouched, so `agy`'s own
-/// default sign-in stays as it is.
-///
 /// Every other home gets the undocumented `--app_data_dir` (until google-antigravity/antigravity-cli#155) and a
 /// disabled session bus: `agy` then keeps the sign-in in a file inside that home instead of the one system
 /// keyring entry it shares across folders (google-antigravity/antigravity-cli#1610).
@@ -206,8 +201,6 @@ fn keyring_is_per_home() -> Result<(), String> {
 const PROBE_CONVERSATION: &str = "00000000-0000-4000-8000-00000000a9e0";
 const PROBE_WAIT: Duration = Duration::from_secs(10);
 
-/// Plants a conversation in a scratch folder and asks `agy` (offline) to list that folder's conversations. If it
-/// lists another folder's instead, `--app_data_dir` stopped working and an account could run on the wrong sign-in.
 fn override_still_works(program: &OsStr) -> Result<(), String> {
     static VERDICT: OnceLock<Result<(), String>> = OnceLock::new();
     VERDICT
@@ -264,8 +257,6 @@ fn flag_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a str> {
     None
 }
 
-/// JSON output (print mode, `agy usage --json` and `agy acp`) is piped and read. Every other mode keeps its stdio
-/// untouched.
 fn supervise(args: &[OsString]) -> bool {
     is_acp(args)
         || args.iter().any(|arg| arg == "--json")
@@ -283,7 +274,6 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 const LIMIT_MESSAGE: &str = "You have exhausted your quota on this model.";
 const PARSE_MARKERS: [&[u8]; 2] = [b"remaining_fraction", LIMIT_MESSAGE.as_bytes()];
-/// Lines that name the conversation: stream-json's first and last events, and the bare json result.
 const SESSION_PREFIXES: [&[u8]; 3] = [
     br#"{"event":"init""#,
     br#"{"event":"result""#,
@@ -297,7 +287,6 @@ fn conversation(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// An `agy acp` line: an answer, the session it names, or the quota error that ends a turn.
 fn classify_acp(line: &[u8]) -> Signal {
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return Signal::Pass;
@@ -341,7 +330,6 @@ fn classify(line: &[u8]) -> Signal {
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return Signal::Pass;
     };
-    // Stream-json wraps the result object; json and `agy usage --json` print it bare.
     let result = if value["event"] == "result" {
         &value["result"]
     } else {
@@ -377,7 +365,6 @@ fn flag_name(arg: &str) -> Option<(&str, Option<&str>)> {
 const CONVERSATION_FLAGS: [&str; 3] = ["conversation", "resume", "r"];
 const CONTINUE_FLAGS: [&str; 2] = ["continue", "c"];
 
-/// The arguments without any flag that picks a conversation, and the conversation id one of them named.
 fn strip_conversation_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
     let mut rest = Vec::new();
     let mut session = None;
@@ -409,8 +396,6 @@ fn continues(args: &[OsString]) -> bool {
         .any(|(name, _)| CONVERSATION_FLAGS.contains(&name) || CONTINUE_FLAGS.contains(&name))
 }
 
-/// The same start, prompt included, on the stopped conversation: the turn that hit the limit runs again. `agy acp`
-/// starts as it did and resumes the session in its protocol instead.
 fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
     if is_acp(args) {
         return args.to_vec();
@@ -421,18 +406,14 @@ fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
     resumed
 }
 
-/// A prompt given as an argument reruns with the resumed start. With `--input-format stream-json` the host sends its
-/// turns on stdin, and which one the limit stopped is unknown, so that start is only observed.
 fn moves(args: &[OsString]) -> bool {
     flag_value(args, "--input-format") != Some("stream-json")
 }
 
-/// The prompt is an argument of the resumed start, so nothing more is sent.
 fn continue_line(_session_id: &str) -> Vec<u8> {
     Vec::new()
 }
 
-/// `agy acp` requests: the setup a new account needs too, and the prompts still running. Print mode has none.
 fn replay(line: &[u8]) -> Replay {
     if !contains(line, br#""method""#) {
         return Replay::No;
@@ -459,8 +440,6 @@ fn replay(line: &[u8]) -> Replay {
     Replay::Keep { slot, request_id }
 }
 
-/// The session's opening request becomes `session/resume` of that session: the new account picks it up from the
-/// shared conversations without replaying its history to the host.
 fn reopen(line: &[u8], session: &str) -> Vec<u8> {
     let Ok(mut value) = serde_json::from_slice::<Value>(line) else {
         return line.to_vec();
@@ -493,8 +472,6 @@ fn gemini_window(id: Option<&str>, window: Option<&str>) -> Option<&'static str>
     }
 }
 
-/// `agy usage --json` shows the pool in its Gemini buckets. agy's quota message names no reset time, so this is
-/// where the soonest reset shows when every account is out.
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     if !contains(bytes, b"remaining_fraction") {
         return None;
@@ -531,7 +508,6 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     line.finish()
 }
 
-/// The Gemini buckets, which gate `agy`'s default models, as `five_hour` and `seven_day`.
 fn usage_signal(groups: &Value) -> Signal {
     let buckets = groups
         .as_array()
@@ -557,7 +533,6 @@ fn usage_signal(groups: &Value) -> Signal {
             used: (1.0 - remaining).clamp(0.0, 1.0),
             resets_at,
         };
-        // Two buckets on one window: the fuller one limits the account.
         let fuller = windows.get(name).is_none_or(|seen| window.used > seen.used);
         if fuller {
             windows.insert(name.to_owned(), window);

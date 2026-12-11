@@ -33,7 +33,6 @@ pub static ADAPTER: Adapter = Adapter {
     home_env: Some("CLAUDE_CONFIG_DIR"),
     builtin_home,
     shared_dirs: &[],
-    // Checked against `claude --help`: 2.1.x has the `auth` command with a `login` subcommand.
     login_args: &["auth", "login"],
     account_free,
     supervise,
@@ -69,8 +68,6 @@ const SIGN_IN_ENV: &str = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
 const SIGN_IN_SINCE: (u32, u32, u32) = (2, 1, 144);
 const VERSION_WAIT: Duration = Duration::from_secs(10);
 
-/// Moves only the sign-in to the account's home, so settings, hooks, plugins, skills, MCP servers and session
-/// transcripts stay the caller's own and a session resumes on any account. The caller's default home runs untouched.
 fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Result<(), String> {
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -93,7 +90,6 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
 fn without_routes(args: &[OsString]) -> Result<Vec<OsString>, String> {
     let mut routed = vec!["--settings".into(), unrouted(serde_json::Map::new()).into()];
     let mut rest = args.iter();
-    // Matched on bytes, so a value that is not UTF-8 is refused rather than passed through.
     while let Some(arg) = rest.next() {
         let bytes = arg.as_encoded_bytes();
         if bytes == b"--settings" {
@@ -113,7 +109,6 @@ fn without_routes(args: &[OsString]) -> Result<Vec<OsString>, String> {
     Ok(routed)
 }
 
-/// A settings file may hold a key, so its merged copy goes to a private file rather than into the visible argv.
 fn merged(value: Option<&str>) -> Result<String, String> {
     const REFUSED: &str = "on an added Claude Code account, `--settings` must be a JSON object, inline or in a \
                            readable file, so harness-switch can turn off the routes and keys in it";
@@ -162,7 +157,6 @@ fn unrouted(mut settings: serde_json::Map<String, serde_json::Value>) -> String 
     serde_json::Value::Object(settings).to_string()
 }
 
-/// An older CLI ignores the variable and would run every account on the caller's own sign-in.
 fn sign_in_env_works(program: &OsStr) -> Result<(), String> {
     static VERDICT: OnceLock<Result<(), String>> = OnceLock::new();
     VERDICT
@@ -188,7 +182,6 @@ fn sign_in_env_works(program: &OsStr) -> Result<(), String> {
         .clone()
 }
 
-/// `2.1.144 (Claude Code)` as `(2, 1, 144)`.
 fn version(text: &str) -> Option<(u32, u32, u32)> {
     let mut parts = text.split_whitespace().next()?.split('.').map(|part| {
         part.split(|c: char| !c.is_ascii_digit())
@@ -491,11 +484,8 @@ fn classify_rate_limit(info: &RateLimitInfo) -> Signal {
     })
 }
 
-/// Rate-limit events show the pool. When every account is out, the limit event, the limit reply and the turn's
-/// result show the soonest reset of any account instead of this account's.
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     let limit_result = bytes.starts_with(br#"{"type":"result""#) && contains(bytes, b"hit your");
-    // Classifying first keeps prose that mentions a rate limit from loading every account's usage.
     if !limit_result
         && !matches!(
             classify(bytes),
@@ -536,7 +526,6 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     line.finish()
 }
 
-/// A rejected part keeps this account's numbers unless every account is out; then it shows the soonest unblock.
 fn pool_info(line: &mut Line, info: &RawValue, view: &View) {
     let mut set = |part: &RawValue, name: &str| {
         if is_rejected(&string_field(part, "status")) {
@@ -569,8 +558,6 @@ fn retime(line: &mut Line, text: &RawValue, shown: Option<i64>, view: &View) {
     }
 }
 
-/// Claude Code's reset time in `message` ("resets Dec 11, 6am (UTC)", with the year when it is not this year's),
-/// which reads `shown`, and the same text for `until` in the same time zone.
 fn reset_text(message: &str, shown: i64, until: i64, now: i64) -> Option<(String, String)> {
     let rest = &message[message.find("resets ")? + "resets ".len()..];
     let old = &rest[..rest.find(" (")?];
@@ -890,7 +877,6 @@ mod tests {
                 .replace("0.79", "0.5")
                 .replace("1797069600", "1797000000")
         );
-        // A rejected event keeps this account's numbers while another account still has room.
         assert_eq!(shown(REJECTED, &pool), REJECTED);
     }
 

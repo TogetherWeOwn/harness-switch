@@ -86,7 +86,6 @@ Example:
   harness-switch account list claude
 ";
 
-/// Every command with its own help page, reachable as `help <command>` and `<command> --help`.
 pub const COMMANDS: &[(&str, &str)] = &[
     ("status", STATUS),
     ("account", ACCOUNT),
@@ -293,7 +292,6 @@ mod tests {
     use crate::config::{AccountSection, ApiSection, CliSection};
     use crate::rank::Strategy;
 
-    /// The names serde expects for `T`, read from its unknown-name error, so the list is the parser's own.
     fn expected_names<T: serde::de::DeserializeOwned + std::fmt::Debug>(toml: &str) -> Vec<String> {
         let error = toml::from_str::<T>(toml)
             .expect_err("unknown name")
@@ -335,7 +333,7 @@ mod tests {
         }
     }
 
-    /// The usage line of each command. A new `Command` variant does not compile until it is listed here.
+    #[deny(clippy::match_wildcard_for_single_variants)]
     fn usage_line(command: &Command) -> &'static str {
         match command {
             Command::Run { .. } => "harness-switch <cli> [args...]",

@@ -118,8 +118,6 @@ mod imp {
     }
 
     fn forward(pid: Arc<AtomicU32>, signals: &[Signal]) {
-        // Handlers only set flags; this thread does the forwarding. A signal that arrives while
-        // no child is running stays pending until the next child exists.
         let pending: Vec<(Signal, Arc<AtomicBool>)> = signals
             .iter()
             .filter_map(|&signal| {

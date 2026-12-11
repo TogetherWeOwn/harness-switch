@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::usage::AccountId;
 
-/// The window a session start counts toward storm control.
 pub const STORM_WINDOW: i64 = 60;
 
 pub const PRIME_SPACING: i64 = 60;
@@ -96,7 +95,6 @@ impl Sessions {
         )
     }
 
-    /// Start markers younger than the storm window, per account. Older ones are deleted.
     fn recent_starts(&self, now: i64) -> BTreeMap<AccountId, u32> {
         let mut counts = BTreeMap::new();
         let Ok(entries) = fs::read_dir(self.dir.join("starts")) else {
