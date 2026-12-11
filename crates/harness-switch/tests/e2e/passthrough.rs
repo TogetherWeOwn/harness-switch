@@ -332,15 +332,26 @@ fn a_route_in_the_callers_settings_does_not_reach_an_added_account() {
         r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9","ANTHROPIC_AUTH_TOKEN":"placeholder"}}"#,
     )
     .expect("settings");
-    let output = sandbox
-        .wrapper(&[])
-        .env("CLAUDE_CONFIG_DIR", &callers)
-        .args(["claude", "-p", "hi"])
-        .output()
-        .expect("run wrapper");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.starts_with("acct=acctA\n"), "{stdout}");
-    assert!(!stdout.contains("route=inherited"));
+    // T3 Code passes its own inline `--settings`, which must keep its keys.
+    let own = r#"--settings={"fastMode":true,"apiKeyHelper":"echo placeholder"}"#;
+    for own in [None, Some(own)] {
+        let output = sandbox
+            .wrapper(&[])
+            .env("CLAUDE_CONFIG_DIR", &callers)
+            .arg("claude")
+            .args(own)
+            .args(["-p", "hi"])
+            .output()
+            .expect("run wrapper");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.starts_with("acct=acctA\n"), "{stdout}");
+        assert!(!stdout.contains("route=inherited"), "{own:?}");
+    }
+    assert!(
+        sandbox
+            .fake_note("acctA.args")
+            .contains(r#""fastMode":true"#)
+    );
 }
 
 #[test]

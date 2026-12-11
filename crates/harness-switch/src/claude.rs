@@ -82,17 +82,41 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
         return Ok(());
     }
     sign_in_env_works(command.get_program())?;
-    command
-        .env(SIGN_IN_ENV, home)
-        .arg("--settings")
-        .arg(unrouted(serde_json::Map::new()))
-        .args(args);
+    command.env(SIGN_IN_ENV, home).args(without_routes(args));
     Ok(())
+}
+
+/// Claude Code does not merge a repeated `--settings`: the last one wins. So the caller's own inline JSON gets the
+/// empty routes merged in. A settings file stays the caller's: harness-switch never reads one.
+fn without_routes(args: &[OsString]) -> Vec<OsString> {
+    let mut args = args.to_vec();
+    let last = args
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, arg)| match arg.to_str()? {
+            "--settings" => Some((at + 1, "")),
+            text if text.starts_with("--settings=") => Some((at, "--settings=")),
+            _ => None,
+        });
+    let Some((at, prefix)) = last else {
+        let mut routed = vec!["--settings".into(), unrouted(serde_json::Map::new()).into()];
+        routed.append(&mut args);
+        return routed;
+    };
+    let inline = args
+        .get(at)
+        .and_then(|arg| arg.to_str()?.strip_prefix(prefix))
+        .and_then(|value| serde_json::from_str(value).ok());
+    if let Some(settings) = inline {
+        args[at] = format!("{prefix}{}", unrouted(settings)).into();
+    }
+    args
 }
 
 /// Settings `env` and `apiKeyHelper` override the process environment, so the caller's settings could send the
 /// account's sign-in elsewhere or swap it for a key. `--settings` outranks user, project and local settings, and an
-/// empty value turns a route off. It must come before a subcommand, and a caller's own later `--settings` replaces it.
+/// empty value turns a route off. It must come before a subcommand.
 fn unrouted(mut settings: serde_json::Map<String, serde_json::Value>) -> String {
     settings.insert("apiKeyHelper".into(), "".into());
     let env = settings
