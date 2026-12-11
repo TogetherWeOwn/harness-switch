@@ -247,7 +247,9 @@ fn routed() -> bool {
         .and_then(|config| fs::read_to_string(config.join("settings.json")).ok())
         .map(read)
         .unwrap_or_default();
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<String> = env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let flag = args
         .iter()
         .enumerate()
@@ -280,13 +282,33 @@ fn routed() -> bool {
 #[cfg(unix)]
 fn settings_file_mode() -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<String> = env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let at = args.iter().rposition(|arg| arg == "--settings")?;
     let mode = fs::metadata(args.get(at + 1)?).ok()?.permissions().mode();
     Some(mode & 0o777)
 }
 
+/// `FAKE_COUNT_SIGINT`: says `ready`, then after a second says whether a SIGINT reached it.
+#[cfg(unix)]
+fn count_sigint() -> Option<i32> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    env::var_os("FAKE_COUNT_SIGINT")?;
+    let got = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&got)).ok()?;
+    emit("ready");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    emit(&format!("sigint={}", u8::from(got.load(Ordering::SeqCst))));
+    Some(0)
+}
+
 fn plain(name: &str) -> i32 {
+    #[cfg(unix)]
+    if let Some(code) = count_sigint() {
+        return code;
+    }
     let mut out = io::stdout().lock();
     let _ = out.write_all(format!("acct={name}\n").as_bytes());
     if routed() {

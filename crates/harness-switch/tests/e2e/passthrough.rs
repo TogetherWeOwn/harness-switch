@@ -461,6 +461,97 @@ fn an_added_account_refuses_settings_it_cannot_clear_of_routes() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("route=inherited"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_settings_value_that_is_not_utf8_is_refused_on_an_added_account() {
+    use std::os::unix::ffi::OsStringExt;
+    let (sandbox, callers) = routed_caller("settings-not-utf8");
+    let mut inline =
+        br#"--settings={"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"},"x":""#.to_vec();
+    inline.extend_from_slice(b"\xff\"}");
+    let mut file = format!("--settings={}/s", sandbox.root.display()).into_bytes();
+    file.extend_from_slice(b"\xff.json");
+    std::fs::write(
+        std::ffi::OsString::from_vec(file[b"--settings=".len()..].to_vec()),
+        r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"}}"#,
+    )
+    .expect("file");
+    for arg in [inline, file] {
+        let output = sandbox
+            .wrapper(&[])
+            .env("CLAUDE_CONFIG_DIR", &callers)
+            .stderr(std::process::Stdio::piped())
+            .arg("claude")
+            .arg(std::ffi::OsString::from_vec(arg))
+            .args(["-p", "hi"])
+            .output()
+            .expect("run wrapper");
+        assert_ne!(output.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("must be a JSON object"));
+        assert!(sandbox.fake_note("acctA.args").is_empty());
+    }
+}
+
+/// The terminal sends Ctrl-C to the whole foreground group, so a waiting wrapper must not pass on a second one.
+#[cfg(unix)]
+#[test]
+fn a_waiting_wrapper_does_not_pass_ctrl_c_on_to_the_cli() {
+    use std::io::{BufRead, BufReader};
+    let (sandbox, callers) = routed_caller("settings-ctrl-c");
+    let file = sandbox.root.join("bot-settings.json");
+    std::fs::write(&file, "{}").expect("file");
+    let mut child = sandbox
+        .wrapper(&[])
+        .env("CLAUDE_CONFIG_DIR", &callers)
+        .env("FAKE_COUNT_SIGINT", "1")
+        .arg("claude")
+        .arg("--settings")
+        .arg(&file)
+        .args(["-p", "hi"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("run wrapper");
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    assert_eq!(lines.next().and_then(Result::ok).as_deref(), Some("ready"));
+    let wrapper = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("pid"));
+    nix::sys::signal::kill(wrapper, nix::sys::signal::Signal::SIGINT).expect("ctrl-c");
+    assert_eq!(
+        lines.next().and_then(Result::ok).as_deref(),
+        Some("sigint=0")
+    );
+    assert_eq!(child.wait().expect("wait").code(), Some(0));
+    let left = std::fs::read_dir(sandbox.state.join("private")).map_or(0, |dir| dir.count());
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn a_private_copy_left_by_a_dead_run_is_swept() {
+    let (sandbox, callers) = routed_caller("settings-sweep");
+    let private = sandbox.state.join("private");
+    std::fs::create_dir_all(&private).expect("private");
+    let dead = private.join("4000000-0.json");
+    std::fs::write(&dead, "{}").expect("dead copy");
+    // A live run keeps its copy locked; the sweep must leave that one.
+    let live = private.join("4000001-0.json");
+    std::fs::write(&live, "{}").expect("live copy");
+    let held = std::fs::File::open(&live).expect("open live copy");
+    held.lock_shared().expect("lock live copy");
+    let file = sandbox.root.join("bot-settings.json");
+    std::fs::write(&file, "{}").expect("file");
+    let output = sandbox
+        .wrapper(&[])
+        .env("CLAUDE_CONFIG_DIR", &callers)
+        .arg("claude")
+        .arg("--settings")
+        .arg(&file)
+        .args(["-p", "hi"])
+        .output()
+        .expect("run wrapper");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(!dead.exists(), "a dead run's copy is left behind");
+    assert!(live.exists(), "a live run's copy was removed");
+}
+
 #[test]
 fn a_claude_too_old_to_keep_the_sign_in_apart_is_not_started_on_an_added_account() {
     let sandbox = Sandbox::new("old-claude");

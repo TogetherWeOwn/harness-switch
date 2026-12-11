@@ -639,6 +639,22 @@ mod tests {
         items.iter().filter_map(|item| item.to_str()).collect()
     }
 
+    #[test]
+    fn a_route_name_in_any_case_is_blanked() {
+        let caller = r#"{"env":{"anthropic_base_url":"http://127.0.0.1:9","Anthropic_Api_Key":"k","KEEP":"1"}}"#;
+        let routed = without_routes(&args(&["--settings", caller])).expect("inline object");
+        let settings: serde_json::Value = serde_json::from_str(strings(&routed)[3]).expect("json");
+        let env = settings["env"].as_object().expect("env");
+        for (name, value) in env {
+            let route = ADAPTER
+                .route_env
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(name));
+            assert!(!route || value == "", "{name} keeps {value}");
+        }
+        assert_eq!(env["KEEP"], "1");
+    }
+
     fn window(used: f64, resets_at: i64) -> Window {
         Window { used, resets_at }
     }
