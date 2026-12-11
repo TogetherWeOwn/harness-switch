@@ -198,6 +198,19 @@ fn the_default_account_runs_on_its_own_sign_in_under_an_inherited_sign_in_folder
         String::from_utf8_lossy(&output.stdout).lines().next(),
         Some("acct=.claude")
     );
+
+    // A nested start that picks another added account runs on that one's sign-in.
+    sandbox.write_config(&["acctA"]);
+    let output = sandbox
+        .wrapper(&[])
+        .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &added)
+        .args(["claude", "-p", "hi"])
+        .output()
+        .expect("run wrapper");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).lines().next(),
+        Some("acct=acctA")
+    );
 }
 
 #[test]

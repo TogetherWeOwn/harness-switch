@@ -27,6 +27,7 @@ pub static ADAPTER: Adapter = Adapter {
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
+        SIGN_IN_ENV,
     ],
     home_env: Some("CLAUDE_CONFIG_DIR"),
     builtin_home,
