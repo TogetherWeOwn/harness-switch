@@ -460,7 +460,11 @@ fn a_settings_value_that_is_not_utf8_is_refused_on_an_added_account() {
     let mut inline =
         br#"--settings={"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"},"x":""#.to_vec();
     inline.extend_from_slice(b"\xff\"}");
-    let mut args = vec![inline];
+    let separate = vec![
+        b"--settings".to_vec(),
+        inline[b"--settings=".len()..].to_vec(),
+    ];
+    let mut starts = vec![vec![inline], separate];
     // APFS refuses a file name that is not UTF-8, so the file case cannot exist on macOS.
     if cfg!(not(target_os = "macos")) {
         let mut file = format!("--settings={}/s", sandbox.root.display()).into_bytes();
@@ -470,15 +474,15 @@ fn a_settings_value_that_is_not_utf8_is_refused_on_an_added_account() {
             r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"}}"#,
         )
         .expect("file");
-        args.push(file);
+        starts.push(vec![file]);
     }
-    for arg in args {
+    for start in starts {
         let output = sandbox
             .wrapper(&[])
             .env("CLAUDE_CONFIG_DIR", &callers)
             .stderr(std::process::Stdio::piped())
             .arg("claude")
-            .arg(std::ffi::OsString::from_vec(arg))
+            .args(start.into_iter().map(std::ffi::OsString::from_vec))
             .args(["-p", "hi"])
             .output()
             .expect("run wrapper");
