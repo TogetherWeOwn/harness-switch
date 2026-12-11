@@ -4,27 +4,27 @@
 //! It is a process wrapper. It has no network code: it only sets the CLI's home environment
 //! variable and starts the real binary, and it never opens a file inside an account home.
 
-pub mod accounts;
+pub(crate) mod accounts;
 pub mod adapter;
-pub mod antigravity;
+pub(crate) mod antigravity;
 pub mod app;
-pub mod claude;
-pub mod cli;
+pub(crate) mod claude;
+pub(crate) mod cli;
 pub mod clock;
-pub mod codex;
+pub(crate) mod codex;
 pub mod config;
-pub mod help;
-pub mod launch;
-pub mod machine;
-pub mod observe;
+pub(crate) mod help;
+pub(crate) mod launch;
+pub(crate) mod machine;
+pub(crate) mod observe;
 pub mod paths;
-pub mod private;
-pub mod proc;
-pub mod rank;
-pub mod refresh;
-pub mod rewrite;
+pub(crate) mod private;
+pub(crate) mod proc;
+pub(crate) mod rank;
+pub(crate) mod refresh;
+pub(crate) mod rewrite;
 pub mod sessions;
-pub mod status;
+pub(crate) mod status;
 pub mod store;
-pub mod supervise;
+pub(crate) mod supervise;
 pub mod usage;
