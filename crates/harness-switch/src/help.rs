@@ -53,12 +53,12 @@ Usage: harness-switch account add <cli> <name>
   <name>    up to 64 letters, digits, `.`, `_` and `-`; not starting with
             `.` and not `default`
 
-Creates the home <data>/accounts/<cli>/<name>/, links its session folders
-(projects/ for Claude Code, sessions/ for Codex, conversations/ and brain/
-for Antigravity) to the default home's so a session can resume on any
-account, and runs the CLI's login there (`claude auth login`, `codex
-login`). Run it again to sign the account in again. harness-switch never
-reads what the login writes.
+Creates the home <data>/accounts/<cli>/<name>/ and runs the CLI's login
+there (`claude auth login`, `codex login`). For Codex and Antigravity it
+first links the session folders (sessions/, conversations/ and brain/) to
+the ones every account shares, so a session can resume on any account;
+Claude Code keeps sessions in your own config. Run it again to sign the
+account in again. harness-switch never reads what the login writes.
 
 Antigravity: `agy` starts with no arguments. Pick Google OAuth, sign in with
 that account, then leave with /exit. harness-switch then runs `agy usage
@@ -135,7 +135,7 @@ pub fn main_page(adapters: &[&Adapter], paths: Option<&Paths>) -> String {
             };
             let home = match a.home {
                 HomeVia::Env(variable) => format!("home from {variable}"),
-                HomeVia::Custom(_) => "home set per account by a CLI flag".to_owned(),
+                HomeVia::Custom(_) => "account sign-in per start; your settings stay".to_owned(),
             };
             format!("  {name:<20}{home}\n")
         })
@@ -249,12 +249,17 @@ Environment:
   {CONFIG_ENV}       the config file
   {DATA_ENV}     the data folder (added accounts)
   {STATE_ENV}    the state folder (usage, sessions, logs)
+  CLAUDE_CONFIG_DIR
+      the default Claude Code account's home, and your config on every start
+  CLAUDE_SECURESTORAGE_CONFIG_DIR
+      set to an added Claude Code account's home: only the sign-in moves
   {homes}
       the default account's home; each start sets it to the picked
-      account's home and drops variables that would route the CLI elsewhere
+      account's home
   DBUS_SESSION_BUS_ADDRESS
       set to `disabled:` for an added Antigravity account, so `agy` keeps
       that account's sign-in in its own folder
+  Each start drops variables that would route the CLI elsewhere.
 
 State and logs (in the state folder):
   <cli>.log                one line per pick, stay and switch, with reason

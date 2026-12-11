@@ -35,6 +35,7 @@ pub static ADAPTER: Adapter = Adapter {
     program: "codex",
     home: HomeVia::Env("CODEX_HOME"),
     route_env: &["OPENAI_BASE_URL", "OPENAI_API_KEY", "CODEX_API_KEY"],
+    home_env: Some("CODEX_HOME"),
     builtin_home,
     shared_dirs: &["sessions"],
     // Checked against `codex login --help`: `codex login` signs in, `status` is its only subcommand.

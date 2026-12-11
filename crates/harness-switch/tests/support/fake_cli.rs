@@ -1,7 +1,10 @@
 //! Stand-in for a vendor CLI, driven by the e2e tests. It never reads anything inside its home directory.
 //!
-//! It names itself after the last component of `CLAUDE_CONFIG_DIR` or `CODEX_HOME` and keeps notes in `$FAKE_DIR`:
-//! `<name>.args` (its arguments, one per line), `<name>.stdin` (every stdin line) and `login.txt`.
+//! It names itself after the last component of its sign-in folder (`CODEX_HOME`; for Claude Code
+//! `CLAUDE_SECURESTORAGE_CONFIG_DIR`, else `CLAUDE_CONFIG_DIR`, else `~/.claude`) and keeps notes in `$FAKE_DIR`:
+//! `<name>.args` (its arguments, one per line), `<name>.config` (the `CLAUDE_CONFIG_DIR` it saw, or `unset`),
+//! `<name>.stdin` (every stdin line) and `login.txt`. Like Claude Code, a stream-json turn appends its user line to
+//! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `exit3` or `die`.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
@@ -177,6 +180,15 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{request_id}","response":{{}}}}}}"#
             ));
         } else if line.contains(r#""type":"user""#) {
+            if let Some(config) = env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| env::home_dir().map(|home| home.join(".claude")))
+            {
+                let projects = config.join("projects");
+                let _ = fs::create_dir_all(&projects);
+                append(&projects.join(format!("{session}.jsonl")), &line);
+            }
             emit(&format!(
                 r#"{{"type":"system","subtype":"init","session_id":"{session}","model":"fake"}}"#
             ));
@@ -394,19 +406,31 @@ fn main() {
     }
     let codex_home = env::var_os("CODEX_HOME");
     let is_codex = codex_home.is_some();
-    let home = PathBuf::from(
-        codex_home
-            .or_else(|| env::var_os("CLAUDE_CONFIG_DIR"))
-            .unwrap_or_default(),
-    );
+    let first = args.first().map(String::as_str);
+    if !is_codex && first == Some("--version") {
+        let version = env::var("FAKE_CLAUDE_VERSION").unwrap_or_else(|_| "2.1.332".to_owned());
+        println!("{version} (Claude Code)");
+        std::process::exit(0);
+    }
+    let config_dir = env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty());
+    let home = codex_home
+        .or_else(|| env::var_os("CLAUDE_SECURESTORAGE_CONFIG_DIR").filter(|dir| !dir.is_empty()))
+        .or_else(|| config_dir.clone())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".claude")))
+        .unwrap_or_default();
     let name = home
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     if !dir.as_os_str().is_empty() {
         let _ = fs::write(dir.join(format!("{name}.args")), args.join("\n"));
+        let config = config_dir.map_or_else(
+            || "unset".to_owned(),
+            |dir| dir.to_string_lossy().into_owned(),
+        );
+        let _ = fs::write(dir.join(format!("{name}.config")), config);
     }
-    let first = args.first().map(String::as_str);
     let code = if matches!(first, Some("auth" | "login")) {
         login(&dir, &home, &args)
     } else if is_codex && first == Some("app-server") {
