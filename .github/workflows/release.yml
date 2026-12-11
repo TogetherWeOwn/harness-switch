@@ -237,7 +237,7 @@ jobs:
 
       - name: Test
         run: |
-          cargo test --workspace --locked
+          cargo test --locked --all-features
 
 
   build:
