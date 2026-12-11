@@ -182,6 +182,25 @@ fn default_home_follows_the_clis_own_config_dir_variable() {
 }
 
 #[test]
+fn the_default_account_runs_on_its_own_sign_in_under_an_inherited_sign_in_folder() {
+    let sandbox = Sandbox::new("default-inherited-sign-in");
+    sandbox.install_fake_as_claude();
+    // What a hook or Bash tool sees inside a session that harness-switch started on an added account.
+    let added = sandbox.home_of("acctB");
+    let output = sandbox
+        .wrapper(&[])
+        .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &added)
+        .args(["claude", "-p", "hi"])
+        .output()
+        .expect("run wrapper");
+    assert!(sandbox.decision_log().contains("pick account=default"));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).lines().next(),
+        Some("acct=.claude")
+    );
+}
+
+#[test]
 fn status_lists_accounts_and_marks_the_next_one() {
     let sandbox = Sandbox::new("status");
     sandbox.write_config(&["acctA", "acctB"]);
