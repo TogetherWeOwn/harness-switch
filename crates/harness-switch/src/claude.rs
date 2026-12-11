@@ -637,6 +637,17 @@ mod tests {
     }
 
     #[test]
+    fn the_callers_default_home_runs_untouched() {
+        let home = ADAPTER.default_home().expect("a home directory");
+        let caller = args(&["-p", "hi"]);
+        let command = ADAPTER
+            .command(Path::new("hs-no-such-cli"), &home, &caller)
+            .expect("default home");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), caller);
+        assert!(command.get_envs().all(|(_, value)| value.is_none()));
+    }
+
+    #[test]
     fn a_route_name_in_any_case_is_blanked() {
         let caller = r#"{"env":{"anthropic_base_url":"http://127.0.0.1:9","Anthropic_Api_Key":"k","KEEP":"1"}}"#;
         let routed = without_routes(&args(&["--settings", caller])).expect("inline object");
