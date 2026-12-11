@@ -373,19 +373,61 @@ fn a_route_in_the_callers_settings_does_not_reach_an_added_account() {
 }
 
 #[test]
-fn an_added_account_refuses_settings_it_cannot_clear_of_routes() {
-    let (sandbox, callers) = routed_caller("settings-refused");
-    let file = sandbox.root.join("own-settings.json");
+fn a_settings_file_reaches_an_added_account_as_a_private_copy_without_its_route() {
+    let (sandbox, callers) = routed_caller("settings-file");
+    // OpenMausBot's shape: its own settings file, here also routing to a proxy with a key.
+    let file = sandbox.root.join("bot-settings.json");
     std::fs::write(
         &file,
-        r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"}}"#,
+        r#"{"fastMode":true,"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9","ANTHROPIC_API_KEY":"key-placeholder"}}"#,
     )
     .expect("file");
-    let file = file.to_string_lossy().into_owned();
-    let refused: [&[&str]; 4] = [
-        &["--settings", &file, "-p", "hi"],
+    for args in [
+        vec!["--settings".to_owned(), file.to_string_lossy().into_owned()],
+        vec![format!("--settings={}", file.display())],
+    ] {
+        let output = sandbox
+            .wrapper(&[])
+            .env("CLAUDE_CONFIG_DIR", &callers)
+            .arg("claude")
+            .args(&args)
+            .args(["-p", "hi"])
+            .output()
+            .expect("run wrapper");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(stdout.starts_with("acct=acctA\n"), "{stdout}");
+        assert!(!stdout.contains("route=inherited"), "{args:?}");
+        let seen = sandbox.fake_note("acctA.args");
+        assert!(
+            !seen.contains("key-placeholder") && !seen.contains("bot-settings"),
+            "{seen}"
+        );
+        #[cfg(unix)]
+        assert_eq!(sandbox.fake_note("acctA.settings-mode"), "600");
+        let left = std::fs::read_dir(sandbox.state.join("private"))
+            .map(|dir| dir.count())
+            .unwrap_or(0);
+        assert_eq!(left, 0, "the private copy outlives the run");
+    }
+}
+
+#[test]
+fn an_added_account_refuses_settings_it_cannot_clear_of_routes() {
+    let (sandbox, callers) = routed_caller("settings-refused");
+    let not_an_object = sandbox.root.join("list-settings.json");
+    std::fs::write(&not_an_object, "[1]").expect("file");
+    let not_an_object = not_an_object.to_string_lossy().into_owned();
+    let missing = sandbox
+        .root
+        .join("missing.json")
+        .to_string_lossy()
+        .into_owned();
+    let refused: [&[&str]; 5] = [
         &["--settings=[1]", "-p", "hi"],
-        &["--settings", "{}", "--settings", &file, "-p", "hi"],
+        &["--settings", &not_an_object, "-p", "hi"],
+        &["--settings", &missing, "-p", "hi"],
+        &["--settings", "{}", "--settings", &missing, "-p", "hi"],
         // Could be another flag's value; without Claude Code's option table it is refused, not guessed.
         &["--append-system-prompt", "--settings", "-p", "hi"],
     ];
@@ -400,9 +442,9 @@ fn an_added_account_refuses_settings_it_cannot_clear_of_routes() {
             .expect("run wrapper");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_ne!(output.status.code(), Some(0), "{args:?}");
-        assert!(stderr.contains("inline JSON object"), "{stderr}");
+        assert!(stderr.contains("must be a JSON object"), "{stderr}");
         assert!(
-            !stderr.contains(&file) && !stderr.contains("[1]"),
+            !stderr.contains(".json") && !stderr.contains("[1]"),
             "{stderr}"
         );
         assert!(sandbox.fake_note("acctA.args").is_empty(), "{args:?}");

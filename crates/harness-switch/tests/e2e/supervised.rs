@@ -268,7 +268,6 @@ fn a_termination_signal_sent_to_the_wrapper_reaches_the_cli() {
 /// wrapper serves: a bot with its own config folder and flags, T3 Code with nothing set, and a terminal.
 #[test]
 fn the_callers_own_config_reaches_every_account() {
-    // A bot's own `--settings` is covered in passthrough: an added account merges into inline JSON, refuses a file.
     let bot_flags = ["--setting-sources", "project", "--strict-mcp-config"];
     for (shape, config_dir, extra) in [
         ("bot", Some("bot-config"), &bot_flags[..]),
@@ -292,12 +291,23 @@ fn the_callers_own_config_reaches_every_account() {
         } else {
             sandbox.set_behavior("acctA", "limited");
             command.args(sandbox.stream_args()).args(extra);
+            if shape == "bot" {
+                let settings = sandbox.root.join("bot-settings.json");
+                std::fs::write(&settings, r#"{"fastMode":true}"#).expect("bot settings");
+                command.arg("--settings").arg(settings);
+            }
             let mut host = Host::start(command);
             host.send(&line_of(INITIALIZE));
             host.send(&user_message("Reply with just: ok"));
             host.read_until_type("result");
             let (lines, _) = host.finish();
             assert_eq!(result_text(&lines), "ok from acctB", "{shape}");
+            let left =
+                std::fs::read_dir(sandbox.state.join("private")).map_or(0, |dir| dir.count());
+            assert_eq!(
+                left, 0,
+                "{shape}: a private settings copy outlives the session"
+            );
         }
         let expected = config_dir.map_or_else(|| "unset".to_owned(), |d| d.display().to_string());
         let started: &[&str] = if shape == "terminal" {

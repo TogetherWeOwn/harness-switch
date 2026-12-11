@@ -18,6 +18,7 @@ pub mod launch;
 pub mod machine;
 pub mod observe;
 pub mod paths;
+pub mod private;
 pub mod proc;
 pub mod rank;
 pub mod refresh;

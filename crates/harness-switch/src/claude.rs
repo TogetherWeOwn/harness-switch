@@ -87,9 +87,9 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
 }
 
 /// Claude Code does not merge a repeated `--settings`: the last one wins. So the empty routes lead the arguments
-/// and are merged into every inline JSON object the caller passes. Without Claude Code's option table a `--settings`
-/// token might be another flag's value, so each one is checked, and anything that is not an inline object is refused:
-/// harness-switch never reads a settings file. A trailing `--settings` passes, as Claude Code itself rejects it.
+/// and are merged into every settings object the caller passes, inline or in a file. Without Claude Code's option
+/// table a `--settings` token might be another flag's value, so each one is checked, and a value that is neither is
+/// refused. A trailing `--settings` passes, as Claude Code itself rejects it.
 fn without_routes(args: &[OsString]) -> Result<Vec<OsString>, String> {
     let mut routed = vec!["--settings".into(), unrouted(serde_json::Map::new()).into()];
     let mut rest = args.iter();
@@ -111,13 +111,26 @@ fn without_routes(args: &[OsString]) -> Result<Vec<OsString>, String> {
     Ok(routed)
 }
 
+/// A settings file may hold a key, so its merged copy goes to a private file rather than into the visible argv.
 fn merged(value: Option<&str>) -> Result<String, String> {
-    match value.and_then(|value| serde_json::from_str(value).ok()) {
-        Some(serde_json::Value::Object(settings)) => Ok(unrouted(settings)),
-        _ => Err("on an added Claude Code account, `--settings` must be an inline JSON object, so harness-switch \
-                  can turn off the routes and keys in it without reading a settings file"
-            .to_owned()),
+    const REFUSED: &str = "on an added Claude Code account, `--settings` must be a JSON object, inline or in a \
+                           readable file, so harness-switch can turn off the routes and keys in it";
+    let value = value.ok_or(REFUSED)?;
+    if let Ok(inline) = serde_json::from_str::<serde_json::Value>(value) {
+        return match inline {
+            serde_json::Value::Object(settings) => Ok(unrouted(settings)),
+            _ => Err(REFUSED.to_owned()),
+        };
     }
+    let Some(serde_json::Value::Object(settings)) = std::fs::read_to_string(value)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+    else {
+        return Err(REFUSED.to_owned());
+    };
+    let copy = crate::private::write(&unrouted(settings))
+        .map_err(|error| format!("cannot write the merged --settings file: {error}"))?;
+    Ok(copy.to_string_lossy().into_owned())
 }
 
 /// Settings `env` and `apiKeyHelper` override the process environment, so the caller's settings could send the

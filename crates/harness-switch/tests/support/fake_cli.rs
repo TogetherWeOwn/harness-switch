@@ -276,6 +276,16 @@ fn routed() -> bool {
     })
 }
 
+/// The permission bits of the file the last `--settings` names, when it names one.
+#[cfg(unix)]
+fn settings_file_mode() -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let args: Vec<String> = env::args().collect();
+    let at = args.iter().rposition(|arg| arg == "--settings")?;
+    let mode = fs::metadata(args.get(at + 1)?).ok()?.permissions().mode();
+    Some(mode & 0o777)
+}
+
 fn plain(name: &str) -> i32 {
     let mut out = io::stdout().lock();
     let _ = out.write_all(format!("acct={name}\n").as_bytes());
@@ -486,6 +496,13 @@ fn main() {
             |dir| dir.to_string_lossy().into_owned(),
         );
         let _ = fs::write(dir.join(format!("{name}.config")), config);
+        #[cfg(unix)]
+        if let Some(mode) = settings_file_mode() {
+            let _ = fs::write(
+                dir.join(format!("{name}.settings-mode")),
+                format!("{mode:o}"),
+            );
+        }
     }
     let code = if matches!(first, Some("auth" | "login")) {
         login(&dir, &home, &args)
