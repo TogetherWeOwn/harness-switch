@@ -144,10 +144,11 @@ mod tests {
         assert_eq!(store.load(&a).windows["five_hour"].used, 0.6);
         assert_eq!(store.load(&a).updated_at, 20);
         assert_eq!(store.load(&b), Usage::default());
-        let names: Vec<_> = fs::read_dir(dir.join("claude"))
+        let mut names: Vec<_> = fs::read_dir(dir.join("claude"))
             .expect("dir")
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
             .collect();
+        names.sort();
         assert_eq!(names, [".a.lock", "a.json"]);
     }
 
