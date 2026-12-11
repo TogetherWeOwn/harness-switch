@@ -59,13 +59,21 @@ impl Store {
         }
     }
 
+    /// Wrappers on one account update its file at once, so the read, merge and write hold that account's lock.
+    /// The lock lives in its own file because the rename replaces the usage file.
     pub fn update(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join(format!(".{id}.lock")))?;
+        lock.lock()?;
         let merged = usage::apply(self.load(id), update, now);
         self.save(id, &merged)
     }
 
     fn save(&self, id: &AccountId, usage: &Usage) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
         let target = self.file(id);
         let temp = self.dir.join(format!(".{id}.{}.tmp", std::process::id()));
         let bytes = serde_json::to_vec(usage).map_err(io::Error::other)?;
@@ -140,7 +148,49 @@ mod tests {
             .expect("dir")
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
             .collect();
-        assert_eq!(names, ["a.json"]);
+        assert_eq!(names, [".a.lock", "a.json"]);
+    }
+
+    #[test]
+    fn concurrent_updates_to_one_account_keep_every_window() {
+        let dir = scratch("concurrent");
+        let store = Store::new(&dir, "claude");
+        let id = AccountId::new("a");
+        let writers = 8;
+        let failed = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..writers)
+                .map(|writer| {
+                    let (store, id) = (&store, &id);
+                    scope.spawn(move || {
+                        (0..20)
+                            .filter(|&round| {
+                                let update = UsageUpdate {
+                                    windows: [(
+                                        format!("w{writer}"),
+                                        Window {
+                                            used: f64::from(round) / 20.0,
+                                            resets_at: 99,
+                                        },
+                                    )]
+                                    .into(),
+                                    blocked_until: None,
+                                };
+                                store.update(id, update, 10).is_err()
+                            })
+                            .count()
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .map(|run| run.join().expect("writer"))
+                .sum::<usize>()
+        });
+        let windows = store.load(&id).windows;
+        let kept: Vec<_> = windows.keys().cloned().collect();
+        let all: Vec<_> = (0..writers).map(|writer| format!("w{writer}")).collect();
+        assert_eq!(kept, all);
+        assert!(windows.values().all(|window| window.used == 0.95));
+        assert_eq!(failed, 0);
     }
 
     #[test]
