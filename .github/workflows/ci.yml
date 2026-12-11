@@ -154,6 +154,10 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-ci-deps
 
+      - name: Install strace
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq strace
+
       - name: Test
         run: cargo test --locked --all-features
 
