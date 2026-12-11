@@ -18,6 +18,10 @@ fn strace_works() -> bool {
         .status()
         .is_ok_and(|status| status.success());
     if !works {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must run the strace tests: install strace on the Linux runner"
+        );
         eprintln!("skipped: strace is missing or may not trace here");
     }
     works
