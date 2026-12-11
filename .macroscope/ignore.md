@@ -2,7 +2,7 @@
 # This file REPLACES Macroscope's built-in defaults rather than extending them,
 # so the defaults are reproduced below (from docs.macroscope.com, Code Review),
 # followed by this repository's own entries at the end.
-# One glob per line; not Markdown, and excluded from cargo fmt for that reason.
+# One glob per line; not Markdown.
 
 # ---- Macroscope defaults ----
 # === Vendored / dependency directories ===
@@ -249,6 +249,3 @@ ENV/**
 **/spec/**
 **/specs/**
 **/e2e/**
-
-# ---- harness-switch ----
-# Cargo.lock is generated

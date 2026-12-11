@@ -19,7 +19,6 @@ use crate::http::Request;
 
 const WORKERS: usize = 4;
 const POLL: Duration = Duration::from_millis(50);
-/// A body longer than this is cut off, so a client cannot make us buffer without bound.
 const MAX_BODY: u64 = 64 * 1024;
 
 pub struct Running {
@@ -75,7 +74,6 @@ fn respond(api: &Api, mut wire: tiny_http::Request) {
             out.add_header(header);
         }
     }
-    // A client that hung up mid-answer is not an error worth reporting.
     let _ = wire.respond(out);
 }
 

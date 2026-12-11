@@ -75,14 +75,11 @@ pub fn is_weekly(name: &str) -> bool {
     name.starts_with("seven_day") || name == "secondary"
 }
 
-/// The model family a window belongs to, as `opus` for `seven_day_opus`.
 fn family(name: &str) -> Option<&str> {
     name.strip_prefix("seven_day_")
         .filter(|family| MODEL_FAMILIES.contains(family))
 }
 
-/// Whether a window limits `model`. A model family's own bucket limits only that family; with no model known it
-/// limits every session.
 fn limits(name: &str, model: Option<&str>) -> bool {
     match (family(name), model) {
         (Some(family), Some(model)) => model.to_ascii_lowercase().contains(family),
@@ -117,7 +114,6 @@ pub fn headroom(usage: &Usage, model: Option<&str>, now: i64) -> Option<f64> {
     Some(1.0 - used)
 }
 
-/// How full the short (non-weekly) windows are.
 fn short_used(usage: &Usage, model: Option<&str>, now: i64) -> f64 {
     live(usage, model, now)
         .filter(|(name, _)| !is_weekly(name))
@@ -317,8 +313,6 @@ mod tests {
         }
     }
 
-    /// The server's shape on 2026-12-08: one account nearly spent but resetting in 3.5 days, one half used
-    /// resetting in 4, one fresh resetting in 6.
     fn spread() -> Pool {
         Pool::new(vec![
             ("fresh", usage(&[("seven_day", 0.02, NOW + 6 * DAY)], None)),

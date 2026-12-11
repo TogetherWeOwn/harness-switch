@@ -36,7 +36,6 @@ fn setup_for(adapter: &Adapter, paths: &Paths, config: &Config) -> Result<CliSet
     .map_err(|error| fail(error, 1))
 }
 
-/// The adapters a subcommand applies to: the named one, or all of them.
 fn selected(cli: Option<&str>) -> Result<Vec<&'static Adapter>, i32> {
     match cli {
         Some(name) => Ok(vec![adapter_named(name)?]),
@@ -44,7 +43,6 @@ fn selected(cli: Option<&str>) -> Result<Vec<&'static Adapter>, i32> {
     }
 }
 
-/// Asks the CLI for the new account's usage, which works only once its sign-in landed in the account's own home.
 fn check_sign_in(adapter: &Adapter, paths: &Paths, config: &Config, name: &str) {
     let Ok(setup) = setup_for(adapter, paths, config) else {
         return;

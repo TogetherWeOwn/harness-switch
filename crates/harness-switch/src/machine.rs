@@ -4,10 +4,7 @@ use crate::adapter::Signal;
 
 enum Phase {
     Forwarding,
-    /// A rejected rate-limit event was seen. Its lines wait until the next line says whether the turn really failed.
-    Holding {
-        held: Vec<Vec<u8>>,
-    },
+    Holding { held: Vec<Vec<u8>> },
 }
 
 /// What the supervisor must do with the line it just fed in.

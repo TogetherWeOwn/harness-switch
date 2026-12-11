@@ -37,7 +37,6 @@ fn when(time: Option<i64>) -> String {
     time.map_or_else(|| "-".to_owned(), clock::rfc3339)
 }
 
-/// One account's numbers for a log line.
 fn facts(
     setup: &CliSetup,
     usages: &[(AccountId, Usage)],
@@ -90,9 +89,6 @@ fn priming(adapter: &Adapter, args: &[OsString]) -> Priming {
     }
 }
 
-/// The account to start on. A session that ran within `sticky_seconds` stays on its account while that account can
-/// still serve it, so its prompt cache is reused. Anything else gets the ranking's best account, or the one that
-/// unblocks first when all are blocked.
 fn choose<'a>(
     setup: &'a CliSetup,
     store: &Store,
@@ -172,7 +168,6 @@ fn choose<'a>(
     if best.is_none() {
         store.log(now, "no-account-left");
     }
-    // With every open account blocked, wait on the one that unblocks first, never on a cordoned or ended one.
     let open: Vec<_> = cands
         .iter()
         .filter(|cand| rank::takes_new_sessions(cand, now))
@@ -198,7 +193,6 @@ fn choose<'a>(
     account
 }
 
-/// Counts the start for storm control and binds the session, when it has an id, to the account.
 fn record(sessions: &Sessions, session: Option<&str>, account: &AccountId, now: i64) {
     if let Err(error) = sessions.started(account, now) {
         eprintln!("harness-switch: cannot record the session start: {error}");
@@ -230,7 +224,6 @@ fn resolve(binary: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// A launcher named like the CLI (`agy`) that finds itself as the CLI would start itself without end.
 fn is_self(binary: &Path) -> bool {
     let canonical = |path: &Path| std::fs::canonicalize(path).ok();
     let me = std::env::current_exe().ok().and_then(|exe| canonical(&exe));
@@ -294,7 +287,6 @@ fn passthrough(adapter: &Adapter, setup: &CliSetup, account: &Account, args: &[O
     }
 }
 
-/// The CLI reads a private file this process must remove afterwards, so it runs as a child that shares our stdio.
 fn run_and_wait(command: &mut Command, setup: &CliSetup) -> i32 {
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -500,6 +492,24 @@ mod tests {
             .bind(S1, &AccountId::new("busy"), NOW - 3600)
             .expect("bind");
         assert_eq!(world.start(Some(S1), Priming::ColdOnly, NOW), "idle");
+    }
+
+    #[test]
+    fn with_every_account_blocked_a_new_session_waits_on_the_open_one_that_frees_first() {
+        let mut world = world("all-blocked", false);
+        world.setup.accounts[0].cordon = true;
+        world.setup.accounts[1].ends_at = Some(NOW - 1);
+        for (name, wait) in [("busy", 100), ("idle", 200), ("spare", 900)] {
+            let blocked = UsageUpdate {
+                blocked_until: Some(NOW + wait),
+                ..UsageUpdate::default()
+            };
+            world
+                .store
+                .update(&AccountId::new(name), blocked, NOW)
+                .expect("block");
+        }
+        assert_eq!(world.start(None, Priming::Off, NOW), "spare");
     }
 
     #[test]

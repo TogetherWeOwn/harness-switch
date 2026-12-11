@@ -90,7 +90,6 @@ const VALUE_FLAGS: [&str; 27] = [
     "--output-last-message",
 ];
 
-/// The subcommand and the arguments after it. Options before it may carry values.
 fn subcommand(args: &[OsString]) -> Option<(&str, &[OsString])> {
     let mut at = 0;
     while let Some(arg) = args.get(at) {
@@ -106,7 +105,6 @@ fn subcommand(args: &[OsString]) -> Option<(&str, &[OsString])> {
     None
 }
 
-/// Only the two JSON-lines modes are piped. Every other mode keeps its terminal and stdio untouched.
 fn supervise(args: &[OsString]) -> bool {
     match subcommand(args) {
         Some(("app-server", _)) => true,
@@ -123,7 +121,6 @@ const LIMIT_MESSAGE_PREFIXES: [&str; 2] = [
     "You've hit your usage limit",
 ];
 
-/// What follows the account-wide limit message's opening words, if `message` is one.
 fn after_limit_prefix(message: &str) -> Option<&str> {
     LIMIT_MESSAGE_PREFIXES
         .iter()
@@ -243,10 +240,7 @@ fn exec_error(message: Option<&str>) -> Signal {
     }
 }
 
-/// Rate-limit snapshots, pushed or read, show the pool. When every account is out, the limit message's
-/// "try again at" shows the soonest reset of any account instead of this account's.
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
-    // Classifying first keeps prose, other buckets and per-model limits from loading every account's usage.
     if !matches!(
         classify(bytes),
         Signal::Usage(_) | Signal::Rejected(_) | Signal::LimitReached { .. }
@@ -630,7 +624,6 @@ mod tests {
 
     #[test]
     fn a_dateless_retry_time_moves_at_utc_plus_12_and_minus_11() {
-        // With no date, 3:04 AM today fits both offsets a day apart; a reset also today reads the same in both.
         let today = |hour: i64, offset: i64| {
             clock::unix_from_date(2026, 12, 9) + hour * 3600 + 4 * 60 - offset * 3600
         };

@@ -1,14 +1,6 @@
-// Nightly tags look like `<TAG_PREFIX>vX.Y.Z-nightly.YYYYMMDD.RUN` (semver) or
-// `<TAG_PREFIX>vYYYY.MMDD.N-nightly.RUN` (calver); either way the part before `-nightly.` is the
-// version the nightly previews. The prefix is empty for a single-product repository and names the
-// package in a monorepo (for example `core-api-`).
-const TAG_PREFIX = "";
 const MINIMUM_RELEASE_GAP_HOURS = 6;
 const MINIMUM_RELEASE_GAP_MS = MINIMUM_RELEASE_GAP_HOURS * 60 * 60 * 1000;
-const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const NIGHTLY_TAG = new RegExp(
-  `^${escapeRegExp(TAG_PREFIX)}v(\\d+\\.\\d+\\.\\d+)-nightly\\.`,
-);
+const NIGHTLY_TAG = /^v(\d+\.\d+\.\d+)-nightly\./;
 
 function repositoryDefaultBranch(context) {
   const branch = context.payload.repository?.default_branch;
@@ -48,8 +40,6 @@ async function assertReleaseSource({ github, context, releaseChannel }) {
   await assertCommitOnDefaultBranch({ github, context, sha: context.sha });
 }
 
-const isNightlyTag = (tag) => NIGHTLY_TAG.test(tag);
-
 // Only the three fields the gate reads. The REST list also returns every asset,
 // which made a full scan tens of megabytes.
 const RELEASES_QUERY = `
@@ -73,7 +63,7 @@ async function findLatestNightly({ github, context, isSettled = () => false }) {
     const { repository } = await github.graphql(RELEASES_QUERY, { ...context.repo, cursor });
     const { nodes, pageInfo } = repository.releases;
     for (const release of nodes) {
-      if (release.isDraft || !release.publishedAt || !isNightlyTag(release.tagName)) continue;
+      if (release.isDraft || !release.publishedAt || !NIGHTLY_TAG.test(release.tagName)) continue;
       if (!latest || Date.parse(release.publishedAt) > Date.parse(latest.publishedAt)) {
         latest = release;
       }
@@ -86,7 +76,6 @@ async function findLatestNightly({ github, context, isSettled = () => false }) {
 
 async function shouldReleaseNightly({ github, context, core, now = Date.now() }) {
   const isInGap = (release) => now - Date.parse(release.publishedAt) < MINIMUM_RELEASE_GAP_MS;
-  // Any nightly inside the gap means the newest one is too, so stop reading.
   const lastNightly = await findLatestNightly({ github, context, isSettled: isInGap });
 
   if (!lastNightly) {
@@ -133,10 +122,8 @@ async function resolveLatestNightlyCommit({ github, context, core }) {
 
 module.exports = {
   MINIMUM_RELEASE_GAP_HOURS,
-  TAG_PREFIX,
   assertCommitOnDefaultBranch,
   assertReleaseSource,
-  isNightlyTag,
   shouldReleaseNightly,
   resolveLatestNightlyCommit,
 };

@@ -78,22 +78,15 @@ pub static NO_LOG: Refusal = Refusal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    /// S: the account list.
     Credentials,
-    /// T: `{"models": []}`; `name` is required.
     Models,
-    /// T: `{}`.
     EmptyObject,
-    /// T: `[]`; `count` must be a positive integer.
     Queue,
-    /// S: always `true`.
     StatsEnabled,
-    /// S: a minimal config tree with no secrets.
     Config,
     Debug,
     ServerId,
     LatestVersion,
-    /// T: `{"<name>": []}`.
     EmptyList(&'static str),
     QuotaProviders,
     LogsDisabled,
@@ -107,10 +100,8 @@ pub enum Act {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Writes {
-    /// Anything but GET/HEAD answers 405 with an `Allow` header.
     NotAllowed,
     Refuse(&'static Refusal),
-    /// S: `POST` is a usage read answered from recorded state; every other write is refused.
     UsageRead(&'static Refusal),
 }
 
@@ -142,10 +133,7 @@ const fn refused(refusal: &'static Refusal) -> Route {
     }
 }
 
-/// `(v0 path, v8 path, route)`. An empty path means the route does not exist in that namespace.
-/// A `:name` segment matches any one segment.
 static TABLE: &[(&str, &str, Route)] = &[
-    // Accounts and passive quota.
     ("/auth-files", "/credentials", read(Act::Credentials)),
     (
         "/auth-files/models",
@@ -182,7 +170,6 @@ static TABLE: &[(&str, &str, Route)] = &[
     ("/xai-auth-url", "", refused(&SIGN_IN)),
     ("/devin-auth-url", "", refused(&SIGN_IN)),
     ("/meta-auth-url", "", refused(&SIGN_IN)),
-    // Usage and the request path.
     (
         "/api-key-usage",
         "/observability/usage/api-keys",
@@ -215,7 +202,6 @@ static TABLE: &[(&str, &str, Route)] = &[
     ("/reset-quota", "", refused(&RESET)),
     ("", "/routing/cooldown/reset", refused(&RESET)),
     ("", "/routing/session-affinity", write_only()),
-    // Config and server identity.
     ("/config", "/config", read(Act::Config)),
     ("/config.yaml", "/config.yaml", refused(&CONFIG_YAML)),
     ("/debug", "", read(Act::Debug)),
@@ -230,7 +216,6 @@ static TABLE: &[(&str, &str, Route)] = &[
         "/config/access/api-keys",
         read(Act::EmptyList("api-keys")),
     ),
-    // Logs.
     ("/logs", "/observability/logs", read(Act::LogsDisabled)),
     (
         "/request-error-logs",
@@ -249,7 +234,6 @@ static TABLE: &[(&str, &str, Route)] = &[
     ),
     ("/request-log", "", read(Act::RequestLogFlag)),
     ("", "/observability/requests/in-flight", read(Act::InFlight)),
-    // Plugins and model registry.
     ("/plugins", "/plugins", read(Act::Plugins)),
     ("/plugin-store", "/plugins/store", refused(&STORE)),
     (
@@ -291,7 +275,6 @@ const V0_KEY_LISTS: &[&str] = &[
     "vertex-api-key",
 ];
 
-/// v0 config getters we do not mirror. Reading them is answered, never a bare 404; writing them is 405.
 const V0_SETTINGS: &[&str] = &[
     "logging-to-file",
     "logs-max-total-size-mb",
@@ -339,7 +322,6 @@ fn pattern(entry: &(&'static str, &'static str, Route), ns: Ns) -> &'static str 
 
 /// `sub` is the path after `/v0/management` or `/v8/management`. `None` means upstream has no such route.
 pub fn lookup(ns: Ns, sub: &str) -> Option<Route> {
-    // A literal pattern wins over a `:param` one: `/plugins/store` is the store, not a plugin named `store`.
     let hit = |literal: bool| {
         TABLE.iter().find(|entry| {
             let pattern = pattern(entry, ns);

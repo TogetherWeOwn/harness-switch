@@ -1,7 +1,3 @@
-//! Antigravity (`agy`) picks its account at launch from usage `agy usage --json` reports, reruns a conversation on
-//! the next account when one runs out of quota, and reaches a managed account's home only through the checked
-//! `--app_data_dir` override.
-
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::process::{Output, Stdio};
@@ -223,7 +219,6 @@ fn account_add_says_so_when_the_sign_in_did_not_land() {
     );
 }
 
-/// The JSON-RPC id of a host line, or null.
 #[cfg(target_os = "linux")]
 fn id_of(line: &str) -> serde_json::Value {
     serde_json::from_str::<serde_json::Value>(line).unwrap_or_default()["id"].clone()
@@ -308,6 +303,46 @@ fn an_acp_turn_that_runs_out_carries_on_on_the_next_account_in_the_apps_own_fold
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_prompt_a_limit_already_answered_is_not_sent_again_on_a_later_switch() {
+    let sandbox = sandbox("agy-acp-answered");
+    sandbox.set_behavior("acctA", "limited");
+    sandbox.seed("acctB", &[], Some(FAR_RESET));
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["agy", "acp"]);
+    let mut host = Host::start(command);
+    let prompt = |id: u32| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"session/prompt","params":{{"sessionId":"{CONVERSATION}","prompt":[]}}}}"#
+        )
+    };
+    host.send(
+        r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#,
+    );
+    host.send(&prompt(2));
+    host.read_until("the limit's answer", |line| id_of(line) == 2);
+    sandbox.seed("acctB", &[], Some(1));
+    host.send(&prompt(3));
+    host.read_until("the next prompt's answer", |line| id_of(line) == 3);
+    let (lines, _) = host.finish();
+
+    for id in 1..=3 {
+        assert_eq!(
+            lines.iter().filter(|line| id_of(line) == id).count(),
+            1,
+            "{lines:#?}"
+        );
+    }
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    assert!(!b_stdin.lines().any(|line| line == prompt(2)), "{b_stdin}");
+    assert!(
+        sandbox
+            .decision_log()
+            .contains("switch from=acctA to=acctB")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_failed_usage_read_is_not_retried_on_every_status() {
     let sandbox = sandbox("agy-backoff");
     sandbox.set_behavior("acctA", "signed-out");
@@ -364,8 +399,6 @@ fn agy_usage_shows_the_pool_across_accounts_with_the_soonest_reset() {
     let output = run(&sandbox, &["agy", "usage", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
 
-    // Before, the host got acctA's own quota as agy printed it. Now the Gemini buckets show the mean over
-    // both accounts and acctB's sooner five-hour reset; every other byte is agy's.
     let expected = USAGE
         .trim_end()
         .replace(

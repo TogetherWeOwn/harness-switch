@@ -58,7 +58,6 @@ fn gemini_root() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".gemini"))
 }
 
-/// Where `agy` keeps its state when it is not told otherwise.
 fn default_home() -> Option<PathBuf> {
     gemini_root().map(|root| root.join("antigravity-cli"))
 }
@@ -143,7 +142,6 @@ fn app_data_dir_flag(root: Option<&Path>, home: &Path) -> Result<OsString, Strin
     Ok(flag)
 }
 
-/// `to` relative to `from`, for two absolute paths on the same root (the same drive on Windows).
 fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
     let (from, to): (Vec<_>, Vec<_>) = (from.components().collect(), to.components().collect());
     if from.first() != to.first()
@@ -163,9 +161,6 @@ fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
     Some(relative)
 }
 
-/// Points `agy` at an account home. The default home, when the caller names no folder, runs untouched, so `agy`'s own
-/// default sign-in stays as it is.
-///
 /// Every other home gets the undocumented `--app_data_dir` (until google-antigravity/antigravity-cli#155) and a
 /// disabled session bus: `agy` then keeps the sign-in in a file inside that home instead of the one system
 /// keyring entry it shares across folders (google-antigravity/antigravity-cli#1610).
@@ -264,8 +259,6 @@ fn flag_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a str> {
     None
 }
 
-/// JSON output (print mode, `agy usage --json` and `agy acp`) is piped and read. Every other mode keeps its stdio
-/// untouched.
 fn supervise(args: &[OsString]) -> bool {
     is_acp(args)
         || args.iter().any(|arg| arg == "--json")
@@ -283,7 +276,6 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 const LIMIT_MESSAGE: &str = "You have exhausted your quota on this model.";
 const PARSE_MARKERS: [&[u8]; 2] = [b"remaining_fraction", LIMIT_MESSAGE.as_bytes()];
-/// Lines that name the conversation: stream-json's first and last events, and the bare json result.
 const SESSION_PREFIXES: [&[u8]; 3] = [
     br#"{"event":"init""#,
     br#"{"event":"result""#,
@@ -297,7 +289,6 @@ fn conversation(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// An `agy acp` line: an answer, the session it names, or the quota error that ends a turn.
 fn classify_acp(line: &[u8]) -> Signal {
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return Signal::Pass;
@@ -377,7 +368,6 @@ fn flag_name(arg: &str) -> Option<(&str, Option<&str>)> {
 const CONVERSATION_FLAGS: [&str; 3] = ["conversation", "resume", "r"];
 const CONTINUE_FLAGS: [&str; 2] = ["continue", "c"];
 
-/// The arguments without any flag that picks a conversation, and the conversation id one of them named.
 fn strip_conversation_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
     let mut rest = Vec::new();
     let mut session = None;
@@ -409,8 +399,6 @@ fn continues(args: &[OsString]) -> bool {
         .any(|(name, _)| CONVERSATION_FLAGS.contains(&name) || CONTINUE_FLAGS.contains(&name))
 }
 
-/// The same start, prompt included, on the stopped conversation: the turn that hit the limit runs again. `agy acp`
-/// starts as it did and resumes the session in its protocol instead.
 fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
     if is_acp(args) {
         return args.to_vec();
@@ -427,12 +415,10 @@ fn moves(args: &[OsString]) -> bool {
     flag_value(args, "--input-format") != Some("stream-json")
 }
 
-/// The prompt is an argument of the resumed start, so nothing more is sent.
 fn continue_line(_session_id: &str) -> Vec<u8> {
     Vec::new()
 }
 
-/// `agy acp` requests: the setup a new account needs too, and the prompts still running. Print mode has none.
 fn replay(line: &[u8]) -> Replay {
     if !contains(line, br#""method""#) {
         return Replay::No;
@@ -557,7 +543,6 @@ fn usage_signal(groups: &Value) -> Signal {
             used: (1.0 - remaining).clamp(0.0, 1.0),
             resets_at,
         };
-        // Two buckets on one window: the fuller one limits the account.
         let fuller = windows.get(name).is_none_or(|seen| window.used > seen.used);
         if fuller {
             windows.insert(name.to_owned(), window);

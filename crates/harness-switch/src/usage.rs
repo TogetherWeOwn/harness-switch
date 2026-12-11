@@ -50,7 +50,6 @@ pub struct UsageUpdate {
 pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     let mut windows = usage.windows;
     windows.extend(update.windows);
-    // An update that does not block clears a block that has already expired.
     let blocked_until = update
         .blocked_until
         .or_else(|| usage.blocked_until.filter(|&until| until > now));
@@ -61,7 +60,6 @@ pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     }
 }
 
-/// How long a limit blocks an account when the CLI gave no reset time and no known window is full.
 const UNKNOWN_RESET_WAIT: i64 = 3600;
 
 /// When a limit lifts: the reset time the CLI reported, else the latest reset among windows that are full,
@@ -99,7 +97,6 @@ pub fn pool(accounts: &[(AccountId, Usage)], now: i64) -> Pool {
         .filter_map(|(name, windows)| {
             let ahead: Vec<_> = windows.iter().filter(|w| w.resets_at > now).collect();
             let used = ahead.iter().map(|w| w.used).sum::<f64>() / windows.len() as f64;
-            // The soonest reset that gives usage back, else the soonest at all.
             let soonest = |used_only: bool| {
                 ahead
                     .iter()
@@ -239,9 +236,7 @@ mod tests {
             ("unknown", Usage::default()),
         ]);
         let pooled = pool(&all, NOW);
-        // b's empty five-hour window gives nothing back at its reset, so a's reset is the one that counts.
         assert_eq!(pooled.windows["five_hour"], window(0.4, NOW + 300));
-        // b's week already reset: it counts as unused, and its old reset time is not shown.
         assert_eq!(pooled.windows["seven_day"], window(0.3, NOW + 9_000));
         assert_eq!(pooled.all_out_until, None);
     }

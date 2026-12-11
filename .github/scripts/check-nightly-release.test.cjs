@@ -2,17 +2,15 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const {
   MINIMUM_RELEASE_GAP_HOURS,
-  TAG_PREFIX,
   assertCommitOnDefaultBranch,
   assertReleaseSource,
-  isNightlyTag,
   resolveLatestNightlyCommit,
   shouldReleaseNightly,
 } = require("./check-nightly-release.cjs");
 
 const now = Date.parse("2026-09-05T12:00:00Z");
 const hour = 60 * 60 * 1000;
-const nightlyTag = (run) => `${TAG_PREFIX}v1.0.1-nightly.20260905.${run}`;
+const nightlyTag = (run) => `v1.0.1-nightly.20260905.${run}`;
 const nightly = (hoursAgo, overrides = {}) => ({
   tagName: nightlyTag(123),
   isDraft: false,
@@ -72,7 +70,6 @@ for (const comparisonStatus of ["behind", "diverged"]) {
   });
 }
 
-// `pages` holds the GraphQL release pages; `releases` is shorthand for one page.
 function fixture({ releases = [nightly(MINIMUM_RELEASE_GAP_HOURS + 1)], pages = [releases], comparisonStatus = "ahead" } = {}) {
   const calls = [];
   const cursors = [];
@@ -159,7 +156,7 @@ test("stable releases resolve the commit of the newest published nightly", async
     releases: [
       nightly(10, { tagName: nightlyTag(100) }),
       nightly(1, { tagName: nightlyTag(123) }),
-      nightly(0, { tagName: `${TAG_PREFIX}v1.0.0` }),
+      nightly(0, { tagName: "v1.0.0" }),
       nightly(0, { isDraft: true, tagName: nightlyTag(999) }),
     ],
     commitSha: "deadbeef",
@@ -170,19 +167,4 @@ test("stable releases resolve the commit of the newest published nightly", async
     version: "1.0.1",
   });
   assert.deepEqual(refs, [nightlyTag(123)]);
-});
-
-test("a calver nightly previews its own day and counter", async () => {
-  const calverTag = `${TAG_PREFIX}v2026.1205.0-nightly.42`;
-  const { options } = nightlyCommitFixture({
-    releases: [nightly(1, { tagName: calverTag })],
-    commitSha: "deadbeef",
-  });
-  assert.equal(isNightlyTag(calverTag), true);
-  assert.equal(isNightlyTag(`${TAG_PREFIX}v2026.1205.0`), false);
-  assert.deepEqual(await resolveLatestNightlyCommit(options), {
-    tag: calverTag,
-    sha: "deadbeef",
-    version: "2026.1205.0",
-  });
 });

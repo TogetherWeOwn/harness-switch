@@ -14,8 +14,7 @@ make setup
 
 | Command | What it runs |
 | --- | --- |
-| `make check` | Everything CI runs on one machine, plus `cargo deny check` |
-| `make check-changed` | Checks scoped to what you changed |
+| `make check` | Format, clippy, typecheck, tests, `cargo deny check` and `scripts/policy-check.sh` |
 | `make fmt` | `cargo fmt --all` |
 | `make lint` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `make test` | `cargo test --workspace` (narrow with `TEST_ARGS=<filter>`) |

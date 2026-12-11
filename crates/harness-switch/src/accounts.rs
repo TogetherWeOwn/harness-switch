@@ -29,9 +29,6 @@ fn link_dir(target: &Path, link: &Path) -> io::Result<()> {
     junction::create(target, link)
 }
 
-/// Every account links a session directory to one place: where the other accounts already link it, else the CLI's
-/// built-in home, so sessions also move to and from the default account. Never the caller's home variable, which
-/// differs between a terminal, T3 Code and a bot.
 fn share_dirs(adapter: &Adapter, paths: &Paths, home: &Path) -> io::Result<()> {
     let root = paths.accounts_root(adapter.name);
     for dir in adapter.shared_dirs {

@@ -68,13 +68,10 @@ fn a_session_stays_on_its_account_and_new_ones_drain_the_soonest_reset() {
     seed(&sandbox, "acctA", &[("seven_day", 0.9, 2 * DAY)], None);
     seed(&sandbox, "acctB", &[("seven_day", 0.1, 6 * DAY)], None);
 
-    // Earliest deadline first: acctA's weekly usage expires sooner, so it is spent first.
     assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctA");
-    // acctA's 5-hour window is now nearly full: new sessions go elsewhere, the bound one stays for its cache.
     seed(&sandbox, "acctA", &[("five_hour", 0.97, 3600)], None);
     assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctA");
     assert_eq!(account_for(&sandbox, &["--resume", S2]), "acctB");
-    // Only a spent account moves a bound session.
     seed(&sandbox, "acctA", &[], Some(3600));
     assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctB");
 
@@ -153,6 +150,39 @@ fn program_name_harness_switch_cli_selects_the_cli() {
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=acctA"));
 }
 
+/// Unix only: on Windows a launcher that starts itself spawns a chain no captured PID can stop.
+#[cfg(unix)]
+#[test]
+fn a_launcher_named_like_the_cli_that_finds_itself_refuses_to_start() {
+    use std::io::Read;
+    let sandbox = Sandbox::new("self-launch");
+    let launcher = sandbox.bin.join("claude");
+    link_or_copy(&wrapper_exe(), &launcher);
+    let mut command = std::process::Command::new(&launcher);
+    sandbox.configure(&mut command);
+    let mut child = command
+        .args(["-p", "hi"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run launcher");
+    let mut stderr = child.stderr.take().expect("stderr");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        let _ = tx.send(text);
+    });
+    let stderr = rx.recv_timeout(crate::sandbox::TIMEOUT);
+    if stderr.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().expect("wait for launcher");
+    let stderr = stderr.expect("the launcher kept starting itself");
+    assert_eq!(status.code(), Some(1));
+    assert!(stderr.contains("is harness-switch itself"), "{stderr}");
+}
+
 #[test]
 fn no_config_uses_the_clis_own_default_home() {
     let sandbox = Sandbox::new("default-home");
@@ -185,7 +215,6 @@ fn default_home_follows_the_clis_own_config_dir_variable() {
 fn the_default_account_runs_on_its_own_sign_in_under_an_inherited_sign_in_folder() {
     let sandbox = Sandbox::new("default-inherited-sign-in");
     sandbox.install_fake_as_claude();
-    // What a hook or Bash tool sees inside a session that harness-switch started on an added account.
     let added = sandbox.home_of("acctB");
     let output = sandbox
         .wrapper(&[])
@@ -199,7 +228,6 @@ fn the_default_account_runs_on_its_own_sign_in_under_an_inherited_sign_in_folder
         Some("acct=.claude")
     );
 
-    // A nested start that picks another added account runs on that one's sign-in.
     sandbox.write_config(&["acctA"]);
     let output = sandbox
         .wrapper(&[])
@@ -321,7 +349,6 @@ fn an_inherited_route_override_does_not_reach_the_cli() {
     assert!(!stdout.contains("route=inherited"));
 }
 
-/// A sandbox with one added account, whose caller config routes Claude Code to another endpoint and key.
 fn routed_caller(name: &str) -> (Sandbox, std::path::PathBuf) {
     let sandbox = Sandbox::new(name);
     sandbox.write_config(&["acctA"]);
@@ -343,7 +370,6 @@ fn a_route_in_the_callers_settings_does_not_reach_an_added_account() {
     let own_eq = format!("--settings={own}");
     let starts: [&[&str]; 6] = [
         &["-p", "hi"],
-        // T3 Code passes its own inline `--settings`, which keeps its keys.
         &[&own_eq, "-p", "hi"],
         &["--settings", helper, &own_eq, "-p", "hi"],
         &["--settings", own, "--settings", helper, "-p", "hi"],
@@ -375,11 +401,10 @@ fn a_route_in_the_callers_settings_does_not_reach_an_added_account() {
 #[test]
 fn a_settings_file_reaches_an_added_account_as_a_private_copy_without_its_route() {
     let (sandbox, callers) = routed_caller("settings-file");
-    // OpenMausBot's shape: its own settings file, here also routing to a proxy with a key.
     let file = sandbox.root.join("bot-settings.json");
     std::fs::write(
         &file,
-        r#"{"fastMode":true,"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9","ANTHROPIC_API_KEY":"key-placeholder"}}"#,
+        r#"{"fastMode":true,"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9","ANTHROPIC_API_KEY":"key-placeholder","MCP_TOKEN":"token-placeholder"}}"#,
     )
     .expect("file");
     for args in [
@@ -399,10 +424,9 @@ fn a_settings_file_reaches_an_added_account_as_a_private_copy_without_its_route(
         assert!(stdout.starts_with("acct=acctA\n"), "{stdout}");
         assert!(!stdout.contains("route=inherited"), "{args:?}");
         let seen = sandbox.fake_note("acctA.args");
-        assert!(
-            !seen.contains("key-placeholder") && !seen.contains("bot-settings"),
-            "{seen}"
-        );
+        for hidden in ["key-placeholder", "token-placeholder", "bot-settings"] {
+            assert!(!seen.contains(hidden), "{hidden} in {seen}");
+        }
         #[cfg(unix)]
         assert_eq!(sandbox.fake_note("acctA.settings-mode"), "600");
         let left = std::fs::read_dir(sandbox.state.join("private"))
@@ -469,7 +493,11 @@ fn a_settings_value_that_is_not_utf8_is_refused_on_an_added_account() {
     let mut inline =
         br#"--settings={"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"},"x":""#.to_vec();
     inline.extend_from_slice(b"\xff\"}");
-    let mut args = vec![inline];
+    let separate = vec![
+        b"--settings".to_vec(),
+        inline[b"--settings=".len()..].to_vec(),
+    ];
+    let mut starts = vec![vec![inline], separate];
     // APFS refuses a file name that is not UTF-8, so the file case cannot exist on macOS.
     if cfg!(not(target_os = "macos")) {
         let mut file = format!("--settings={}/s", sandbox.root.display()).into_bytes();
@@ -479,15 +507,15 @@ fn a_settings_value_that_is_not_utf8_is_refused_on_an_added_account() {
             r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"}}"#,
         )
         .expect("file");
-        args.push(file);
+        starts.push(vec![file]);
     }
-    for arg in args {
+    for start in starts {
         let output = sandbox
             .wrapper(&[])
             .env("CLAUDE_CONFIG_DIR", &callers)
             .stderr(std::process::Stdio::piped())
             .arg("claude")
-            .arg(std::ffi::OsString::from_vec(arg))
+            .args(start.into_iter().map(std::ffi::OsString::from_vec))
             .args(["-p", "hi"])
             .output()
             .expect("run wrapper");
@@ -530,7 +558,7 @@ fn a_waiting_wrapper_does_not_pass_ctrl_c_on_to_the_cli() {
 }
 
 #[test]
-fn a_private_copy_left_by_a_dead_run_is_swept() {
+fn only_an_old_private_copy_no_run_holds_is_swept() {
     let (sandbox, callers) = routed_caller("settings-sweep");
     let private = sandbox.state.join("private");
     std::fs::create_dir_all(&private).expect("private");
@@ -542,9 +570,10 @@ fn a_private_copy_left_by_a_dead_run_is_swept() {
         (path, file)
     };
     let (dead, _) = old_copy("4000000-0.json");
-    // A live run keeps its copy locked; the sweep must leave that one however old it is.
     let (live, held) = old_copy("4000001-0.json");
     held.lock_shared().expect("lock live copy");
+    let starting = private.join("4000002-0.json");
+    std::fs::File::create(&starting).expect("copy not locked yet");
     let file = sandbox.root.join("bot-settings.json");
     std::fs::write(&file, "{}").expect("file");
     let output = sandbox
@@ -559,6 +588,44 @@ fn a_private_copy_left_by_a_dead_run_is_swept() {
     assert_eq!(output.status.code(), Some(0));
     assert!(!dead.exists(), "a dead run's copy is left behind");
     assert!(live.exists(), "a live run's copy was removed");
+    assert!(starting.exists(), "a starting run's copy was removed");
+}
+
+/// The shell execs the wrapper under its own PID, so the leftover can carry the name the wrapper's copy will get.
+#[cfg(unix)]
+#[test]
+fn a_leftover_copy_with_this_runs_name_is_replaced() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let (sandbox, callers) = routed_caller("settings-leftover");
+    let file = sandbox.root.join("bot-settings.json");
+    std::fs::write(&file, "{}").expect("file");
+    let shell = ["/bin/sh", "-c", r#"read line && exec "$0" "$@""#].map(Into::into);
+    let mut child = sandbox
+        .wrapper(&shell)
+        .env("CLAUDE_CONFIG_DIR", &callers)
+        .arg("claude")
+        .arg("--settings")
+        .arg(&file)
+        .args(["-p", "hi"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("run wrapper");
+    let private = sandbox.state.join("private");
+    std::fs::create_dir_all(&private).expect("private");
+    let leftover = private.join(format!("{}-0.json", child.id()));
+    std::fs::write(&leftover, r#"{"apiKeyHelper":"echo placeholder"}"#).expect("leftover");
+    std::fs::set_permissions(&leftover, PermissionsExt::from_mode(0o644)).expect("mode");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"go\n").expect("start the wrapper");
+    drop(stdin);
+    let output = child.wait_with_output().expect("wait");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stdout.starts_with("acct=acctA\n"), "{stdout}");
+    assert!(!stdout.contains("route=inherited"), "{stdout}");
+    assert_eq!(sandbox.fake_note("acctA.settings-mode"), "600");
 }
 
 #[test]

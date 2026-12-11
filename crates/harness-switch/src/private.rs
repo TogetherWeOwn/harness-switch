@@ -10,7 +10,6 @@ use std::time::Duration;
 use crate::paths::Paths;
 
 static WRITTEN: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
-/// A copy is written before it is locked, so a younger one may belong to a run that is still starting.
 const SWEEP_AFTER: Duration = Duration::from_secs(60);
 
 /// Writes `contents` to a new private file in the state folder and returns its path.
@@ -26,7 +25,6 @@ pub fn write(contents: &str) -> io::Result<PathBuf> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = dir.join(format!("{}-{}.json", std::process::id(), written.len()));
-    // Left behind by a process that died with this id; this process never reuses a name.
     let _ = fs::remove_file(&path);
     let mut file = create_private_file(&path)?;
     file.write_all(contents.as_bytes())?;
@@ -53,7 +51,6 @@ pub fn remove_all() {
     }
 }
 
-/// Removes copies whose run died without removing them: old enough, and no process holds their lock.
 fn sweep(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;

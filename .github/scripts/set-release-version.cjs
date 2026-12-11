@@ -1,62 +1,56 @@
 const fs = require("node:fs");
+const path = require("node:path");
 
-// One entry per file that carries the release version, with the one-line rewrite that fits its type:
-//   package-json  the top-level `"version"` line of a package.json
-//   cargo-toml    `version = "..."` inside [package] (or [workspace.package]) of a Cargo.toml
-//   pyproject     `version = "..."` inside [project] of a pyproject.toml
-//   version-file  a plain VERSION file holding only the version
-//   lock-package  `version = "..."` of the named package in Cargo.lock or uv.lock
-// A project with no committed version (Go: the tag is the version) lists nothing.
-const RELEASE_VERSION_FILES = [{"path": "crates/harness-switch/Cargo.toml", "kind": "cargo-toml"}, {"path": "crates/harness-switch-api/Cargo.toml", "kind": "cargo-toml"}, {"path": "Cargo.lock", "kind": "lock-package", "name": "harness-switch"}, {"path": "Cargo.lock", "kind": "lock-package", "name": "harness-switch-api"}];
 const VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$/;
+const PACKAGE_NAME = /^\[package\]\n(?:(?!\[).*\n)*?name\s*=\s*"([^"]+)"/m;
 
-function replaceOnce(source, pattern, replacement, what) {
-  const matches = source.match(pattern);
-  if (matches?.length !== 1) {
-    throw new Error(`Expected exactly one ${what}, found ${matches?.length ?? 0}`);
-  }
-  return source.replace(pattern, replacement);
+function releaseVersionFiles(root) {
+  const manifests = fs
+    .readdirSync(path.join(root, "crates"), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort()
+    .map((dir) => `crates/${dir}/Cargo.toml`);
+  return [
+    ...manifests.map((manifest) => ({ path: manifest, kind: "cargo-toml" })),
+    ...manifests.map((manifest) => ({
+      path: "Cargo.lock",
+      kind: "lock-package",
+      name: PACKAGE_NAME.exec(fs.readFileSync(path.join(root, manifest), "utf8"))?.[1],
+    })),
+  ];
 }
 
-// Replaces the first `version = "..."` line below a TOML table header.
-function replaceTomlVersion(source, tables, version) {
+function replaceTomlVersion(source, version) {
   const lines = source.split("\n");
-  let inTable = false;
+  let inPackage = false;
   let replaced = 0;
   const next = lines.map((line) => {
-    if (/^\s*\[/.test(line)) inTable = tables.includes(line.trim());
-    if (inTable && replaced === 0 && /^version\s*=\s*"[^"]*"/.test(line)) {
+    if (/^\s*\[/.test(line)) inPackage = line.trim() === "[package]";
+    if (inPackage && replaced === 0 && /^version\s*=\s*"[^"]*"/.test(line)) {
       replaced += 1;
       return line.replace(/^(version\s*=\s*")[^"]*(")/, `$1${version}$2`);
     }
     return line;
   });
-  if (replaced !== 1) throw new Error(`Expected a version in ${tables.join(" or ")}`);
+  if (replaced !== 1) throw new Error("Expected a version in [package]");
   return next.join("\n");
 }
 
-// The block of one `[[package]]` entry in a lockfile.
-function replaceLockVersion(source, name, version) {
+function replaceLockVersion(source, version, { name }) {
   const block = new RegExp(`(\\[\\[package\\]\\]\\nname = "${name}"\\nversion = ")[^"]*(")`, "g");
-  return replaceOnce(source, block, `$1${version}$2`, `lockfile entry for ${name}`);
+  const matches = source.match(block);
+  if (matches?.length !== 1) {
+    throw new Error(`Expected exactly one lockfile entry for ${name}, found ${matches?.length ?? 0}`);
+  }
+  return source.replace(block, `$1${version}$2`);
 }
 
 const REWRITERS = {
-  "package-json": (source, version) =>
-    replaceOnce(
-      source,
-      /^( {2}"version": ")[^"]*(",?)$/gm,
-      `$1${version}$2`,
-      "top-level version in the manifest",
-    ),
-  "cargo-toml": (source, version) =>
-    replaceTomlVersion(source, ["[package]", "[workspace.package]"], version),
-  pyproject: (source, version) => replaceTomlVersion(source, ["[project]"], version),
-  "version-file": (_source, version) => `${version}\n`,
-  "lock-package": (source, version, entry) => replaceLockVersion(source, entry.name, version),
+  "cargo-toml": replaceTomlVersion,
+  "lock-package": replaceLockVersion,
 };
 
-// Replaces one string literal, so the result needs no formatter and no dependencies.
 function setReleaseVersion(source, version, entry) {
   if (!VERSION_PATTERN.test(version)) {
     throw new Error(`Invalid release version: '${version}'.`);
@@ -67,11 +61,11 @@ function setReleaseVersion(source, version, entry) {
 }
 
 if (require.main === module) {
-  for (const entry of RELEASE_VERSION_FILES) {
+  for (const entry of releaseVersionFiles(".")) {
     const source = fs.readFileSync(entry.path, "utf8");
     const next = setReleaseVersion(source, process.argv[2] ?? "", entry);
     if (next !== source) fs.writeFileSync(entry.path, next);
   }
 }
 
-module.exports = { RELEASE_VERSION_FILES, setReleaseVersion };
+module.exports = { releaseVersionFiles, setReleaseVersion };

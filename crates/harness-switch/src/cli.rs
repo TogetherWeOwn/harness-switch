@@ -43,7 +43,6 @@ fn status(args: &[OsString]) -> Result<Command, String> {
     Ok(Command::Status { cli, json })
 }
 
-/// `--help`, `help [<command>]` and `<command> ... --help`. `<cli> --help` is not one: it goes to the CLI.
 fn help_request(rest: &[OsString]) -> Result<Option<Command>, String> {
     let words: Vec<_> = rest.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
     match words.first() {

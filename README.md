@@ -266,9 +266,8 @@ The `/management.html` page needs the official management UI file, which you pla
 
 ## Contributing
 
-We have limited review capacity. Small, focused fixes are the most likely to be merged. Features need an approved discussion first.
+We have limited review capacity. [CONTRIBUTING.md](./CONTRIBUTING.md) says which pull requests we take. Read it before you report a bug or open a pull request.
 
-- Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you report a bug or open a pull request.
 - Put feature requests in [Ideas](https://github.com/TogetherWeOwn/harness-switch/discussions/categories/ideas).
 - Build from source with the [development runbook](./docs/operations/00_development.md#first-checkout). The [architecture overview](./docs/internals/01_architecture.md) explains how it works.
 

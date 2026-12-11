@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# Enforces the maintainer's no-vendor-API, no-token rule (top of AGENTS.md) on every CI run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
 
-# 1. No vendor hostname or credential file name may appear in product code or tests.
 pattern='anthropic\.com|claude\.ai|openai\.com|chatgpt\.com|googleapis\.com|cloudcode-pa|generativelanguage|oauth2\.google|devin\.ai|windsurf\.com|codeium\.com|meta\.ai|wham/usage|api/oauth|\.credentials\.json|auth\.json|oauth_creds|oauth-token|credentials\.toml'
 shopt -s nullglob
 dirs=(crates/*/src crates/*/tests)
@@ -13,8 +11,6 @@ if ((${#dirs[@]})) && hits=$(grep -rnIE "$pattern" "${dirs[@]}"); then
   fail=1
 fi
 
-# 2. No HTTP client, TLS or async-network crate in any dependency tree. Only the usage API
-#    crate may link a local HTTP server, and only the ones listed here.
 client='reqwest|ureq|curl|curl-sys|isahc|attohttpc|surf|hyper|hyper-util|h2|h3|quinn|rustls|native-tls|openssl|openssl-sys|tokio|mio|socket2|async-std|tungstenite|tokio-tungstenite|websocket'
 server='tiny_http'
 for manifest in crates/*/Cargo.toml; do
@@ -28,9 +24,28 @@ for manifest in crates/*/Cargo.toml; do
   fi
 done
 
-# 3. The wrapper crate's own code never names a socket type.
-if hits=$(grep -rnE 'std::net|TcpStream|TcpListener|UdpSocket|UnixStream|UnixListener' crates/harness-switch/src 2>/dev/null); then
+if hits=$(grep -rnE 'std::net|TcpStream|TcpListener|UdpSocket|UnixStream|UnixListener|UnixDatagram|socketpair|socket\(' crates/harness-switch/src 2>/dev/null); then
   printf 'Socket use in the wrapper:\n%s\n' "$hits" >&2
+  fail=1
+fi
+
+hits=$(awk '
+  /^[[:space:]]*\[\[[a-z.-]*(ignore|exceptions|skip|skip-tree)\]\]/ { entry = 1 }
+  /^[[:space:]]*(ignore|exceptions|skip|skip-tree)[[:space:]]*=/ { open = 1; depth = 0 }
+  open && (/^[[:space:]]*["{]/ || /=[[:space:]]*\[[[:space:]]*["{]/) { entry = 1 }
+  entry && !/#|reason[[:space:]]*=/ && prev !~ /^[[:space:]]*#/ { print "deny.toml:" FNR ": " $0 }
+  open { depth += gsub(/\[/, "[") - gsub(/\]/, "]"); if (depth <= 0) open = 0 }
+  { entry = 0; prev = $0 }
+' deny.toml)
+if [[ -n "$hits" ]]; then
+  printf 'deny.toml exception without a comment saying why:\n%s\n' "$hits" >&2
+  fail=1
+fi
+
+retry='--retries|NEXTEST_RETRIES|^[[:space:]]*retries[[:space:]]*=|uses:[^#]*retry|(until|while)[[:space:]]+(![[:space:]]*)?cargo|cargo[[:space:]]+(test|nextest)[^#]*(\|\|[[:space:]]*(cargo|make)|&&[[:space:]]*break)'
+hits=$(grep -rnsE -- "$retry" Makefile .githooks .github/workflows .github/actions .config || true)
+if [[ -n "$hits" ]]; then
+  printf 'A test is retried; fix or delete a flaky test instead:\n%s\n' "$hits" >&2
   fail=1
 fi
 

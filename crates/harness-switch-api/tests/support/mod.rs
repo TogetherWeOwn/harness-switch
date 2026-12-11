@@ -1,6 +1,3 @@
-//! A throwaway world for the API tests: a config with two accounts, their recorded usage, a UI file,
-//! a real loopback server and a minimal HTTP client.
-
 #![allow(dead_code)]
 
 use std::fs;
@@ -16,7 +13,6 @@ use harness_switch_api::api::Api;
 use harness_switch_api::http::Request;
 use serde_json::Value;
 
-/// 2026-12-08T00:30:00Z, the instant every golden is fixed at.
 pub const NOW: i64 = 1_796_689_800;
 pub const KEY: &str = "test-management-key";
 pub const SERVER_ID: &str = "20fb88e4-73ab-44db-b5b5-4e7120ba3368";
@@ -32,7 +28,6 @@ pub struct World {
 }
 
 impl World {
-    /// Accounts `alice@example.com` (usage as in the goldens) and `bob@example.com` (no usage recorded).
     pub fn new(name: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -42,7 +37,6 @@ impl World {
         for account in ["alice@example.com", "bob@example.com"] {
             let home = root.join("homes").join(account);
             fs::create_dir_all(&home).expect("create home");
-            // Anything the API read from inside a home would show up in a response.
             fs::write(home.join("notes.txt"), HOME_SENTINEL).expect("write sentinel");
             homes.push(format!("'{}'", home.display()));
         }
@@ -129,7 +123,6 @@ impl Reply {
     }
 }
 
-/// One request over a real TCP connection. `Connection: close` keeps the parsing trivial.
 pub fn call(
     addr: SocketAddr,
     method: &str,
@@ -186,7 +179,6 @@ pub fn authed(addr: SocketAddr, method: &str, target: &str) -> Reply {
     )
 }
 
-/// The same request without a socket, from any peer address.
 pub fn in_process(
     api: &Api,
     peer: IpAddr,

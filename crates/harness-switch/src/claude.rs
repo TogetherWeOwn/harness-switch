@@ -69,8 +69,6 @@ const SIGN_IN_ENV: &str = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
 const SIGN_IN_SINCE: (u32, u32, u32) = (2, 1, 144);
 const VERSION_WAIT: Duration = Duration::from_secs(10);
 
-/// Moves only the sign-in to the account's home, so settings, hooks, plugins, skills, MCP servers and session
-/// transcripts stay the caller's own and a session resumes on any account. The caller's default home runs untouched.
 fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Result<(), String> {
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -93,7 +91,6 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
 fn without_routes(args: &[OsString]) -> Result<Vec<OsString>, String> {
     let mut routed = vec!["--settings".into(), unrouted(serde_json::Map::new()).into()];
     let mut rest = args.iter();
-    // Matched on bytes, so a value that is not UTF-8 is refused rather than passed through.
     while let Some(arg) = rest.next() {
         let bytes = arg.as_encoded_bytes();
         if bytes == b"--settings" {
@@ -113,7 +110,6 @@ fn without_routes(args: &[OsString]) -> Result<Vec<OsString>, String> {
     Ok(routed)
 }
 
-/// A settings file may hold a key, so its merged copy goes to a private file rather than into the visible argv.
 fn merged(value: Option<&str>) -> Result<String, String> {
     const REFUSED: &str = "on an added Claude Code account, `--settings` must be a JSON object, inline or in a \
                            readable file, so harness-switch can turn off the routes and keys in it";
@@ -188,7 +184,6 @@ fn sign_in_env_works(program: &OsStr) -> Result<(), String> {
         .clone()
 }
 
-/// `2.1.144 (Claude Code)` as `(2, 1, 144)`.
 fn version(text: &str) -> Option<(u32, u32, u32)> {
     let mut parts = text.split_whitespace().next()?.split('.').map(|part| {
         part.split(|c: char| !c.is_ascii_digit())
@@ -491,11 +486,8 @@ fn classify_rate_limit(info: &RateLimitInfo) -> Signal {
     })
 }
 
-/// Rate-limit events show the pool. When every account is out, the limit event, the limit reply and the turn's
-/// result show the soonest reset of any account instead of this account's.
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     let limit_result = bytes.starts_with(br#"{"type":"result""#) && contains(bytes, b"hit your");
-    // Classifying first keeps prose that mentions a rate limit from loading every account's usage.
     if !limit_result
         && !matches!(
             classify(bytes),
@@ -536,7 +528,6 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     line.finish()
 }
 
-/// A rejected part keeps this account's numbers unless every account is out; then it shows the soonest unblock.
 fn pool_info(line: &mut Line, info: &RawValue, view: &View) {
     let mut set = |part: &RawValue, name: &str| {
         if is_rejected(&string_field(part, "status")) {
@@ -643,6 +634,17 @@ mod tests {
 
     fn strings(items: &[OsString]) -> Vec<&str> {
         items.iter().filter_map(|item| item.to_str()).collect()
+    }
+
+    #[test]
+    fn the_callers_default_home_runs_untouched() {
+        let home = ADAPTER.default_home().expect("a home directory");
+        let caller = args(&["-p", "hi"]);
+        let command = ADAPTER
+            .command(Path::new("hs-no-such-cli"), &home, &caller)
+            .expect("default home");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), caller);
+        assert!(command.get_envs().all(|(_, value)| value.is_none()));
     }
 
     #[test]
@@ -890,7 +892,6 @@ mod tests {
                 .replace("0.79", "0.5")
                 .replace("1797069600", "1797000000")
         );
-        // A rejected event keeps this account's numbers while another account still has room.
         assert_eq!(shown(REJECTED, &pool), REJECTED);
     }
 

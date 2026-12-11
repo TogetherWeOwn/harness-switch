@@ -23,8 +23,6 @@ struct ReplayEntry {
     line: Vec<u8>,
 }
 
-/// The latest host line of each replayable kind, in the order the kinds first appeared, and the host requests
-/// still waiting on an answer.
 #[derive(Default)]
 struct ReplayLog {
     entries: Vec<ReplayEntry>,
@@ -235,7 +233,6 @@ impl Supervisor<'_> {
                         Ok(())
                     }
                     None => {
-                        // The limit answered what the host waited on, so nothing is left to send again.
                         lock(&self.shared.link).replay.pending.clear();
                         self.emit(&mut out, &held)
                     }
@@ -254,7 +251,6 @@ impl Supervisor<'_> {
         self.child.wait().map_or(1, proc::exit_code)
     }
 
-    /// Writes lines to the host, with usage numbers and reset times shown for the pool across accounts.
     fn emit(&self, out: &mut impl Write, lines: &[Vec<u8>]) -> io::Result<()> {
         let view = || self.store.view(&self.setup.accounts, &self.account);
         for line in lines {
@@ -292,8 +288,6 @@ impl Supervisor<'_> {
         }
     }
 
-    /// Binds the session to the account it now runs on and marks it active, so its next launch comes back here.
-    /// Re-binding to the same account keeps the start time, and brings back a binding a cleanup removed.
     fn bind(&self) {
         if let Some(session) = &self.session
             && let Err(error) = self.sessions.bind(session, &self.account, clock::now())
@@ -308,8 +302,6 @@ impl Supervisor<'_> {
         }
     }
 
-    /// Moves the session to the best account not yet tried. `None` before a pick leaves the current child running;
-    /// a new child that fails to start leaves none, and the host gets the held limit lines.
     fn switch(&mut self, resets_at: Option<i64>) -> Option<Switched> {
         let now = clock::now();
         if let Some(current) = self.setup.accounts.iter().find(|a| a.id == self.account) {

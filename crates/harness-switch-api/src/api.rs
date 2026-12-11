@@ -24,7 +24,6 @@ const BUILD_DATE: &str = match option_env!("HARNESS_SWITCH_BUILD_DATE") {
     Some(date) => date,
     None => "unknown",
 };
-/// The upstream release whose management API this one mirrors. A constant: we never ask anyone for the latest.
 const MIRRORED_UPSTREAM: &str = "v8.1.18";
 const DEFAULT_PAGE_SIZE: usize = 50;
 const EXPOSED_HEADERS: &str = "X-CPA-VERSION, X-CPA-COMMIT, X-CPA-BUILD-DATE, X-CPA-SUPPORT-PLUGIN, X-CPA-SERVER-ID, Location, Retry-After, ETag";
@@ -78,7 +77,6 @@ fn bare_not_found() -> Response {
     )
 }
 
-/// The path after `/v0/management` or `/v8/management`, with its namespace.
 fn management_path(path: &str) -> Option<(Ns, &str)> {
     for (ns, prefix) in [(Ns::V0, "/v0/management"), (Ns::V8, "/v8/management")] {
         if let Some(sub) = path.strip_prefix(prefix)
@@ -181,8 +179,6 @@ impl Api {
         response
     }
 
-    /// Loopback peers only, then the key from `Authorization` (with or without `Bearer`) or `X-Management-Key`.
-    /// There is no failed-attempt ban: on a loopback socket it only locks the owner out of their own tools.
     fn authenticate(&self, request: &Request) -> Result<(), Response> {
         if !is_loopback(request.peer) {
             return Err(error(403, "remote management disabled"));
@@ -230,8 +226,6 @@ impl Api {
         }
     }
 
-    /// `api-call`: answers a usage read from the recorded state. Nothing leaves this process, and the
-    /// request's `header` is never read.
     fn usage_read(&self, request: &Request, refused: &Refusal) -> Response {
         let Some(index) = api_call::usage_read(&request.body) else {
             return refusal(refused);

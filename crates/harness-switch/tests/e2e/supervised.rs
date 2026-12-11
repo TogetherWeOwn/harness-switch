@@ -1,3 +1,4 @@
+use harness_switch::sessions::Sessions;
 use serde_json::Value;
 
 use crate::sandbox::{
@@ -87,11 +88,46 @@ fn limit_on_the_first_account_moves_the_session_to_the_second() {
         log.contains(&format!("switch from=acctA to=acctB session={SESSION}")),
         "{log}"
     );
-    // The next launch of this session comes back to the account it moved to.
     let binding = harness_switch::sessions::Sessions::new(&sandbox.state, "claude")
         .get(SESSION)
         .expect("session bound");
     assert_eq!(binding.account.as_str(), "acctB");
+}
+
+#[test]
+fn a_host_line_sent_after_a_switch_reaches_the_new_account() {
+    let sandbox = Sandbox::new("after-switch");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "limited");
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    let again = user_message("Reply with just: again");
+    host.send(&again);
+    host.read_until_type("result");
+    let (lines, status) = host.finish();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(count_type(&lines, "result"), 2, "{lines:#?}");
+    assert_eq!(
+        sandbox.fake_note("acctB.stdin").lines().last(),
+        Some(again.as_str())
+    );
+}
+
+#[test]
+fn a_binding_a_cleanup_removed_comes_back_on_the_sessions_next_turn() {
+    let sandbox = Sandbox::new("rebind");
+    sandbox.write_config(&["acctA"]);
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    sessions.census(harness_switch::clock::now() + 86_400, 0);
+    assert_eq!(sessions.get(SESSION), None);
+    host.send(&user_message("Reply with just: again"));
+    host.read_until_type("result");
+    let (_, status) = host.finish();
+    assert_eq!(status.code(), Some(0));
+    let binding = sessions.get(SESSION).expect("binding restored");
+    assert_eq!(binding.account.as_str(), "acctA");
 }
 
 #[test]
@@ -141,14 +177,12 @@ fn after_switching_through_every_account_the_last_limit_is_shown_to_the_host() {
     assert!(sandbox.usage_of("acctB").blocked_until.is_some());
 }
 
-/// 2100-01-01T00:00:00Z, far enough ahead that no test outlives it.
 const FAR: i64 = 4_102_444_800;
 
 #[test]
 fn when_every_account_is_out_the_host_sees_the_soonest_reset_of_any_account() {
     let sandbox = Sandbox::new("all-out-soonest");
     sandbox.write_config(&["acctA", "acctB"]);
-    // acctB ran out earlier and comes back at 2099-12-31T18:30Z, 5.5 hours before acctA.
     let sooner = FAR - 19_800;
     sandbox.seed("acctB", &[("seven_day", 1.0, sooner)], Some(sooner));
     let printed: Vec<String> = [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT]
@@ -163,7 +197,6 @@ fn when_every_account_is_out_the_host_sees_the_soonest_reset_of_any_account() {
     host.read_until_type("result");
     let (lines, _) = host.finish();
 
-    // Before, the host got `printed` as is: acctA's own reset. Now the same bytes carry acctB's.
     let expected: Vec<String> = printed
         .iter()
         .map(|line| {
@@ -206,8 +239,6 @@ fn rate_limit_events_show_the_pool_across_accounts() {
     host.read_until_type("result");
     let (lines, _) = host.finish();
 
-    // Before, the host got acctA's own 20% and 40%. Now it gets the mean over both accounts and
-    // acctB's sooner five-hour reset, in the same line.
     assert!(lines.contains(&event(0.4, FAR - 14_400, 0.6)), "{lines:#?}");
     assert!(sandbox.decision_log().contains("account=acctA"));
     assert_eq!(sandbox.usage_of("acctA").windows["five_hour"].used, 0.2);
@@ -264,8 +295,6 @@ fn a_termination_signal_sent_to_the_wrapper_reaches_the_cli() {
     assert_eq!(status.code(), Some(128 + 15));
 }
 
-/// The account moves from acctA to acctB while every start keeps the caller's own config, for the callers the
-/// wrapper serves: a bot with its own config folder and flags, T3 Code with nothing set, and a terminal.
 #[test]
 fn the_callers_own_config_reaches_every_account() {
     let bot_flags = ["--setting-sources", "project", "--strict-mcp-config"];

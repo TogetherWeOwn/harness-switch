@@ -1,5 +1,3 @@
-//! The real `harness-switch-api` process, from the outside.
-
 mod support;
 
 use std::fs::{self, OpenOptions};
@@ -13,7 +11,6 @@ use support::{KEY, World, authed, call};
 const BIN: &str = env!("CARGO_BIN_EXE_harness-switch-api");
 
 impl World {
-    /// Adds the `[api]` table the binary reads, with the key in a file of ours.
     fn api_table(&self) {
         let key_file = self.root.join("management-key");
         fs::write(&key_file, format!("{KEY}\n")).expect("write key file");
@@ -44,7 +41,6 @@ impl World {
     }
 }
 
-/// Waits for the "listening on" line and returns the bound address.
 fn listening(child: &mut Child) -> SocketAddr {
     let stderr = child.stderr.take().expect("piped stderr");
     let mut seen = String::new();
@@ -125,6 +121,10 @@ mod strace {
             .status()
             .is_ok_and(|status| status.success());
         if !works {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI must run the strace tests: install strace on the Linux runner"
+            );
             eprintln!("skipped: strace is missing or may not trace here");
         }
         works
@@ -142,7 +142,6 @@ mod strace {
         }
     }
 
-    /// The server is traced from its first instruction while it answers one request of every kind.
     #[test]
     fn serving_every_kind_of_route_makes_no_outbound_connection_and_touches_no_home() {
         if !strace_works() {
@@ -245,7 +244,6 @@ mod strace {
         }
         for account in ["alice@example.com", "bob@example.com"] {
             let home = world.root.join("homes").join(account).display().to_string();
-            // Config resolves the folder's own path (the same-folder check), which reads nothing inside it.
             let resolves_the_folder = |l: &str| l.contains(&format!("readlink(\"{home}\","));
             let touched: Vec<_> = calls
                 .lines()

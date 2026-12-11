@@ -80,7 +80,6 @@ fn behavior_of(name: &str, dir: &Path) -> String {
         .unwrap_or_else(|_| "ok".to_owned())
 }
 
-/// Writes raw bytes to stdout and keeps a copy in `<name>.out`, so a test can compare what the host received.
 fn put(name: &str, dir: &Path, bytes: &[u8]) {
     let mut out = io::stdout().lock();
     let _ = out.write_all(bytes);
@@ -98,8 +97,6 @@ fn put_line(name: &str, dir: &Path, line: &str) {
     put(name, dir, format!("{}\n", line.trim_end()).as_bytes());
 }
 
-/// `codex app-server` over stdio: answers `initialize`, and a `turn/start` request with a usage snapshot
-/// and then either a reply or the limit error.
 fn codex_app_server(name: &str, dir: &Path) -> i32 {
     let behavior = behavior_of(name, dir);
     for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -141,7 +138,6 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
     0
 }
 
-/// `codex exec --json`: JSON lines, one line that is not JSON and an unterminated last line, like a CLI that is cut short.
 fn codex_exec_json(name: &str, dir: &Path) -> i32 {
     put_line(name, dir, r#"{"type":"thread.started","thread_id":"t"}"#);
     put(name, dir, b"warning \xff not json\n");
@@ -278,7 +274,6 @@ fn routed() -> bool {
     })
 }
 
-/// The permission bits of the file the last `--settings` names, when it names one.
 #[cfg(unix)]
 fn settings_file_mode() -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
@@ -290,7 +285,6 @@ fn settings_file_mode() -> Option<u32> {
     Some(mode & 0o777)
 }
 
-/// `FAKE_COUNT_SIGINT`: says `ready`, then after a second says whether a SIGINT reached it.
 #[cfg(unix)]
 fn count_sigint() -> Option<i32> {
     use std::sync::Arc;
@@ -334,7 +328,6 @@ fn login(dir: &Path, home: &Path, args: &[String]) -> i32 {
         .unwrap_or(0)
 }
 
-/// `path` with `..` folded away, as the operating system would resolve it.
 fn folded(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
@@ -348,7 +341,6 @@ fn folded(path: &Path) -> PathBuf {
     out
 }
 
-/// The home `agy` would use, and the arguments after the home flag.
 fn agy_home(raw: &[String]) -> (PathBuf, Vec<String>) {
     let gemini = flag_value(raw, "--gemini-dir").map_or_else(
         || PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".gemini"),
@@ -363,7 +355,6 @@ fn agy_home(raw: &[String]) -> (PathBuf, Vec<String>) {
     }
 }
 
-/// Lists the home's conversations, which the wrapper's probe plants outside every account home.
 fn agy_conversations(home: &Path) -> i32 {
     println!("ID  SIZE  MODIFIED  STATUS  TITLE");
     for entry in fs::read_dir(home.join("conversations"))
@@ -442,7 +433,6 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             0
         }
         _ if args.iter().any(|arg| arg.contains("json")) => {
-            // The limit fixture's conversation, so a resumed run continues the one that hit the limit.
             let conversation =
                 flag_value(args, "--conversation").unwrap_or_else(|| AGY_CONVERSATION.to_owned());
             if args.iter().any(|arg| arg == "stream-json") {

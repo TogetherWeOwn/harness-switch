@@ -1,6 +1,3 @@
-//! Runs the wrapper and the CLI it starts under strace and checks the hard rules from the outside:
-//! no socket of any kind, and no path under an account home is ever touched.
-
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
@@ -18,6 +15,10 @@ fn strace_works() -> bool {
         .status()
         .is_ok_and(|status| status.success());
     if !works {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must run the strace tests: install strace on the Linux runner"
+        );
         eprintln!("skipped: strace is missing or may not trace here");
     }
     works
@@ -62,7 +63,6 @@ fn run_codex_passthrough(sandbox: &Sandbox, prefix: &[OsString]) {
     assert!(status.success());
 }
 
-/// Observed: the CLI's stdout goes through the wrapper, which records the limit and never switches.
 fn run_codex_exec_json(sandbox: &Sandbox, prefix: &[OsString]) {
     let status = sandbox
         .wrapper(prefix)
@@ -77,7 +77,6 @@ fn run_codex_app_server(sandbox: &Sandbox, prefix: &[OsString]) {
     run_app_server(sandbox, prefix);
 }
 
-/// Antigravity: the usage refresh and the home-override probe run `agy` too, before the picked account starts.
 fn run_agy_passthrough(sandbox: &Sandbox, prefix: &[OsString]) {
     let status = sandbox
         .wrapper(prefix)
@@ -88,7 +87,6 @@ fn run_agy_passthrough(sandbox: &Sandbox, prefix: &[OsString]) {
     assert!(status.success());
 }
 
-/// Switched: the limit on acctA reruns the conversation on acctB.
 fn run_agy_stream_json(sandbox: &Sandbox, prefix: &[OsString]) {
     let status = sandbox
         .wrapper(prefix)
@@ -101,7 +99,6 @@ fn run_agy_stream_json(sandbox: &Sandbox, prefix: &[OsString]) {
 
 type Scenario = fn(&Sandbox, &[OsString]);
 
-/// Name, the CLI the sandbox is configured for, and what to run.
 fn scenarios() -> [(&'static str, &'static str, Scenario); 7] {
     [
         ("passthrough", "claude", run_passthrough),
@@ -155,7 +152,6 @@ fn no_path_inside_an_account_home_is_ever_touched() {
         );
         for account in ["acctA", "acctB"] {
             let home = sandbox.home_of(account).display().to_string();
-            // Resolving the folder's own path (the same-folder check) reads nothing inside it.
             let resolves_the_folder = |l: &str| l.contains(&format!("readlink(\"{home}\""));
             let touched: Vec<_> = calls
                 .lines()
