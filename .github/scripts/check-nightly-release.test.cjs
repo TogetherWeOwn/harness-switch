@@ -2,7 +2,6 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const {
   MINIMUM_RELEASE_GAP_HOURS,
-  TAG_PREFIX,
   assertCommitOnDefaultBranch,
   assertReleaseSource,
   resolveLatestNightlyCommit,
@@ -11,7 +10,7 @@ const {
 
 const now = Date.parse("2026-09-05T12:00:00Z");
 const hour = 60 * 60 * 1000;
-const nightlyTag = (run) => `${TAG_PREFIX}v1.0.1-nightly.20260905.${run}`;
+const nightlyTag = (run) => `v1.0.1-nightly.20260905.${run}`;
 const nightly = (hoursAgo, overrides = {}) => ({
   tagName: nightlyTag(123),
   isDraft: false,
@@ -157,7 +156,7 @@ test("stable releases resolve the commit of the newest published nightly", async
     releases: [
       nightly(10, { tagName: nightlyTag(100) }),
       nightly(1, { tagName: nightlyTag(123) }),
-      nightly(0, { tagName: `${TAG_PREFIX}v1.0.0` }),
+      nightly(0, { tagName: "v1.0.0" }),
       nightly(0, { isDraft: true, tagName: nightlyTag(999) }),
     ],
     commitSha: "deadbeef",

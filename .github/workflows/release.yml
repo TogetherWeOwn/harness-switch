@@ -21,7 +21,7 @@ on:
           - stable
           - nightly
       version:
-        description: "Stable version override, written like the existing tags (1.2.3 or 2026.1204.0). Defaults to the version the latest nightly previewed."
+        description: "Stable version override, such as 1.2.3. Defaults to the version the latest nightly previewed."
         required: false
         type: string
 
@@ -169,7 +169,7 @@ jobs:
               node .github/scripts/resolve-release.cjs stable --version "$raw" --github-output
             else
               node .github/scripts/resolve-release.cjs stable \
-                --version "${GITHUB_REF_NAME#""}" --from-tag --github-output
+                --version "$GITHUB_REF_NAME" --github-output
             fi
 
             echo "release_channel=stable" >> "$GITHUB_OUTPUT"
@@ -197,7 +197,7 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -223,7 +223,7 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -256,7 +256,7 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
           targets: ${{ matrix.target }}

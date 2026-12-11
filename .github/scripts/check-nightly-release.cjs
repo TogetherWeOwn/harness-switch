@@ -1,10 +1,6 @@
-const TAG_PREFIX = "";
 const MINIMUM_RELEASE_GAP_HOURS = 6;
 const MINIMUM_RELEASE_GAP_MS = MINIMUM_RELEASE_GAP_HOURS * 60 * 60 * 1000;
-const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const NIGHTLY_TAG = new RegExp(
-  `^${escapeRegExp(TAG_PREFIX)}v(\\d+\\.\\d+\\.\\d+)-nightly\\.`,
-);
+const NIGHTLY_TAG = /^v(\d+\.\d+\.\d+)-nightly\./;
 
 function repositoryDefaultBranch(context) {
   const branch = context.payload.repository?.default_branch;
@@ -124,7 +120,6 @@ async function resolveLatestNightlyCommit({ github, context, core }) {
 
 module.exports = {
   MINIMUM_RELEASE_GAP_HOURS,
-  TAG_PREFIX,
   assertCommitOnDefaultBranch,
   assertReleaseSource,
   shouldReleaseNightly,

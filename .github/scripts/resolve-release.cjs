@@ -2,15 +2,13 @@
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 
-const TAG_PREFIX = "";
 const PRODUCT_NAME = "Harness Switch";
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const PREFIX = escapeRegExp(TAG_PREFIX);
 const CORE = "(\\d+)\\.(\\d+)\\.(\\d+)";
-const STABLE_TAG = new RegExp(`^${PREFIX}v${CORE}$`);
+const STABLE_TAG = new RegExp(`^v${CORE}$`);
 const PRERELEASE_TAG = (channel) =>
-  new RegExp(`^${PREFIX}v${CORE}-${escapeRegExp(channel)}\\.(\\d{8})\\.(\\d+)$`);
+  new RegExp(`^v${CORE}-${escapeRegExp(channel)}\\.(\\d{8})\\.(\\d+)$`);
 
 const LABELS = {
   nightly: "Nightly",
@@ -46,7 +44,7 @@ function resolveReleaseMetadata({ baseVersion, channel, date, runNumber, sha }) 
     base_version: baseVersion,
     version,
     package_version: packageCore(version),
-    tag: `${TAG_PREFIX}v${version}`,
+    tag: `v${version}`,
     name: `${PRODUCT_NAME} ${LABELS[channel]} ${version} (${shortSha})`,
     short_sha: shortSha,
   };
@@ -61,7 +59,7 @@ function resolveStableMetadata(version) {
   return {
     version: resolved,
     package_version: packageCore(resolved),
-    tag: `${TAG_PREFIX}v${resolved}`,
+    tag: `v${resolved}`,
     name: `${PRODUCT_NAME} v${resolved}`,
     is_prerelease: String(!plain),
     make_latest: String(plain),
@@ -100,8 +98,7 @@ function parseArgs(argv) {
   const flags = {};
   for (let index = 0; index < rest.length; index++) {
     const key = rest[index].replace(/^--/, "");
-    // release.yml passes --from-tag for a pushed tag. It takes no value and changes nothing.
-    if (key === "github-output" || key === "from-tag") flags[key] = true;
+    if (key === "github-output") flags[key] = true;
     else flags[key] = rest[++index];
   }
   return { command, flags };
