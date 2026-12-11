@@ -5,10 +5,26 @@ description: Verify a change to the wrapper by running it against scratch accoun
 
 # Test harness-switch
 
-1. Build with `cargo build -p harness-switch`.
-2. Make a scratch directory with fake per-account CLI home folders (empty placeholders) and a stub program that prints the environment and arguments it receives. Never use your real CLI homes.
-3. Write `<scratch>/config.toml` with `[claude]`, `binary = "<path to the stub>"` and `homes = ["<scratch>/a", "<scratch>/b"]`, then run `HARNESS_SWITCH_CONFIG=<scratch>/config.toml HARNESS_SWITCH_STATE_DIR=<scratch>/state harness-switch claude <args>`. The test binary `hs-fake-cli` (built by `cargo build`) is a ready stub; `cargo test` drives it the same way.
-4. Check the output: the expected account's home folder reached the stub, the arguments passed through unchanged, and no token or secret appears anywhere.
-5. Delete the scratch directory when you are done.
+1. Run `cargo build -p harness-switch`. It builds `harness-switch` and the stub CLI `hs-fake-cli` into `target/debug`.
+2. Make a scratch directory with the empty account folders `a` and `b` and the folders `home`, `state`, `data` and `fake`. Never use your real CLI homes.
+3. Write `<scratch>/config.toml`:
+
+	```toml
+	[claude]
+	binary = "<repo>/target/debug/hs-fake-cli"
+	homes = ["<scratch>/a", "<scratch>/b"]
+	```
+
+	A stub of your own must answer `--version` with `2.1.144 (Claude Code)` or newer. Otherwise the wrapper refuses every added account.
+4. Run the wrapper with an empty environment, so no real sign-in or route reaches it:
+
+	```sh
+	env -i PATH=/usr/bin:/bin HOME=<scratch>/home FAKE_DIR=<scratch>/fake \
+	  HARNESS_SWITCH_CONFIG=<scratch>/config.toml HARNESS_SWITCH_STATE_DIR=<scratch>/state \
+	  HARNESS_SWITCH_DATA_DIR=<scratch>/data target/debug/harness-switch claude -p hi
+	```
+
+5. Check the result. The output starts with `acct=<picked account>`. `<scratch>/fake/<account>.args` holds the arguments the CLI received. `<scratch>/state/claude.log` names the account by its label, with no path or token. `harness-switch status claude`, run with the same environment, ranks both accounts.
+6. Delete the scratch directory.
 
 Report the command, the placeholder setup, and the output.
