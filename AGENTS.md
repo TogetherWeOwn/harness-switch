@@ -40,7 +40,9 @@ When an agent repeats a mistake, add a check and a row here, not another paragra
 | The wrapper builds and its tests pass on Linux, macOS and Windows | CI test matrix |
 | Never commit a real account name, token, or machine path, in code, tests, fixtures, docs, or PR text. Config and secrets never live in this repo | prose only |
 | Every account pick and switch has a log line that names the account by label, never a token or a path inside its folder | prose only |
-| Tests never start a real harness CLI and make no outbound connection | prose only; `tests/e2e/sandbox.rs` puts only `hs-fake-cli` on `PATH` |
+| Tests never start a real harness CLI and never see the user's homes | `a_sandboxed_command_finds_only_the_fake_cli_and_no_home_of_the_user` in `crates/harness-switch/tests/e2e/sandbox.rs` |
+| Every `deny.toml` exception says why | `scripts/policy-check.sh` |
+| A flaky test is fixed, never retried | `scripts/policy-check.sh` |
 | Never kill a process you found by pattern, and never detach one | prose only; see below |
 
 ## Terminology
