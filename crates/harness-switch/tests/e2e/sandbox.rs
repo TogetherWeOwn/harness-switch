@@ -304,3 +304,29 @@ pub fn type_of(line: &str) -> String {
         .and_then(|value| value["type"].as_str().map(str::to_owned))
         .unwrap_or_default()
 }
+
+#[test]
+fn a_sandboxed_command_finds_only_the_fake_cli_and_no_home_of_the_user() {
+    let sandbox = Sandbox::new("sandbox-env");
+    let command = sandbox.wrapper(&[]);
+    let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+    let set = |name: &str| env.get(std::ffi::OsStr::new(name)).copied().flatten();
+    let path = set("PATH").expect("PATH is set");
+    assert_eq!(
+        std::env::split_paths(path).collect::<Vec<_>>(),
+        std::slice::from_ref(&sandbox.bin)
+    );
+    for name in ["HOME", "USERPROFILE"] {
+        assert_eq!(set(name), Some(sandbox.home.as_os_str()), "{name}");
+    }
+    for name in harness_switch::adapter::ADAPTERS
+        .iter()
+        .filter_map(|adapter| adapter.home_env)
+    {
+        assert_eq!(
+            env.get(std::ffi::OsStr::new(name)),
+            Some(&None),
+            "the caller's {name} reaches the wrapper"
+        );
+    }
+}
