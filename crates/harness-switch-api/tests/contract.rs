@@ -673,7 +673,7 @@ fn a_blocked_account_shows_its_cooldown_and_a_rolled_over_window_shows_nothing()
 }
 
 #[test]
-fn nothing_from_inside_a_home_or_any_home_path_is_ever_served() {
+fn nothing_from_inside_a_home_any_home_path_or_the_key_is_ever_served() {
     let world = World::new("leaks");
     let (running, addr) = running(&world);
     let root = world.root.display().to_string();
@@ -706,6 +706,7 @@ fn nothing_from_inside_a_home_or_any_home_path_is_ever_served() {
         "a path under the sandbox root leaked"
     );
     for forbidden in [
+        KEY,
         support::HOME_SENTINEL,
         "homes",
         "notes.txt",
