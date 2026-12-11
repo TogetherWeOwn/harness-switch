@@ -22,15 +22,13 @@ The version comes from the tag and is stamped into the build in memory. Nothing 
 ## One-time setup
 
 1. Create a GitHub App with contents write on this repository. Store `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` as secrets.
-2. Create an environment named `production` that admits only `main` and `v*` tags. Publishing and production deploys use it.
-3. Register the trusted publisher (OIDC, no stored token) for the registry this project uses, naming workflow `release.yml` and environment `production`.
-4. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
+2. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
 
 ## Cutting a stable release
 
 1. Confirm the latest nightly is healthy.
 2. Run the workflow with channel `stable` (or push the tag).
-3. Watch `release`, the publish or deploy job, and `finalize`.
+3. Watch `build`, `release` and `finalize`.
 
 ## Recovering
 
