@@ -29,7 +29,7 @@ for manifest in crates/*/Cargo.toml; do
 done
 
 # 3. The wrapper crate's own code never names a socket type.
-if hits=$(grep -rnE 'std::net|TcpStream|TcpListener|UdpSocket|UnixStream|UnixListener' crates/harness-switch/src 2>/dev/null); then
+if hits=$(grep -rnE 'std::net|TcpStream|TcpListener|UdpSocket|UnixStream|UnixListener|UnixDatagram|socketpair|socket\(' crates/harness-switch/src 2>/dev/null); then
   printf 'Socket use in the wrapper:\n%s\n' "$hits" >&2
   fail=1
 fi
