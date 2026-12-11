@@ -94,6 +94,25 @@ fn limit_on_the_first_account_moves_the_session_to_the_second() {
 }
 
 #[test]
+fn a_host_line_sent_after_a_switch_reaches_the_new_account() {
+    let sandbox = Sandbox::new("after-switch");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "limited");
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    let again = user_message("Reply with just: again");
+    host.send(&again);
+    host.read_until_type("result");
+    let (lines, status) = host.finish();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(count_type(&lines, "result"), 2, "{lines:#?}");
+    assert_eq!(
+        sandbox.fake_note("acctB.stdin").lines().last(),
+        Some(again.as_str())
+    );
+}
+
+#[test]
 fn when_every_account_is_limited_the_limit_lines_reach_the_host_unchanged() {
     let sandbox = Sandbox::new("all-limited-one");
     sandbox.write_config(&["acctA"]);
