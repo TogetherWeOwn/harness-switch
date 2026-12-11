@@ -841,6 +841,24 @@ fn api_call_answers_a_claude_usage_read_from_recorded_windows() {
 }
 
 #[test]
+fn api_call_never_reads_the_request_header() {
+    let world = World::new("api-call-header");
+    let (running, addr) = running(&world);
+    let read = usage_read(
+        &auth_index("claude", "alice@example.com"),
+        "https://host.invalid/v1/usage",
+    );
+    let mut headerless: Value = serde_json::from_str(&read).expect("usage read");
+    headerless.as_object_mut().expect("object").remove("header");
+    for target in [API_CALL_V0, "/v8/management/requests/api-call"] {
+        let with = api_call(addr, target, &read);
+        let without = api_call(addr, target, &headerless.to_string());
+        assert_eq!((with.status, with.text()), (without.status, without.text()));
+    }
+    running.stop();
+}
+
+#[test]
 fn api_call_answers_a_codex_usage_read_from_the_recorded_primary_window() {
     let world = World::new("api-call-codex");
     let home = world.root.join("homes").join("carol@example.com");
