@@ -591,6 +591,43 @@ fn only_an_old_private_copy_no_run_holds_is_swept() {
     assert!(starting.exists(), "a starting run's copy was removed");
 }
 
+/// The shell execs the wrapper under its own PID, so the leftover can carry the name the wrapper's copy will get.
+#[cfg(unix)]
+#[test]
+fn a_leftover_copy_with_this_runs_name_is_replaced() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let (sandbox, callers) = routed_caller("settings-leftover");
+    let file = sandbox.root.join("bot-settings.json");
+    std::fs::write(&file, "{}").expect("file");
+    let shell = ["/bin/sh", "-c", r#"read line && exec "$0" "$@""#].map(Into::into);
+    let mut child = sandbox
+        .wrapper(&shell)
+        .env("CLAUDE_CONFIG_DIR", &callers)
+        .arg("claude")
+        .arg("--settings")
+        .arg(&file)
+        .args(["-p", "hi"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("run wrapper");
+    let private = sandbox.state.join("private");
+    std::fs::create_dir_all(&private).expect("private");
+    let leftover = private.join(format!("{}-0.json", child.id()));
+    std::fs::write(&leftover, r#"{"apiKeyHelper":"echo placeholder"}"#).expect("leftover");
+    std::fs::set_permissions(&leftover, PermissionsExt::from_mode(0o644)).expect("mode");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"go\n").expect("start the wrapper");
+    drop(stdin);
+    let output = child.wait_with_output().expect("wait");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stdout.starts_with("acct=acctA\n"), "{stdout}");
+    assert!(!stdout.contains("route=inherited"), "{stdout}");
+    assert_eq!(sandbox.fake_note("acctA.settings-mode"), "600");
+}
+
 #[test]
 fn a_claude_too_old_to_keep_the_sign_in_apart_is_not_started_on_an_added_account() {
     let sandbox = Sandbox::new("old-claude");
