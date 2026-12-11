@@ -978,3 +978,19 @@ fn api_call_refuses_what_it_cannot_answer_from_recorded_state() {
     assert_eq!(put.status, 403);
     running.stop();
 }
+
+#[test]
+fn a_request_body_past_the_size_limit_is_cut_off() {
+    let world = World::new("api-call-long");
+    let (running, addr) = running(&world);
+    let read = usage_read(
+        &auth_index("claude", "alice@example.com"),
+        "https://host.invalid/v1/usage",
+    );
+    let padded = |spaces: usize| {
+        api_call(addr, API_CALL_V0, &format!("{}{read}", " ".repeat(spaces))).status
+    };
+    assert_eq!(padded(1024), 200);
+    assert_eq!(padded(1 << 20), 403);
+    running.stop();
+}
