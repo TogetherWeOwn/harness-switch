@@ -1,3 +1,4 @@
+use harness_switch::sessions::Sessions;
 use serde_json::Value;
 
 use crate::sandbox::{
@@ -110,6 +111,23 @@ fn a_host_line_sent_after_a_switch_reaches_the_new_account() {
         sandbox.fake_note("acctB.stdin").lines().last(),
         Some(again.as_str())
     );
+}
+
+#[test]
+fn a_binding_a_cleanup_removed_comes_back_on_the_sessions_next_turn() {
+    let sandbox = Sandbox::new("rebind");
+    sandbox.write_config(&["acctA"]);
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    sessions.census(harness_switch::clock::now() + 86_400, 0);
+    assert_eq!(sessions.get(SESSION), None);
+    host.send(&user_message("Reply with just: again"));
+    host.read_until_type("result");
+    let (_, status) = host.finish();
+    assert_eq!(status.code(), Some(0));
+    let binding = sessions.get(SESSION).expect("binding restored");
+    assert_eq!(binding.account.as_str(), "acctA");
 }
 
 #[test]
