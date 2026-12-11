@@ -7,8 +7,6 @@ outputs:
     value: ${{ steps.detect.outputs.build }}
   test:
     value: ${{ steps.detect.outputs.test }}
-  test_packages:
-    value: ${{ steps.detect.outputs.test_packages }}
 runs:
   using: composite
   steps:

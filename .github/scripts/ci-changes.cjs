@@ -42,7 +42,6 @@ function decide(files, full) {
       typecheck: has("typecheck"),
       build: has("build"),
       test: has("test"),
-      test_packages: "",
     },
   };
 }
