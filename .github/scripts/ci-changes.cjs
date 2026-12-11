@@ -62,6 +62,4 @@ function main() {
   for (const [key, value] of Object.entries(outputs)) console.log(`${key}=${value}`);
 }
 
-module.exports = { decide, gatesOf };
-
-if (require.main === module) main();
+main();
