@@ -29,4 +29,24 @@ if hits=$(grep -rnE 'std::net|TcpStream|TcpListener|UdpSocket|UnixStream|UnixLis
   fail=1
 fi
 
+hits=$(awk '
+  /^[[:space:]]*\[\[[a-z.-]*(ignore|exceptions|skip|skip-tree)\]\]/ { entry = 1 }
+  /^[[:space:]]*(ignore|exceptions|skip|skip-tree)[[:space:]]*=/ { open = 1; depth = 0 }
+  open && (/^[[:space:]]*["{]/ || /=[[:space:]]*\[[[:space:]]*["{]/) { entry = 1 }
+  entry && !/#|reason[[:space:]]*=/ && prev !~ /^[[:space:]]*#/ { print "deny.toml:" FNR ": " $0 }
+  open { depth += gsub(/\[/, "[") - gsub(/\]/, "]"); if (depth <= 0) open = 0 }
+  { entry = 0; prev = $0 }
+' deny.toml)
+if [[ -n "$hits" ]]; then
+  printf 'deny.toml exception without a comment saying why:\n%s\n' "$hits" >&2
+  fail=1
+fi
+
+retry='--retries|NEXTEST_RETRIES|^[[:space:]]*retries[[:space:]]*=|uses:[^#]*retry|(until|while)[[:space:]]+(![[:space:]]*)?cargo|cargo[[:space:]]+(test|nextest)[^#]*(\|\|[[:space:]]*(cargo|make)|&&[[:space:]]*break)'
+hits=$(grep -rnsE -- "$retry" Makefile .githooks .github/workflows .github/actions .config || true)
+if [[ -n "$hits" ]]; then
+  printf 'A test is retried; fix or delete a flaky test instead:\n%s\n' "$hits" >&2
+  fail=1
+fi
+
 exit "$fail"
