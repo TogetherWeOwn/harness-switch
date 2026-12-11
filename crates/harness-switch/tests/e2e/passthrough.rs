@@ -150,6 +150,39 @@ fn program_name_harness_switch_cli_selects_the_cli() {
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=acctA"));
 }
 
+/// Unix only: on Windows a launcher that starts itself spawns a chain no captured PID can stop.
+#[cfg(unix)]
+#[test]
+fn a_launcher_named_like_the_cli_that_finds_itself_refuses_to_start() {
+    use std::io::Read;
+    let sandbox = Sandbox::new("self-launch");
+    let launcher = sandbox.bin.join("claude");
+    link_or_copy(&wrapper_exe(), &launcher);
+    let mut command = std::process::Command::new(&launcher);
+    sandbox.configure(&mut command);
+    let mut child = command
+        .args(["-p", "hi"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run launcher");
+    let mut stderr = child.stderr.take().expect("stderr");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        let _ = tx.send(text);
+    });
+    let stderr = rx.recv_timeout(crate::sandbox::TIMEOUT);
+    if stderr.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().expect("wait for launcher");
+    let stderr = stderr.expect("the launcher kept starting itself");
+    assert_eq!(status.code(), Some(1));
+    assert!(stderr.contains("is harness-switch itself"), "{stderr}");
+}
+
 #[test]
 fn no_config_uses_the_clis_own_default_home() {
     let sandbox = Sandbox::new("default-home");

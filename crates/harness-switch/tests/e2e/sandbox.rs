@@ -17,7 +17,7 @@ pub const REJECTED: &str = include_str!("../fixtures/rate_limit_rejected.json");
 pub const ASSISTANT_LIMIT: &str = include_str!("../fixtures/assistant_limit.json");
 pub const RESULT_LIMIT: &str = include_str!("../fixtures/result_limit.json");
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+pub const TIMEOUT: Duration = Duration::from_secs(20);
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 pub fn wrapper_exe() -> PathBuf {
