@@ -4,17 +4,13 @@ const fs = require("node:fs");
 
 const TAG_PREFIX = "";
 const PRODUCT_NAME = "Harness Switch";
-const VERSION_SCHEME = "semver";
-const VERSION_STYLE = "semver";
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const PREFIX = escapeRegExp(TAG_PREFIX);
-const CORE = VERSION_SCHEME === "calver-yyyy.mmdd.n" ? "(\\d{4})\\.(\\d{4})\\.(\\d+)" : "(\\d+)\\.(\\d+)\\.(\\d+)";
+const CORE = "(\\d+)\\.(\\d+)\\.(\\d+)";
 const STABLE_TAG = new RegExp(`^${PREFIX}v${CORE}$`);
 const PRERELEASE_TAG = (channel) =>
-  VERSION_SCHEME === "calver-yyyy.mmdd.n" && channel === "nightly"
-    ? new RegExp(`^${PREFIX}v${CORE}-nightly\\.(\\d+)$`)
-    : new RegExp(`^${PREFIX}v${CORE}-${escapeRegExp(channel)}\\.(\\d{8})\\.(\\d+)$`);
+  new RegExp(`^${PREFIX}v${CORE}-${escapeRegExp(channel)}\\.(\\d{8})\\.(\\d+)$`);
 
 const LABELS = {
   nightly: "Nightly",
@@ -35,14 +31,7 @@ const stableVersions = (tags) =>
     .map((match) => match.slice(1, 4).map(Number))
     .sort(compareNumbers);
 
-function resolveBaseVersion(tags, date) {
-  if (VERSION_SCHEME === "calver-yyyy.mmdd.n") {
-    if (!/^\d{8}$/.test(date ?? "")) throw new Error("calver needs the build date as YYYYMMDD.");
-    const [year, monthDay] = [date.slice(0, 4), date.slice(4)];
-    const taken = stableVersions(tags).filter(([y, md]) => y === Number(year) && md === Number(monthDay));
-    const next = taken.length ? taken.at(-1)[2] + 1 : 0;
-    return `${year}.${monthDay}.${next}`;
-  }
+function resolveBaseVersion(tags) {
   const [major, minor, patch] = stableVersions(tags).at(-1) ?? [0, 0, 0];
   return `${major}.${minor}.${patch + 1}`;
 }
@@ -52,34 +41,21 @@ const packageCore = (version) =>
 
 function resolveReleaseMetadata({ baseVersion, channel, date, runNumber, sha }) {
   const shortSha = sha.slice(0, 12);
-  const version =
-    VERSION_SCHEME === "calver-yyyy.mmdd.n" && channel === "nightly"
-      ? `${baseVersion}-nightly.${runNumber}`
-      : `${baseVersion}-${channel}.${date}.${runNumber}`;
-  const packageVersion =
-    VERSION_STYLE === "pep440"
-      ? `${packageCore(baseVersion)}.dev${VERSION_SCHEME === "calver-yyyy.mmdd.n" ? runNumber : `${date}${String(runNumber).padStart(4, "0")}`}`
-      : packageCore(version);
+  const version = `${baseVersion}-${channel}.${date}.${runNumber}`;
   return {
     base_version: baseVersion,
     version,
-    package_version: packageVersion,
+    package_version: packageCore(version),
     tag: `${TAG_PREFIX}v${version}`,
     name: `${PRODUCT_NAME} ${LABELS[channel]} ${version} (${shortSha})`,
     short_sha: shortSha,
   };
 }
 
-function resolveStableMetadata(tags, { version, fromTag }) {
-  const raw = version.replace(/^v/, "");
-  if (!/^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$/.test(raw)) {
+function resolveStableMetadata(version) {
+  const resolved = version.replace(/^v/, "");
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$/.test(resolved)) {
     throw new Error(`Invalid release version: ${version}`);
-  }
-  let resolved = raw;
-  if (VERSION_SCHEME === "calver-yyyy.mmdd.n" && !fromTag) {
-    const day = /^(\d{4})\.(\d{4})\.\d+$/.exec(raw);
-    if (!day) throw new Error(`Not a calver version (YYYY.MMDD.N): ${version}`);
-    resolved = resolveBaseVersion(tags, `${day[1]}${day[2]}`);
   }
   const plain = /^[0-9]+\.[0-9]+\.[0-9]+$/.test(resolved);
   return {
@@ -107,15 +83,11 @@ function resolvePreviousTag(tags, channel, currentTag) {
     return older.at(-1)?.[0] ?? "";
   }
   const pattern = PRERELEASE_TAG(channel);
-  const order = (parts) =>
-    VERSION_SCHEME === "calver-yyyy.mmdd.n" && channel === "nightly"
-      ? [parts[0], parts[1], parts[3]]
-      : parts.slice(3);
   const builds = candidates
     .map((tag) => [tag, pattern.exec(tag)])
     .filter(([, match]) => match)
-    .map(([tag, match]) => [tag, match.slice(1).map(Number)])
-    .sort(([, left], [, right]) => compareNumbers(order(left), order(right)));
+    .map(([tag, match]) => [tag, match.slice(4).map(Number)])
+    .sort(([, left], [, right]) => compareNumbers(left, right));
   return builds.at(-1)?.[0] ?? "";
 }
 
@@ -128,6 +100,7 @@ function parseArgs(argv) {
   const flags = {};
   for (let index = 0; index < rest.length; index++) {
     const key = rest[index].replace(/^--/, "");
+    // release.yml passes --from-tag for a pushed tag. It takes no value and changes nothing.
     if (key === "github-output" || key === "from-tag") flags[key] = true;
     else flags[key] = rest[++index];
   }
@@ -153,7 +126,7 @@ function main(argv) {
     if (!/^[0-9a-f]{7,40}$/i.test(flags.sha ?? "")) throw new Error("--sha must be a commit sha.");
     emit(
       resolveReleaseMetadata({
-        baseVersion: resolveBaseVersion(listTags(), flags.date),
+        baseVersion: resolveBaseVersion(listTags()),
         channel,
         date: flags.date,
         runNumber: Number(flags["run-number"]),
@@ -162,10 +135,7 @@ function main(argv) {
       githubOutput,
     );
   } else if (command === "stable") {
-    emit(
-      resolveStableMetadata(listTags(), { version: flags.version ?? "", fromTag: Boolean(flags["from-tag"]) }),
-      githubOutput,
-    );
+    emit(resolveStableMetadata(flags.version ?? ""), githubOutput);
   } else if (command === "previous") {
     const channel = flags.channel ?? "stable";
     if (channel !== "stable" && !(channel in LABELS))
@@ -182,7 +152,6 @@ function main(argv) {
 if (require.main === module) main(process.argv.slice(2));
 
 module.exports = {
-  VERSION_SCHEME,
   resolveBaseVersion,
   resolvePreviousTag,
   resolveReleaseMetadata,

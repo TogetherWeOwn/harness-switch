@@ -44,8 +44,6 @@ async function assertReleaseSource({ github, context, releaseChannel }) {
   await assertCommitOnDefaultBranch({ github, context, sha: context.sha });
 }
 
-const isNightlyTag = (tag) => NIGHTLY_TAG.test(tag);
-
 const RELEASES_QUERY = `
   query ($owner: String!, $repo: String!, $cursor: String) {
     repository(owner: $owner, name: $repo) {
@@ -67,7 +65,7 @@ async function findLatestNightly({ github, context, isSettled = () => false }) {
     const { repository } = await github.graphql(RELEASES_QUERY, { ...context.repo, cursor });
     const { nodes, pageInfo } = repository.releases;
     for (const release of nodes) {
-      if (release.isDraft || !release.publishedAt || !isNightlyTag(release.tagName)) continue;
+      if (release.isDraft || !release.publishedAt || !NIGHTLY_TAG.test(release.tagName)) continue;
       if (!latest || Date.parse(release.publishedAt) > Date.parse(latest.publishedAt)) {
         latest = release;
       }
@@ -129,7 +127,6 @@ module.exports = {
   TAG_PREFIX,
   assertCommitOnDefaultBranch,
   assertReleaseSource,
-  isNightlyTag,
   shouldReleaseNightly,
   resolveLatestNightlyCommit,
 };

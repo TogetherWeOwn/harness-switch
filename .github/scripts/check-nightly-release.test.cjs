@@ -5,7 +5,6 @@ const {
   TAG_PREFIX,
   assertCommitOnDefaultBranch,
   assertReleaseSource,
-  isNightlyTag,
   resolveLatestNightlyCommit,
   shouldReleaseNightly,
 } = require("./check-nightly-release.cjs");
@@ -169,19 +168,4 @@ test("stable releases resolve the commit of the newest published nightly", async
     version: "1.0.1",
   });
   assert.deepEqual(refs, [nightlyTag(123)]);
-});
-
-test("a calver nightly previews its own day and counter", async () => {
-  const calverTag = `${TAG_PREFIX}v2026.1205.0-nightly.42`;
-  const { options } = nightlyCommitFixture({
-    releases: [nightly(1, { tagName: calverTag })],
-    commitSha: "deadbeef",
-  });
-  assert.equal(isNightlyTag(calverTag), true);
-  assert.equal(isNightlyTag(`${TAG_PREFIX}v2026.1205.0`), false);
-  assert.deepEqual(await resolveLatestNightlyCommit(options), {
-    tag: calverTag,
-    sha: "deadbeef",
-    version: "2026.1205.0",
-  });
 });
