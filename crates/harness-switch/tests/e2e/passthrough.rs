@@ -469,14 +469,19 @@ fn a_settings_value_that_is_not_utf8_is_refused_on_an_added_account() {
     let mut inline =
         br#"--settings={"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"},"x":""#.to_vec();
     inline.extend_from_slice(b"\xff\"}");
-    let mut file = format!("--settings={}/s", sandbox.root.display()).into_bytes();
-    file.extend_from_slice(b"\xff.json");
-    std::fs::write(
-        std::ffi::OsString::from_vec(file[b"--settings=".len()..].to_vec()),
-        r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"}}"#,
-    )
-    .expect("file");
-    for arg in [inline, file] {
+    let mut args = vec![inline];
+    // APFS refuses a file name that is not UTF-8, so the file case cannot exist on macOS.
+    if cfg!(not(target_os = "macos")) {
+        let mut file = format!("--settings={}/s", sandbox.root.display()).into_bytes();
+        file.extend_from_slice(b"\xff.json");
+        std::fs::write(
+            std::ffi::OsString::from_vec(file[b"--settings=".len()..].to_vec()),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"}}"#,
+        )
+        .expect("file");
+        args.push(file);
+    }
+    for arg in args {
         let output = sandbox
             .wrapper(&[])
             .env("CLAUDE_CONFIG_DIR", &callers)
