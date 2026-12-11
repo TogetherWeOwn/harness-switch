@@ -34,7 +34,6 @@ pub fn auth_index(cli: &str, account: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// Time labels are UTC; the process has no timezone database.
 fn recent_requests(now: i64) -> Vec<Value> {
     let current = now.div_euclid(BUCKET_SECONDS);
     (0..BUCKET_COUNT)
@@ -47,7 +46,6 @@ fn recent_requests(now: i64) -> Vec<Value> {
 }
 
 /// Passive quota signals for one provider, named like the response headers upstream records them from.
-/// Only windows that have not reset yet count: after the reset the recorded utilization is stale.
 fn signals(cli: &str, usage: &Usage, now: i64) -> BTreeMap<String, String> {
     let mut signals = BTreeMap::new();
     let live = |window: &str| usage.windows.get(window).filter(|w| w.resets_at > now);
@@ -159,7 +157,6 @@ fn entry(cli: &str, account: &str, usage: &Usage, now: i64, generation: Generati
     entry
 }
 
-/// Every account of every known CLI with its recorded usage. A CLI with no usable setup contributes none.
 fn recorded(paths: &Paths, config: &Config) -> Vec<(&'static str, String, Usage)> {
     let mut accounts = Vec::new();
     for adapter in ADAPTERS {

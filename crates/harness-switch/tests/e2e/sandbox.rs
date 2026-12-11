@@ -35,9 +35,7 @@ pub fn fake_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_hs-fake-cli"))
 }
 
-/// A throwaway world: own HOME, config, data and state directories, plus the fake CLI's notes directory.
 pub struct Sandbox {
-    /// The CLI this sandbox configures: the config table, state folder and log carry its name.
     pub cli: &'static str,
     pub root: PathBuf,
     pub home: PathBuf,
@@ -74,12 +72,10 @@ impl Sandbox {
         sandbox
     }
 
-    /// Where the config file's `homes` live in tests that list homes explicitly.
     pub fn home_of(&self, name: &str) -> PathBuf {
         self.root.join("homes").join(name)
     }
 
-    /// Writes a config that runs the fake CLI on the given explicit homes.
     pub fn write_config(&self, accounts: &[&str]) {
         let homes: Vec<String> = accounts
             .iter()
@@ -101,7 +97,6 @@ impl Sandbox {
         fs::write(&self.config, text).expect("write config");
     }
 
-    /// Puts the fake CLI on a private PATH under the name the real CLI has.
     pub fn install_fake_as_claude(&self) {
         self.install_fake_as("claude");
     }
@@ -115,7 +110,6 @@ impl Sandbox {
         fs::write(self.fake_dir.join(format!("{account}.behavior")), behavior).expect("behavior");
     }
 
-    /// The stdout lines the fake CLI prints for a turn on `account`.
     pub fn set_script(&self, account: &str, lines: &[String]) {
         fs::write(
             self.fake_dir.join(format!("{account}.script")),
@@ -124,7 +118,6 @@ impl Sandbox {
         .expect("script");
     }
 
-    /// Records usage for `account` as if its CLI had just reported it.
     pub fn seed(&self, account: &str, windows: &[(&str, f64, i64)], blocked_until: Option<i64>) {
         let windows = windows
             .iter()
@@ -159,7 +152,6 @@ impl Sandbox {
         fs::read_to_string(self.state.join(format!("{}.log", self.cli))).unwrap_or_default()
     }
 
-    /// The wrapper command, optionally behind a tracer such as strace.
     pub fn wrapper(&self, prefix: &[OsString]) -> Command {
         let mut command = match prefix.split_first() {
             Some((tool, rest)) => {
@@ -173,7 +165,6 @@ impl Sandbox {
         command
     }
 
-    /// Points a command at this sandbox and hides the real user's environment from it.
     pub fn configure(&self, command: &mut Command) {
         command
             .env("HARNESS_SWITCH_CONFIG", &self.config)
@@ -231,7 +222,6 @@ pub fn user_message(text: &str) -> String {
     .to_string()
 }
 
-/// Plays the part of T3 Code: owns the wrapper's stdin and stdout.
 pub struct Host {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -270,12 +260,10 @@ impl Host {
         stdin.flush().expect("flush");
     }
 
-    /// Collects output until a line of the given `type` arrives.
     pub fn read_until_type(&mut self, kind: &str) {
         self.read_until(&format!("`type` {kind}"), |line| type_of(line) == kind);
     }
 
-    /// Collects output until a line satisfies `is_last`.
     pub fn read_until(&mut self, what: &str, is_last: impl Fn(&str) -> bool) {
         loop {
             let line = self
@@ -296,13 +284,11 @@ impl Host {
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("signal wrapper");
     }
 
-    /// Closes stdin, collects the rest of the output and returns the exit status.
     pub fn finish(mut self) -> (Vec<String>, ExitStatus) {
         self.stdin = None;
         self.wait()
     }
 
-    /// Like `finish`, but leaves stdin open so only the wrapper's own decisions can end the run.
     pub fn wait(mut self) -> (Vec<String>, ExitStatus) {
         while let Ok(line) = self.lines.recv_timeout(TIMEOUT) {
             self.seen.push(line);

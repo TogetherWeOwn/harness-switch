@@ -249,8 +249,6 @@ fn with_only_a_fresh_home_directory_accounts_live_under_the_platform_app_dir() {
     );
 }
 
-/// A bot that sets its own `CLAUDE_CONFIG_DIR` keeps that folder as its `default` account and as the home of its
-/// transcripts, even when its session moves to an added account.
 #[test]
 fn a_bots_own_config_dir_stays_its_default_home_and_keeps_its_transcripts() {
     use crate::sandbox::{Host, INITIALIZE, SESSION, line_of, user_message};

@@ -1,9 +1,7 @@
-# Supply-chain policy, checked by `make deny`. Add an exception only with a comment saying why.
 [graph]
 all-features = true
 
 [advisories]
-# A yanked crate was withdrawn by its author, usually for a defect.
 yanked = "deny"
 ignore = []
 
@@ -13,12 +11,10 @@ confidence-threshold = 0.93
 # MPL-2.0 is file-level copyleft and applies only to option-ext's own files, which we use unmodified.
 # It comes in through `directories` (dirs-sys), which the owner chose for platform app directories.
 exceptions = [{ crate = "option-ext", allow = ["MPL-2.0"] }]
-# The allow list is a policy, not a list of what is used today.
 unused-allowed-license = "allow"
 
 [bans]
 multiple-versions = "warn"
-# Owner rule: harness-switch has no network code of any kind. Any crate that could open a socket or speak HTTP/TLS is banned.
 deny = [
     { crate = "reqwest" },
     { crate = "hyper" },
@@ -37,9 +33,7 @@ deny = [
     { crate = "async-std" },
     { crate = "tungstenite" },
 ]
-# `*` accepts any version, including a hijacked one.
 wildcards = "deny"
-# Workspace path dependencies carry no version, so a release stamp cannot desync them.
 allow-wildcard-paths = true
 
 [sources]

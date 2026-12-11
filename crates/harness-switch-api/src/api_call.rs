@@ -33,13 +33,10 @@ pub fn usage_read(body: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Percent used, 0 to 100, with two decimals.
 fn percent(used: f64) -> f64 {
     (used.clamp(0.0, 1.0) * 10_000.0).round() / 100.0
 }
 
-/// A window that has not reset yet reports its recorded use. One that has reset reports zero and no reset
-/// time, because the recorded use belongs to the window that ended.
 fn window(usage: &Usage, name: &str, now: i64) -> Option<(f64, Option<i64>)> {
     let recorded = usage.windows.get(name)?;
     Some(if recorded.resets_at > now {

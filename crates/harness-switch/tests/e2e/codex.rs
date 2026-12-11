@@ -1,5 +1,3 @@
-//! Codex picks its account at launch and is only observed afterwards: no mid-session switch.
-
 use std::ffi::OsString;
 use std::fs;
 
@@ -19,12 +17,10 @@ fn sandbox(name: &str) -> Sandbox {
     sandbox
 }
 
-/// Everything the fake CLI wrote to its stdout.
 fn written_by(sandbox: &Sandbox, account: &str) -> Vec<u8> {
     fs::read(sandbox.fake_dir.join(format!("{account}.out"))).unwrap_or_default()
 }
 
-/// One turn through `codex app-server`, optionally behind a tracer such as strace.
 pub fn run_app_server(sandbox: &Sandbox, prefix: &[OsString]) -> Vec<String> {
     let mut command = sandbox.wrapper(prefix);
     command.args(["codex", "app-server"]);
@@ -72,7 +68,6 @@ fn app_server_limit_blocks_the_account_without_switching_and_the_next_launch_use
     sandbox.set_behavior("acctA", "limited");
     let lines = run_app_server(&sandbox, &[]);
 
-    // The limit error reaches the host as the CLI wrote it, and no second CLI is started.
     let expected = String::from_utf8(written_by(&sandbox, "acctA")).expect("utf-8");
     assert_eq!(format!("{}\n", lines.join("\n")), expected);
     assert!(expected.contains("usageLimitExceeded"));
@@ -104,7 +99,6 @@ fn exec_json_output_is_copied_byte_for_byte_and_the_exit_code_is_the_clis() {
         .expect("run wrapper");
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(output.stdout, written_by(&sandbox, "acctA"));
-    // The fake ends on an unterminated line and writes one that is not UTF-8; both must survive.
     assert!(output.stdout.ends_with(b"tail"));
     assert!(output.stdout.windows(5).any(|window| window == b"\xff not"));
     assert_eq!(sandbox.usage_of("acctA").blocked_until, None);
@@ -204,7 +198,6 @@ fn the_default_account_is_the_codex_home_the_cli_itself_would_use() {
 #[test]
 fn app_server_shows_the_pool_and_when_every_account_is_out_the_soonest_reset() {
     let sandbox = sandbox("app-server-pooled");
-    // acctB ran out earlier and comes back at 2099-12-31T19:00Z, 5 hours before acctA.
     let sooner = FAR_RESET - 5 * 3600;
     sandbox.seed(
         "acctB",
@@ -218,8 +211,6 @@ fn app_server_shows_the_pool_and_when_every_account_is_out_the_soonest_reset() {
     );
     let lines = run_app_server(&sandbox, &[]);
 
-    // Before, the host got exactly what acctA's CLI wrote. Now the same bytes carry the mean over both accounts
-    // and, once both are out, acctB's sooner reset.
     let printed = String::from_utf8(written_by(&sandbox, "acctA")).expect("utf-8");
     let expected = printed
         .replace(r#""usedPercent":42"#, r#""usedPercent":71"#)

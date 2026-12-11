@@ -150,7 +150,6 @@ mod tests {
             .filter_map(|rest| rest.split_whitespace().next())
             .map(|name| format!("--{name}"))
             .collect();
-        // The four flags `parse` takes; the loop below checks the other direction.
         assert_eq!(
             flags,
             ["--config", "--listen", "--management-key-file", "--ui-path"]
@@ -159,7 +158,6 @@ mod tests {
             let parsed = parse(&[OsString::from(&flag), OsString::from("v")]);
             assert!(parsed.is_ok(), "help names `{flag}`, which does not parse");
         }
-        // Every [api] key, from the parser's own unknown-field error.
         let file = std::env::temp_dir().join(format!("hs-api-help-{}.toml", std::process::id()));
         std::fs::write(&file, "[api]\nnot_a_key = 1\n").expect("write");
         let error = config::load_file(&file)

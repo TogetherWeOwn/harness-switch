@@ -1,7 +1,3 @@
-//! Antigravity (`agy`) picks its account at launch from usage `agy usage --json` reports, reruns a conversation on
-//! the next account when one runs out of quota, and reaches a managed account's home only through the checked
-//! `--app_data_dir` override.
-
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::process::{Output, Stdio};
@@ -223,7 +219,6 @@ fn account_add_says_so_when_the_sign_in_did_not_land() {
     );
 }
 
-/// The JSON-RPC id of a host line, or null.
 #[cfg(target_os = "linux")]
 fn id_of(line: &str) -> serde_json::Value {
     serde_json::from_str::<serde_json::Value>(line).unwrap_or_default()["id"].clone()
@@ -364,8 +359,6 @@ fn agy_usage_shows_the_pool_across_accounts_with_the_soonest_reset() {
     let output = run(&sandbox, &["agy", "usage", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
 
-    // Before, the host got acctA's own quota as agy printed it. Now the Gemini buckets show the mean over
-    // both accounts and acctB's sooner five-hour reset; every other byte is agy's.
     let expected = USAGE
         .trim_end()
         .replace(

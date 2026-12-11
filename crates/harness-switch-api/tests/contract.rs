@@ -1,9 +1,3 @@
-//! Contract tests. The goldens in `tests/goldens` are derived from the CLIProxyAPI v8.1.18 sources (none was
-//! recorded from a running server). Every route in the support/stub/refuse table is called over a real loopback
-//! socket and compared with its golden. Only what the contract marks dynamic is normalized: `auth_index`
-//! (ours is a hash of our own account id) and the version, commit, build-date and ETag header values.
-//! Fields we leave out on purpose are listed in `OMITTED_FIELDS` and `OMITTED_SIGNALS`.
-
 mod support;
 
 use std::fs;
@@ -17,9 +11,7 @@ use harness_switch_api::server;
 use serde_json::{Map, Value, json};
 use support::{KEY, Reply, SERVER_ID, UI_HTML, World, authed, call, in_process};
 
-/// Account facts we cannot know without reading a credential store.
 const OMITTED_FIELDS: &[&str] = &["email", "account", "project_id", "id_token"];
-/// Header-derived signals that are not recorded usage windows (status words and the representative claim).
 const OMITTED_SIGNALS: &[&str] = &[
     "Anthropic-Ratelimit-Unified-5h-Status",
     "Anthropic-Ratelimit-Unified-7d-Status",
@@ -43,7 +35,6 @@ fn running(world: &World) -> (server::Running, SocketAddr) {
     (running, addr)
 }
 
-/// The golden's own request, sent to the server.
 fn send(addr: SocketAddr, golden: &Value) -> Reply {
     let request = &golden["request"];
     let headers: Vec<(&str, &str)> = request["headers"]
@@ -69,7 +60,6 @@ fn check_headers(name: &str, golden: &Value, reply: &Reply) {
             .header(header)
             .unwrap_or_else(|| panic!("{name}: missing header {header}"));
         match header.as_str() {
-            // The golden abbreviates the upstream list after "...".
             "Access-Control-Expose-Headers" => {
                 let listed = want.split(", ...").next().expect("list");
                 assert!(got.starts_with(listed), "{name}: {header}: {got}");
@@ -80,7 +70,6 @@ fn check_headers(name: &str, golden: &Value, reply: &Reply) {
             _ => assert_eq!(got, want, "{name}: {header}"),
         }
     }
-    // A header the golden does not have must not appear (404 and 401 answers carry no server id).
     for header in [
         "X-CPA-SERVER-ID",
         "X-CPA-VERSION",
@@ -94,7 +83,6 @@ fn check_headers(name: &str, golden: &Value, reply: &Reply) {
     }
 }
 
-/// `auth_index` is the one dynamic body field: 16 lowercase hex characters.
 fn normalize(value: &mut Value) {
     match value {
         Value::Object(map) => {
@@ -222,7 +210,6 @@ fn supported_routes_answer_like_their_goldens() {
     running.stop();
 }
 
-/// A golden list holds upstream accounts we do not have. Compare envelope, order and each of our entries.
 fn check_account_list(addr: SocketAddr, name: &str) {
     let golden = golden(name);
     let reply = send(addr, &golden);
@@ -243,7 +230,6 @@ fn check_account_list(addr: SocketAddr, name: &str) {
         "{name}: sorted by name"
     );
 
-    // alice has recorded windows: her golden twin carries the same signals.
     let (mut ours, mut twin) = (
         entry_named(&body, "claude-alice@example.com"),
         without_omitted(entry_named(want, "claude-alice@example.com")),
@@ -252,7 +238,6 @@ fn check_account_list(addr: SocketAddr, name: &str) {
     normalize(&mut twin);
     assert_eq!(ours, twin, "{name}: alice");
 
-    // bob has no recorded usage: the same shape as the golden's claude entry with empty signals.
     let mut twin = without_omitted(entry_named(want, "claude-disabled@example.com"));
     let fields = twin.as_object_mut().expect("entry");
     for key in ["id", "name"] {
@@ -363,7 +348,6 @@ fn auth_failures_match_their_goldens() {
     check(addr, "auth__401-missing-key");
     running.stop();
 
-    // No key configured: the management routes do not exist.
     let disabled =
         server::start(world.api(None), "127.0.0.1:0".parse().expect("addr")).expect("start");
     check(disabled.addr(), "auth__404-management-disabled");
@@ -371,7 +355,6 @@ fn auth_failures_match_their_goldens() {
     assert_eq!((bare.status, bare.body.len()), (404, 0));
     disabled.stop();
 
-    // A peer that is not loopback cannot be produced on a loopback socket, so use the handler directly.
     let golden = golden("auth__403-remote-disabled");
     let reply = in_process(
         &world.api(Some(KEY)),
@@ -394,7 +377,6 @@ fn both_key_headers_work_and_a_wrong_key_fails_on_both() {
         vec![("Authorization", format!("Bearer {KEY}"))],
         vec![("Authorization", KEY.to_owned())],
         vec![("X-Management-Key", KEY.to_owned())],
-        // The first non-empty source wins, and an empty Authorization does not shadow the other header.
         vec![
             ("Authorization", String::new()),
             ("X-Management-Key", KEY.to_owned()),
@@ -416,7 +398,6 @@ fn both_key_headers_work_and_a_wrong_key_fails_on_both() {
         assert_eq!(reply.status, 401, "{headers:?}");
         assert_eq!(reply.json(), json!({"error": "invalid management key"}));
     }
-    // Failures never ban: the owner's next request with the right key still works.
     for _ in 0..8 {
         call(addr, "GET", target, &[("Authorization", "Bearer nope")], "");
     }
@@ -436,7 +417,6 @@ fn responses_carry_the_cpa_headers_and_cors() {
     assert_eq!(denied.header("X-CPA-SUPPORT-PLUGIN"), Some("0"));
     assert!(denied.header("X-CPA-VERSION").is_some());
 
-    // A preflight is answered before auth, and the requested headers are allowed.
     let preflight = call(
         addr,
         "OPTIONS",
@@ -488,7 +468,6 @@ fn healthz_and_the_ui_page_need_no_key() {
     );
     running.stop();
 
-    // Not configured, or pointing at a missing file: 404, never a download.
     let mut api = world.api(Some(KEY));
     api.ui_path = None;
     let bare = server::start(api, "127.0.0.1:0".parse().expect("addr")).expect("start");
@@ -817,7 +796,6 @@ fn api_call(addr: SocketAddr, target: &str, body: &str) -> Reply {
     )
 }
 
-/// The `body` string of a 200 `api-call` reply, parsed.
 fn usage_body(reply: &Reply) -> Value {
     assert_eq!(reply.status, 200, "{}", reply.text());
     let reply = reply.json();

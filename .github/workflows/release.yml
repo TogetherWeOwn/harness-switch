@@ -31,7 +31,6 @@ on:
 # canceled, and queue: max keeps every pending run instead of the default
 # newest-wins single slot, so a queued stable tag can never be silently
 # dropped. Automatic nightlies recheck the release gap after leaving the queue.
-# The tag prefix keeps products of one repository from queueing behind each other.
 concurrency:
   group: release-${{ (github.event_name == 'schedule' || inputs.channel == 'nightly' || inputs.channel == 'preview') && 'nightly' || 'stable' }}
   cancel-in-progress: false
@@ -42,12 +41,6 @@ permissions:
   id-token: none
 
 jobs:
-  # Picks the commit every later job builds. Nightlies and tag pushes build the
-  # triggering commit. Manual stable releases build the commit of the latest
-  # published nightly, so stable only ever ships a build that nightly users
-  # have already run. Scheduled runs also decide here whether a nightly is due.
-  # The PAUSE_NIGHTLY repository variable skips scheduled runs only; every later
-  # job needs this one, so a skip here skips the whole run.
   resolve_commit:
     name: Resolve release commit
     if: github.repository == 'TogetherWeOwn/harness-switch' && (github.event_name != 'schedule' || vars.PAUSE_NIGHTLY != 'true')
@@ -69,7 +62,6 @@ jobs:
         env:
           DISPATCH_CHANNEL: ${{ inputs.channel }}
         with:
-          # Every call here is a read; retry GitHub's transient 5xx and dropped connections.
           retries: 3
           script: |
             const {
@@ -155,11 +147,6 @@ jobs:
             echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
             echo "make_latest=false" >> "$GITHUB_OUTPUT"
           elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${DISPATCH_CHANNEL:-preview}" == "preview" ]]; then
-            # Manual-only test train: exercises the release flow up to a draft
-            # release for a commit end users must never receive. Never scheduled.
-            # Same versioning as nightly under its own prerelease identifier.
-            # A preview release stays a draft (see "Publish prerelease") and
-            # nothing is published or deployed for it, so no install can be offered one.
             nightly_date="$(date -u -d "$NIGHTLY_DATE" +%Y%m%d)"
 
             node .github/scripts/resolve-release.cjs version \
@@ -179,11 +166,8 @@ jobs:
                 echo "workflow_dispatch stable releases need a version input or a published nightly." >&2
                 exit 1
               fi
-              # semver ships the version as given. calver keeps its day and takes that day's
-              # next free counter, so a second stable release on one day bumps N.
               node .github/scripts/resolve-release.cjs stable --version "$raw" --github-output
             else
-              # A pushed tag (a hotfix or a manual release) is the version, exactly as tagged.
               node .github/scripts/resolve-release.cjs stable \
                 --version "${GITHUB_REF_NAME#""}" --from-tag --github-output
             fi
@@ -213,7 +197,7 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -226,8 +210,6 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  # Keep tests on their own runner, running the same commands as CI (test in
-  # ci.yml). Keep the two in sync.
   test:
     name: Release tests
     needs: [preflight]
@@ -241,7 +223,7 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -257,9 +239,6 @@ jobs:
           cargo test --workspace --locked
 
 
-  # One job per OS and architecture, each building natively (or cross-compiling) from
-  # the same release commit. The version is stamped in the job only, never committed.
-  # A target either ships fully or the whole release fails: `release` needs every one.
   build:
     name: Build ${{ matrix.name }}
     needs: [preflight]
@@ -277,7 +256,7 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -339,7 +318,6 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.preflight.outputs.ref }}
-          # Release notes need history back to the previous tag, not file contents.
           fetch-depth: 0
           filter: blob:none
 
@@ -350,8 +328,6 @@ jobs:
           merge-multiple: true
           path: release-assets
 
-      # Consumers verify downloads against this file, so it is written from the
-      # bytes that get uploaded, never from an earlier stage.
       - name: Write checksums
         shell: bash
         run: |
@@ -366,11 +342,6 @@ jobs:
           sha256sum "${assets[@]}" > SHA256SUMS
           cat SHA256SUMS
 
-      # A preview release gets a warning instead of generated notes. Generated
-      # notes would list every commit since the previous preview, which is
-      # unmerged branch history no one should read as a changelog, and would
-      # make the release look like any other build to someone browsing the
-      # releases page.
       - name: Write preview release notes
         if: needs.preflight.outputs.release_channel == 'preview'
         shell: bash
@@ -429,8 +400,6 @@ jobs:
         run: gh release edit "$RELEASE_TAG" --draft=false
 
 
-  # Commits the version bump as the Release App. It installs nothing and runs no
-  # dependency code, so that token never shares a runner with any.
   finalize:
     name: Finalize release
     if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.release.result == 'success' && needs.preflight.outputs.release_channel == 'stable' }}
@@ -465,8 +434,6 @@ jobs:
           echo "name=${APP_SLUG}[bot]" >> "$GITHUB_OUTPUT"
           echo "email=${user_id}+${APP_SLUG}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
 
-      # Rewrites the version string in place: the manifests stay formatted, and
-      # nothing else in the tree changes.
       - name: Update version strings
         env:
           RELEASE_VERSION: ${{ needs.preflight.outputs.package_version }}
@@ -488,7 +455,6 @@ jobs:
           git add --update
           git commit --no-verify -m "chore(release): prepare $RELEASE_TAG"
 
-          # main moves while this job runs, so a rejected push rebases and retries.
           for attempt in 1 2 3 4 5; do
             if git push origin HEAD:main; then
               exit 0
@@ -512,8 +478,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      # A no-op until the DISCORD_RELEASE_WEBHOOK_URL secret exists. Announcing
-      # never fails a release that is already public.
       - name: Announce release on Discord
         continue-on-error: true
         env:

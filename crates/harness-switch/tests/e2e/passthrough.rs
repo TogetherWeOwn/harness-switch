@@ -68,13 +68,10 @@ fn a_session_stays_on_its_account_and_new_ones_drain_the_soonest_reset() {
     seed(&sandbox, "acctA", &[("seven_day", 0.9, 2 * DAY)], None);
     seed(&sandbox, "acctB", &[("seven_day", 0.1, 6 * DAY)], None);
 
-    // Earliest deadline first: acctA's weekly usage expires sooner, so it is spent first.
     assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctA");
-    // acctA's 5-hour window is now nearly full: new sessions go elsewhere, the bound one stays for its cache.
     seed(&sandbox, "acctA", &[("five_hour", 0.97, 3600)], None);
     assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctA");
     assert_eq!(account_for(&sandbox, &["--resume", S2]), "acctB");
-    // Only a spent account moves a bound session.
     seed(&sandbox, "acctA", &[], Some(3600));
     assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctB");
 
@@ -185,7 +182,6 @@ fn default_home_follows_the_clis_own_config_dir_variable() {
 fn the_default_account_runs_on_its_own_sign_in_under_an_inherited_sign_in_folder() {
     let sandbox = Sandbox::new("default-inherited-sign-in");
     sandbox.install_fake_as_claude();
-    // What a hook or Bash tool sees inside a session that harness-switch started on an added account.
     let added = sandbox.home_of("acctB");
     let output = sandbox
         .wrapper(&[])
@@ -199,7 +195,6 @@ fn the_default_account_runs_on_its_own_sign_in_under_an_inherited_sign_in_folder
         Some("acct=.claude")
     );
 
-    // A nested start that picks another added account runs on that one's sign-in.
     sandbox.write_config(&["acctA"]);
     let output = sandbox
         .wrapper(&[])
@@ -321,7 +316,6 @@ fn an_inherited_route_override_does_not_reach_the_cli() {
     assert!(!stdout.contains("route=inherited"));
 }
 
-/// A sandbox with one added account, whose caller config routes Claude Code to another endpoint and key.
 fn routed_caller(name: &str) -> (Sandbox, std::path::PathBuf) {
     let sandbox = Sandbox::new(name);
     sandbox.write_config(&["acctA"]);
@@ -343,7 +337,6 @@ fn a_route_in_the_callers_settings_does_not_reach_an_added_account() {
     let own_eq = format!("--settings={own}");
     let starts: [&[&str]; 6] = [
         &["-p", "hi"],
-        // T3 Code passes its own inline `--settings`, which keeps its keys.
         &[&own_eq, "-p", "hi"],
         &["--settings", helper, &own_eq, "-p", "hi"],
         &["--settings", own, "--settings", helper, "-p", "hi"],
@@ -375,7 +368,6 @@ fn a_route_in_the_callers_settings_does_not_reach_an_added_account() {
 #[test]
 fn a_settings_file_reaches_an_added_account_as_a_private_copy_without_its_route() {
     let (sandbox, callers) = routed_caller("settings-file");
-    // OpenMausBot's shape: its own settings file, here also routing to a proxy with a key.
     let file = sandbox.root.join("bot-settings.json");
     std::fs::write(
         &file,
@@ -428,7 +420,6 @@ fn an_added_account_refuses_settings_it_cannot_clear_of_routes() {
         &["--settings", &not_an_object, "-p", "hi"],
         &["--settings", &missing, "-p", "hi"],
         &["--settings", "{}", "--settings", &missing, "-p", "hi"],
-        // Could be another flag's value; without Claude Code's option table it is refused, not guessed.
         &["--append-system-prompt", "--settings", "-p", "hi"],
     ];
     for args in refused {
@@ -542,7 +533,6 @@ fn a_private_copy_left_by_a_dead_run_is_swept() {
         (path, file)
     };
     let (dead, _) = old_copy("4000000-0.json");
-    // A live run keeps its copy locked; the sweep must leave that one however old it is.
     let (live, held) = old_copy("4000001-0.json");
     held.lock_shared().expect("lock live copy");
     let file = sandbox.root.join("bot-settings.json");

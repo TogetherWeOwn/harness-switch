@@ -16,7 +16,6 @@ path = "src/lib.rs"
 name = "harness-switch"
 path = "src/main.rs"
 
-# Test double for a vendor CLI, driven by tests/e2e. Built by cargo so the tests run the same on every OS.
 [[bin]]
 name = "hs-fake-cli"
 path = "tests/support/fake_cli.rs"
@@ -34,7 +33,6 @@ nix = { version = "0.32", default-features = false, features = ["signal", "proce
 
 [target.'cfg(windows)'.dependencies]
 junction = "2"
-# Its handler keeps the wrapper alive through Ctrl-C while the CLI runs, without unsafe code here.
 ctrlc = "3"
 
 [lints]
