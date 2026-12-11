@@ -82,36 +82,42 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
         return Ok(());
     }
     sign_in_env_works(command.get_program())?;
-    command.env(SIGN_IN_ENV, home).args(without_routes(args));
+    command.env(SIGN_IN_ENV, home).args(without_routes(args)?);
     Ok(())
 }
 
-/// Claude Code does not merge a repeated `--settings`: the last one wins. So the caller's own inline JSON gets the
-/// empty routes merged in. A settings file stays the caller's: harness-switch never reads one.
-fn without_routes(args: &[OsString]) -> Vec<OsString> {
-    let mut args = args.to_vec();
-    let last = args
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(at, arg)| match arg.to_str()? {
-            "--settings" => Some((at + 1, "")),
-            text if text.starts_with("--settings=") => Some((at, "--settings=")),
-            _ => None,
-        });
-    let Some((at, prefix)) = last else {
-        let mut routed = vec!["--settings".into(), unrouted(serde_json::Map::new()).into()];
-        routed.append(&mut args);
-        return routed;
-    };
-    let inline = args
-        .get(at)
-        .and_then(|arg| arg.to_str()?.strip_prefix(prefix))
-        .and_then(|value| serde_json::from_str(value).ok());
-    if let Some(settings) = inline {
-        args[at] = format!("{prefix}{}", unrouted(settings)).into();
+/// Claude Code does not merge a repeated `--settings`: the last one wins. So the empty routes lead the arguments
+/// and are merged into every inline JSON object the caller passes. Without Claude Code's option table a `--settings`
+/// token might be another flag's value, so each one is checked, and anything that is not an inline object is refused:
+/// harness-switch never reads a settings file. A trailing `--settings` passes, as Claude Code itself rejects it.
+fn without_routes(args: &[OsString]) -> Result<Vec<OsString>, String> {
+    let mut routed = vec!["--settings".into(), unrouted(serde_json::Map::new()).into()];
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.to_str() {
+            Some("--settings") => {
+                routed.push(arg.clone());
+                if let Some(value) = rest.next() {
+                    routed.push(merged(value.to_str())?.into());
+                }
+            }
+            Some(text) if text.starts_with("--settings=") => {
+                let value = text.strip_prefix("--settings=");
+                routed.push(format!("--settings={}", merged(value)?).into());
+            }
+            _ => routed.push(arg.clone()),
+        }
     }
-    args
+    Ok(routed)
+}
+
+fn merged(value: Option<&str>) -> Result<String, String> {
+    match value.and_then(|value| serde_json::from_str(value).ok()) {
+        Some(serde_json::Value::Object(settings)) => Ok(unrouted(settings)),
+        _ => Err("on an added Claude Code account, `--settings` must be an inline JSON object, so harness-switch \
+                  can turn off the routes and keys in it without reading a settings file"
+            .to_owned()),
+    }
 }
 
 /// Settings `env` and `apiKeyHelper` override the process environment, so the caller's settings could send the

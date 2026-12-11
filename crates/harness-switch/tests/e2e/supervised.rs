@@ -268,13 +268,8 @@ fn a_termination_signal_sent_to_the_wrapper_reaches_the_cli() {
 /// wrapper serves: a bot with its own config folder and flags, T3 Code with nothing set, and a terminal.
 #[test]
 fn the_callers_own_config_reaches_every_account() {
-    let bot_flags = [
-        "--setting-sources",
-        "project",
-        "--strict-mcp-config",
-        "--settings",
-        "/bot/settings.json",
-    ];
+    // A bot's own `--settings` is covered in passthrough: an added account merges into inline JSON, refuses a file.
+    let bot_flags = ["--setting-sources", "project", "--strict-mcp-config"];
     for (shape, config_dir, extra) in [
         ("bot", Some("bot-config"), &bot_flags[..]),
         ("t3", None, &[][..]),

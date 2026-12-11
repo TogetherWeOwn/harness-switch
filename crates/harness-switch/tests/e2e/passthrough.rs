@@ -321,9 +321,9 @@ fn an_inherited_route_override_does_not_reach_the_cli() {
     assert!(!stdout.contains("route=inherited"));
 }
 
-#[test]
-fn a_route_in_the_callers_settings_does_not_reach_an_added_account() {
-    let sandbox = Sandbox::new("settings-route");
+/// A sandbox with one added account, whose caller config routes Claude Code to another endpoint and key.
+fn routed_caller(name: &str) -> (Sandbox, std::path::PathBuf) {
+    let sandbox = Sandbox::new(name);
     sandbox.write_config(&["acctA"]);
     let callers = sandbox.root.join("callers");
     std::fs::create_dir_all(&callers).expect("callers config");
@@ -332,26 +332,91 @@ fn a_route_in_the_callers_settings_does_not_reach_an_added_account() {
         r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9","ANTHROPIC_AUTH_TOKEN":"placeholder"}}"#,
     )
     .expect("settings");
-    // T3 Code passes its own inline `--settings`, which must keep its keys.
-    let own = r#"--settings={"fastMode":true,"apiKeyHelper":"echo placeholder"}"#;
-    for own in [None, Some(own)] {
+    (sandbox, callers)
+}
+
+#[test]
+fn a_route_in_the_callers_settings_does_not_reach_an_added_account() {
+    let (sandbox, callers) = routed_caller("settings-route");
+    let helper = r#"{"apiKeyHelper":"echo placeholder"}"#;
+    let own = r#"{"fastMode":true,"apiKeyHelper":"echo placeholder"}"#;
+    let own_eq = format!("--settings={own}");
+    let starts: [&[&str]; 6] = [
+        &["-p", "hi"],
+        // T3 Code passes its own inline `--settings`, which keeps its keys.
+        &[&own_eq, "-p", "hi"],
+        &["--settings", helper, &own_eq, "-p", "hi"],
+        &["--settings", own, "--settings", helper, "-p", "hi"],
+        &["mcp", "list", "--settings", own],
+        &["--append-system-prompt=--settings", "-p", "hi"],
+    ];
+    for args in starts {
         let output = sandbox
             .wrapper(&[])
             .env("CLAUDE_CONFIG_DIR", &callers)
             .arg("claude")
-            .args(own)
-            .args(["-p", "hi"])
+            .args(args)
             .output()
             .expect("run wrapper");
         let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
         assert!(stdout.starts_with("acct=acctA\n"), "{stdout}");
-        assert!(!stdout.contains("route=inherited"), "{own:?}");
+        assert!(!stdout.contains("route=inherited"), "{args:?}");
+        if args.contains(&own) || args.contains(&own_eq.as_str()) {
+            assert!(
+                sandbox
+                    .fake_note("acctA.args")
+                    .contains(r#""fastMode":true"#)
+            );
+        }
     }
-    assert!(
-        sandbox
-            .fake_note("acctA.args")
-            .contains(r#""fastMode":true"#)
-    );
+}
+
+#[test]
+fn an_added_account_refuses_settings_it_cannot_clear_of_routes() {
+    let (sandbox, callers) = routed_caller("settings-refused");
+    let file = sandbox.root.join("own-settings.json");
+    std::fs::write(
+        &file,
+        r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"}}"#,
+    )
+    .expect("file");
+    let file = file.to_string_lossy().into_owned();
+    let refused: [&[&str]; 4] = [
+        &["--settings", &file, "-p", "hi"],
+        &["--settings=[1]", "-p", "hi"],
+        &["--settings", "{}", "--settings", &file, "-p", "hi"],
+        // Could be another flag's value; without Claude Code's option table it is refused, not guessed.
+        &["--append-system-prompt", "--settings", "-p", "hi"],
+    ];
+    for args in refused {
+        let output = sandbox
+            .wrapper(&[])
+            .env("CLAUDE_CONFIG_DIR", &callers)
+            .stderr(std::process::Stdio::piped())
+            .arg("claude")
+            .args(args)
+            .output()
+            .expect("run wrapper");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_ne!(output.status.code(), Some(0), "{args:?}");
+        assert!(stderr.contains("inline JSON object"), "{stderr}");
+        assert!(
+            !stderr.contains(&file) && !stderr.contains("[1]"),
+            "{stderr}"
+        );
+        assert!(sandbox.fake_note("acctA.args").is_empty(), "{args:?}");
+    }
+
+    // A trailing `--settings` has no value, and Claude Code itself refuses to start.
+    let output = sandbox
+        .wrapper(&[])
+        .env("CLAUDE_CONFIG_DIR", &callers)
+        .args(["claude", "-p", "--settings"])
+        .output()
+        .expect("run wrapper");
+    assert_ne!(output.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("route=inherited"));
 }
 
 #[test]

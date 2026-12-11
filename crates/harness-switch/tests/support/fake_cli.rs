@@ -437,7 +437,11 @@ fn main() {
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    // Like Claude Code, a leading `--settings <value>` may come before a subcommand.
+    // Like Claude Code: a trailing `--settings` has no value, and a leading one may come before a subcommand.
+    if args.last().is_some_and(|arg| arg == "--settings") {
+        eprintln!("error: option '--settings <file-or-json>' argument missing");
+        std::process::exit(1);
+    }
     if args.first().is_some_and(|arg| arg == "--settings") {
         args.drain(..2.min(args.len()));
     }

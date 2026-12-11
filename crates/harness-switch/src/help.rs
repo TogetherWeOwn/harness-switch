@@ -253,7 +253,8 @@ Environment:
       the default Claude Code account's home, and your config on every start
   CLAUDE_SECURESTORAGE_CONFIG_DIR
       set to an added Claude Code account's home: only the sign-in moves;
-      `--settings` then turns off routes and keys your settings set
+      `--settings` then turns off routes and keys your settings set, and
+      your own `--settings` must be an inline JSON object
   {homes}
       the default account's home; each start sets it to the picked
       account's home
