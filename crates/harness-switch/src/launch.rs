@@ -306,10 +306,7 @@ fn run_and_wait(command: &mut Command, setup: &CliSetup) -> i32 {
             return 127;
         }
     };
-    crate::proc::forward_signals(std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
-        child.id(),
-    )));
-    child.wait().map_or(1, crate::proc::exit_code)
+    crate::proc::wait_in_foreground(&mut child)
 }
 
 /// Unix replaces this process, so bytes, signals and exit code are the CLI's own.

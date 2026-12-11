@@ -1,13 +1,17 @@
 //! Files only the user can read, written for the CLI this process starts and removed once the launch is over.
+//! Each one stays share-locked while its process lives, so a later run can tell a dead run's copy and remove it.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
+use std::time::Duration;
 
 use crate::paths::Paths;
 
-static WRITTEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static WRITTEN: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
+/// A copy is written before it is locked, so a younger one may belong to a run that is still starting.
+const SWEEP_AFTER: Duration = Duration::from_secs(60);
 
 /// Writes `contents` to a new private file in the state folder and returns its path.
 pub fn write(contents: &str) -> io::Result<PathBuf> {
@@ -16,6 +20,8 @@ pub fn write(contents: &str) -> io::Result<PathBuf> {
         .state_dir
         .join("private");
     create_private_dir(&dir)?;
+    static SWEPT: Once = Once::new();
+    SWEPT.call_once(|| sweep(&dir));
     let mut written = WRITTEN
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -23,8 +29,9 @@ pub fn write(contents: &str) -> io::Result<PathBuf> {
     // Left behind by a process that died with this id; this process never reuses a name.
     let _ = fs::remove_file(&path);
     let mut file = create_private_file(&path)?;
-    written.push(path.clone());
     file.write_all(contents.as_bytes())?;
+    file.lock_shared()?;
+    written.push((path.clone(), file));
     Ok(path)
 }
 
@@ -40,8 +47,27 @@ pub fn remove_all() {
     let mut written = WRITTEN
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for path in written.drain(..) {
+    for (path, file) in written.drain(..) {
+        drop(file);
         let _ = fs::remove_file(path);
+    }
+}
+
+/// Removes copies whose run died without removing them: old enough, and no process holds their lock.
+fn sweep(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.filter_map(|entry| Some(entry.ok()?.path())) {
+        let old = fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= SWEEP_AFTER);
+        let unheld = old && File::open(&path).is_ok_and(|file| file.try_lock().is_ok());
+        if unheld {
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -56,7 +82,7 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn create_private_file(path: &Path) -> io::Result<fs::File> {
+fn create_private_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .write(true)
@@ -72,7 +98,7 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_private_file(path: &Path) -> io::Result<fs::File> {
+fn create_private_file(path: &Path) -> io::Result<File> {
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)

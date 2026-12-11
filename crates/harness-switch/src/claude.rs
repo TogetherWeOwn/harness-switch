@@ -93,19 +93,21 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
 fn without_routes(args: &[OsString]) -> Result<Vec<OsString>, String> {
     let mut routed = vec!["--settings".into(), unrouted(serde_json::Map::new()).into()];
     let mut rest = args.iter();
+    // Matched on bytes, so a value that is not UTF-8 is refused rather than passed through.
     while let Some(arg) = rest.next() {
-        match arg.to_str() {
-            Some("--settings") => {
-                routed.push(arg.clone());
-                if let Some(value) = rest.next() {
-                    routed.push(merged(value.to_str())?.into());
-                }
+        let bytes = arg.as_encoded_bytes();
+        if bytes == b"--settings" {
+            routed.push(arg.clone());
+            if let Some(value) = rest.next() {
+                routed.push(merged(value.to_str())?.into());
             }
-            Some(text) if text.starts_with("--settings=") => {
-                let value = text.strip_prefix("--settings=");
-                routed.push(format!("--settings={}", merged(value)?).into());
-            }
-            _ => routed.push(arg.clone()),
+        } else if bytes.starts_with(b"--settings=") {
+            let value = arg
+                .to_str()
+                .and_then(|text| text.strip_prefix("--settings="));
+            routed.push(format!("--settings={}", merged(value)?).into());
+        } else {
+            routed.push(arg.clone());
         }
     }
     Ok(routed)
@@ -145,12 +147,16 @@ fn unrouted(mut settings: serde_json::Map<String, serde_json::Value>) -> String 
         *env = serde_json::json!({});
     }
     if let Some(env) = env.as_object_mut() {
-        for name in ADAPTER
+        let routes: Vec<&str> = ADAPTER
             .route_env
             .iter()
-            .filter(|name| **name != SIGN_IN_ENV)
-        {
-            env.insert((*name).into(), "".into());
+            .copied()
+            .filter(|name| *name != SIGN_IN_ENV)
+            .collect();
+        // Claude Code reads env names case-insensitively, as Windows does.
+        env.retain(|name, _| !routes.contains(&name.to_uppercase().as_str()));
+        for name in routes {
+            env.insert(name.into(), "".into());
         }
     }
     serde_json::Value::Object(settings).to_string()
