@@ -301,6 +301,7 @@ fn run_and_wait(command: &mut Command, setup: &CliSetup) -> i32 {
     crate::proc::wait_in_foreground(&mut child)
 }
 
+/// Unix replaces this process, so bytes, signals and exit code are the CLI's own.
 #[cfg(unix)]
 fn run_in_place(command: &mut Command, setup: &CliSetup) -> i32 {
     use std::os::unix::process::CommandExt;

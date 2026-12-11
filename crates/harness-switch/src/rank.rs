@@ -67,6 +67,7 @@ pub struct Candidate<'a> {
     pub recent_starts: u32,
 }
 
+/// Model families that have their own weekly bucket, as in `seven_day_opus`.
 const MODEL_FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 
 /// Whether a window name is a weekly one: Claude's `seven_day*`, Codex's `secondary`.

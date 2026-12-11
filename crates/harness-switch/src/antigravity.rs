@@ -201,6 +201,8 @@ fn keyring_is_per_home() -> Result<(), String> {
 const PROBE_CONVERSATION: &str = "00000000-0000-4000-8000-00000000a9e0";
 const PROBE_WAIT: Duration = Duration::from_secs(10);
 
+/// Plants a conversation in a scratch folder and asks `agy` (offline) to list that folder's conversations. If it
+/// lists another folder's instead, `--app_data_dir` stopped working and an account could run on the wrong sign-in.
 fn override_still_works(program: &OsStr) -> Result<(), String> {
     static VERDICT: OnceLock<Result<(), String>> = OnceLock::new();
     VERDICT
@@ -330,6 +332,7 @@ fn classify(line: &[u8]) -> Signal {
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return Signal::Pass;
     };
+    // Stream-json wraps the result object; json and `agy usage --json` print it bare.
     let result = if value["event"] == "result" {
         &value["result"]
     } else {
@@ -406,6 +409,8 @@ fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
     resumed
 }
 
+/// A prompt given as an argument reruns with the resumed start. With `--input-format stream-json` the host sends its
+/// turns on stdin, and which one the limit stopped is unknown, so that start is only observed.
 fn moves(args: &[OsString]) -> bool {
     flag_value(args, "--input-format") != Some("stream-json")
 }
@@ -440,6 +445,8 @@ fn replay(line: &[u8]) -> Replay {
     Replay::Keep { slot, request_id }
 }
 
+/// The session's opening request becomes `session/resume` of that session: the new account picks it up from the
+/// shared conversations without replaying its history to the host.
 fn reopen(line: &[u8], session: &str) -> Vec<u8> {
     let Ok(mut value) = serde_json::from_slice::<Value>(line) else {
         return line.to_vec();
@@ -472,6 +479,8 @@ fn gemini_window(id: Option<&str>, window: Option<&str>) -> Option<&'static str>
     }
 }
 
+/// `agy usage --json` shows the pool in its Gemini buckets. agy's quota message names no reset time, so this is
+/// where the soonest reset shows when every account is out.
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     if !contains(bytes, b"remaining_fraction") {
         return None;
@@ -508,6 +517,7 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     line.finish()
 }
 
+/// The Gemini buckets, which gate `agy`'s default models, as `five_hour` and `seven_day`.
 fn usage_signal(groups: &Value) -> Signal {
     let buckets = groups
         .as_array()

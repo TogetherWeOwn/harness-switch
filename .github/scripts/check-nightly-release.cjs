@@ -40,6 +40,8 @@ async function assertReleaseSource({ github, context, releaseChannel }) {
   await assertCommitOnDefaultBranch({ github, context, sha: context.sha });
 }
 
+// Only the three fields the gate reads. The REST list also returns every asset,
+// which made a full scan tens of megabytes.
 const RELEASES_QUERY = `
   query ($owner: String!, $repo: String!, $cursor: String) {
     repository(owner: $owner, name: $repo) {

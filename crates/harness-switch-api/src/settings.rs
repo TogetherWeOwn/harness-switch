@@ -24,6 +24,7 @@ pub struct Settings {
 }
 
 fn listen_addr(text: &str) -> Result<SocketAddr, String> {
+    // A literal address only: a hostname would need a lookup, and the answer could be a non-loopback one.
     let addr: SocketAddr = text.parse().map_err(|_| {
         format!("listen address `{text}` is not a literal host:port such as {DEFAULT_LISTEN}")
     })?;

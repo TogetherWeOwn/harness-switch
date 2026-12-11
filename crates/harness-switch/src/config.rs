@@ -13,6 +13,8 @@ use crate::usage::AccountId;
 
 pub const DEFAULT_ACCOUNT: &str = "default";
 
+/// How long a session stays on its account after its last activity: Claude Code's prompt-cache lifetime on a
+/// subscription. After that the cache is cold, so the next launch may pick afresh.
 pub const DEFAULT_STICKY_SECONDS: i64 = 3600;
 
 #[derive(Debug, Clone, PartialEq)]

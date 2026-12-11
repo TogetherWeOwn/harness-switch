@@ -1,3 +1,8 @@
+//! Contract tests. The goldens in `tests/goldens` are derived from the CLIProxyAPI v8.1.18 sources (none was
+//! recorded from a running server). Every route in the support/stub/refuse table is called over a real loopback
+//! socket and compared with its golden. Only what the contract marks dynamic is normalized: `auth_index`
+//! (ours is a hash of our own account id) and the version, commit, build-date and ETag header values.
+//! Fields we leave out on purpose are listed in `OMITTED_FIELDS` and `OMITTED_SIGNALS`.
 mod support;
 
 use std::fs;
@@ -355,6 +360,7 @@ fn auth_failures_match_their_goldens() {
     assert_eq!((bare.status, bare.body.len()), (404, 0));
     disabled.stop();
 
+    // A peer that is not loopback cannot be produced on a loopback socket, so use the handler directly.
     let golden = golden("auth__403-remote-disabled");
     let reply = in_process(
         &world.api(Some(KEY)),

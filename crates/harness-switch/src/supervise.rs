@@ -379,6 +379,7 @@ impl Supervisor<'_> {
             let _ = stdin.write_all(line);
         }
         let _ = stdin.flush();
+        // Dropping stdin tells the child the host is done, as the host already told the old one.
         link.stdin = (!link.host_closed).then_some(stdin);
         drop(link);
 

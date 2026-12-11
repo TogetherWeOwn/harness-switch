@@ -34,6 +34,7 @@ pub fn auth_index(cli: &str, account: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Time labels are UTC; the process has no timezone database.
 fn recent_requests(now: i64) -> Vec<Value> {
     let current = now.div_euclid(BUCKET_SECONDS);
     (0..BUCKET_COUNT)

@@ -33,6 +33,7 @@ pub static ADAPTER: Adapter = Adapter {
     home_env: Some("CLAUDE_CONFIG_DIR"),
     builtin_home,
     shared_dirs: &[],
+    // Checked against `claude --help`: 2.1.x has the `auth` command with a `login` subcommand.
     login_args: &["auth", "login"],
     account_free,
     supervise,
@@ -157,6 +158,7 @@ fn unrouted(mut settings: serde_json::Map<String, serde_json::Value>) -> String 
     serde_json::Value::Object(settings).to_string()
 }
 
+/// An older CLI ignores the variable and would run every account on the caller's own sign-in.
 fn sign_in_env_works(program: &OsStr) -> Result<(), String> {
     static VERDICT: OnceLock<Result<(), String>> = OnceLock::new();
     VERDICT
@@ -558,6 +560,8 @@ fn retime(line: &mut Line, text: &RawValue, shown: Option<i64>, view: &View) {
     }
 }
 
+/// Claude Code's reset time in `message` ("resets Dec 11, 6am (UTC)", with the year when it is not this year's),
+/// which reads `shown`, and the same text for `until` in the same time zone.
 fn reset_text(message: &str, shown: i64, until: i64, now: i64) -> Option<(String, String)> {
     let rest = &message[message.find("resets ")? + "resets ".len()..];
     let old = &rest[..rest.find(" (")?];

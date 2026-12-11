@@ -420,6 +420,7 @@ fn an_added_account_refuses_settings_it_cannot_clear_of_routes() {
         &["--settings", &not_an_object, "-p", "hi"],
         &["--settings", &missing, "-p", "hi"],
         &["--settings", "{}", "--settings", &missing, "-p", "hi"],
+        // Could be another flag's value; without Claude Code's option table it is refused, not guessed.
         &["--append-system-prompt", "--settings", "-p", "hi"],
     ];
     for args in refused {

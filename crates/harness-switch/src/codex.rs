@@ -38,6 +38,7 @@ pub static ADAPTER: Adapter = Adapter {
     home_env: Some("CODEX_HOME"),
     builtin_home,
     shared_dirs: &["sessions"],
+    // Checked against `codex login --help`: `codex login` signs in, `status` is its only subcommand.
     login_args: &["login"],
     account_free,
     supervise,
@@ -58,6 +59,7 @@ fn builtin_home() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".codex"))
 }
 
+/// Options that take a separate value, from `codex --help` and `codex exec --help`.
 const VALUE_FLAGS: [&str; 27] = [
     "-c",
     "--config",
@@ -226,6 +228,7 @@ fn app_server_error(error: &Value) -> Signal {
     }
 }
 
+/// `codex exec --json` gives no error code, so the CLI's own limit message is the only signal.
 fn exec_error(message: Option<&str>) -> Signal {
     if message.is_some_and(|m| after_limit_prefix(m).is_some() && !is_per_model_limit(m)) {
         Signal::LimitReached {
@@ -331,6 +334,8 @@ fn day_suffix(day: i64) -> &'static str {
     }
 }
 
+/// Codex's retry time in `message` ("try again at 3:04 AM." today, else "try again at Dec 9th, 2026 3:04 AM."),
+/// which reads `shown`, and the same text for `until` in the same time zone.
 fn retry_text(message: &str, shown: i64, until: i64, now: i64) -> Option<(String, String)> {
     let rest = &message[message.find("ry again at ")? + "ry again at ".len()..];
     let old = &rest[..rest.find('.')?];
