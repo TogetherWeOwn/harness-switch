@@ -91,3 +91,18 @@ test("every job that checks out code does not keep the token unless it pushes", 
     }
   }
 });
+
+test("ci.yml: the job branch protection requires waits on every other job", () => {
+  const ruleset = JSON.parse(readFileSync(join(__dirname, "..", "ruleset.default-branch.json"), "utf8"));
+  const required = ruleset.rules
+    .filter((rule) => rule.type === "required_status_checks")
+    .flatMap((rule) => rule.parameters.required_status_checks.map((check) => check.context));
+  const ci = jobs(workflows.find((w) => w.file === "ci.yml").text);
+  const gate = Object.entries(ci).filter(([, block]) => required.some((name) => block.includes(`name: ${name}\n`)));
+  assert.equal(gate.length, 1, `ci.yml needs exactly one job named ${required.join(", ")} (ruleset.default-branch.json)`);
+  const [gateId, gateBlock] = gate[0];
+  const needs = /^ {4}needs:\s*\[([^\]]*)\]/m.exec(gateBlock)?.[1].split(",").map((s) => s.trim()).filter(Boolean) ?? [];
+  for (const job of Object.keys(ci).filter((id) => id !== gateId)) {
+    assert.ok(needs.includes(job), `add ${job} to the needs of ${gateId} in ci.yml, or branch protection ignores it`);
+  }
+});
