@@ -13,8 +13,10 @@ Release archives are built for `x86_64-unknown-linux-musl` (one static binary), 
 ```sh
 git clone https://github.com/TogetherWeOwn/harness-switch.git
 cd harness-switch
-cargo install --path crates/harness-switch --locked
+cargo install --path crates/harness-switch --locked --bin harness-switch
 ```
+
+`--bin harness-switch` leaves out `hs-fake-cli`, the test stub built from the same crate. For the usage API, also run `cargo install --path crates/harness-switch-api --locked`.
 
 The pinned Rust toolchain installs itself through `rust-toolchain.toml` when you have `rustup`.
 
