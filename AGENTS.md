@@ -105,6 +105,5 @@ Read the matching doc before changing code in that area. [docs/README.md](docs/R
 - Each binary is one crate with a small pure core and a thin edge for I/O. Put decisions in pure functions that tests can call, and keep the clock, the filesystem, and process spawning at the edge.
 - Share code between crates only after the second crate needs it. Until then, copy a few lines instead of adding a shared crate.
 - Inferred types over annotations.
-- Default to no comment. Write one only for a constraint, external quirk, or invariant the code can't show, in 1 to 4 lines.
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
 - If a rule here fights the task in front of you, say so loudly and get a human sign-off before breaking it.
