@@ -3,7 +3,9 @@
 //! It names itself after the last component of its sign-in folder (`CODEX_HOME`; for Claude Code
 //! `CLAUDE_SECURESTORAGE_CONFIG_DIR`, else `CLAUDE_CONFIG_DIR`, else `~/.claude`) and keeps notes in `$FAKE_DIR`:
 //! `<name>.args` (its arguments, one per line), `<name>.config` (the `CLAUDE_CONFIG_DIR` it saw, or `unset`),
-//! `<name>.stdin` (every stdin line) and `login.txt`. Like Claude Code, a stream-json turn appends its user line to
+//! `<name>.stdin` (every stdin line) and `login.txt`. Plain output says `route=inherited` when a route or key reaches it
+//! from its environment or, as Claude Code applies it, from `settings.json` in its config folder. Like Claude Code, a
+//! stream-json turn appends its user line to
 //! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `exit3` or `die`.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
@@ -228,10 +230,56 @@ fn die() -> i32 {
     1
 }
 
+/// Like Claude Code: `settings.json` in the config folder overrides the process environment, the last `--settings`
+/// (inline JSON or a file) overrides both, and an empty value is no route.
+fn routed() -> bool {
+    const ROUTES: [&str; 4] = [
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "apiKeyHelper",
+    ];
+    let read = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+    let config = env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".claude")))
+        .and_then(|config| fs::read_to_string(config.join("settings.json")).ok())
+        .map(read)
+        .unwrap_or_default();
+    let args: Vec<String> = env::args().collect();
+    let flag = args
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, arg)| match arg.strip_prefix("--settings") {
+            Some("") => args.get(at + 1).cloned(),
+            Some(rest) => rest.strip_prefix('=').map(str::to_owned),
+            None => None,
+        })
+        .map(|value| fs::read_to_string(&value).unwrap_or(value))
+        .map(read)
+        .unwrap_or_default();
+    ROUTES.iter().any(|name| {
+        let in_settings = |settings: &serde_json::Value| {
+            let value = if *name == "apiKeyHelper" {
+                &settings[name]
+            } else {
+                &settings["env"][name]
+            };
+            value.as_str().map(str::to_owned)
+        };
+        in_settings(&flag)
+            .or_else(|| in_settings(&config))
+            .or_else(|| env::var(name).ok())
+            .is_some_and(|value| !value.is_empty())
+    })
+}
+
 fn plain(name: &str) -> i32 {
     let mut out = io::stdout().lock();
     let _ = out.write_all(format!("acct={name}\n").as_bytes());
-    if env::var_os("ANTHROPIC_BASE_URL").is_some() {
+    if routed() {
         let _ = out.write_all(b"route=inherited\n");
     }
     let _ = out.write_all(b"raw\x00\xff\n");
@@ -385,10 +433,14 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
 
 fn main() {
     let raw: Vec<OsString> = env::args_os().skip(1).collect();
-    let args: Vec<String> = raw
+    let mut args: Vec<String> = raw
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    // Like Claude Code, a leading `--settings <value>` may come before a subcommand.
+    if args.first().is_some_and(|arg| arg == "--settings") {
+        args.drain(..2.min(args.len()));
+    }
     let dir = PathBuf::from(env::var_os("FAKE_DIR").unwrap_or_default());
     let program = env::args_os().next().map(PathBuf::from).unwrap_or_default();
     let is_agy = program.file_stem().is_some_and(|stem| stem == "agy")
