@@ -27,6 +27,7 @@ pub static ADAPTER: Adapter = Adapter {
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
         SIGN_IN_ENV,
     ],
     home_env: Some("CLAUDE_CONFIG_DIR"),
@@ -71,18 +72,45 @@ const VERSION_WAIT: Duration = Duration::from_secs(10);
 /// Moves only the sign-in to the account's home, so settings, hooks, plugins, skills, MCP servers and session
 /// transcripts stay the caller's own and a session resumes on any account. The caller's default home runs untouched.
 fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Result<(), String> {
-    command.args(args);
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if ADAPTER
         .default_home()
         .is_some_and(|default| canonical(&default) == canonical(home))
     {
+        command.args(args);
         return Ok(());
     }
     sign_in_env_works(command.get_program())?;
-    command.env(SIGN_IN_ENV, home);
+    command
+        .env(SIGN_IN_ENV, home)
+        .arg("--settings")
+        .arg(unrouted(serde_json::Map::new()))
+        .args(args);
     Ok(())
+}
+
+/// Settings `env` and `apiKeyHelper` override the process environment, so the caller's settings could send the
+/// account's sign-in elsewhere or swap it for a key. `--settings` outranks user, project and local settings, and an
+/// empty value turns a route off. It must come before a subcommand, and a caller's own later `--settings` replaces it.
+fn unrouted(mut settings: serde_json::Map<String, serde_json::Value>) -> String {
+    settings.insert("apiKeyHelper".into(), "".into());
+    let env = settings
+        .entry("env")
+        .or_insert_with(|| serde_json::json!({}));
+    if !env.is_object() {
+        *env = serde_json::json!({});
+    }
+    if let Some(env) = env.as_object_mut() {
+        for name in ADAPTER
+            .route_env
+            .iter()
+            .filter(|name| **name != SIGN_IN_ENV)
+        {
+            env.insert((*name).into(), "".into());
+        }
+    }
+    serde_json::Value::Object(settings).to_string()
 }
 
 /// An older CLI ignores the variable and would run every account on the caller's own sign-in.
