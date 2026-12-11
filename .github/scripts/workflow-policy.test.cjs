@@ -260,7 +260,7 @@ test("release.yml: the release needs every build, so a target ships fully or the
 test("release.yml: only a manual run builds a preview, and it stays a draft with a warning instead of generated notes", (t) => {
   const all = jobs(workflow("release.yml"));
   const meta = stepNamed(all.preflight, "Resolve release version");
-  const box = sandbox(t, ["node"]);
+  const box = sandbox(t, ["node", "date"]);
   const resolve = (event, input) => {
     const env = envFor(meta, { "github.event.inputs.channel": input, "github.run_started_at": "2026-01-02T03:04:05Z" });
     return box.run(field(meta, "run"), { ...env, GITHUB_EVENT_NAME: event }).outputs;
