@@ -20,6 +20,7 @@ make setup
 | `make lint` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `make test` | `cargo test --workspace` (narrow with `TEST_ARGS=<filter>`) |
 | `make build` | Release build of the workspace |
+| `make claude-latest-check` | Installs the newest Claude Code and checks offline that it still keeps the sign-in where the wrapper points it (Linux, macOS) |
 
 CI runs the tests on Ubuntu, macOS and Windows.
 

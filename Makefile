@@ -7,7 +7,7 @@ TEST_ARGS ?=
 # sccache shares compiled crates between worktrees; the variable stays empty when it is not installed.
 export RUSTC_WRAPPER ?= $(shell command -v sccache 2>/dev/null)
 
-.PHONY: setup fmt fmt-check lint typecheck test deny policy build check check-changed staged
+.PHONY: setup fmt fmt-check lint typecheck test deny policy build check check-changed staged claude-latest-check
 
 setup:
 	cargo fetch --locked
@@ -48,3 +48,10 @@ check-changed:
 
 # What the pre-commit hook runs: fast checks only.
 staged: fmt-check lint
+
+# The newest Claude Code release still keeps the sign-in where the claude adapter points it. Installs it from npm,
+# then probes it offline (scripts/claude-latest-check.sh). Linux and macOS.
+claude-latest-check:
+	cargo build -p harness-switch --locked
+	npm install --prefix target/claude-latest --no-save --no-audit --no-fund @anthropic-ai/claude-code@latest
+	CLAUDE_BIN=target/claude-latest/node_modules/.bin/claude bash scripts/claude-latest-check.sh
