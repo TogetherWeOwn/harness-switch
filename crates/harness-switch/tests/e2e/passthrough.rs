@@ -529,12 +529,16 @@ fn a_private_copy_left_by_a_dead_run_is_swept() {
     let (sandbox, callers) = routed_caller("settings-sweep");
     let private = sandbox.state.join("private");
     std::fs::create_dir_all(&private).expect("private");
-    let dead = private.join("4000000-0.json");
-    std::fs::write(&dead, "{}").expect("dead copy");
-    // A live run keeps its copy locked; the sweep must leave that one.
-    let live = private.join("4000001-0.json");
-    std::fs::write(&live, "{}").expect("live copy");
-    let held = std::fs::File::open(&live).expect("open live copy");
+    let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let old_copy = |name: &str| {
+        let path = private.join(name);
+        let file = std::fs::File::create(&path).expect("copy");
+        file.set_modified(an_hour_ago).expect("age the copy");
+        (path, file)
+    };
+    let (dead, _) = old_copy("4000000-0.json");
+    // A live run keeps its copy locked; the sweep must leave that one however old it is.
+    let (live, held) = old_copy("4000001-0.json");
     held.lock_shared().expect("lock live copy");
     let file = sandbox.root.join("bot-settings.json");
     std::fs::write(&file, "{}").expect("file");
