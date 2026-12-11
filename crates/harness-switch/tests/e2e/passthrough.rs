@@ -558,7 +558,7 @@ fn a_waiting_wrapper_does_not_pass_ctrl_c_on_to_the_cli() {
 }
 
 #[test]
-fn a_private_copy_left_by_a_dead_run_is_swept() {
+fn only_an_old_private_copy_no_run_holds_is_swept() {
     let (sandbox, callers) = routed_caller("settings-sweep");
     let private = sandbox.state.join("private");
     std::fs::create_dir_all(&private).expect("private");
@@ -572,6 +572,8 @@ fn a_private_copy_left_by_a_dead_run_is_swept() {
     let (dead, _) = old_copy("4000000-0.json");
     let (live, held) = old_copy("4000001-0.json");
     held.lock_shared().expect("lock live copy");
+    let starting = private.join("4000002-0.json");
+    std::fs::File::create(&starting).expect("copy not locked yet");
     let file = sandbox.root.join("bot-settings.json");
     std::fs::write(&file, "{}").expect("file");
     let output = sandbox
@@ -586,6 +588,7 @@ fn a_private_copy_left_by_a_dead_run_is_swept() {
     assert_eq!(output.status.code(), Some(0));
     assert!(!dead.exists(), "a dead run's copy is left behind");
     assert!(live.exists(), "a live run's copy was removed");
+    assert!(starting.exists(), "a starting run's copy was removed");
 }
 
 #[test]
