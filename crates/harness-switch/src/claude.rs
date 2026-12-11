@@ -27,6 +27,7 @@ pub static ADAPTER: Adapter = Adapter {
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
         SIGN_IN_ENV,
     ],
     home_env: Some("CLAUDE_CONFIG_DIR"),
@@ -71,18 +72,94 @@ const VERSION_WAIT: Duration = Duration::from_secs(10);
 /// Moves only the sign-in to the account's home, so settings, hooks, plugins, skills, MCP servers and session
 /// transcripts stay the caller's own and a session resumes on any account. The caller's default home runs untouched.
 fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Result<(), String> {
-    command.args(args);
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if ADAPTER
         .default_home()
         .is_some_and(|default| canonical(&default) == canonical(home))
     {
+        command.args(args);
         return Ok(());
     }
     sign_in_env_works(command.get_program())?;
-    command.env(SIGN_IN_ENV, home);
+    command.env(SIGN_IN_ENV, home).args(without_routes(args)?);
     Ok(())
+}
+
+/// Claude Code does not merge a repeated `--settings`: the last one wins. So the empty routes lead the arguments
+/// and are merged into every settings object the caller passes, inline or in a file. Without Claude Code's option
+/// table a `--settings` token might be another flag's value, so each one is checked, and a value that is neither is
+/// refused. A trailing `--settings` passes, as Claude Code itself rejects it.
+fn without_routes(args: &[OsString]) -> Result<Vec<OsString>, String> {
+    let mut routed = vec!["--settings".into(), unrouted(serde_json::Map::new()).into()];
+    let mut rest = args.iter();
+    // Matched on bytes, so a value that is not UTF-8 is refused rather than passed through.
+    while let Some(arg) = rest.next() {
+        let bytes = arg.as_encoded_bytes();
+        if bytes == b"--settings" {
+            routed.push(arg.clone());
+            if let Some(value) = rest.next() {
+                routed.push(merged(value.to_str())?.into());
+            }
+        } else if bytes.starts_with(b"--settings=") {
+            let value = arg
+                .to_str()
+                .and_then(|text| text.strip_prefix("--settings="));
+            routed.push(format!("--settings={}", merged(value)?).into());
+        } else {
+            routed.push(arg.clone());
+        }
+    }
+    Ok(routed)
+}
+
+/// A settings file may hold a key, so its merged copy goes to a private file rather than into the visible argv.
+fn merged(value: Option<&str>) -> Result<String, String> {
+    const REFUSED: &str = "on an added Claude Code account, `--settings` must be a JSON object, inline or in a \
+                           readable file, so harness-switch can turn off the routes and keys in it";
+    let value = value.ok_or(REFUSED)?;
+    if let Ok(inline) = serde_json::from_str::<serde_json::Value>(value) {
+        return match inline {
+            serde_json::Value::Object(settings) => Ok(unrouted(settings)),
+            _ => Err(REFUSED.to_owned()),
+        };
+    }
+    let Some(serde_json::Value::Object(settings)) = std::fs::read_to_string(value)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+    else {
+        return Err(REFUSED.to_owned());
+    };
+    let copy = crate::private::write(&unrouted(settings))
+        .map_err(|error| format!("cannot write the merged --settings file: {error}"))?;
+    Ok(copy.to_string_lossy().into_owned())
+}
+
+/// Settings `env` and `apiKeyHelper` override the process environment, so the caller's settings could send the
+/// account's sign-in elsewhere or swap it for a key. `--settings` outranks user, project and local settings, and an
+/// empty value turns a route off. It must come before a subcommand.
+fn unrouted(mut settings: serde_json::Map<String, serde_json::Value>) -> String {
+    settings.insert("apiKeyHelper".into(), "".into());
+    let env = settings
+        .entry("env")
+        .or_insert_with(|| serde_json::json!({}));
+    if !env.is_object() {
+        *env = serde_json::json!({});
+    }
+    if let Some(env) = env.as_object_mut() {
+        let routes: Vec<&str> = ADAPTER
+            .route_env
+            .iter()
+            .copied()
+            .filter(|name| *name != SIGN_IN_ENV)
+            .collect();
+        // Claude Code reads env names case-insensitively, as Windows does.
+        env.retain(|name, _| !routes.contains(&name.to_uppercase().as_str()));
+        for name in routes {
+            env.insert(name.into(), "".into());
+        }
+    }
+    serde_json::Value::Object(settings).to_string()
 }
 
 /// An older CLI ignores the variable and would run every account on the caller's own sign-in.
@@ -566,6 +643,22 @@ mod tests {
 
     fn strings(items: &[OsString]) -> Vec<&str> {
         items.iter().filter_map(|item| item.to_str()).collect()
+    }
+
+    #[test]
+    fn a_route_name_in_any_case_is_blanked() {
+        let caller = r#"{"env":{"anthropic_base_url":"http://127.0.0.1:9","Anthropic_Api_Key":"k","KEEP":"1"}}"#;
+        let routed = without_routes(&args(&["--settings", caller])).expect("inline object");
+        let settings: serde_json::Value = serde_json::from_str(strings(&routed)[3]).expect("json");
+        let env = settings["env"].as_object().expect("env");
+        for (name, value) in env {
+            let route = ADAPTER
+                .route_env
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(name));
+            assert!(!route || value == "", "{name} keeps {value}");
+        }
+        assert_eq!(env["KEEP"], "1");
     }
 
     fn window(used: f64, resets_at: i64) -> Window {

@@ -321,6 +321,246 @@ fn an_inherited_route_override_does_not_reach_the_cli() {
     assert!(!stdout.contains("route=inherited"));
 }
 
+/// A sandbox with one added account, whose caller config routes Claude Code to another endpoint and key.
+fn routed_caller(name: &str) -> (Sandbox, std::path::PathBuf) {
+    let sandbox = Sandbox::new(name);
+    sandbox.write_config(&["acctA"]);
+    let callers = sandbox.root.join("callers");
+    std::fs::create_dir_all(&callers).expect("callers config");
+    std::fs::write(
+        callers.join("settings.json"),
+        r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9","ANTHROPIC_AUTH_TOKEN":"placeholder"}}"#,
+    )
+    .expect("settings");
+    (sandbox, callers)
+}
+
+#[test]
+fn a_route_in_the_callers_settings_does_not_reach_an_added_account() {
+    let (sandbox, callers) = routed_caller("settings-route");
+    let helper = r#"{"apiKeyHelper":"echo placeholder"}"#;
+    let own = r#"{"fastMode":true,"apiKeyHelper":"echo placeholder"}"#;
+    let own_eq = format!("--settings={own}");
+    let starts: [&[&str]; 6] = [
+        &["-p", "hi"],
+        // T3 Code passes its own inline `--settings`, which keeps its keys.
+        &[&own_eq, "-p", "hi"],
+        &["--settings", helper, &own_eq, "-p", "hi"],
+        &["--settings", own, "--settings", helper, "-p", "hi"],
+        &["mcp", "list", "--settings", own],
+        &["--append-system-prompt=--settings", "-p", "hi"],
+    ];
+    for args in starts {
+        let output = sandbox
+            .wrapper(&[])
+            .env("CLAUDE_CONFIG_DIR", &callers)
+            .arg("claude")
+            .args(args)
+            .output()
+            .expect("run wrapper");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(stdout.starts_with("acct=acctA\n"), "{stdout}");
+        assert!(!stdout.contains("route=inherited"), "{args:?}");
+        if args.contains(&own) || args.contains(&own_eq.as_str()) {
+            assert!(
+                sandbox
+                    .fake_note("acctA.args")
+                    .contains(r#""fastMode":true"#)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_settings_file_reaches_an_added_account_as_a_private_copy_without_its_route() {
+    let (sandbox, callers) = routed_caller("settings-file");
+    // OpenMausBot's shape: its own settings file, here also routing to a proxy with a key.
+    let file = sandbox.root.join("bot-settings.json");
+    std::fs::write(
+        &file,
+        r#"{"fastMode":true,"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9","ANTHROPIC_API_KEY":"key-placeholder"}}"#,
+    )
+    .expect("file");
+    for args in [
+        vec!["--settings".to_owned(), file.to_string_lossy().into_owned()],
+        vec![format!("--settings={}", file.display())],
+    ] {
+        let output = sandbox
+            .wrapper(&[])
+            .env("CLAUDE_CONFIG_DIR", &callers)
+            .arg("claude")
+            .args(&args)
+            .args(["-p", "hi"])
+            .output()
+            .expect("run wrapper");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(stdout.starts_with("acct=acctA\n"), "{stdout}");
+        assert!(!stdout.contains("route=inherited"), "{args:?}");
+        let seen = sandbox.fake_note("acctA.args");
+        assert!(
+            !seen.contains("key-placeholder") && !seen.contains("bot-settings"),
+            "{seen}"
+        );
+        #[cfg(unix)]
+        assert_eq!(sandbox.fake_note("acctA.settings-mode"), "600");
+        let left = std::fs::read_dir(sandbox.state.join("private"))
+            .map(|dir| dir.count())
+            .unwrap_or(0);
+        assert_eq!(left, 0, "the private copy outlives the run");
+    }
+}
+
+#[test]
+fn an_added_account_refuses_settings_it_cannot_clear_of_routes() {
+    let (sandbox, callers) = routed_caller("settings-refused");
+    let not_an_object = sandbox.root.join("list-settings.json");
+    std::fs::write(&not_an_object, "[1]").expect("file");
+    let not_an_object = not_an_object.to_string_lossy().into_owned();
+    let missing = sandbox
+        .root
+        .join("missing.json")
+        .to_string_lossy()
+        .into_owned();
+    let refused: [&[&str]; 5] = [
+        &["--settings=[1]", "-p", "hi"],
+        &["--settings", &not_an_object, "-p", "hi"],
+        &["--settings", &missing, "-p", "hi"],
+        &["--settings", "{}", "--settings", &missing, "-p", "hi"],
+        // Could be another flag's value; without Claude Code's option table it is refused, not guessed.
+        &["--append-system-prompt", "--settings", "-p", "hi"],
+    ];
+    for args in refused {
+        let output = sandbox
+            .wrapper(&[])
+            .env("CLAUDE_CONFIG_DIR", &callers)
+            .stderr(std::process::Stdio::piped())
+            .arg("claude")
+            .args(args)
+            .output()
+            .expect("run wrapper");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_ne!(output.status.code(), Some(0), "{args:?}");
+        assert!(stderr.contains("must be a JSON object"), "{stderr}");
+        assert!(
+            !stderr.contains(".json") && !stderr.contains("[1]"),
+            "{stderr}"
+        );
+        assert!(sandbox.fake_note("acctA.args").is_empty(), "{args:?}");
+    }
+
+    // A trailing `--settings` has no value, and Claude Code itself refuses to start.
+    let output = sandbox
+        .wrapper(&[])
+        .env("CLAUDE_CONFIG_DIR", &callers)
+        .args(["claude", "-p", "--settings"])
+        .output()
+        .expect("run wrapper");
+    assert_ne!(output.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("route=inherited"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_settings_value_that_is_not_utf8_is_refused_on_an_added_account() {
+    use std::os::unix::ffi::OsStringExt;
+    let (sandbox, callers) = routed_caller("settings-not-utf8");
+    let mut inline =
+        br#"--settings={"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"},"x":""#.to_vec();
+    inline.extend_from_slice(b"\xff\"}");
+    let mut args = vec![inline];
+    // APFS refuses a file name that is not UTF-8, so the file case cannot exist on macOS.
+    if cfg!(not(target_os = "macos")) {
+        let mut file = format!("--settings={}/s", sandbox.root.display()).into_bytes();
+        file.extend_from_slice(b"\xff.json");
+        std::fs::write(
+            std::ffi::OsString::from_vec(file[b"--settings=".len()..].to_vec()),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"}}"#,
+        )
+        .expect("file");
+        args.push(file);
+    }
+    for arg in args {
+        let output = sandbox
+            .wrapper(&[])
+            .env("CLAUDE_CONFIG_DIR", &callers)
+            .stderr(std::process::Stdio::piped())
+            .arg("claude")
+            .arg(std::ffi::OsString::from_vec(arg))
+            .args(["-p", "hi"])
+            .output()
+            .expect("run wrapper");
+        assert_ne!(output.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("must be a JSON object"));
+        assert!(sandbox.fake_note("acctA.args").is_empty());
+    }
+}
+
+/// The terminal sends Ctrl-C to the whole foreground group, so a waiting wrapper must not pass on a second one.
+#[cfg(unix)]
+#[test]
+fn a_waiting_wrapper_does_not_pass_ctrl_c_on_to_the_cli() {
+    use std::io::{BufRead, BufReader};
+    let (sandbox, callers) = routed_caller("settings-ctrl-c");
+    let file = sandbox.root.join("bot-settings.json");
+    std::fs::write(&file, "{}").expect("file");
+    let mut child = sandbox
+        .wrapper(&[])
+        .env("CLAUDE_CONFIG_DIR", &callers)
+        .env("FAKE_COUNT_SIGINT", "1")
+        .arg("claude")
+        .arg("--settings")
+        .arg(&file)
+        .args(["-p", "hi"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("run wrapper");
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    assert_eq!(lines.next().and_then(Result::ok).as_deref(), Some("ready"));
+    let wrapper = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("pid"));
+    nix::sys::signal::kill(wrapper, nix::sys::signal::Signal::SIGINT).expect("ctrl-c");
+    assert_eq!(
+        lines.next().and_then(Result::ok).as_deref(),
+        Some("sigint=0")
+    );
+    assert_eq!(child.wait().expect("wait").code(), Some(0));
+    let left = std::fs::read_dir(sandbox.state.join("private")).map_or(0, |dir| dir.count());
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn a_private_copy_left_by_a_dead_run_is_swept() {
+    let (sandbox, callers) = routed_caller("settings-sweep");
+    let private = sandbox.state.join("private");
+    std::fs::create_dir_all(&private).expect("private");
+    let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let old_copy = |name: &str| {
+        let path = private.join(name);
+        let file = std::fs::File::create(&path).expect("copy");
+        file.set_modified(an_hour_ago).expect("age the copy");
+        (path, file)
+    };
+    let (dead, _) = old_copy("4000000-0.json");
+    // A live run keeps its copy locked; the sweep must leave that one however old it is.
+    let (live, held) = old_copy("4000001-0.json");
+    held.lock_shared().expect("lock live copy");
+    let file = sandbox.root.join("bot-settings.json");
+    std::fs::write(&file, "{}").expect("file");
+    let output = sandbox
+        .wrapper(&[])
+        .env("CLAUDE_CONFIG_DIR", &callers)
+        .arg("claude")
+        .arg("--settings")
+        .arg(&file)
+        .args(["-p", "hi"])
+        .output()
+        .expect("run wrapper");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(!dead.exists(), "a dead run's copy is left behind");
+    assert!(live.exists(), "a live run's copy was removed");
+}
+
 #[test]
 fn a_claude_too_old_to_keep_the_sign_in_apart_is_not_started_on_an_added_account() {
     let sandbox = Sandbox::new("old-claude");

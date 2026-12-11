@@ -2,7 +2,7 @@
 
 ## Does Harness Switch read or send my token?
 
-No. It never reads, copies, logs, or passes a token. It only chooses which per-account CLI home folder the official CLI starts with, and the CLI does its own sign-in.
+It never reads your sign-in, never sends anything, and never logs a token. It only chooses which per-account CLI home folder the official CLI starts with, and the CLI does its own sign-in. One exception: on an added Claude Code account it reads a `--settings` file you pass, which may hold a key, and hands Claude Code a merged copy only you can read, removed when the CLI exits.
 
 ## Does it make network connections?
 

@@ -285,12 +285,28 @@ pub fn launch(
 
 fn passthrough(adapter: &Adapter, setup: &CliSetup, account: &Account, args: &[OsString]) -> i32 {
     match adapter.command(&setup.binary, &account.home, args) {
+        Ok(mut command) if crate::private::held() => run_and_wait(&mut command, setup),
         Ok(mut command) => run_in_place(&mut command, setup),
         Err(error) => {
             eprintln!("harness-switch: {error}");
             1
         }
     }
+}
+
+/// The CLI reads a private file this process must remove afterwards, so it runs as a child that shares our stdio.
+fn run_and_wait(command: &mut Command, setup: &CliSetup) -> i32 {
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!(
+                "harness-switch: cannot start {}: {error}",
+                setup.binary.display()
+            );
+            return 127;
+        }
+    };
+    crate::proc::wait_in_foreground(&mut child)
 }
 
 /// Unix replaces this process, so bytes, signals and exit code are the CLI's own.

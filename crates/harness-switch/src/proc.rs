@@ -49,6 +49,12 @@ pub fn forward_signals(pid: Arc<AtomicU32>) {
     imp::forward_signals(pid);
 }
 
+/// Waits for a child that shares our terminal and returns its exit code. Ctrl-C already reaches the whole
+/// foreground group, so it only keeps this process alive; a termination signal is passed on.
+pub fn wait_in_foreground(child: &mut Child) -> i32 {
+    imp::wait_in_foreground(child)
+}
+
 #[cfg(unix)]
 mod imp {
     use std::os::unix::process::ExitStatusExt;
@@ -95,10 +101,26 @@ mod imp {
         let _ = child.wait();
     }
 
+    pub fn wait_in_foreground(child: &mut Child) -> i32 {
+        let swallowed = Arc::new(AtomicBool::new(false));
+        for signal in [Signal::SIGINT, Signal::SIGQUIT] {
+            let _ = signal_hook::flag::register(signal as i32, Arc::clone(&swallowed));
+        }
+        forward(
+            Arc::new(AtomicU32::new(child.id())),
+            &[Signal::SIGTERM, Signal::SIGHUP],
+        );
+        child.wait().map_or(1, exit_code)
+    }
+
     pub fn forward_signals(pid: Arc<AtomicU32>) {
+        forward(pid, &FORWARDED);
+    }
+
+    fn forward(pid: Arc<AtomicU32>, signals: &[Signal]) {
         // Handlers only set flags; this thread does the forwarding. A signal that arrives while
         // no child is running stays pending until the next child exists.
-        let pending: Vec<(Signal, Arc<AtomicBool>)> = FORWARDED
+        let pending: Vec<(Signal, Arc<AtomicBool>)> = signals
             .iter()
             .filter_map(|&signal| {
                 let flag = Arc::new(AtomicBool::new(false));
@@ -138,4 +160,10 @@ mod imp {
     }
 
     pub fn forward_signals(_pid: Arc<AtomicU32>) {}
+
+    /// Ctrl-C and Ctrl-Break reach every process on the console; the handler keeps this one alive for the child.
+    pub fn wait_in_foreground(child: &mut Child) -> i32 {
+        let _ = ctrlc::set_handler(|| {});
+        child.wait().map_or(1, exit_code)
+    }
 }

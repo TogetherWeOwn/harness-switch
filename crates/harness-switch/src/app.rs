@@ -85,7 +85,9 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let setup = setup_for(adapter, &paths, &load_config(&paths)?)?;
             let store = Store::new(&paths.state_dir, adapter.name);
             let sessions = Sessions::new(&paths.state_dir, adapter.name);
-            Ok(launch::launch(adapter, &setup, &store, &sessions, args))
+            let code = launch::launch(adapter, &setup, &store, &sessions, args);
+            crate::private::remove_all();
+            Ok(code)
         }
         Command::Help(Some(page)) => {
             print!("{page}");
