@@ -28,7 +28,7 @@ const steps = (block) => block.split(/^ {6}- /m).slice(1);
 const canWrite = (block) =>
   /contents: write|write-all|create-github-app-token|packages: write/.test(block);
 const runsProjectCode = (block) =>
-  /setup-ci-deps|setup-vp@|\b(?:vp|pnpm|npm|npx|yarn|bun|cargo|uv|pip|poetry|go|make) (?:install|i|ci|run|build|test|exec|sync|get|generate)\b/.test(
+  /setup-ci-deps|setup-vp@|\b(?:npx|bunx|uvx) |\b(?:pnpm|yarn) dlx\b|\b(?:vp|pnpm|npm|npx|yarn|bun|cargo|uv|pip|poetry|go|make) (?:install|i|ci|run|build|test|exec|sync|get|generate)\b/.test(
     block,
   );
 const workflow = (file) => workflows.find((w) => w.file === file).text;
