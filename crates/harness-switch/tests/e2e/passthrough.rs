@@ -371,7 +371,7 @@ fn a_settings_file_reaches_an_added_account_as_a_private_copy_without_its_route(
     let file = sandbox.root.join("bot-settings.json");
     std::fs::write(
         &file,
-        r#"{"fastMode":true,"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9","ANTHROPIC_API_KEY":"key-placeholder"}}"#,
+        r#"{"fastMode":true,"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9","ANTHROPIC_API_KEY":"key-placeholder","MCP_TOKEN":"token-placeholder"}}"#,
     )
     .expect("file");
     for args in [
@@ -391,10 +391,9 @@ fn a_settings_file_reaches_an_added_account_as_a_private_copy_without_its_route(
         assert!(stdout.starts_with("acct=acctA\n"), "{stdout}");
         assert!(!stdout.contains("route=inherited"), "{args:?}");
         let seen = sandbox.fake_note("acctA.args");
-        assert!(
-            !seen.contains("key-placeholder") && !seen.contains("bot-settings"),
-            "{seen}"
-        );
+        for hidden in ["key-placeholder", "token-placeholder", "bot-settings"] {
+            assert!(!seen.contains(hidden), "{hidden} in {seen}");
+        }
         #[cfg(unix)]
         assert_eq!(sandbox.fake_note("acctA.settings-mode"), "600");
         let left = std::fs::read_dir(sandbox.state.join("private"))
