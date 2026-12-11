@@ -495,6 +495,24 @@ mod tests {
     }
 
     #[test]
+    fn with_every_account_blocked_a_new_session_waits_on_the_open_one_that_frees_first() {
+        let mut world = world("all-blocked", false);
+        world.setup.accounts[0].cordon = true;
+        world.setup.accounts[1].ends_at = Some(NOW - 1);
+        for (name, wait) in [("busy", 100), ("idle", 200), ("spare", 900)] {
+            let blocked = UsageUpdate {
+                blocked_until: Some(NOW + wait),
+                ..UsageUpdate::default()
+            };
+            world
+                .store
+                .update(&AccountId::new(name), blocked, NOW)
+                .expect("block");
+        }
+        assert_eq!(world.start(None, Priming::Off, NOW), "spare");
+    }
+
+    #[test]
     fn a_burst_primes_once_per_minute_and_each_account_once() {
         let world = world("prime-burst", true);
         assert_eq!(world.start(Some(S1), Priming::On, NOW), "idle");
