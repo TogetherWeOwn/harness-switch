@@ -23,7 +23,8 @@ offline() {
   esac
 }
 
-version=$(offline "$claude" --version | awk '{print $1}')
+mkdir -p "$scratch/home"
+version=$(offline env -i HOME="$scratch/home" PATH="$PATH" DISABLE_AUTOUPDATER=1 "$claude" --version | awk '{print $1}')
 echo "Claude Code $version"
 [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "version=$version" >> "$GITHUB_OUTPUT"
 
@@ -67,10 +68,9 @@ expect "variable set: ignores the sign-in in the config folder" signed-out "$(cc
 
 # ... and written there: logout removes the variable's sign-in and leaves the config folder's alone.
 sign_in sec max "$far"
-cp cfg/.credentials.json caller-copy
 cc "$PWD/cfg" "$PWD/sec" auth logout > /dev/null
-expect "variable set: logout removes the sign-in in its folder" gone "$([[ -e sec/.credentials.json ]] && echo kept || echo gone)"
-expect "variable set: logout keeps the config folder's sign-in" same "$(cmp -s caller-copy cfg/.credentials.json && echo same || echo changed)"
+expect "variable set: logout removes the sign-in in its folder" signed-out "$(cc "$PWD/cfg" "$PWD/sec" auth status --json | plan)"
+expect "variable set: logout keeps the config folder's sign-in" claude.ai/pro "$(cc "$PWD/cfg" - auth status --json | plan)"
 
 # 2. Unset, the sign-in comes from the config folder.
 case_dir
@@ -92,15 +92,15 @@ expect "refresh lock held in the sign-in folder blocks a refresh" waited "$(refr
 expect "refresh lock held in the config folder does not" refreshed "$(refreshes_with_lock_in cfg)"
 
 # 4. A pooled start uses the account's sign-in even when the caller's settings redirect the API, and keeps the
-#    caller's hooks. The SessionStart hook records the environment Claude Code ends up with.
+#    caller's hooks. The SessionStart hook records only the names of nonempty redirect variables.
 case_dir
 sign_in cfg pro "$far"
 sign_in accounts/a max "$far"
 sign_in accounts/b max "$far"
 jq -n --arg out "$PWD/hook-env" '{
-  env: {ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ANTHROPIC_AUTH_TOKEN: "not-a-token", ANTHROPIC_API_KEY: "not-a-key"},
+  env: {ANTHROPIC_BASE_URL: "offline-placeholder", ANTHROPIC_AUTH_TOKEN: "not-a-token", ANTHROPIC_API_KEY: "not-a-key"},
   apiKeyHelper: "echo not-a-key",
-  hooks: {SessionStart: [{hooks: [{type: "command", command: ("env > " + ($out | @sh))}]}]}
+  hooks: {SessionStart: [{hooks: [{type: "command", command: ("env | sed -n " + ("/^ANTHROPIC_.*=./s/=.*//p" | @sh) + " > " + ($out | @sh))}]}]}
 }' > cfg/settings.json
 printf '[claude]\nbinary = "%s"\nhomes = ["%s", "%s"]\n' "$claude" "$PWD/accounts/a" "$PWD/accounts/b" > switch.toml
 pooled() {
@@ -108,7 +108,7 @@ pooled() {
     HARNESS_SWITCH_CONFIG="$PWD/switch.toml" HARNESS_SWITCH_DATA_DIR="$PWD/hs-data" HARNESS_SWITCH_STATE_DIR="$PWD/hs-state" \
     "$switch" claude "$@"
 }
-redirected() { grep -E '^(ANTHROPIC_BASE_URL|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY)=.' hook-env | cut -d= -f1 | sort | paste -sd, - || true; }
+redirected() { grep -E '^(ANTHROPIC_BASE_URL|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY)$' hook-env | sort | paste -sd, - || true; }
 
 # Without the wrapper the settings do redirect, so the probe can see a redirect.
 expect "caller settings redirect a plain start" redirected \
