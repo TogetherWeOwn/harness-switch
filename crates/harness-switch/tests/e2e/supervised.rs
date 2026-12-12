@@ -94,6 +94,83 @@ fn limit_on_the_first_account_moves_the_session_to_the_second() {
     assert_eq!(binding.account.as_str(), "acctB");
 }
 
+const PAST_DUE: &str = "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at <billing page>";
+
+fn billing_turn(sandbox: &Sandbox) -> Vec<String> {
+    let mut host = start(sandbox);
+    host.read_until_type("result");
+    let (lines, status) = host.finish();
+    assert!(status.success());
+    lines
+}
+
+#[test]
+fn billing_suspension_moves_the_session_and_expires_without_a_probe() {
+    let sandbox = Sandbox::new("billing");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let assistant = format!(
+        r#"{{"type":"assistant","is_api_error_message":true,"api_error_status":403,"message":{{"content":[{{"type":"text","text":"{PAST_DUE}"}}]}}}}"#
+    );
+    let result = format!(
+        r#"{{"type":"result","is_error":true,"api_error_status":403,"result":"{PAST_DUE}"}}"#
+    );
+    let errors = [assistant, result];
+    sandbox.set_script("acctA", &errors);
+    let before = harness_switch::clock::now();
+    let lines = billing_turn(&sandbox);
+    assert_eq!(result_text(&lines), "ok from acctB");
+    assert!(!lines.iter().any(|line| line.contains(PAST_DUE)));
+    assert!(sandbox.fake_note("acctB.args").contains("--resume"));
+    let until = sandbox.usage_of("acctA").blocked_until.expect("cooldown");
+    let now = harness_switch::clock::now();
+    assert!((before + 3600..=now + 3600).contains(&until));
+
+    // Another session is still bound to A. Even after payment it must skip A until expiry.
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    let a = harness_switch::usage::AccountId::new("acctA");
+    let paid = r#"{"type":"result","is_error":false,"result":"paid"}"#;
+    sandbox.set_script("acctA", &[paid.to_owned()]);
+    sessions.bind(SESSION, &a, now).expect("bind A");
+    assert_eq!(result_text(&billing_turn(&sandbox)), "ok from acctB");
+    sandbox.seed("acctA", &[], Some(now - 1));
+    sessions.bind(SESSION, &a, now).expect("bind A");
+    assert_eq!(result_text(&billing_turn(&sandbox)), "paid");
+
+    // If payment fails again and B is unavailable, surface the original pair once.
+    sandbox.seed("acctB", &[], Some(FAR));
+    sandbox.set_script("acctA", &errors);
+    let lines = billing_turn(&sandbox);
+    assert!(lines.ends_with(&errors));
+    assert_eq!(sandbox.decision_log().matches("no-account-left").count(), 1);
+    assert!(
+        sandbox
+            .usage_of("acctA")
+            .blocked_until
+            .is_some_and(|end| end > now)
+    );
+}
+
+#[test]
+fn only_a_past_due_error_result_switches_accounts() {
+    for (status, error, text, expected) in [
+        (403, true, "Permission denied", "Permission denied"),
+        (403, false, PAST_DUE, PAST_DUE),
+        (500, true, PAST_DUE, PAST_DUE),
+        (403, true, PAST_DUE, "ok from acctB"),
+    ] {
+        let sandbox = Sandbox::new("billing-result");
+        sandbox.write_config(&["acctA", "acctB"]);
+        sandbox.set_script("acctA", &[format!(
+            r#"{{"type":"result","is_error":{error},"api_error_status":{status},"result":"{text}"}}"#
+        )]);
+        assert_eq!(result_text(&billing_turn(&sandbox)), expected);
+        assert_eq!(
+            sandbox.usage_of("acctA").blocked_until.is_some(),
+            expected == "ok from acctB"
+        );
+    }
+}
+
 #[test]
 fn a_host_line_sent_after_a_switch_reaches_the_new_account() {
     let sandbox = Sandbox::new("after-switch");

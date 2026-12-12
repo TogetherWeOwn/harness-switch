@@ -17,6 +17,9 @@ use crate::sessions::Sessions;
 use crate::store::Store;
 use crate::usage::{self, AccountId, UsageUpdate};
 
+// Billing has no quota reset. Retry independently of full model-specific windows.
+const BILLING_RETRY_SECONDS: i64 = 3600;
+
 struct ReplayEntry {
     slot: String,
     request_id: String,
@@ -204,12 +207,30 @@ impl Supervisor<'_> {
     fn pump_stdout(&mut self, mut reader: BufReader<ChildStdout>) -> i32 {
         let mut out = io::stdout().lock();
         let mut line = Vec::new();
+        let mut billing_reported = false;
         loop {
             line.clear();
             if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
                 break;
             }
-            let signal = (self.adapter.classify)(&line);
+            // With no replacement, Claude can repeat the assistant error in the final result.
+            // Try once per turn, including when only the result carries the error.
+            let signal = match (self.adapter.classify)(&line) {
+                Signal::BillingSuspended { turn_end: true, .. } if billing_reported => {
+                    Signal::TurnEnd
+                }
+                Signal::BillingSuspended { session, turn_end } => {
+                    billing_reported = !turn_end;
+                    Signal::LimitReached {
+                        resets_at: Some(clock::now() + BILLING_RETRY_SECONDS),
+                        session,
+                    }
+                }
+                signal => signal,
+            };
+            if matches!(signal, Signal::TurnEnd | Signal::SessionId(_)) {
+                billing_reported = false;
+            }
             self.record(&signal);
             let answered = match &signal {
                 Signal::Response { id, .. } => Some(id.clone()),
@@ -228,6 +249,7 @@ impl Supervisor<'_> {
                 Step::Hold | Step::Drop => Ok(()),
                 Step::Switch { held, resets_at } => match self.switch(resets_at) {
                     Some(switched) => {
+                        billing_reported = false;
                         self.machine.swallow(switched.replayed);
                         reader = switched.reader;
                         Ok(())
