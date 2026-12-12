@@ -36,6 +36,7 @@ pub static ADAPTER: Adapter = Adapter {
     home_env: None,
     builtin_home: default_home,
     shared_dirs: &["conversations", "brain"],
+    caller_config: &[],
     // `agy usage` answers "Launch the CLI without arguments to sign in".
     login_args: &[],
     account_free,

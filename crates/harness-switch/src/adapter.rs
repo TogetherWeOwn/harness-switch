@@ -85,6 +85,9 @@ pub struct Adapter {
     pub builtin_home: fn() -> Option<PathBuf>,
     /// Directories inside an account home that every account shares, so a session can resume on another account.
     pub shared_dirs: &'static [&'static str],
+    /// Entries of the caller's own home that an added account's home links to, for a CLI that reads its config and its
+    /// sign-in from the same home, so a start on that account changes only the sign-in.
+    pub caller_config: &'static [&'static str],
     pub login_args: &'static [&'static str],
     /// Invocations that use no account, such as the version or the updater. They run as the bare CLI would.
     pub account_free: fn(&[OsString]) -> bool,

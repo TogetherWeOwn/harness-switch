@@ -149,10 +149,33 @@ fn modes_that_are_not_json_lines_keep_their_stdio_and_record_nothing() {
     );
 }
 
+/// The caller's `~/.codex` with a config file, global instructions and a skills folder, as a user has it.
+fn caller_codex(sandbox: &Sandbox) -> std::path::PathBuf {
+    let caller = sandbox.home.join(".codex");
+    fs::create_dir_all(caller.join("skills").join("mine")).expect("caller skills");
+    fs::write(
+        caller.join("config.toml"),
+        "[mcp_servers.rea]\ncommand = \"rea\"\n",
+    )
+    .expect("config");
+    fs::write(caller.join("AGENTS.md"), "be brief").expect("instructions");
+    caller
+}
+
+fn entries(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .expect("account home")
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
-fn account_add_runs_codex_login_and_shares_only_the_sessions_directory() {
+fn account_add_runs_codex_login_with_the_callers_config_and_shared_sessions() {
     let sandbox = Sandbox::for_cli("codex-account-add", "codex");
     sandbox.install_fake_as("codex");
+    let caller = caller_codex(&sandbox);
     let output = sandbox
         .wrapper(&[])
         .args(["account", "add", "codex", "work"])
@@ -168,15 +191,55 @@ fn account_add_runs_codex_login_and_shares_only_the_sessions_directory() {
     );
     assert!(login.contains("args=login"), "{login}");
 
-    let shared = sandbox.home.join(".codex").join("sessions");
-    fs::write(shared.join("rollout.jsonl"), b"{}").expect("write through shared dir");
+    fs::write(caller.join("sessions").join("rollout.jsonl"), b"{}")
+        .expect("write through shared dir");
     assert!(home.join("sessions").join("rollout.jsonl").exists());
-    let mut entries: Vec<_> = fs::read_dir(&home)
-        .expect("account home")
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .collect();
-    entries.sort();
-    assert_eq!(entries, ["sessions"]);
+    assert_eq!(
+        entries(&home),
+        ["AGENTS.md", "config.toml", "sessions", "skills"]
+    );
+    fs::write(home.join("config.toml"), "model = \"m\"\n").expect("Codex writes its config");
+    assert_eq!(
+        fs::read_to_string(caller.join("config.toml")).expect("caller config"),
+        "model = \"m\"\n"
+    );
+}
+
+#[test]
+fn a_start_on_an_older_account_home_links_the_callers_config_and_keeps_the_accounts_own_files() {
+    let sandbox = sandbox("codex-repair");
+    let caller = caller_codex(&sandbox);
+    fs::write(caller.join("hooks.json"), "{}").expect("caller hooks");
+    let home = sandbox.home_of("acctA");
+    fs::create_dir_all(home.join("skills").join(".system")).expect("bundled skills");
+    fs::write(home.join("hooks.json"), "own").expect("own hooks");
+    fs::write(home.join("state_5.sqlite"), "own").expect("own state");
+
+    let output = sandbox
+        .wrapper(&[])
+        .args(["codex", "exec", "hi"])
+        .output()
+        .expect("run wrapper");
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=acctA\n"));
+    assert_eq!(
+        fs::read_to_string(home.join("config.toml")).expect("linked config"),
+        fs::read_to_string(caller.join("config.toml")).expect("caller config")
+    );
+    assert!(home.join("skills").join("mine").is_dir());
+    assert_eq!(
+        fs::read_to_string(home.join("hooks.json")).expect("own hooks"),
+        "own"
+    );
+    assert_eq!(
+        entries(&home),
+        [
+            "AGENTS.md",
+            "config.toml",
+            "hooks.json",
+            "skills",
+            "state_5.sqlite"
+        ]
+    );
 }
 
 #[test]
