@@ -16,6 +16,13 @@
 //! - `codex-rs/protocol/src/error.rs`: the limit message text and its per-model variant;
 //! - `codex-rs/utils/home-dir/src/lib.rs` and `codex-rs/rollout/src/lib.rs`: `CODEX_HOME`,
 //!   default `~/.codex`, and the `sessions` directory.
+//!
+//! What Codex reads from `CODEX_HOME` comes from tag `rust-v0.177.3`: `login/src/auth/storage.rs` (the sign-in file, and a
+//! keyring key hashed from the home path), `config/src/plugin_edit.rs` and `core/src/config/edit.rs` (writes follow a
+//! symlinked `config.toml`), `codex-home/src/instructions/mod.rs` (`AGENTS.md`, `AGENTS.override.md`), the user layer's
+//! config folder in `hooks/src/engine/discovery.rs`, `core/src/exec_policy.rs`, `ext/skills/src/host_roots.rs` and
+//! `agent-roles/src/loader.rs` (`hooks.json`, `rules`, `skills`, `agents`), `core-plugin-common/src/installed.rs`
+//! (`plugins/cache`), `exec-server/src/environment_toml.rs` (`environments.toml`) and `arg0/src/lib.rs` (`.env`).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -38,6 +45,7 @@ pub static ADAPTER: Adapter = Adapter {
     home_env: Some("CODEX_HOME"),
     builtin_home,
     shared_dirs: &["sessions"],
+    caller_config: CALLER_CONFIG,
     // Checked against `codex login --help`: `codex login` signs in, `status` is its only subcommand.
     login_args: &["login"],
     account_free,
@@ -47,6 +55,21 @@ pub static ADAPTER: Adapter = Adapter {
     switching: None,
     usage_args: None,
 };
+
+/// What Codex reads from its home besides the sign-in and its own state. Codex has no setting that moves only the
+/// sign-in (its sign-in file and keyring key both follow `CODEX_HOME`), so an added account's home links these to the
+/// caller's. Codex writes `config.toml` through a link. `.env` is left out: it can set a route.
+const CALLER_CONFIG: &[&str] = &[
+    "config.toml",
+    "AGENTS.md",
+    "AGENTS.override.md",
+    "hooks.json",
+    "rules",
+    "skills",
+    "agents",
+    "plugins",
+    "environments.toml",
+];
 
 fn account_free(args: &[OsString]) -> bool {
     matches!(

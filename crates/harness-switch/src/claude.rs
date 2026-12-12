@@ -33,6 +33,7 @@ pub static ADAPTER: Adapter = Adapter {
     home_env: Some("CLAUDE_CONFIG_DIR"),
     builtin_home,
     shared_dirs: &[],
+    caller_config: &[],
     // Checked against `claude --help`: 2.1.x has the `auth` command with a `login` subcommand.
     login_args: &["auth", "login"],
     account_free,

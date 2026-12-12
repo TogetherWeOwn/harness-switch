@@ -10,7 +10,7 @@ use crate::rank::{self, Candidate};
 use crate::sessions::{Census, Primes, Sessions};
 use crate::store::Store;
 use crate::usage::{self, AccountId, Usage};
-use crate::{observe, refresh, supervise};
+use crate::{accounts, observe, refresh, supervise};
 
 /// The ranking's view of every account: its usage, options and recent starts.
 pub fn candidates<'a>(
@@ -265,6 +265,7 @@ pub fn launch(
         priming(adapter, &args),
         clock::now(),
     );
+    accounts::prepare(adapter, account);
     if (adapter.supervise)(&args) {
         return match adapter.switching.as_ref().filter(|s| (s.moves)(&args)) {
             Some(switching) => {

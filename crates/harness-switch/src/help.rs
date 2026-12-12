@@ -57,8 +57,10 @@ Creates the home <data>/accounts/<cli>/<name>/ and runs the CLI's login
 there (`claude auth login`, `codex login`). For Codex and Antigravity it
 first links the session folders (sessions/, conversations/ and brain/) to
 the ones every account shares, so a session can resume on any account;
-Claude Code keeps sessions in your own config. Run it again to sign the
-account in again. harness-switch never reads what the login writes.
+Claude Code keeps sessions in your own config. For Codex it also links your
+~/.codex config (config.toml, AGENTS.md, hooks, rules, skills, plugins) into
+the home, and every start on the account adds any link it lacks. Run it again
+to sign the account in again. harness-switch never reads what the login writes.
 
 Antigravity: `agy` starts with no arguments. Pick Google OAuth, sign in with
 that account, then leave with /exit. harness-switch then runs `agy usage
