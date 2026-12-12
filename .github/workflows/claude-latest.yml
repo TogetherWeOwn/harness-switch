@@ -1,0 +1,95 @@
+name: Latest Claude Code
+
+# The claude adapter relies on undocumented Claude Code behaviour (CLAUDE_SECURESTORAGE_CONFIG_DIR). This proves
+# the newest release still has it, daily and on every change that could break it, and files an issue when it does not.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - .github/workflows/claude-latest.yml
+      - scripts/claude-latest-check.sh
+      - crates/harness-switch/src/claude.rs
+      - crates/harness-switch/src/adapter.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: claude-latest-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-ci-deps
+
+      # Ubuntu 24.04 blocks unprivileged user namespaces, which the check uses to run Claude Code with no network.
+      - name: Allow user namespaces
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Check the newest Claude Code
+        id: check
+        run: make claude-latest-check
+
+      # Guards the checker itself: a Claude Code that ignores the variable must fail it.
+      - name: Check fails when Claude Code ignores the variable
+        if: ${{ !cancelled() && steps.check.outputs.version != '' }}
+        run: |
+          shim="$RUNNER_TEMP/ignores-variable"
+          printf '#!/bin/sh\nunset CLAUDE_SECURESTORAGE_CONFIG_DIR\nexec "%s" "$@"\n' \
+            "$PWD/target/claude-latest/node_modules/.bin/claude" > "$shim"
+          chmod +x "$shim"
+          if CLAUDE_BIN="$shim" bash scripts/claude-latest-check.sh > "$RUNNER_TEMP/broken.txt"; then
+            echo "the check passed a Claude Code that ignores CLAUDE_SECURESTORAGE_CONFIG_DIR" >&2
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/broken.txt"
+          grep -q '^FAIL variable set: reads the sign-in in its folder' "$RUNNER_TEMP/broken.txt"
+
+  # Runs no project code, so it alone holds the issue-writing token.
+  report:
+    name: Report
+    needs: check
+    if: ${{ failure() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.check.outputs.version || 'unknown' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          prefix="Latest Claude Code check fails"
+          title="$prefix on $VERSION"
+          body="Claude Code $VERSION fails the check pooled accounts depend on, so pooled starts may run on the wrong sign-in. Failing run: $RUN_URL"
+          number=$(gh issue list --state open --search "in:title \"$prefix\"" --json number,title \
+            --jq "map(select(.title | startswith(\"$prefix\"))) | .[0].number // empty")
+          if [[ -n "$number" ]]; then
+            gh issue edit "$number" --title "$title"
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

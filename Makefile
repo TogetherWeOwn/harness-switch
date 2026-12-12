@@ -37,3 +37,11 @@ build:
 check: fmt-check lint typecheck test deny policy
 
 staged: fmt-check lint
+
+# The newest Claude Code release still keeps the sign-in where the claude adapter points it. Installs it from npm,
+# then probes it offline (scripts/claude-latest-check.sh). Linux and macOS.
+.PHONY: claude-latest-check
+claude-latest-check:
+	cargo build -p harness-switch --locked
+	npm install --prefix target/claude-latest --no-save --no-audit --no-fund @anthropic-ai/claude-code@latest
+	CLAUDE_BIN=target/claude-latest/node_modules/.bin/claude bash scripts/claude-latest-check.sh
