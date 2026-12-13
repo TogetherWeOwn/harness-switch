@@ -7,7 +7,8 @@
 //! from its environment or, as Claude Code applies it, from `settings.json` in its config folder. Like Claude Code, a
 //! stream-json turn appends its user line to
 //! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
-//! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `exit3` or `die`.
+//! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `exit3` or `die`. As
+//! Antigravity, `disabled` ends a print-mode turn with the 403 of an account its provider disabled.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out`.
@@ -32,6 +33,7 @@ const CODEX_EXEC_ERROR: &str = include_str!("../fixtures/codex_exec_error.json")
 const CODEX_EXEC_FAILED: &str = include_str!("../fixtures/codex_exec_turn_failed.json");
 const AGY_USAGE: &str = include_str!("../fixtures/antigravity_usage.json");
 const AGY_RESULT_LIMIT: &str = include_str!("../fixtures/antigravity_result_limit.json");
+const AGY_RESULT_DISABLED: &str = include_str!("../fixtures/antigravity_result_disabled.json");
 const AGY_FLAG: &str = "--app_data_dir=";
 const AGY_CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
 
@@ -370,8 +372,9 @@ fn agy_conversations(home: &Path) -> i32 {
     0
 }
 
-/// `agy acp`: answers every request. A prompt streams one update, then ends the turn, or with `limited` fails with
-/// the quota error as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own error, such as quota).
+/// `agy acp`: answers every request. A prompt streams one update, then ends the turn, or with `limited` or `disabled`
+/// fails with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
+/// error, such as quota).
 fn agy_acp(name: &str, dir: &Path) -> i32 {
     let behavior = behavior_of(name, dir);
     for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -387,8 +390,14 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                 reply(serde_json::json!({"sessionId": request["params"]["sessionId"]}));
             }
             Some("session/prompt") => {
-                let limited = behavior == "limited";
-                let text = if limited { "partial" } else { "ok" };
+                let error = match behavior.as_str() {
+                    "limited" => Some("You have exhausted your quota on this model."),
+                    "disabled" => Some(
+                        "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service.",
+                    ),
+                    _ => None,
+                };
+                let text = if error.is_some() { "partial" } else { "ok" };
                 emit(
                     &serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {
                         "sessionId": request["params"]["sessionId"],
@@ -396,10 +405,10 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                                    "content": {"type": "text", "text": format!("{text} from {name}")}}}})
                     .to_string(),
                 );
-                if limited {
+                if let Some(message) = error {
                     emit(
                         &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
-                        "code": -32603, "message": "You have exhausted your quota on this model."}})
+                        "code": -32603, "message": message}})
                         .to_string(),
                     );
                 } else {
@@ -442,6 +451,10 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             }
             if behavior == "limited" {
                 emit(AGY_RESULT_LIMIT);
+                return 1;
+            }
+            if behavior == "disabled" {
+                emit(AGY_RESULT_DISABLED);
                 return 1;
             }
             emit(&format!(

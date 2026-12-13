@@ -2,7 +2,8 @@
 //!
 //! One JSON file per account holds a serialized [`Usage`]:
 //! `{"windows":{"five_hour":{"used":0.4,"resets_at":1796706000}},"blocked_until":null,"updated_at":1796700000}`.
-//! `used` is 0..=1, every time is unix seconds. Missing fields read as empty.
+//! `used` is 0..=1, every time is unix seconds. Missing fields read as empty. An account its provider disabled also has
+//! `"disabled_at":<when it was seen>`, which no reset clears: only `harness-switch account restore` does.
 
 use std::collections::BTreeMap;
 
@@ -38,6 +39,8 @@ pub struct Window {
 pub struct Usage {
     pub windows: BTreeMap<String, Window>,
     pub blocked_until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_at: Option<i64>,
     pub updated_at: i64,
 }
 
@@ -56,6 +59,7 @@ pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     Usage {
         windows,
         blocked_until,
+        disabled_at: usage.disabled_at,
         updated_at: now,
     }
 }
@@ -76,7 +80,7 @@ pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now:
         .unwrap_or(now + UNKNOWN_RESET_WAIT)
 }
 
-/// Every account of one CLI taken together.
+/// Every account of one CLI that work can still go to, taken together.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pool {
     /// Per window: the mean use over the accounts that report it, and its soonest reset still ahead.
@@ -86,8 +90,12 @@ pub struct Pool {
 }
 
 pub fn pool(accounts: &[(AccountId, Usage)], now: i64) -> Pool {
+    let accounts: Vec<_> = accounts
+        .iter()
+        .filter(|(_, usage)| usage.disabled_at.is_none())
+        .collect();
     let mut seen = BTreeMap::<&str, Vec<Window>>::new();
-    for (_, usage) in accounts {
+    for (_, usage) in &accounts {
         for (name, window) in &usage.windows {
             seen.entry(name).or_default().push(*window);
         }
@@ -119,10 +127,14 @@ pub fn pool(accounts: &[(AccountId, Usage)], now: i64) -> Pool {
     }
 }
 
-/// When every account is blocked: the one that unblocks first, so the user sees the real limit message.
+/// When every account is blocked: the one that unblocks first, so the user sees the real limit message. A disabled
+/// account never unblocks.
 pub fn soonest_unblocked(accounts: &[(AccountId, Usage)]) -> Option<AccountId> {
     let mut best: Option<(&AccountId, i64)> = None;
-    for (id, usage) in accounts {
+    for (id, usage) in accounts
+        .iter()
+        .filter(|(_, usage)| usage.disabled_at.is_none())
+    {
         let until = usage.blocked_until.unwrap_or(i64::MIN);
         if best.is_none_or(|(_, best_until)| until < best_until) {
             best = Some((id, until));
@@ -152,7 +164,7 @@ mod tests {
                 .map(|(name, w)| ((*name).to_owned(), *w))
                 .collect(),
             blocked_until,
-            updated_at: 0,
+            ..Usage::default()
         }
     }
 

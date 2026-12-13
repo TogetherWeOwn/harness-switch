@@ -34,6 +34,7 @@ harness-switch account add claude personal
 harness-switch account add codex work
 harness-switch account add antigravity work
 harness-switch account list claude
+harness-switch account restore antigravity work   # after its provider restored a disabled account
 ```
 
 `account add` creates a home under the app's data folder (`accounts/<cli>/<name>/`), links one folder of it to the folder the other accounts already share, or for the first account to that folder in the CLI's built-in home (`~/.codex`, `~/.gemini/antigravity-cli`, even when `CODEX_HOME` points elsewhere), so every account sees the same sessions (`sessions/` for Codex, `conversations/` and `brain/` for Antigravity, nothing else; Claude Code needs none, because its sessions stay in your own config), and runs the CLI's own login with that home (`claude auth login`, `codex login`, `agy` with no arguments). Run it again to sign the account in again.
@@ -106,7 +107,7 @@ Without a `--model`, a full model-family bucket (`seven_day_sonnet`) does not mo
 
 A short throttle or an overloaded error never moves a session: only a spent usage window does. Claude Code retries those by itself.
 
-**A new session goes to the best account.** Accounts that are blocked, cordoned or past their `ends_at` are left out; the rest are ordered by:
+**A new session goes to the best account.** Accounts that are blocked, disabled, cordoned or past their `ends_at` are left out; the rest are ordered by:
 
 1. `priority`, lowest first;
 2. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. When every account is over it, this step is skipped;
@@ -117,7 +118,7 @@ A short throttle or an overloaded error never moves a session: only a spent usag
    - `fill-first`: config order.
 5. config order.
 
-When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only the `--model` it runs counts it; another model's full bucket does not rule an account out. When every account is blocked, the start uses the open account that unblocks first, so the CLI shows its own limit message.
+When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only the `--model` it runs counts it; another model's full bucket does not rule an account out. When every account is blocked, the start uses the open account that unblocks first, so the CLI shows its own limit message. When every account is disabled, nothing starts and harness-switch says so on stderr.
 
 ```toml
 [claude]
@@ -156,7 +157,7 @@ Each pick, stay, priming pick and switch is one line in `<state folder>/claude.l
     "accounts": [{
       "account": "work", "rank": 2, "headroom_percent": 80.0,
       "windows": [{"name": "five_hour", "used_percent": 20.0, "resets_at": "2026-12-08T10:00:00Z", "rolled_over": true}],
-      "deadline": "2026-12-12T10:00:00Z", "blocked_until": null, "sessions": 1,
+      "deadline": "2026-12-12T10:00:00Z", "blocked_until": null, "disabled_since": null, "sessions": 1,
       "options": {"priority": 0, "cordon": false, "ends_at": null},
       "home": "/srv/claude/work",
       "priming": {"short_window": "idle", "primed_at": null}
@@ -165,7 +166,7 @@ Each pick, stay, priming pick and switch is one line in `<state folder>/claude.l
 }
 ```
 
-`next.reason` is `rank` for the strategy's own pick. It is `prime` when the next new stream-json Claude session would prime that account; other starts still get the first-ranked account. `rank` is `null` for an account that takes no new session: blocked, full, cordoned or ended. When no CLI is named and one CLI's setup fails, its entry is left out of `clis`, the error goes to stderr, and the exit code is not 0.
+`next.reason` is `rank` for the strategy's own pick. It is `prime` when the next new stream-json Claude session would prime that account; other starts still get the first-ranked account. `rank` is `null` for an account that takes no new session: blocked, disabled, full, cordoned or ended. `disabled_since` is when the provider disabled the account. When no CLI is named and one CLI's setup fails, its entry is left out of `clis`, the error goes to stderr, and the exit code is not 0.
 
 The numbers come only from the CLI's own output. When Claude Code runs with `--output-format stream-json`, it prints `rate_limit_event` lines with each window's used share and reset time. harness-switch copies those numbers to `<state folder>/claude/<account>.json` and passes the lines on with the numbers of all accounts together ([What your tool sees](#what-your-tool-sees)). It never asks a vendor for usage. Each start and switch is logged, without any stream content, to `<state folder>/claude.log`.
 
@@ -181,6 +182,8 @@ Switching needs `--input-format stream-json` and `--output-format stream-json`, 
 4. The answer streams to your tool as if nothing happened, in the same session.
 
 Claude Code also switches when it reports a 403 saying the subscription payment is past due. Other 403s pass through. The account is skipped for an hour while another account is available. After payment, the account can be picked again once that hour expires. Only a normal Claude Code session checks whether access is back. If payment is still overdue, the hour starts again.
+
+Antigravity switches when `agy` reports a 403 saying the service "has been disabled in this account for violation of Terms of Service". Other 403s pass through. Unlike a limit, this has no reset: the account is marked disabled in its state file and left out of every start, switch and `agy usage --json` check, across restarts, until you run `harness-switch account restore antigravity <name>` once Google restores its access. harness-switch never checks on its own whether access is back. `harness-switch status` shows the account as `disabled`. When every account is disabled, a start stops with an error instead of starting `agy`.
 
 If no account is left, your tool gets the CLI's own limit message, with the time the first account comes back, and harness-switch says on stderr that no other account can take the session.
 
@@ -232,7 +235,7 @@ Point the tool at `http://127.0.0.1:8318` with that key (`Authorization: Bearer 
 
 **Served (real data), in both `/v0/management` and `/v8/management`:**
 
-- `GET /auth-files` (v8: `/credentials`): one entry per account with `quota.signals` built from the recorded Claude five-hour and seven-day windows (`Anthropic-Ratelimit-Unified-5h-Utilization` and `-Reset`, and the `7d` pair), and for Antigravity `Antigravity-Quota-5h-Remaining-Fraction` and `-Reset`, and the `7d` pair. A window that has already reset is left out. A blocked account shows `unavailable`, `next_retry_after` and a cooldown. Supports `name`, `auth_index`, `page` and `page_size`.
+- `GET /auth-files` (v8: `/credentials`): one entry per account with `quota.signals` built from the recorded Claude five-hour and seven-day windows (`Anthropic-Ratelimit-Unified-5h-Utilization` and `-Reset`, and the `7d` pair), and for Antigravity `Antigravity-Quota-5h-Remaining-Fraction` and `-Reset`, and the `7d` pair. A window that has already reset is left out. A blocked account shows `unavailable`, `next_retry_after` and a cooldown. A disabled account shows `disabled` and `unavailable`, with no retry time. Supports `name`, `auth_index`, `page` and `page_size`.
 - `POST /api-call` (v8: `/requests/api-call`) answers a usage read from recorded state and proxies nothing. Send `auth_index` from `auth-files`, `method` `GET` and a `url` whose path ends in `/usage`; the host is ignored and `header` and `data` are never read, so no token is needed. The reply is `{status_code, header, body}` with `body` a JSON string in the usage shape of the account's CLI: Claude `five_hour` and `seven_day` as `{utilization, resets_at}` (percent 0 to 100, RFC 3339), Codex `rate_limit.primary_window` and `secondary_window` as `{used_percent, reset_at}` (unix seconds). A window that has already reset reports `0` and no reset time, and a window never recorded is left out. An unknown `auth_index` is `404`.
 - `GET /config` (a minimal tree with no keys), `GET /debug` (v0), `GET /server/server-id` (v8, a stable UUID kept in the state folder), `GET /usage-statistics-enabled`.
 - `GET /management.html`, with no key as upstream does, from the file `ui_path` names. It is never downloaded. `GET /healthz`.

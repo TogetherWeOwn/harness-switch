@@ -34,6 +34,10 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
 
 pub fn record(store: &Store, account: &Account, signal: Signal) {
     let now = clock::now();
+    if let Signal::Disabled { .. } = signal {
+        disable(store, account, now);
+        return;
+    }
     let Some(update) = update_for(signal, &store.load(&account.id), now) else {
         return;
     };
@@ -46,6 +50,19 @@ pub fn record(store: &Store, account: &Account, signal: Signal) {
     if let Err(error) = store.update(&account.id, update, now) {
         eprintln!("harness-switch: cannot record usage: {error}");
     }
+}
+
+fn disable(store: &Store, account: &Account, now: i64) {
+    store.log(now, &format!("disabled account={}", account.id));
+    if let Err(error) = store.disable(&account.id, now) {
+        eprintln!("harness-switch: cannot record the disabled account: {error}");
+    }
+    eprintln!(
+        "harness-switch: the provider disabled account {name}, so no start uses it any more; once the provider restores \
+         its access, run `harness-switch account restore {cli} {name}`",
+        name = account.id,
+        cli = store.cli(),
+    );
 }
 
 /// Starts the CLI on `account` and returns the exit code to use.

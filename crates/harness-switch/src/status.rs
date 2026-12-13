@@ -48,6 +48,7 @@ pub struct AccountReport {
     pub windows: Vec<WindowReport>,
     pub deadline: Option<String>,
     pub blocked_until: Option<String>,
+    pub disabled_since: Option<String>,
     pub sessions: u32,
     pub options: Options,
     pub home: String,
@@ -138,6 +139,7 @@ pub fn report(
                 .blocked_until
                 .filter(|&until| until > now)
                 .map(clock::rfc3339),
+            disabled_since: usage.disabled_at.map(clock::rfc3339),
             sessions: census.get(id).map_or(0, |count| count.bound),
             options: options(account),
             home: account.home.display().to_string(),
@@ -255,9 +257,11 @@ pub fn table(report: &Report) -> String {
                 .rank
                 .map_or_else(|| "-".to_owned(), |rank| rank.to_string()),
             account.account.clone(),
-            account
-                .headroom_percent
-                .map_or_else(|| "blocked".to_owned(), |room| format!("{room:.0}%")),
+            match (&account.disabled_since, account.headroom_percent) {
+                (Some(_), _) => "disabled".to_owned(),
+                (None, Some(room)) => format!("{room:.0}%"),
+                (None, None) => "blocked".to_owned(),
+            },
             windows_text(&account.windows),
             or_dash(account.deadline.as_deref()),
             or_dash(account.blocked_until.as_deref()),
