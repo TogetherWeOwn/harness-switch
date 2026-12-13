@@ -247,7 +247,7 @@ impl Supervisor<'_> {
                     self.emit(&mut out, &lines)
                 }
                 Step::Hold | Step::Drop => Ok(()),
-                Step::Switch { held, resets_at } => match self.switch(resets_at) {
+                Step::Switch { held, cause } => match self.switch(cause) {
                     Some(switched) => {
                         billing_reported = false;
                         self.machine.swallow(switched.replayed);
@@ -294,6 +294,9 @@ impl Supervisor<'_> {
             | Signal::LimitReached {
                 session: Some(session),
                 ..
+            }
+            | Signal::Disabled {
+                session: Some(session),
             } => {
                 self.session = Some(session.clone());
                 self.bind();
@@ -324,14 +327,10 @@ impl Supervisor<'_> {
         }
     }
 
-    fn switch(&mut self, resets_at: Option<i64>) -> Option<Switched> {
+    fn switch(&mut self, cause: Signal) -> Option<Switched> {
         let now = clock::now();
         if let Some(current) = self.setup.accounts.iter().find(|a| a.id == self.account) {
-            let limit = Signal::LimitReached {
-                resets_at,
-                session: None,
-            };
-            observe::record(self.store, current, limit);
+            observe::record(self.store, current, cause);
         }
         let Some(session) = self.session.clone() else {
             self.store.log(

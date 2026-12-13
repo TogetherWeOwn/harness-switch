@@ -14,7 +14,8 @@ use crate::{clock, observe, proc};
 pub const STALE_AFTER: i64 = 600;
 const WAIT: Duration = Duration::from_secs(20);
 
-/// Refreshes every account of `setup` whose usage record is older than [`STALE_AFTER`], in parallel.
+/// Refreshes every account of `setup` that is not disabled and whose usage record is older than [`STALE_AFTER`], in
+/// parallel.
 pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store) {
     if adapter.usage_args.is_none() {
         return;
@@ -23,7 +24,10 @@ pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store) {
     let due: Vec<&Account> = setup
         .accounts
         .iter()
-        .filter(|account| now - store.load(&account.id).updated_at >= STALE_AFTER)
+        .filter(|account| {
+            let usage = store.load(&account.id);
+            usage.disabled_at.is_none() && now - usage.updated_at >= STALE_AFTER
+        })
         .collect();
     thread::scope(|scope| {
         for account in due {

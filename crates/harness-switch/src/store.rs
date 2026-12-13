@@ -12,6 +12,7 @@ use crate::usage::{self, AccountId, Usage, UsageUpdate};
 /// Each account has its own file, so concurrent wrappers never write the same path for different accounts.
 /// Files are replaced by rename, so a reader never sees a half-written file.
 pub struct Store {
+    cli: String,
     dir: PathBuf,
     log: PathBuf,
 }
@@ -19,9 +20,14 @@ pub struct Store {
 impl Store {
     pub fn new(state_dir: &Path, cli: &str) -> Self {
         Self {
+            cli: cli.to_owned(),
             dir: state_dir.join(cli),
             log: state_dir.join(format!("{cli}.log")),
         }
+    }
+
+    pub fn cli(&self) -> &str {
+        &self.cli
     }
 
     pub fn file(&self, id: &AccountId) -> PathBuf {
@@ -44,7 +50,7 @@ impl Store {
     }
 
     /// What the host may see of `accounts` together, for a line from `own`. The pool holds the accounts new work can
-    /// go to, so a cordoned or ended account neither adds usage nor keeps the pool from being out.
+    /// go to, so a cordoned, ended or disabled account neither adds usage nor keeps the pool from being out.
     pub fn view(&self, accounts: &[Account], own: &AccountId) -> View {
         let now = clock::now();
         let open: Vec<_> = accounts
@@ -59,9 +65,33 @@ impl Store {
         }
     }
 
-    /// Wrappers on one account update its file at once, so the read, merge and write hold that account's lock.
-    /// The lock lives in its own file because the rename replaces the usage file.
     pub fn update(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
+        self.change(id, |usage| usage::apply(usage, update, now))
+    }
+
+    pub fn disable(&self, id: &AccountId, now: i64) -> io::Result<()> {
+        self.change(id, |usage| Usage {
+            disabled_at: usage.disabled_at.or(Some(now)),
+            ..usage
+        })
+    }
+
+    /// Returns whether the account was disabled.
+    pub fn restore(&self, id: &AccountId) -> io::Result<bool> {
+        let mut was_disabled = false;
+        self.change(id, |usage| {
+            was_disabled = usage.disabled_at.is_some();
+            Usage {
+                disabled_at: None,
+                ..usage
+            }
+        })?;
+        Ok(was_disabled)
+    }
+
+    /// Wrappers on one account change its file at once, so the read, edit and write hold that account's lock.
+    /// The lock lives in its own file because the rename replaces the usage file.
+    fn change(&self, id: &AccountId, edit: impl FnOnce(Usage) -> Usage) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -69,8 +99,7 @@ impl Store {
             .write(true)
             .open(self.dir.join(format!(".{id}.lock")))?;
         lock.lock()?;
-        let merged = usage::apply(self.load(id), update, now);
-        self.save(id, &merged)
+        self.save(id, &edit(self.load(id)))
     }
 
     fn save(&self, id: &AccountId, usage: &Usage) -> io::Result<()> {

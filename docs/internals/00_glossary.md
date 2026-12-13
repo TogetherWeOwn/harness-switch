@@ -9,3 +9,4 @@
 - **Binding**: which account a session last ran on. While it is fresh (`sticky_seconds`), the next start of that session uses the same account so its prompt cache is reused.
 - **Deadline**: when an account's unspent weekly usage is lost: its weekly reset, or its `ends_at` when that comes first. The `drain-soonest` strategy starts new sessions on the earliest deadline.
 - **Cordon**: an account option that keeps new sessions off an account while sessions already bound to it stay.
+- **Disabled account**: an account its provider turned off, such as Antigravity's 403 for a Terms of Service violation. Unlike a blocked account it has no reset: no pick, switch or usage check touches it until the user runs `account restore`.

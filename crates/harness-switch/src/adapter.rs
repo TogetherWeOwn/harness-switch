@@ -21,6 +21,9 @@ pub enum Signal {
         /// The session the limit stopped, when the limit line names it.
         session: Option<String>,
     },
+    Disabled {
+        session: Option<String>,
+    },
     SessionId(String),
     /// The answer to a host request, and the session it names.
     Response {

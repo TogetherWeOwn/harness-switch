@@ -276,7 +276,13 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 const LIMIT_MESSAGE: &str = "You have exhausted your quota on this model.";
-const PARSE_MARKERS: [&[u8]; 2] = [b"remaining_fraction", LIMIT_MESSAGE.as_bytes()];
+const DISABLED_MESSAGE: &str =
+    "This service has been disabled in this account for violation of Terms of Service";
+const PARSE_MARKERS: [&[u8]; 3] = [
+    b"remaining_fraction",
+    LIMIT_MESSAGE.as_bytes(),
+    DISABLED_MESSAGE.as_bytes(),
+];
 const SESSION_PREFIXES: [&[u8]; 3] = [
     br#"{"event":"init""#,
     br#"{"event":"result""#,
@@ -300,14 +306,15 @@ fn classify_acp(line: &[u8]) -> Signal {
     else {
         return Signal::Pass;
     };
-    if value
-        .get("error")
-        .is_some_and(|error| error.to_string().contains(LIMIT_MESSAGE))
-    {
+    let error = value.get("error").map(Value::to_string).unwrap_or_default();
+    if error.contains(LIMIT_MESSAGE) {
         return Signal::LimitReached {
             resets_at: None,
             session: None,
         };
+    }
+    if error.contains(DISABLED_MESSAGE) {
+        return Signal::Disabled { session: None };
     }
     Signal::Response {
         id: id.to_string(),
@@ -342,13 +349,20 @@ fn classify(line: &[u8]) -> Signal {
     if result["command"]["name"] == "usage" {
         return usage_signal(&result["command"]["data"]["groups"]);
     }
-    let limited = result["status"] == "ERROR"
-        && result["error"]
-            .as_str()
-            .is_some_and(|error| error.contains(LIMIT_MESSAGE));
-    if limited {
+    let failed_with = |message| {
+        result["status"] == "ERROR"
+            && result["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(message))
+    };
+    if failed_with(LIMIT_MESSAGE) {
         return Signal::LimitReached {
             resets_at: None,
+            session: conversation(result),
+        };
+    }
+    if failed_with(DISABLED_MESSAGE) {
+        return Signal::Disabled {
             session: conversation(result),
         };
     }
@@ -570,6 +584,8 @@ mod tests {
     const USAGE: &str = include_str!("../tests/fixtures/antigravity_usage.json");
     const RESULT_LIMIT: &str = include_str!("../tests/fixtures/antigravity_result_limit.json");
     const RESULT_PROSE: &str = include_str!("../tests/fixtures/antigravity_result_prose.json");
+    const RESULT_DISABLED: &str =
+        include_str!("../tests/fixtures/antigravity_result_disabled.json");
     const CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
     const FAR_RESET: i64 = 4_102_444_800;
     const FAR_WEEK: i64 = 4_103_049_600;
@@ -654,6 +670,45 @@ mod tests {
             classify(br#"{"event":"step_update","step_update":{"conversation_id":"x"}}"#),
             Signal::Pass
         );
+    }
+
+    #[test]
+    fn a_terms_of_service_403_disables_the_account_and_other_403s_pass() {
+        let disabled = RESULT_DISABLED.trim_end();
+        assert_eq!(
+            classify(disabled.as_bytes()),
+            Signal::Disabled {
+                session: Some(CONVERSATION.to_owned())
+            }
+        );
+        let acp = br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service."}}"#;
+        assert_eq!(classify(acp), Signal::Disabled { session: None });
+
+        let other = disabled.replace(DISABLED_MESSAGE, "The caller does not have permission");
+        assert_eq!(
+            classify(other.as_bytes()),
+            Signal::SessionId(CONVERSATION.to_owned())
+        );
+        let other_acp = br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"PERMISSION_DENIED (code 403): The caller does not have permission"}}"#;
+        assert_eq!(
+            classify(other_acp),
+            Signal::Response {
+                id: "3".to_owned(),
+                session: None
+            }
+        );
+        let said = RESULT_PROSE.replace(
+            "You have exhausted your quota on this model.",
+            DISABLED_MESSAGE,
+        );
+        assert_eq!(
+            classify(said.as_bytes()),
+            Signal::SessionId(CONVERSATION.to_owned())
+        );
+        let streamed = format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"content":{{"text":"{DISABLED_MESSAGE}"}}}}}}}}"#
+        );
+        assert_eq!(classify(streamed.as_bytes()), Signal::Pass);
     }
 
     #[test]

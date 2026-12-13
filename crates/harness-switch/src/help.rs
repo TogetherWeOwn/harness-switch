@@ -14,13 +14,14 @@ Usage: harness-switch status [<cli>] [--json]
             removed field raises `version`)
 
 The table lists, per account: its rank for a new session (- when it takes
-none: blocked, full, cordoned or ended), headroom on its tightest window,
-deadline (weekly reset or ends_at), sessions bound to it, and the short
-window's state (running, idle or unknown). Usage is known only for accounts
-that ran through harness-switch with machine-readable output (Claude Code
-stream-json; Codex `exec --json` or `app-server`). For Antigravity,
-harness-switch runs `agy usage --json` on each account whose reading is over
-10 minutes old, before a start and for status.
+none: blocked, disabled, full, cordoned or ended), headroom on its tightest
+window (or blocked, or disabled), deadline (weekly reset or ends_at),
+sessions bound to it, and the short window's state (running, idle or
+unknown). Usage is known only for accounts that ran through harness-switch
+with machine-readable output (Claude Code stream-json; Codex `exec --json`
+or `app-server`). For Antigravity, harness-switch runs `agy usage --json` on
+each account whose reading is over 10 minutes old, before a start and for
+status.
 
 Examples:
   harness-switch status
@@ -33,8 +34,9 @@ const ACCOUNT: &str = "\
 Add or list the accounts harness-switch picks from.
 
 Usage:
-  harness-switch account add <cli> <name>   add an account and sign it in
-  harness-switch account list [<cli>]       list accounts and their homes
+  harness-switch account add <cli> <name>       add an account and sign it in
+  harness-switch account list [<cli>]           list accounts and their homes
+  harness-switch account restore <cli> <name>   pick a disabled account again
 
 With no setup, the CLI's own default home is the one account, `default`.
 To use homes that already exist, list them in the config file instead:
@@ -88,11 +90,31 @@ Example:
   harness-switch account list claude
 ";
 
+const ACCOUNT_RESTORE: &str = "\
+Pick an account again after its provider restored the access it had disabled.
+
+Usage: harness-switch account restore <cli> <name>
+
+  <cli>     the CLI: claude, codex or antigravity (agy)
+  <name>    the account, as `harness-switch account list` names it
+
+When a CLI reports that its provider disabled an account (Antigravity: a 403
+for a Terms of Service violation), harness-switch leaves that account out of
+every start, every switch and every usage check, across restarts, and `status`
+shows it as disabled. It never checks on its own whether access is back. Run
+this once the provider tells you the account works again. If it is still
+disabled, the next session that runs there reports it and it is left out again.
+
+Example:
+  harness-switch account restore antigravity work
+";
+
 pub const COMMANDS: &[(&str, &str)] = &[
     ("status", STATUS),
     ("account", ACCOUNT),
     ("account add", ACCOUNT_ADD),
     ("account list", ACCOUNT_LIST),
+    ("account restore", ACCOUNT_RESTORE),
 ];
 
 /// The page of the longest command that `words` starts with.
@@ -196,6 +218,8 @@ Usage:
   harness-switch status [<cli>] [--json]  usage per account, next pick
   harness-switch account add <cli> <name> add an account, sign it in
   harness-switch account list [<cli>]     list accounts and their homes
+  harness-switch account restore <cli> <name>
+                                          pick a disabled account again
   harness-switch help [<command>]         this help, or a command's help
   harness-switch --version                print the version
 
@@ -211,6 +235,7 @@ Accounts:
   With no setup, the CLI's default home is the only account, `default`.
   `account add <cli> <name>` adds one under <data>/accounts/<cli>/<name>/.
   Homes that already exist go in the config file as `homes`.
+  An account its provider disabled is left out until `account restore`.
 
 Config file (TOML; every key is optional):
   Linux    ~/.config/harness-switch/config.toml
@@ -344,6 +369,7 @@ mod tests {
             Command::Version => "harness-switch --version",
             Command::AccountAdd { .. } => "harness-switch account add <cli> <name>",
             Command::AccountList { .. } => "harness-switch account list [<cli>]",
+            Command::AccountRestore { .. } => "harness-switch account restore <cli> <name>",
         }
     }
 
@@ -366,6 +392,10 @@ mod tests {
                 name: String::new(),
             },
             Command::AccountList { cli: None },
+            Command::AccountRestore {
+                cli: String::new(),
+                name: String::new(),
+            },
         ];
         for command in &commands {
             assert!(help.contains(usage_line(command)), "{command:?}");

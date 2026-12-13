@@ -55,6 +55,13 @@ fn check_sign_in(adapter: &Adapter, paths: &Paths, config: &Config, name: &str) 
         return;
     };
     let store = Store::new(&paths.state_dir, adapter.name);
+    if store.load(&account.id).disabled_at.is_some() {
+        eprintln!(
+            "harness-switch: account {name} stays disabled; once its provider restores it, run `harness-switch account restore {} {name}`",
+            adapter.name
+        );
+        return;
+    }
     if refresh::account_now(adapter, &setup, &store, account) {
         eprintln!(
             "harness-switch: account {name} is signed in; see `harness-switch status {}`",
@@ -144,6 +151,28 @@ fn dispatch(command: Command) -> Result<i32, i32> {
                 check_sign_in(adapter, &paths, &config, &name);
             }
             Ok(code)
+        }
+        Command::AccountRestore { cli, name } => {
+            let adapter = adapter_named(&cli)?;
+            let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
+            let setup = setup_for(adapter, &paths, &load_config(&paths)?)?;
+            let Some(account) = setup.accounts.iter().find(|a| a.id.as_str() == name) else {
+                return Err(fail(
+                    format!(
+                        "account {name} is not in the [{}] pool; see `harness-switch account list {}`",
+                        adapter.name, adapter.name
+                    ),
+                    1,
+                ));
+            };
+            let store = Store::new(&paths.state_dir, adapter.name);
+            if !store.restore(&account.id).map_err(|e| fail(e, 1))? {
+                eprintln!("harness-switch: account {name} was not disabled");
+                return Ok(0);
+            }
+            store.log(clock::now(), &format!("restore account={name}"));
+            eprintln!("harness-switch: account {name} can be picked again");
+            Ok(0)
         }
         Command::AccountList { cli } => {
             let adapters = selected(cli.as_deref())?;

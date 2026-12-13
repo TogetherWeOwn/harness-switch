@@ -13,10 +13,10 @@ pub enum Step {
     Forward(Vec<Vec<u8>>),
     Hold,
     Drop,
-    /// The account hit its limit. `held` is every line withheld from the host so far, including the triggering one.
+    /// `held` is every line withheld from the host so far, including the triggering one.
     Switch {
         held: Vec<Vec<u8>>,
-        resets_at: Option<i64>,
+        cause: Signal,
     },
 }
 
@@ -57,9 +57,9 @@ impl Machine {
                     self.phase = Phase::Holding { held: vec![line] };
                     Step::Hold
                 }
-                Signal::LimitReached { resets_at, .. } => Step::Switch {
+                Signal::LimitReached { .. } | Signal::Disabled { .. } => Step::Switch {
                     held: vec![line],
-                    resets_at,
+                    cause: signal,
                 },
                 _ => Step::Forward(vec![line]),
             },
@@ -70,7 +70,10 @@ impl Machine {
                         self.phase = Phase::Holding { held };
                         Step::Hold
                     }
-                    Signal::LimitReached { resets_at, .. } => Step::Switch { held, resets_at },
+                    Signal::LimitReached { .. } | Signal::Disabled { .. } => Step::Switch {
+                        held,
+                        cause: signal,
+                    },
                     _ => Step::Forward(held),
                 }
             }
@@ -127,7 +130,7 @@ mod tests {
             machine.step(limit(), line("l")),
             Step::Switch {
                 held: vec![line("r"), line("l")],
-                resets_at: Some(7)
+                cause: limit()
             }
         );
         assert_eq!(
@@ -143,7 +146,7 @@ mod tests {
             machine.step(limit(), line("l")),
             Step::Switch {
                 held: vec![line("l")],
-                resets_at: Some(7)
+                cause: limit()
             }
         );
     }
@@ -168,7 +171,7 @@ mod tests {
             machine.step(limit(), line("l")),
             Step::Switch {
                 held: vec![line("r1"), line("r2"), line("l")],
-                resets_at: Some(7)
+                cause: limit()
             }
         );
     }
@@ -215,7 +218,7 @@ mod tests {
             machine.step(limit(), line("l")),
             Step::Switch {
                 held: vec![line("r"), line("l")],
-                resets_at: Some(7)
+                cause: limit()
             }
         );
     }

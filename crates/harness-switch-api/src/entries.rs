@@ -105,6 +105,13 @@ fn entry(cli: &str, account: &str, usage: &Usage, now: i64, generation: Generati
     quota.insert("signals".to_owned(), json!(signals));
 
     let blocked_until = usage.blocked_until.filter(|&until| until > now);
+    let disabled = usage.disabled_at.is_some();
+    let unavailable = disabled || blocked_until.is_some();
+    let status_message = match (disabled, blocked_until) {
+        (true, _) => "disabled by the provider",
+        (false, Some(_)) => "usage limit reached",
+        (false, None) => "",
+    };
     let mut entry = json!({
         "id": id,
         "name": id,
@@ -113,10 +120,10 @@ fn entry(cli: &str, account: &str, usage: &Usage, now: i64, generation: Generati
         "provider": cli,
         "label": account,
         "account_type": "oauth",
-        "status": if blocked_until.is_some() { "error" } else { "active" },
-        "status_message": if blocked_until.is_some() { "usage limit reached" } else { "" },
-        "disabled": false,
-        "unavailable": blocked_until.is_some(),
+        "status": if unavailable { "error" } else { "active" },
+        "status_message": status_message,
+        "disabled": disabled,
+        "unavailable": unavailable,
         "runtime_only": true,
         "source": "memory",
         "size": 0,
@@ -208,6 +215,7 @@ mod tests {
                 .collect(),
             blocked_until,
             updated_at: 90,
+            ..Usage::default()
         }
     }
 
@@ -222,8 +230,8 @@ mod tests {
                 },
             )]
             .into(),
-            blocked_until: None,
             updated_at: 90,
+            ..Usage::default()
         };
         let signals = signals("codex", &usage, 100);
         assert_eq!(signals["X-Codex-Primary-Used-Percent"], "73");
@@ -260,6 +268,20 @@ mod tests {
         assert_eq!(entry["cooldowns"][0]["remaining_seconds"], 60);
         assert_eq!(entry["quota"]["signals"], json!({}));
         assert!(entry["quota"].get("observed_at").is_none());
+    }
+
+    #[test]
+    fn a_disabled_account_is_unavailable_with_no_retry_time() {
+        let disabled = Usage {
+            disabled_at: Some(50),
+            ..usage(&[], None)
+        };
+        let entry = entry("antigravity", "a", &disabled, 100, Generation::V8);
+        assert_eq!(entry["status"], "error");
+        assert_eq!(entry["status_message"], "disabled by the provider");
+        assert_eq!(entry["disabled"], true);
+        assert_eq!(entry["unavailable"], true);
+        assert!(entry.get("next_retry_after").is_none());
     }
 
     #[test]

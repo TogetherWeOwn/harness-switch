@@ -97,7 +97,7 @@ fn choose<'a>(
     model: Option<&str>,
     priming: Priming,
     now: i64,
-) -> &'a Account {
+) -> Option<&'a Account> {
     let usages = store.load_all(&setup.accounts);
     let census = sessions.census(now, setup.sticky_seconds);
     let cands = candidates(setup, &usages, &census);
@@ -132,7 +132,7 @@ fn choose<'a>(
                     ),
                 );
                 record(sessions, session, &account.id, now);
-                return account;
+                return Some(account);
             }
         },
     };
@@ -158,7 +158,7 @@ fn choose<'a>(
                         ),
                     );
                     record(sessions, session, &account.id, now);
-                    return account;
+                    return Some(account);
                 }
                 Ok(false) => {}
                 Err(error) => eprintln!("harness-switch: cannot record the priming pick: {error}"),
@@ -175,11 +175,8 @@ fn choose<'a>(
         .collect();
     let id = best
         .or_else(|| usage::soonest_unblocked(&open))
-        .or_else(|| usage::soonest_unblocked(&usages));
-    let account = id
-        .as_ref()
-        .and_then(|id| setup.accounts.iter().find(|account| &account.id == id))
-        .unwrap_or(&setup.accounts[0]);
+        .or_else(|| usage::soonest_unblocked(&usages))?;
+    let account = setup.accounts.iter().find(|account| account.id == id)?;
     store.log(
         now,
         &format!(
@@ -190,7 +187,7 @@ fn choose<'a>(
         ),
     );
     record(sessions, session, &account.id, now);
-    account
+    Some(account)
 }
 
 fn record(sessions: &Sessions, session: Option<&str>, account: &AccountId, now: i64) {
@@ -256,7 +253,7 @@ pub fn launch(
     }
     refresh::stale(adapter, setup, store);
     let model = adapter::model_arg(&args);
-    let account = choose(
+    let Some(account) = choose(
         setup,
         store,
         sessions,
@@ -264,7 +261,16 @@ pub fn launch(
         model.as_deref(),
         priming(adapter, &args),
         clock::now(),
-    );
+    ) else {
+        let names: Vec<_> = setup.accounts.iter().map(|a| a.id.as_str()).collect();
+        eprintln!(
+            "harness-switch: every {cli} account is disabled by its provider ({}), so nothing was started; once the \
+             provider restores one, run `harness-switch account restore {cli} <name>`",
+            names.join(", "),
+            cli = adapter.name,
+        );
+        return 1;
+    };
     accounts::prepare(adapter, account);
     if (adapter.supervise)(&args) {
         return match adapter.switching.as_ref().filter(|s| (s.moves)(&args)) {
@@ -420,6 +426,7 @@ mod tests {
                 priming,
                 now,
             )
+            .expect("an account")
             .id
             .as_str()
         }

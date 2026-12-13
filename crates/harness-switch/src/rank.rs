@@ -1,7 +1,7 @@
 //! Which account a session should start on. Pure: no I/O.
 //!
-//! Every strategy first leaves out accounts that are blocked, cordoned or already tried, then orders the rest by
-//! `priority` (lowest first), by whether the account's short window still has room for a new session, by whether a
+//! Every strategy first leaves out accounts that are blocked, disabled, cordoned or already tried, then orders the rest
+//! by `priority` (lowest first), by whether the account's short window still has room for a new session, by whether a
 //! burst of sessions just started there, and only then by the strategy's own key.
 
 use serde::{Deserialize, Serialize};
@@ -99,13 +99,13 @@ fn live<'u>(
         .map(|(name, window)| (name.as_str(), window))
 }
 
-fn is_blocked(usage: &Usage, now: i64) -> bool {
-    usage.blocked_until.is_some_and(|until| until > now)
+fn is_out(usage: &Usage, now: i64) -> bool {
+    usage.disabled_at.is_some() || usage.blocked_until.is_some_and(|until| until > now)
 }
 
-/// Remaining fraction of the tightest window that limits `model`, or `None` while the account is blocked.
+/// Remaining fraction of the tightest window that limits `model`, or `None` while the account is blocked or disabled.
 pub fn headroom(usage: &Usage, model: Option<&str>, now: i64) -> Option<f64> {
-    if is_blocked(usage, now) {
+    if is_out(usage, now) {
         return None;
     }
     let used = live(usage, model, now)
@@ -137,7 +137,7 @@ pub fn deadline(usage: &Usage, model: Option<&str>, ends_at: Option<i64>, now: i
 /// Whether a session already bound to this account can keep running there. With no model known, a full model
 /// family bucket does not move the session: it may not use that family, and a real rejection still switches it.
 pub fn can_continue(usage: &Usage, model: Option<&str>, now: i64) -> bool {
-    !is_blocked(usage, now)
+    !is_out(usage, now)
         && live(usage, model, now)
             .filter(|(name, _)| model.is_some() || family(name).is_none())
             .all(|(_, window)| window.used < 1.0)
@@ -148,7 +148,8 @@ pub fn takes_new_sessions(cand: &Candidate<'_>, now: i64) -> bool {
     !cand.cordon && cand.ends_at.is_none_or(|end| end > now)
 }
 
-/// Indices of the accounts a new session may start on, best first. Blocked, cordoned and ended accounts are left out.
+/// Indices of the accounts a new session may start on, best first. Blocked, disabled, cordoned and ended accounts are
+/// left out.
 pub fn order(cands: &[Candidate<'_>], rules: &Rules, model: Option<&str>, now: i64) -> Vec<usize> {
     let mut ranked: Vec<(usize, f64)> = cands
         .iter()
@@ -273,7 +274,7 @@ mod tests {
                 .map(|&(name, used, resets_at)| (name.to_owned(), Window { used, resets_at }))
                 .collect(),
             blocked_until,
-            updated_at: 0,
+            ..Usage::default()
         }
     }
 
@@ -367,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn priority_beats_the_strategy_and_cordon_and_blocks_leave_an_account_out() {
+    fn priority_beats_the_strategy_and_cordon_blocks_and_disablement_leave_an_account_out() {
         let pool = spread();
         let mut cands = pool.cands();
         cands[1].priority = 1;
@@ -376,6 +377,13 @@ mod tests {
         assert_eq!(first(&cands, &Rules::default()).as_deref(), Some("fresh"));
         let blocked = Pool::new(vec![("a", usage(&[], Some(NOW + 1)))]);
         assert_eq!(first(&blocked.cands(), &Rules::default()), None);
+        let disabled = Usage {
+            disabled_at: Some(NOW - DAY),
+            ..usage(&[], None)
+        };
+        assert!(!can_continue(&disabled, None, NOW));
+        let disabled = Pool::new(vec![("a", disabled)]);
+        assert_eq!(first(&disabled.cands(), &Rules::default()), None);
     }
 
     #[test]

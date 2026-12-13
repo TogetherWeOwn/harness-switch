@@ -156,6 +156,85 @@ fn with_every_account_out_the_run_stops_and_says_so_without_the_left_out_default
     assert!(sandbox.decision_log().contains("no-account-left"));
 }
 
+const PRINT: [&str; 5] = ["agy", "-p", "hi", "--output-format", "stream-json"];
+
+#[cfg(target_os = "linux")]
+fn make_stale(sandbox: &Sandbox, account: &str) {
+    let file = sandbox.store().file(&AccountId::new(account));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&file).expect("record")).expect("json");
+    record["updated_at"] = 1.into();
+    fs::write(&file, record.to_string()).expect("write record");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_disabled_account_is_left_out_across_restarts_until_restored() {
+    let sandbox = sandbox("agy-disabled");
+    sandbox.set_behavior("acctA", "disabled");
+    let first = run(&sandbox, &PRINT);
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
+    let stdout = text(&first.stdout);
+    assert!(stdout.contains("ok from acctB"), "{stdout}");
+    assert!(!stdout.contains("Terms of Service"), "{stdout}");
+    let stderr = text(&first.stderr);
+    assert!(
+        stderr.contains("harness-switch account restore antigravity acctA"),
+        "{stderr}"
+    );
+
+    nearly_full(&sandbox, "acctB");
+    make_stale(&sandbox, "acctA");
+    sandbox.set_behavior("acctA", "ok");
+    fs::remove_file(sandbox.fake_dir.join("acctA.args")).expect("clear note");
+    let later = run(&sandbox, &PRINT);
+    assert!(text(&later.stdout).contains("ok from acctB"));
+    assert!(sandbox.fake_note("acctA.args").is_empty());
+    let status = text(&run(&sandbox, &["status", "antigravity"]).stdout);
+    assert!(status.contains("disabled"), "{status}");
+
+    let restore = run(&sandbox, &["account", "restore", "antigravity", "acctA"]);
+    assert_eq!(restore.status.code(), Some(0), "{}", text(&restore.stderr));
+    let after = run(&sandbox, &PRINT);
+    assert!(
+        text(&after.stdout).contains("ok from acctA"),
+        "{}",
+        text(&after.stderr)
+    );
+    let log = sandbox.decision_log();
+    assert!(log.contains("disabled account=acctA"), "{log}");
+    assert!(log.contains("restore account=acctA"), "{log}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn with_every_account_disabled_nothing_starts_and_the_error_says_so() {
+    let sandbox = sandbox("agy-all-disabled");
+    for name in ["acctA", "acctB"] {
+        sandbox.set_behavior(name, "disabled");
+    }
+    let first = run(&sandbox, &PRINT);
+    assert_eq!(first.status.code(), Some(1));
+    assert_eq!(
+        text(&first.stdout).matches("Terms of Service").count(),
+        1,
+        "the last account's own error reaches the tool once"
+    );
+
+    for name in ["acctA", "acctB"] {
+        fs::remove_file(sandbox.fake_dir.join(format!("{name}.args"))).expect("clear note");
+    }
+    let again = run(&sandbox, &PRINT);
+    assert_eq!(again.status.code(), Some(1));
+    let stderr = text(&again.stderr);
+    assert!(
+        stderr.contains("every antigravity account is disabled by its provider"),
+        "{stderr}"
+    );
+    assert!(sandbox.fake_note("acctA.args").is_empty());
+    assert!(sandbox.fake_note("acctB.args").is_empty());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn an_agy_that_ignores_the_home_override_is_refused() {
@@ -226,79 +305,88 @@ fn id_of(line: &str) -> serde_json::Value {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn an_acp_turn_that_runs_out_carries_on_on_the_next_account_in_the_apps_own_folder() {
-    let sandbox = sandbox("agy-acp");
-    sandbox.set_behavior("acctA", "limited");
-    let profile = sandbox.home.join("profile");
-    let mut command = sandbox.wrapper(&[]);
-    command
-        .args(["agy", "acp", "--gemini-dir"])
-        .arg(&profile)
-        .args(["--app-data-dir", "antigravity-acp"]);
-    let mut host = Host::start(command);
-    let initialize =
-        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#;
-    let prompt = format!(
-        r#"{{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{{"sessionId":"{CONVERSATION}","prompt":[]}}}}"#
-    );
-    host.send(initialize);
-    host.send(
-        r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#,
-    );
-    host.send(&prompt);
-    host.read_until("the prompt's answer", |line| id_of(line) == 2);
-    let (lines, status) = host.finish();
+fn an_acp_turn_that_runs_out_or_is_disabled_carries_on_on_the_next_account_in_the_apps_own_folder()
+{
+    for (behavior, error) in [
+        ("limited", "exhausted your quota"),
+        ("disabled", "Terms of Service"),
+    ] {
+        let sandbox = sandbox(&format!("agy-acp-{behavior}"));
+        sandbox.set_behavior("acctA", behavior);
+        let profile = sandbox.home.join("profile");
+        let mut command = sandbox.wrapper(&[]);
+        command
+            .args(["agy", "acp", "--gemini-dir"])
+            .arg(&profile)
+            .args(["--app-data-dir", "antigravity-acp"]);
+        let mut host = Host::start(command);
+        let initialize =
+            r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#;
+        let prompt = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{{"sessionId":"{CONVERSATION}","prompt":[]}}}}"#
+        );
+        host.send(initialize);
+        host.send(
+            r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#,
+        );
+        host.send(&prompt);
+        host.read_until("the prompt's answer", |line| id_of(line) == 2);
+        let (lines, status) = host.finish();
 
-    assert_eq!(status.code(), Some(0), "{lines:#?}");
-    for id in 0..=2 {
-        assert_eq!(
-            lines.iter().filter(|line| id_of(line) == id).count(),
-            1,
+        assert_eq!(status.code(), Some(0), "{lines:#?}");
+        for id in 0..=2 {
+            assert_eq!(
+                lines.iter().filter(|line| id_of(line) == id).count(),
+                1,
+                "{lines:#?}"
+            );
+        }
+        let answer = lines.iter().find(|line| id_of(line) == 2).expect("answer");
+        assert!(answer.contains("end_turn"), "{answer}");
+        assert!(
+            lines.iter().any(|line| line.contains("ok from acctB")),
             "{lines:#?}"
         );
+        assert!(!lines.iter().any(|line| line.contains(error)), "{lines:#?}");
+
+        let b_stdin = sandbox.fake_note("acctB.stdin");
+        let b_lines: Vec<_> = b_stdin.lines().collect();
+        assert_eq!(b_lines.len(), 3, "{b_lines:#?}");
+        assert_eq!(b_lines[0], initialize);
+        let resume: serde_json::Value = serde_json::from_str(b_lines[1]).expect("json");
+        assert_eq!(resume["method"], "session/resume");
+        assert_eq!(resume["params"]["sessionId"], CONVERSATION);
+        assert_eq!(resume["params"]["cwd"], "/w");
+        assert_eq!(b_lines[2], prompt);
+        let profile = profile.display().to_string();
+        assert_eq!(
+            sandbox.fake_note("acctB.args").lines().collect::<Vec<_>>(),
+            [
+                "--app_data_dir=../../homes/acctB",
+                "acp",
+                "--gemini-dir",
+                &profile
+            ]
+        );
+
+        let log = sandbox.decision_log();
+        assert!(
+            log.contains(&format!(
+                "switch from=acctA to=acctB session={CONVERSATION}"
+            )),
+            "{log}"
+        );
+        let usage = sandbox.usage_of("acctA");
+        if behavior == "limited" {
+            assert!(
+                usage
+                    .blocked_until
+                    .is_some_and(|until| until > harness_switch::clock::now())
+            );
+        } else {
+            assert!(usage.disabled_at.is_some(), "{usage:?}");
+        }
     }
-    let answer = lines.iter().find(|line| id_of(line) == 2).expect("answer");
-    assert!(answer.contains("end_turn"), "{answer}");
-    assert!(
-        lines.iter().any(|line| line.contains("ok from acctB")),
-        "{lines:#?}"
-    );
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line.contains("exhausted your quota")),
-        "{lines:#?}"
-    );
-
-    let b_stdin = sandbox.fake_note("acctB.stdin");
-    let b_lines: Vec<_> = b_stdin.lines().collect();
-    assert_eq!(b_lines.len(), 3, "{b_lines:#?}");
-    assert_eq!(b_lines[0], initialize);
-    let resume: serde_json::Value = serde_json::from_str(b_lines[1]).expect("json");
-    assert_eq!(resume["method"], "session/resume");
-    assert_eq!(resume["params"]["sessionId"], CONVERSATION);
-    assert_eq!(resume["params"]["cwd"], "/w");
-    assert_eq!(b_lines[2], prompt);
-    let profile = profile.display().to_string();
-    assert_eq!(
-        sandbox.fake_note("acctB.args").lines().collect::<Vec<_>>(),
-        [
-            "--app_data_dir=../../homes/acctB",
-            "acp",
-            "--gemini-dir",
-            &profile
-        ]
-    );
-
-    let log = sandbox.decision_log();
-    assert!(
-        log.contains(&format!(
-            "switch from=acctA to=acctB session={CONVERSATION}"
-        )),
-        "{log}"
-    );
-    let until = sandbox.usage_of("acctA").blocked_until;
-    assert!(until.is_some_and(|until| until > harness_switch::clock::now()));
 }
 
 #[cfg(target_os = "linux")]
