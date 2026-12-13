@@ -14,12 +14,14 @@ Usage: harness-switch status [<cli>] [--json]
             removed field raises `version`)
 
 The table lists, per account: its rank for a new session (- when it takes
-none: blocked, disabled, full, cordoned or ended), headroom on its tightest
-window (or blocked, or disabled), deadline (weekly reset or ends_at),
-sessions bound to it, and the short window's state (running, idle or
-unknown). Usage is known only for accounts that ran through harness-switch
-with machine-readable output (Claude Code stream-json; Codex `exec --json`
-or `app-server`). For Antigravity, harness-switch runs `agy usage --json` on
+none: blocked, provider-disabled, full, disabled, cordoned or ended), headroom
+on its tightest window (or blocked, or provider-disabled), deadline (weekly
+reset or ends_at), sessions bound to it, options (disabled, priority,
+cordoned, ends), and the short window's state (running, idle or unknown).
+`disabled` is your `account disable`; `provider-disabled` is the provider's.
+Usage is known only for accounts that ran through harness-switch with
+machine-readable output (Claude Code stream-json; Codex `exec --json` or
+`app-server`). For Antigravity, harness-switch runs `agy usage --json` on
 each account whose reading is over 10 minutes old, before a start and for
 status.
 
@@ -31,12 +33,14 @@ Examples:
 ";
 
 const ACCOUNT: &str = "\
-Add or list the accounts harness-switch picks from.
+Add, list, disable or enable the accounts harness-switch picks from.
 
 Usage:
-  harness-switch account add <cli> <name>       add an account and sign it in
+  harness-switch account add <cli> <name>       add an account, sign it in
   harness-switch account list [<cli>]           list accounts and their homes
-  harness-switch account restore <cli> <name>   pick a disabled account again
+  harness-switch account disable <cli> <name>   take it out of rotation
+  harness-switch account enable <cli> <name>    put it back in rotation
+  harness-switch account restore <cli> <name>   use a provider-disabled one
 
 With no setup, the CLI's own default home is the one account, `default`.
 To use homes that already exist, list them in the config file instead:
@@ -76,7 +80,9 @@ Examples:
 ";
 
 const ACCOUNT_LIST: &str = "\
-List the accounts and their home folders, one per line: <name> <home>.
+List the accounts and their home folders, one per line: <name> <home>,
+then `disabled` for an account `account disable` took out of rotation and
+`provider-disabled` for one its provider disabled (comma-separated if both).
 
 Usage: harness-switch account list [<cli>]
 
@@ -101,12 +107,41 @@ Usage: harness-switch account restore <cli> <name>
 When a CLI reports that its provider disabled an account (Antigravity: a 403
 for a Terms of Service violation), harness-switch leaves that account out of
 every start, every switch and every usage check, across restarts, and `status`
-shows it as disabled. It never checks on its own whether access is back. Run
-this once the provider tells you the account works again. If it is still
-disabled, the next session that runs there reports it and it is left out again.
+shows it as provider-disabled. It never checks on its own whether access is
+back. Run this once the provider tells you the account works again. If it is
+still disabled, the next session that runs there reports it and it is left out
+again.
+It undoes only the provider's disable, never your own `account disable`.
 
 Example:
   harness-switch account restore antigravity work
+";
+
+const ACCOUNT_DISABLE: &str = "\
+Take an account out of rotation, or put it back.
+
+Usage:
+  harness-switch account disable <cli> <name>
+  harness-switch account enable <cli> <name>
+
+  <cli>     the CLI: claude, codex or antigravity (agy)
+  <name>    an account that `harness-switch account list <cli>` shows
+
+A disabled account takes no new session, and a session bound to it resumes
+on another account. Sessions already running there keep going. harness-switch
+starts nothing on it, usage checks included, until `account enable`. Its
+home, sign-in and config options stay, so enabling needs no new sign-in, and
+a usage limit it is under still holds after it. The choice is kept in the
+state folder, so it survives restarts, and repeating either command changes
+nothing. With every account of a CLI disabled, a start fails with an error
+instead of using one. `cordon = true` in the config is the gentler setting:
+no new sessions, but sessions bound to the account still resume there. A
+provider's disable is separate: `account enable` does not undo it, and
+`account restore` does not undo yours.
+
+Examples:
+  harness-switch account disable claude work
+  harness-switch account enable claude work
 ";
 
 pub const COMMANDS: &[(&str, &str)] = &[
@@ -115,6 +150,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("account add", ACCOUNT_ADD),
     ("account list", ACCOUNT_LIST),
     ("account restore", ACCOUNT_RESTORE),
+    ("account disable", ACCOUNT_DISABLE),
+    ("account enable", ACCOUNT_DISABLE),
 ];
 
 /// The page of the longest command that `words` starts with.
@@ -220,6 +257,8 @@ Usage:
   harness-switch account list [<cli>]     list accounts and their homes
   harness-switch account restore <cli> <name>
                                           pick a disabled account again
+  harness-switch account disable <cli> <name>  keep sessions off an account
+  harness-switch account enable <cli> <name>   put it back in rotation
   harness-switch help [<command>]         this help, or a command's help
   harness-switch --version                print the version
 
@@ -235,7 +274,8 @@ Accounts:
   With no setup, the CLI's default home is the only account, `default`.
   `account add <cli> <name>` adds one under <data>/accounts/<cli>/<name>/.
   Homes that already exist go in the config file as `homes`.
-  An account its provider disabled is left out until `account restore`.
+  `account disable` leaves an account out until `account enable`; one its
+  provider disabled is left out until `account restore`.
 
 Config file (TOML; every key is optional):
   Linux    ~/.config/harness-switch/config.toml
@@ -293,7 +333,8 @@ Environment:
 
 State and logs (in the state folder):
   <cli>.log                one line per pick, stay and switch, with reason
-  <cli>/<account>.json     each account's last usage reading
+  <cli>/<account>.json     each account's last usage reading, and whether
+                           `account disable` took it out of rotation
   <cli>-sessions/          which account each session runs on
 {files}
 T3 Code: set the CLI's binary path to harness-switch-<cli> and leave its
@@ -370,6 +411,8 @@ mod tests {
             Command::AccountAdd { .. } => "harness-switch account add <cli> <name>",
             Command::AccountList { .. } => "harness-switch account list [<cli>]",
             Command::AccountRestore { .. } => "harness-switch account restore <cli> <name>",
+            Command::AccountDisable { .. } => "harness-switch account disable <cli> <name>",
+            Command::AccountEnable { .. } => "harness-switch account enable <cli> <name>",
         }
     }
 
@@ -393,6 +436,14 @@ mod tests {
             },
             Command::AccountList { cli: None },
             Command::AccountRestore {
+                cli: String::new(),
+                name: String::new(),
+            },
+            Command::AccountDisable {
+                cli: String::new(),
+                name: String::new(),
+            },
+            Command::AccountEnable {
                 cli: String::new(),
                 name: String::new(),
             },

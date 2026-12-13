@@ -7,6 +7,7 @@ use crate::adapter::Adapter;
 use crate::config::{Account, CliSetup, DEFAULT_ACCOUNT};
 use crate::paths::Paths;
 use crate::proc;
+use crate::store::Store;
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -150,11 +151,27 @@ pub fn add(adapter: &Adapter, paths: &Paths, binary: &Path, name: &str) -> Resul
     Ok(proc::exit_code(status))
 }
 
-pub fn list(setup: &CliSetup) -> String {
+/// One line per account: `<name>\t<home>`, then `\tdisabled` when the user took it out with `account disable`,
+/// `\tprovider-disabled` when its provider did, or both, comma-separated.
+pub fn list(setup: &CliSetup, store: &Store) -> String {
     setup
         .accounts
         .iter()
-        .map(|account| format!("{}\t{}\n", account.id, account.home.display()))
+        .map(|account| {
+            let usage = store.load(&account.id);
+            let flags: Vec<_> = [
+                (usage.disabled_by_user, "disabled"),
+                (usage.disabled_at.is_some(), "provider-disabled"),
+            ]
+            .into_iter()
+            .filter_map(|(on, flag)| on.then_some(flag))
+            .collect();
+            let flags = match flags.is_empty() {
+                true => String::new(),
+                false => format!("\t{}", flags.join(",")),
+            };
+            format!("{}\t{}{flags}\n", account.id, account.home.display())
+        })
         .collect()
 }
 

@@ -3,7 +3,9 @@
 //! One JSON file per account holds a serialized [`Usage`]:
 //! `{"windows":{"five_hour":{"used":0.4,"resets_at":1796706000}},"blocked_until":null,"updated_at":1796700000}`.
 //! `used` is 0..=1, every time is unix seconds. Missing fields read as empty. An account its provider disabled also has
-//! `"disabled_at":<when it was seen>`, which no reset clears: only `harness-switch account restore` does.
+//! `"disabled_at":<when it was seen>`, which only `harness-switch account restore` clears. An account the user took out
+//! of rotation has `"disabled_by_user":true`, which only `harness-switch account enable` clears. No reading or reset
+//! clears either.
 
 use std::collections::BTreeMap;
 
@@ -42,6 +44,16 @@ pub struct Usage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_at: Option<i64>,
     pub updated_at: i64,
+    /// Set by `account disable`, cleared only by `account enable`. No session starts or resumes here meanwhile.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disabled_by_user: bool,
+}
+
+impl Usage {
+    /// Disabled by its provider or by the user: nothing starts or resumes here, and it is no part of the pool.
+    pub fn disabled(&self) -> bool {
+        self.disabled_at.is_some() || self.disabled_by_user
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -59,8 +71,8 @@ pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     Usage {
         windows,
         blocked_until,
-        disabled_at: usage.disabled_at,
         updated_at: now,
+        ..usage
     }
 }
 
@@ -92,7 +104,7 @@ pub struct Pool {
 pub fn pool(accounts: &[(AccountId, Usage)], now: i64) -> Pool {
     let accounts: Vec<_> = accounts
         .iter()
-        .filter(|(_, usage)| usage.disabled_at.is_none())
+        .filter(|(_, usage)| !usage.disabled())
         .collect();
     let mut seen = BTreeMap::<&str, Vec<Window>>::new();
     for (_, usage) in &accounts {
@@ -131,10 +143,7 @@ pub fn pool(accounts: &[(AccountId, Usage)], now: i64) -> Pool {
 /// account never unblocks.
 pub fn soonest_unblocked(accounts: &[(AccountId, Usage)]) -> Option<AccountId> {
     let mut best: Option<(&AccountId, i64)> = None;
-    for (id, usage) in accounts
-        .iter()
-        .filter(|(_, usage)| usage.disabled_at.is_none())
-    {
+    for (id, usage) in accounts.iter().filter(|(_, usage)| !usage.disabled()) {
         let until = usage.blocked_until.unwrap_or(i64::MIN);
         if best.is_none_or(|(_, best_until)| until < best_until) {
             best = Some((id, until));

@@ -197,6 +197,77 @@ fn a_session_runs_on_a_managed_account() {
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=work\n"));
 }
 
+#[test]
+fn disable_and_enable_move_an_account_out_of_rotation_and_back_for_every_cli() {
+    // agy keeps its sign-in in the system keychain on macOS and Windows, so it takes no added home there.
+    let clis: &[&'static str] = if cfg!(target_os = "linux") {
+        &["claude", "codex", "antigravity"]
+    } else {
+        &["claude", "codex"]
+    };
+    for &cli in clis {
+        let sandbox = Sandbox::for_cli(&format!("account-disable-{cli}"), cli);
+        sandbox.write_config(&["acctA", "acctB"]);
+        let config = fs::read_to_string(&sandbox.config).expect("config");
+        fs::write(sandbox.home_of("acctA").join("sign-in"), b"kept").expect("sign-in");
+        let toggle = |verb: &str, name: &str| {
+            let output = run(&sandbox, &["account", verb, cli, name]);
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert_eq!(output.status.code(), Some(0), "{cli} {verb}: {stderr}");
+            stderr
+        };
+        let start = || run(&sandbox, &[cli, "hi"]);
+        let picked = || {
+            let stdout = String::from_utf8_lossy(&start().stdout).into_owned();
+            stdout.lines().next().unwrap_or_default().to_owned()
+        };
+
+        toggle("disable", "acctA");
+        assert!(
+            toggle("disable", "acctA").contains("already disabled"),
+            "{cli}"
+        );
+        let list =
+            String::from_utf8_lossy(&run(&sandbox, &["account", "list", cli]).stdout).into_owned();
+        let flags: Vec<_> = list.lines().map(|l| l.split('\t').nth(2)).collect();
+        assert_eq!(flags, [Some("disabled"), None], "{cli}: {list}");
+        let status =
+            String::from_utf8_lossy(&run(&sandbox, &["status", cli, "--json"]).stdout).into_owned();
+        let status: serde_json::Value = serde_json::from_str(&status).expect("status json");
+        let accounts = &status["clis"][0]["accounts"];
+        assert_eq!(accounts[0]["disabled"], true, "{cli}");
+        assert_eq!(accounts[0]["rank"], serde_json::Value::Null, "{cli}");
+        assert_eq!(accounts[1]["disabled"], false, "{cli}");
+        assert_eq!(picked(), "acct=acctB", "{cli}");
+        assert_eq!(
+            sandbox.usage_of("acctA").updated_at,
+            0,
+            "{cli}: nothing ran on acctA"
+        );
+
+        toggle("disable", "acctB");
+        let refused = start();
+        assert_eq!(refused.status.code(), Some(1), "{cli}");
+        assert!(refused.stdout.is_empty(), "{cli}: nothing started");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr)
+                .contains(&format!("every {cli} account is disabled")),
+            "{cli}"
+        );
+
+        toggle("enable", "acctA");
+        assert!(
+            toggle("enable", "acctA").contains("already enabled"),
+            "{cli}"
+        );
+        assert_eq!(picked(), "acct=acctA", "{cli}");
+        assert_eq!(fs::read_to_string(&sandbox.config).expect("config"), config);
+        assert!(sandbox.home_of("acctA").join("sign-in").is_file(), "{cli}");
+        let unknown = run(&sandbox, &["account", "disable", cli, "nope"]);
+        assert_eq!(unknown.status.code(), Some(1), "{cli}");
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn with_only_a_fresh_home_directory_accounts_live_under_the_platform_app_dir() {
