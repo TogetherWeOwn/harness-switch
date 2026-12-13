@@ -89,6 +89,20 @@ impl Store {
         Ok(was_disabled)
     }
 
+    /// Takes the account out of rotation (`true`) or back in, keeping its usage and any limit. Returns whether it was
+    /// disabled before, so a repeat is a no-op the caller can name.
+    pub fn set_disabled_by_user(&self, id: &AccountId, disabled: bool) -> io::Result<bool> {
+        let mut was = false;
+        self.change(id, |usage| {
+            was = usage.disabled_by_user;
+            Usage {
+                disabled_by_user: disabled,
+                ..usage
+            }
+        })?;
+        Ok(was)
+    }
+
     /// Wrappers on one account change its file at once, so the read, edit and write hold that account's lock.
     /// The lock lives in its own file because the rename replaces the usage file.
     fn change(&self, id: &AccountId, edit: impl FnOnce(Usage) -> Usage) -> io::Result<()> {

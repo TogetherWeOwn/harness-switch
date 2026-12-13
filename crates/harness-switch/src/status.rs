@@ -49,6 +49,8 @@ pub struct AccountReport {
     pub deadline: Option<String>,
     pub blocked_until: Option<String>,
     pub disabled_since: Option<String>,
+    /// Taken out of rotation with `account disable`: no new or resumed session runs here.
+    pub disabled: bool,
     pub sessions: u32,
     pub options: Options,
     pub home: String,
@@ -140,6 +142,7 @@ pub fn report(
                 .filter(|&until| until > now)
                 .map(clock::rfc3339),
             disabled_since: usage.disabled_at.map(clock::rfc3339),
+            disabled: usage.disabled_by_user,
             sessions: census.get(id).map_or(0, |count| count.bound),
             options: options(account),
             home: account.home.display().to_string(),
@@ -205,8 +208,12 @@ fn windows_text(windows: &[WindowReport]) -> String {
         .join("; ")
 }
 
-fn options_text(options: &Options) -> String {
+fn options_text(account: &AccountReport) -> String {
+    let options = &account.options;
     let mut parts = Vec::new();
+    if account.disabled {
+        parts.push("disabled".to_owned());
+    }
     if options.priority != 0 {
         parts.push(format!("priority {}", options.priority));
     }
@@ -258,7 +265,7 @@ pub fn table(report: &Report) -> String {
                 .map_or_else(|| "-".to_owned(), |rank| rank.to_string()),
             account.account.clone(),
             match (&account.disabled_since, account.headroom_percent) {
-                (Some(_), _) => "disabled".to_owned(),
+                (Some(_), _) => "provider-disabled".to_owned(),
                 (None, Some(room)) => format!("{room:.0}%"),
                 (None, None) => "blocked".to_owned(),
             },
@@ -266,7 +273,7 @@ pub fn table(report: &Report) -> String {
             or_dash(account.deadline.as_deref()),
             or_dash(account.blocked_until.as_deref()),
             account.sessions.to_string(),
-            options_text(&account.options),
+            options_text(account),
             priming_text(&account.priming),
             account.home.clone(),
             match next {

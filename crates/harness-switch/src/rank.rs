@@ -143,9 +143,9 @@ pub fn can_continue(usage: &Usage, model: Option<&str>, now: i64) -> bool {
             .all(|(_, window)| window.used < 1.0)
 }
 
-/// Whether new sessions may start here: not cordoned and not past its end date.
+/// Whether new sessions may start here: not disabled, not cordoned and not past its end date.
 pub fn takes_new_sessions(cand: &Candidate<'_>, now: i64) -> bool {
-    !cand.cordon && cand.ends_at.is_none_or(|end| end > now)
+    !cand.usage.disabled_by_user && !cand.cordon && cand.ends_at.is_none_or(|end| end > now)
 }
 
 /// Indices of the accounts a new session may start on, best first. Blocked, disabled, cordoned and ended accounts are

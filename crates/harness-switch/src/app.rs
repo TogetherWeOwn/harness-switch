@@ -6,6 +6,7 @@ use crate::config::{self, CliSetup, Config};
 use crate::paths::Paths;
 use crate::sessions::Sessions;
 use crate::store::Store;
+use crate::usage::AccountId;
 use crate::{accounts, clock, help, launch, refresh, status};
 
 fn fail(message: impl std::fmt::Display, code: i32) -> i32 {
@@ -73,6 +74,89 @@ fn check_sign_in(adapter: &Adapter, paths: &Paths, config: &Config, name: &str) 
             adapter.program, adapter.name
         );
     }
+}
+
+/// The account `name` of `cli`'s pool, with that CLI's setup and state store.
+fn pool_account(
+    cli: &str,
+    name: &str,
+) -> Result<(&'static Adapter, CliSetup, Store, AccountId), i32> {
+    let adapter = adapter_named(cli)?;
+    let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
+    let setup = setup_for(adapter, &paths, &load_config(&paths)?)?;
+    let cli = adapter.name;
+    let Some(account) = setup.accounts.iter().find(|a| a.id.as_str() == name) else {
+        return Err(fail(
+            format!(
+                "account {name} is not in the [{cli}] pool; see `harness-switch account list {cli}`"
+            ),
+            1,
+        ));
+    };
+    let id = account.id.clone();
+    Ok((adapter, setup, Store::new(&paths.state_dir, cli), id))
+}
+
+/// `account disable` (`disabled`) and `account enable`. Only the user's own flag changes: the account's usage, any
+/// limit on it, a provider's disable, its config options and its home stay as they are, so a repeat is harmless.
+fn set_disabled(cli: &str, name: &str, disabled: bool) -> Result<i32, i32> {
+    let (adapter, setup, store, id) = pool_account(cli, name)?;
+    let cli = adapter.name;
+    let was = store
+        .set_disabled_by_user(&id, disabled)
+        .map_err(|e| fail(format!("cannot record account {name}: {e}"), 1))?;
+    let now = clock::now();
+    let state = if disabled { "disabled" } else { "enabled" };
+    if was == disabled {
+        eprintln!("harness-switch: account {name} was already {state}");
+    } else {
+        store.log(now, &format!("{state} account={name} by=user"));
+        eprintln!("harness-switch: account {name} is {state}");
+    }
+    let usage = store.load(&id);
+    if disabled {
+        eprintln!(
+            "harness-switch: new and resumed {cli} sessions skip it, running ones keep going; `harness-switch account \
+             enable {cli} {name}` brings it back"
+        );
+        if setup.accounts.iter().all(|a| store.load(&a.id).disabled()) {
+            eprintln!(
+                "harness-switch: every {cli} account is disabled now, so `harness-switch {cli}` starts nothing until \
+                 one is back"
+            );
+        }
+    } else if usage.disabled_at.is_some() {
+        eprintln!(
+            "harness-switch: its provider disabled it too, so nothing starts there until `harness-switch account \
+             restore {cli} {name}`"
+        );
+    } else if let Some(until) = usage.blocked_until.filter(|&until| until > now) {
+        eprintln!(
+            "harness-switch: its usage limit still holds until {}",
+            clock::rfc3339(until)
+        );
+    }
+    Ok(0)
+}
+
+/// `account restore`: lifts only the provider's disable, never the user's own.
+fn restore(cli: &str, name: &str) -> Result<i32, i32> {
+    let (adapter, _, store, id) = pool_account(cli, name)?;
+    if !store.restore(&id).map_err(|e| fail(e, 1))? {
+        eprintln!("harness-switch: account {name} was not disabled by its provider");
+        return Ok(0);
+    }
+    store.log(clock::now(), &format!("restore account={name}"));
+    if store.load(&id).disabled_by_user {
+        eprintln!(
+            "harness-switch: account {name} is no longer disabled by its provider, but you disabled it; \
+             `harness-switch account enable {cli} {name}` brings it back",
+            cli = adapter.name
+        );
+    } else {
+        eprintln!("harness-switch: account {name} can be picked again");
+    }
+    Ok(0)
 }
 
 pub fn run(argv: &[OsString]) -> i32 {
@@ -152,28 +236,7 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             }
             Ok(code)
         }
-        Command::AccountRestore { cli, name } => {
-            let adapter = adapter_named(&cli)?;
-            let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
-            let setup = setup_for(adapter, &paths, &load_config(&paths)?)?;
-            let Some(account) = setup.accounts.iter().find(|a| a.id.as_str() == name) else {
-                return Err(fail(
-                    format!(
-                        "account {name} is not in the [{}] pool; see `harness-switch account list {}`",
-                        adapter.name, adapter.name
-                    ),
-                    1,
-                ));
-            };
-            let store = Store::new(&paths.state_dir, adapter.name);
-            if !store.restore(&account.id).map_err(|e| fail(e, 1))? {
-                eprintln!("harness-switch: account {name} was not disabled");
-                return Ok(0);
-            }
-            store.log(clock::now(), &format!("restore account={name}"));
-            eprintln!("harness-switch: account {name} can be picked again");
-            Ok(0)
-        }
+        Command::AccountRestore { cli, name } => restore(&cli, &name),
         Command::AccountList { cli } => {
             let adapters = selected(cli.as_deref())?;
             let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
@@ -181,11 +244,16 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let mut code = 0;
             for adapter in adapters {
                 match setup_for(adapter, &paths, &config) {
-                    Ok(setup) => print!("{}", accounts::list(&setup)),
+                    Ok(setup) => {
+                        let store = Store::new(&paths.state_dir, adapter.name);
+                        print!("{}", accounts::list(&setup, &store));
+                    }
                     Err(failed) => code = failed,
                 }
             }
             Ok(code)
         }
+        Command::AccountDisable { cli, name } => set_disabled(&cli, &name, true),
+        Command::AccountEnable { cli, name } => set_disabled(&cli, &name, false),
     }
 }

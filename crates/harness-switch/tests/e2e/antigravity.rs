@@ -191,7 +191,7 @@ fn a_disabled_account_is_left_out_across_restarts_until_restored() {
     assert!(text(&later.stdout).contains("ok from acctB"));
     assert!(sandbox.fake_note("acctA.args").is_empty());
     let status = text(&run(&sandbox, &["status", "antigravity"]).stdout);
-    assert!(status.contains("disabled"), "{status}");
+    assert!(status.contains("provider-disabled"), "{status}");
 
     let restore = run(&sandbox, &["account", "restore", "antigravity", "acctA"]);
     assert_eq!(restore.status.code(), Some(0), "{}", text(&restore.stderr));
@@ -228,7 +228,9 @@ fn with_every_account_disabled_nothing_starts_and_the_error_says_so() {
     assert_eq!(again.status.code(), Some(1));
     let stderr = text(&again.stderr);
     assert!(
-        stderr.contains("every antigravity account is disabled by its provider"),
+        stderr.contains(
+            "every antigravity account is disabled (acctA by its provider, acctB by its provider)"
+        ),
         "{stderr}"
     );
     assert!(sandbox.fake_note("acctA.args").is_empty());

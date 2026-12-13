@@ -110,6 +110,7 @@ fn choose<'a>(
         Some(binding) if now - binding.seen_at >= setup.sticky_seconds => "cache-cold",
         Some(binding) => match setup.accounts.iter().position(|a| a.id == binding.account) {
             None => "account-gone",
+            Some(index) if usages[index].1.disabled() => "account-disabled",
             Some(index) if !rank::can_continue(&usages[index].1, model, now) => "account-spent",
             Some(index) => {
                 let account = &setup.accounts[index];
@@ -262,11 +263,22 @@ pub fn launch(
         priming(adapter, &args),
         clock::now(),
     ) else {
-        let names: Vec<_> = setup.accounts.iter().map(|a| a.id.as_str()).collect();
+        let why: Vec<_> = setup
+            .accounts
+            .iter()
+            .map(|account| {
+                let by = match store.load(&account.id).disabled_by_user {
+                    true => "you",
+                    false => "its provider",
+                };
+                format!("{} by {by}", account.id)
+            })
+            .collect();
         eprintln!(
-            "harness-switch: every {cli} account is disabled by its provider ({}), so nothing was started; once the \
-             provider restores one, run `harness-switch account restore {cli} <name>`",
-            names.join(", "),
+            "harness-switch: every {cli} account is disabled ({}), so nothing was started; `harness-switch account \
+             enable {cli} <name>` brings back one you disabled, and `harness-switch account restore {cli} <name>` one \
+             whose provider restored it",
+            why.join(", "),
             cli = adapter.name,
         );
         return 1;
@@ -426,9 +438,7 @@ mod tests {
                 priming,
                 now,
             )
-            .expect("an account")
-            .id
-            .as_str()
+            .map_or("-", |account| account.id.as_str())
         }
     }
 
@@ -518,6 +528,121 @@ mod tests {
                 .expect("block");
         }
         assert_eq!(world.start(None, Priming::Off, NOW), "spare");
+    }
+
+    #[test]
+    fn a_disabled_account_takes_no_session_while_a_cordoned_one_keeps_its_bound_sessions() {
+        let mut world = world("disabled", false);
+        let set = |world: &World, name, disabled| {
+            world
+                .store
+                .set_disabled_by_user(&AccountId::new(name), disabled)
+                .expect("set");
+        };
+        for session in [S1, S2] {
+            world
+                .sessions
+                .bind(session, &AccountId::new("busy"), NOW - 600)
+                .expect("bind");
+        }
+        set(&world, "busy", true);
+        seen(
+            &world.store,
+            "busy",
+            &[("five_hour", 0.5, NOW + 3600)],
+            NOW - 5,
+        );
+        assert_eq!(world.start(None, Priming::Off, NOW), "idle");
+        assert_eq!(
+            world.start(Some(S1), Priming::Off, NOW),
+            "idle",
+            "a bound session resumes elsewhere, even after a new usage reading"
+        );
+        set(&world, "busy", false);
+        world.setup.accounts[0].cordon = true;
+        assert_eq!(world.start(Some(S2), Priming::Off, NOW), "busy");
+        assert_eq!(world.start(None, Priming::Off, NOW), "idle");
+    }
+
+    #[test]
+    fn with_every_account_disabled_nothing_starts_and_enabling_lifts_no_limit() {
+        let world = world("all-disabled", false);
+        let set = |name, disabled| {
+            world
+                .store
+                .set_disabled_by_user(&AccountId::new(name), disabled)
+                .expect("set");
+        };
+        for (name, wait) in [("busy", 100), ("spare", 900)] {
+            let blocked = UsageUpdate {
+                blocked_until: Some(NOW + wait),
+                ..UsageUpdate::default()
+            };
+            world
+                .store
+                .update(&AccountId::new(name), blocked, NOW)
+                .expect("block");
+        }
+        set("busy", true);
+        set("idle", true);
+        assert_eq!(
+            world.start(None, Priming::Off, NOW),
+            "spare",
+            "the account that frees first is disabled, so it is not the fallback"
+        );
+        set("spare", true);
+        assert_eq!(world.start(None, Priming::Off, NOW), "-");
+        set("busy", false);
+        set("busy", false);
+        assert_eq!(
+            world.store.load(&AccountId::new("busy")).blocked_until,
+            Some(NOW + 100)
+        );
+        assert_eq!(world.start(None, Priming::Off, NOW + 101), "busy");
+    }
+
+    #[test]
+    fn enable_and_restore_each_lift_only_their_own_disable() {
+        let world = world("both-disables", false);
+        let busy = AccountId::new("busy");
+        world.sessions.bind(S1, &busy, NOW - 600).expect("bind");
+        world.store.disable(&busy, NOW).expect("provider");
+        world.store.set_disabled_by_user(&busy, true).expect("user");
+        assert_eq!(world.start(Some(S1), Priming::Off, NOW), "idle");
+        world
+            .store
+            .set_disabled_by_user(&busy, false)
+            .expect("enable");
+        assert_eq!(
+            world.start(None, Priming::Off, NOW),
+            "idle",
+            "still provider-disabled"
+        );
+        world.store.set_disabled_by_user(&busy, true).expect("user");
+        assert!(world.store.restore(&busy).expect("restore"));
+        assert_eq!(
+            world.start(None, Priming::Off, NOW),
+            "idle",
+            "still disabled by the user"
+        );
+        world
+            .store
+            .set_disabled_by_user(&busy, false)
+            .expect("enable");
+        assert_eq!(world.start(None, Priming::Off, NOW), "busy");
+
+        world.store.disable(&busy, NOW).expect("provider");
+        for name in ["idle", "spare"] {
+            world
+                .store
+                .set_disabled_by_user(&AccountId::new(name), true)
+                .expect("user");
+        }
+        assert_eq!(
+            world.start(None, Priming::Off, NOW),
+            "-",
+            "no fallback to either kind"
+        );
     }
 
     #[test]

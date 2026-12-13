@@ -39,6 +39,15 @@ harness-switch account restore antigravity work   # after its provider restored 
 
 `account add` creates a home under the app's data folder (`accounts/<cli>/<name>/`), links one folder of it to the folder the other accounts already share, or for the first account to that folder in the CLI's built-in home (`~/.codex`, `~/.gemini/antigravity-cli`, even when `CODEX_HOME` points elsewhere), so every account sees the same sessions (`sessions/` for Codex, `conversations/` and `brain/` for Antigravity, nothing else; Claude Code needs none, because its sessions stay in your own config), and runs the CLI's own login with that home (`claude auth login`, `codex login`, `agy` with no arguments). Run it again to sign the account in again.
 
+To take an account out of rotation for a while without signing it out:
+
+```sh
+harness-switch account disable claude work
+harness-switch account enable claude work
+```
+
+A disabled account takes no new session, and a session bound to it resumes on another account. Sessions already running there keep going. harness-switch starts nothing on it, usage checks included, until `account enable`. Its home, sign-in and config options stay as they are, so enabling needs no new sign-in, and a usage limit it is under still holds afterwards. Both commands work for every CLI and every account in the pool, `default` included, and repeating either one changes nothing. The choice is kept in the account's state file (`<state folder>/<cli>/<account>.json`), so it survives restarts. `account list` ends a disabled account's line with `disabled`, and `harness-switch status` shows `disabled` in its options. An account its provider disabled is a separate case, shown as `provider-disabled` and undone only by `account restore`: `account enable` never lifts the provider's disable, and `account restore` never lifts yours. When every account of a CLI is disabled, a start fails with an error rather than use one. `cordon = true` in the config is the gentler setting: it keeps new sessions off an account, but sessions bound to it still resume there.
+
 ### Antigravity accounts
 
 `harness-switch account add antigravity work` starts `agy` on the new, empty account. `agy` says it is not signed in and asks for a login method: pick `Google OAuth`. It opens your browser, or prints a Google sign-in link and waits for `authorization code...`; open the link, sign in with that account's Google login, and paste the code the page shows. Then leave `agy` with `/exit` or Ctrl-C twice. harness-switch then runs `agy usage --json` on the new account and says `account work is signed in` when `agy` reports its quota, or that it reports no usage when the sign-in did not finish. `harness-switch status antigravity` then shows the account's five-hour and weekly use.
@@ -99,6 +108,7 @@ Keep that folder off your `PATH`, or set `binary` under `[antigravity]` to the r
 
 - the account is blocked by a limit or a window it counts is 100% used (`reason=account-spent`),
 - the account left the config (`reason=account-gone`),
+- the account was disabled with `harness-switch account disable` (`reason=account-disabled`),
 - the session was idle for longer than `sticky_seconds`, the prompt-cache lifetime, so there is no cache left to keep (`reason=cache-cold`).
 
 Idle time is measured from the session's last sign of life that harness-switch sees. In stream-json mode that is every usage line and every finished turn. An interactive or plain `-p` start hands the terminal to the CLI, so its last sign of life is the start itself: a resume more than `sticky_seconds` after that start may be re-picked even though the session was busy.
@@ -118,7 +128,7 @@ A short throttle or an overloaded error never moves a session: only a spent usag
    - `fill-first`: config order.
 5. config order.
 
-When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only the `--model` it runs counts it; another model's full bucket does not rule an account out. When every account is blocked, the start uses the open account that unblocks first, so the CLI shows its own limit message. When every account is disabled, nothing starts and harness-switch says so on stderr.
+When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only the `--model` it runs counts it; another model's full bucket does not rule an account out. When every account is blocked, the start uses the open account that unblocks first, so the CLI shows its own limit message. A disabled account, by you or its provider, is never that fallback: when every account is disabled, nothing starts and harness-switch says so on stderr, naming who disabled each one.
 
 ```toml
 [claude]
@@ -139,7 +149,7 @@ cordon = true                     # no new sessions; sessions already here stay
 - Only a new session primes, or one idle for longer than `sticky_seconds`, logged as `reason=cache-cold`. A session with a warm prompt cache never moves for it. A start with `--continue`, `--resume` without a session id, or `--fork-session` primes only when harness-switch knows its cache is cold.
 - Only stream-json sessions prime, because only their usage lines show that the window started. A version check, the updater, an interactive start or `-p` with text output never primes.
 - An account is idle when the CLI's own readings say so. It never ran through harness-switch, or its short window reset and no reading came in since. Use outside stream-json sessions sends no reading, so such an account can look idle while its window runs. When Claude Code reports only the weekly window, as it does past the weekly warning, the short window counts as unknown and is not primed.
-- Blocked, cordoned and ended accounts, accounts below the top `priority`, and accounts whose weekly window is 90% used or more are never primed.
+- Blocked, disabled, cordoned and ended accounts, accounts below the top `priority`, and accounts whose weekly window is 90% used or more are never primed.
 - One priming pick per clock minute, and each account at most once an hour, so a burst of new sessions does not all land on idle accounts.
 
 Each pick, stay, priming pick and switch is one line in `<state folder>/claude.log` with the reason, the account's headroom and deadline, and, for a stay, what a new session would have got (`best-new=`). A priming pick reads `prime account=<name> reason=new ... instead-of=<the strategy's pick>`. `harness-switch status` shows each account's rank, deadline, bound sessions and short-window state, which is `running`, `idle` or `unknown`, with the minute of its last priming pick within the hour. It marks the account a new stream-json session would prime.
@@ -157,7 +167,7 @@ Each pick, stay, priming pick and switch is one line in `<state folder>/claude.l
     "accounts": [{
       "account": "work", "rank": 2, "headroom_percent": 80.0,
       "windows": [{"name": "five_hour", "used_percent": 20.0, "resets_at": "2026-12-08T10:00:00Z", "rolled_over": true}],
-      "deadline": "2026-12-12T10:00:00Z", "blocked_until": null, "disabled_since": null, "sessions": 1,
+      "deadline": "2026-12-12T10:00:00Z", "blocked_until": null, "disabled_since": null, "disabled": false, "sessions": 1,
       "options": {"priority": 0, "cordon": false, "ends_at": null},
       "home": "/srv/claude/work",
       "priming": {"short_window": "idle", "primed_at": null}
@@ -166,7 +176,7 @@ Each pick, stay, priming pick and switch is one line in `<state folder>/claude.l
 }
 ```
 
-`next.reason` is `rank` for the strategy's own pick. It is `prime` when the next new stream-json Claude session would prime that account; other starts still get the first-ranked account. `rank` is `null` for an account that takes no new session: blocked, disabled, full, cordoned or ended. `disabled_since` is when the provider disabled the account. When no CLI is named and one CLI's setup fails, its entry is left out of `clis`, the error goes to stderr, and the exit code is not 0.
+`next.reason` is `rank` for the strategy's own pick. It is `prime` when the next new stream-json Claude session would prime that account; other starts still get the first-ranked account. `rank` is `null` for an account that takes no new session: blocked, disabled, full, cordoned or ended. `disabled_since` is when the provider disabled the account; `disabled` is `true` for an account `harness-switch account disable` took out of rotation. When no CLI is named and one CLI's setup fails, its entry is left out of `clis`, the error goes to stderr, and the exit code is not 0.
 
 The numbers come only from the CLI's own output. When Claude Code runs with `--output-format stream-json`, it prints `rate_limit_event` lines with each window's used share and reset time. harness-switch copies those numbers to `<state folder>/claude/<account>.json` and passes the lines on with the numbers of all accounts together ([What your tool sees](#what-your-tool-sees)). It never asks a vendor for usage. Each start and switch is logged, without any stream content, to `<state folder>/claude.log`.
 
@@ -183,7 +193,7 @@ Switching needs `--input-format stream-json` and `--output-format stream-json`, 
 
 Claude Code also switches when it reports a 403 saying the subscription payment is past due. Other 403s pass through. The account is skipped for an hour while another account is available. After payment, the account can be picked again once that hour expires. Only a normal Claude Code session checks whether access is back. If payment is still overdue, the hour starts again.
 
-Antigravity switches when `agy` reports a 403 saying the service "has been disabled in this account for violation of Terms of Service". Other 403s pass through. Unlike a limit, this has no reset: the account is marked disabled in its state file and left out of every start, switch and `agy usage --json` check, across restarts, until you run `harness-switch account restore antigravity <name>` once Google restores its access. harness-switch never checks on its own whether access is back. `harness-switch status` shows the account as `disabled`. When every account is disabled, a start stops with an error instead of starting `agy`.
+Antigravity switches when `agy` reports a 403 saying the service "has been disabled in this account for violation of Terms of Service". Other 403s pass through. Unlike a limit, this has no reset: the account is marked disabled in its state file and left out of every start, switch and `agy usage --json` check, across restarts, until you run `harness-switch account restore antigravity <name>` once Google restores its access. harness-switch never checks on its own whether access is back. `harness-switch status` shows the account as `provider-disabled`. When every account is disabled, a start stops with an error instead of starting `agy`.
 
 If no account is left, your tool gets the CLI's own limit message, with the time the first account comes back, and harness-switch says on stderr that no other account can take the session.
 
@@ -235,7 +245,7 @@ Point the tool at `http://127.0.0.1:8318` with that key (`Authorization: Bearer 
 
 **Served (real data), in both `/v0/management` and `/v8/management`:**
 
-- `GET /auth-files` (v8: `/credentials`): one entry per account with `quota.signals` built from the recorded Claude five-hour and seven-day windows (`Anthropic-Ratelimit-Unified-5h-Utilization` and `-Reset`, and the `7d` pair), and for Antigravity `Antigravity-Quota-5h-Remaining-Fraction` and `-Reset`, and the `7d` pair. A window that has already reset is left out. A blocked account shows `unavailable`, `next_retry_after` and a cooldown. A disabled account shows `disabled` and `unavailable`, with no retry time. Supports `name`, `auth_index`, `page` and `page_size`.
+- `GET /auth-files` (v8: `/credentials`): one entry per account with `quota.signals` built from the recorded Claude five-hour and seven-day windows (`Anthropic-Ratelimit-Unified-5h-Utilization` and `-Reset`, and the `7d` pair), and for Antigravity `Antigravity-Quota-5h-Remaining-Fraction` and `-Reset`, and the `7d` pair. A window that has already reset is left out. A blocked account shows `unavailable`, `next_retry_after` and a cooldown. An account its provider disabled shows `disabled` and `unavailable`, with no retry time. An account taken out with `harness-switch account disable` shows `disabled: true` and `status: "disabled"`. Supports `name`, `auth_index`, `page` and `page_size`.
 - `POST /api-call` (v8: `/requests/api-call`) answers a usage read from recorded state and proxies nothing. Send `auth_index` from `auth-files`, `method` `GET` and a `url` whose path ends in `/usage`; the host is ignored and `header` and `data` are never read, so no token is needed. The reply is `{status_code, header, body}` with `body` a JSON string in the usage shape of the account's CLI: Claude `five_hour` and `seven_day` as `{utilization, resets_at}` (percent 0 to 100, RFC 3339), Codex `rate_limit.primary_window` and `secondary_window` as `{used_percent, reset_at}` (unix seconds). A window that has already reset reports `0` and no reset time, and a window never recorded is left out. An unknown `auth_index` is `404`.
 - `GET /config` (a minimal tree with no keys), `GET /debug` (v0), `GET /server/server-id` (v8, a stable UUID kept in the state folder), `GET /usage-statistics-enabled`.
 - `GET /management.html`, with no key as upstream does, from the file `ui_path` names. It is never downloaded. `GET /healthz`.

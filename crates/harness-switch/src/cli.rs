@@ -14,9 +14,11 @@ pub enum Command {
     AccountAdd { cli: String, name: String },
     AccountList { cli: Option<String> },
     AccountRestore { cli: String, name: String },
+    AccountDisable { cli: String, name: String },
+    AccountEnable { cli: String, name: String },
 }
 
-const USAGE: &str = "usage: harness-switch <cli> [args...] | status [<cli>] [--json] | account add <cli> <name> | account list [<cli>] | account restore <cli> <name> | help [<command>] | --version";
+const USAGE: &str = "usage: harness-switch <cli> [args...] | status [<cli>] [--json] | account add|disable|enable|restore <cli> <name> | account list [<cli>] | help [<command>] | --version";
 
 fn text(arg: Option<&OsString>) -> Result<Option<String>, String> {
     arg.map(|arg| {
@@ -112,6 +114,14 @@ pub fn parse(argv: &[OsString]) -> Result<Command, String> {
                 cli: text(rest.get(2))?,
             }),
             Some("restore") => Ok(Command::AccountRestore {
+                cli: required(rest.get(2))?,
+                name: required(rest.get(3))?,
+            }),
+            Some("disable") => Ok(Command::AccountDisable {
+                cli: required(rest.get(2))?,
+                name: required(rest.get(3))?,
+            }),
+            Some("enable") => Ok(Command::AccountEnable {
                 cli: required(rest.get(2))?,
                 name: required(rest.get(3))?,
             }),
@@ -220,6 +230,32 @@ mod tests {
                 name: "default".into()
             })
         );
+        assert_eq!(
+            parse(&argv(&[
+                "harness-switch",
+                "account",
+                "disable",
+                "codex",
+                "work"
+            ])),
+            Ok(Command::AccountDisable {
+                cli: "codex".into(),
+                name: "work".into()
+            })
+        );
+        assert_eq!(
+            parse(&argv(&[
+                "harness-switch",
+                "account",
+                "enable",
+                "agy",
+                "work"
+            ])),
+            Ok(Command::AccountEnable {
+                cli: "agy".into(),
+                name: "work".into()
+            })
+        );
     }
 
     #[test]
@@ -277,6 +313,8 @@ mod tests {
         assert!(parse(&argv(&["harness-switch", "account"])).is_err());
         assert!(parse(&argv(&["harness-switch", "account", "add", "claude"])).is_err());
         assert!(parse(&argv(&["harness-switch", "account", "restore", "agy"])).is_err());
+        assert!(parse(&argv(&["harness-switch", "account", "disable", "claude"])).is_err());
+        assert!(parse(&argv(&["harness-switch", "account", "enable"])).is_err());
         assert!(parse(&argv(&["harness-switch", "status", "claude", "codex"])).is_err());
         assert!(parse(&argv(&["harness-switch", "status", "--jsn"])).is_err());
     }

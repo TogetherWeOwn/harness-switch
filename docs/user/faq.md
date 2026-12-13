@@ -16,6 +16,10 @@ Claude Code, Codex and Antigravity (`agy`). Muse and Devin are planned. Claude C
 
 Run `harness-switch account add antigravity <name>`, sign in with that Google account in the `agy` window that opens, leave it with `/exit`, and check `harness-switch status antigravity`. On macOS and Windows only `agy`'s default account works, because `agy` keeps its sign-in in the system keychain there ([details](../../README.md#antigravity-accounts)).
 
+## How do I stop using an account for a while?
+
+Run `harness-switch account disable <cli> <name>`, and `harness-switch account enable <cli> <name>` to bring it back. No new or resumed session uses it in between, sessions already running there keep going, and its sign-in and settings stay, so there is nothing to sign in again. See [Set up accounts](../../README.md#set-up-accounts).
+
 ## What happens when an account hits its limit?
 
 In stream-json mode (T3 Code, the Agent SDK) the session moves to the next account and continues: your tool sees the reply stop and pick up again, in the same session, with no limit message. In other modes the CLI's limit message is shown and the next start uses another account. When every account is out, the limit message shows when the first account comes back, not when the last one used does. See [How switching works](../../README.md#how-switching-works).

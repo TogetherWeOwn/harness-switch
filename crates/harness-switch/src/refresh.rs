@@ -26,7 +26,7 @@ pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store) {
         .iter()
         .filter(|account| {
             let usage = store.load(&account.id);
-            usage.disabled_at.is_none() && now - usage.updated_at >= STALE_AFTER
+            !usage.disabled() && now - usage.updated_at >= STALE_AFTER
         })
         .collect();
     thread::scope(|scope| {

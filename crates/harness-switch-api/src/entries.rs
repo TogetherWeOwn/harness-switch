@@ -105,12 +105,14 @@ fn entry(cli: &str, account: &str, usage: &Usage, now: i64, generation: Generati
     quota.insert("signals".to_owned(), json!(signals));
 
     let blocked_until = usage.blocked_until.filter(|&until| until > now);
+    // A provider disable makes the account unavailable, like a limit. The user's own disable is upstream's
+    // `disabled` status, which leaves `unavailable` to say whether the account could serve.
     let disabled = usage.disabled_at.is_some();
     let unavailable = disabled || blocked_until.is_some();
-    let status_message = match (disabled, blocked_until) {
-        (true, _) => "disabled by the provider",
-        (false, Some(_)) => "usage limit reached",
-        (false, None) => "",
+    let status_message = match (disabled, usage.disabled_by_user, blocked_until) {
+        (true, _, _) => "disabled by the provider",
+        (false, false, Some(_)) => "usage limit reached",
+        _ => "",
     };
     let mut entry = json!({
         "id": id,
@@ -120,9 +122,13 @@ fn entry(cli: &str, account: &str, usage: &Usage, now: i64, generation: Generati
         "provider": cli,
         "label": account,
         "account_type": "oauth",
-        "status": if unavailable { "error" } else { "active" },
+        "status": match (usage.disabled_by_user, unavailable) {
+            (true, _) => "disabled",
+            (false, true) => "error",
+            (false, false) => "active",
+        },
         "status_message": status_message,
-        "disabled": disabled,
+        "disabled": disabled || usage.disabled_by_user,
         "unavailable": unavailable,
         "runtime_only": true,
         "source": "memory",
