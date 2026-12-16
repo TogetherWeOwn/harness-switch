@@ -457,6 +457,11 @@ fn billing_suspension(event: &serde_json::Value) -> bool {
     }
 }
 
+fn session_of(id: Option<&str>) -> Option<String> {
+    id.filter(|id| crate::sessions::is_session_id(id))
+        .map(str::to_owned)
+}
+
 fn classify(line: &[u8]) -> Signal {
     if contains(line, b"payment is past due")
         && let Ok(event) = serde_json::from_slice(line)
@@ -464,10 +469,7 @@ fn classify(line: &[u8]) -> Signal {
     {
         return Signal::BillingSuspended {
             turn_end: event["type"] == "result",
-            session: event["session_id"]
-                .as_str()
-                .filter(|id| crate::sessions::is_session_id(id))
-                .map(str::to_owned),
+            session: session_of(event["session_id"].as_str()),
         };
     }
     // A JSON string never holds an unescaped quote, so only a real result line starts like this.
@@ -490,7 +492,7 @@ fn classify(line: &[u8]) -> Signal {
                     .api_error_params
                     .and_then(|params| params.rate_limit_info)
                     .and_then(|info| info.blocked_until()),
-                session: None,
+                session: session_of(parsed.session_id.as_deref()),
             }
         }
         "system" if parsed.subtype.as_deref() == Some("init") => {
@@ -734,14 +736,14 @@ mod tests {
     }
 
     #[test]
-    fn limit_error_carries_the_reset_time() {
-        assert_eq!(
-            classify(ASSISTANT_LIMIT.as_bytes()),
-            Signal::LimitReached {
-                resets_at: Some(1_796_968_800),
-                session: None,
-            }
-        );
+    fn limit_error_carries_the_reset_time_and_only_a_valid_session_id() {
+        let limit = |session: Option<&str>| Signal::LimitReached {
+            resets_at: Some(1_796_968_800),
+            session: session.map(str::to_owned),
+        };
+        assert_eq!(classify(ASSISTANT_LIMIT.as_bytes()), limit(Some(SESSION)));
+        let invalid = ASSISTANT_LIMIT.replace(SESSION, "../not-a-session");
+        assert_eq!(classify(invalid.as_bytes()), limit(None));
     }
 
     #[test]

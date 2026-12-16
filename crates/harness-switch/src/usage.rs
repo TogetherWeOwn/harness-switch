@@ -97,11 +97,11 @@ pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now:
 pub struct Pool {
     /// Per window: the mean use over the accounts that report it, and its soonest reset still ahead.
     pub windows: BTreeMap<String, Window>,
-    /// When every account is blocked: when the first one unblocks.
+    /// When no account can take `model`'s work: when the first one can again, as [`crate::rank::free_at`] says.
     pub all_out_until: Option<i64>,
 }
 
-pub fn pool(accounts: &[(AccountId, Usage)], now: i64) -> Pool {
+pub fn pool(accounts: &[(AccountId, Usage)], model: Option<&str>, now: i64) -> Pool {
     let accounts: Vec<_> = accounts
         .iter()
         .filter(|(_, usage)| !usage.disabled())
@@ -130,26 +130,13 @@ pub fn pool(accounts: &[(AccountId, Usage)], now: i64) -> Pool {
         .collect();
     let all_out_until = accounts
         .iter()
-        .map(|(_, usage)| usage.blocked_until.filter(|&until| until > now))
+        .map(|(_, usage)| crate::rank::free_at(usage, model, now))
         .collect::<Option<Vec<_>>>()
         .and_then(|until| until.into_iter().min());
     Pool {
         windows,
         all_out_until,
     }
-}
-
-/// When every account is blocked: the one that unblocks first, so the user sees the real limit message. A disabled
-/// account never unblocks.
-pub fn soonest_unblocked(accounts: &[(AccountId, Usage)]) -> Option<AccountId> {
-    let mut best: Option<(&AccountId, i64)> = None;
-    for (id, usage) in accounts.iter().filter(|(_, usage)| !usage.disabled()) {
-        let until = usage.blocked_until.unwrap_or(i64::MIN);
-        if best.is_none_or(|(_, best_until)| until < best_until) {
-            best = Some((id, until));
-        }
-    }
-    best.map(|(id, _)| id.clone())
 }
 
 #[cfg(test)]
@@ -223,15 +210,6 @@ mod tests {
     }
 
     #[test]
-    fn soonest_unblocked_prefers_the_earliest_block_end() {
-        let all = accounts(&[
-            ("a", usage_with(&[], Some(NOW + 900))),
-            ("b", usage_with(&[], Some(NOW + 100))),
-        ]);
-        assert_eq!(soonest_unblocked(&all), Some(id("b")));
-    }
-
-    #[test]
     fn pool_averages_each_window_over_the_accounts_that_report_it() {
         let all = accounts(&[
             (
@@ -256,7 +234,7 @@ mod tests {
             ),
             ("unknown", Usage::default()),
         ]);
-        let pooled = pool(&all, NOW);
+        let pooled = pool(&all, None, NOW);
         assert_eq!(pooled.windows["five_hour"], window(0.4, NOW + 300));
         assert_eq!(pooled.windows["seven_day"], window(0.3, NOW + 9_000));
         assert_eq!(pooled.all_out_until, None);
@@ -266,10 +244,10 @@ mod tests {
     fn pool_is_out_only_when_every_account_is_blocked_and_then_shows_the_soonest_unblock() {
         let blocked = |until| usage_with(&[], Some(until));
         let all_out = accounts(&[("a", blocked(NOW + 900)), ("b", blocked(NOW + 100))]);
-        assert_eq!(pool(&all_out, NOW).all_out_until, Some(NOW + 100));
+        assert_eq!(pool(&all_out, None, NOW).all_out_until, Some(NOW + 100));
         let one_free = accounts(&[("a", blocked(NOW + 900)), ("b", blocked(NOW - 1))]);
-        assert_eq!(pool(&one_free, NOW).all_out_until, None);
-        assert_eq!(pool(&[], NOW), Pool::default());
+        assert_eq!(pool(&one_free, None, NOW).all_out_until, None);
+        assert_eq!(pool(&[], None, NOW), Pool::default());
     }
 
     #[test]

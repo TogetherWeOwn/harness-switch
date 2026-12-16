@@ -6,10 +6,10 @@ use std::process::Command;
 use crate::adapter::{self, Adapter};
 use crate::clock;
 use crate::config::{Account, CliSetup};
-use crate::rank::{self, Candidate};
+use crate::rank::{self, Candidate, Closed};
 use crate::sessions::{Census, Primes, Sessions};
 use crate::store::Store;
-use crate::usage::{self, AccountId, Usage};
+use crate::usage::{AccountId, Usage};
 use crate::{accounts, observe, refresh, supervise};
 
 /// The ranking's view of every account: its usage, options and recent starts.
@@ -89,6 +89,15 @@ fn priming(adapter: &Adapter, args: &[OsString]) -> Priming {
     }
 }
 
+/// Holds the pick lock of `sessions`' CLI, so the pick and its start marker are one step for every wrapper. Without
+/// the lock the pick still happens, as before the lock existed.
+pub fn hold_picks(sessions: &Sessions) -> Option<std::fs::File> {
+    sessions
+        .hold_picks()
+        .inspect_err(|error| eprintln!("harness-switch: cannot lock the account pick: {error}"))
+        .ok()
+}
+
 fn choose<'a>(
     setup: &'a CliSetup,
     store: &Store,
@@ -98,6 +107,7 @@ fn choose<'a>(
     priming: Priming,
     now: i64,
 ) -> Option<&'a Account> {
+    let _picking = hold_picks(sessions);
     let usages = store.load_all(&setup.accounts);
     let census = sessions.census(now, setup.sticky_seconds);
     let cands = candidates(setup, &usages, &census);
@@ -166,22 +176,23 @@ fn choose<'a>(
             }
         }
     }
-    if best.is_none() {
-        store.log(now, "no-account-left");
-    }
-    let open: Vec<_> = cands
-        .iter()
-        .filter(|cand| rank::takes_new_sessions(cand, now))
-        .map(|cand| (cand.id.clone(), cand.usage.clone()))
-        .collect();
-    let id = best
-        .or_else(|| usage::soonest_unblocked(&open))
-        .or_else(|| usage::soonest_unblocked(&usages))?;
+    // With no account free, the one that frees up first starts, so the CLI shows its own limit message.
+    let (id, free_at) = match best {
+        Some(id) => (id, String::new()),
+        None => {
+            store.log(now, "no-account-left");
+            let (index, at) = rank::soonest_free(&cands, model, now)?;
+            (
+                cands[index].id.clone(),
+                format!(" free-at={}", clock::rfc3339(at)),
+            )
+        }
+    };
     let account = setup.accounts.iter().find(|account| account.id == id)?;
     store.log(
         now,
         &format!(
-            "pick account={} reason={reason} strategy={} session={label} {}",
+            "pick account={} reason={reason} strategy={} session={label} {}{free_at}",
             account.id,
             setup.rules.strategy.name(),
             facts(setup, &usages, &account.id, model, now),
@@ -263,21 +274,19 @@ pub fn launch(
         priming(adapter, &args),
         clock::now(),
     ) else {
-        let why: Vec<_> = setup
-            .accounts
+        let now = clock::now();
+        let usages = store.load_all(&setup.accounts);
+        let why: Vec<_> = candidates(setup, &usages, &BTreeMap::new())
             .iter()
-            .map(|account| {
-                let by = match store.load(&account.id).disabled_by_user {
-                    true => "you",
-                    false => "its provider",
-                };
-                format!("{} by {by}", account.id)
+            .map(|cand| {
+                let reason = rank::closed(cand, now).map_or("open", Closed::reason);
+                format!("{} {reason}", cand.id)
             })
             .collect();
         eprintln!(
-            "harness-switch: every {cli} account is disabled ({}), so nothing was started; `harness-switch account \
-             enable {cli} <name>` brings back one you disabled, and `harness-switch account restore {cli} <name>` one \
-             whose provider restored it",
+            "harness-switch: no {cli} account takes new sessions ({}), so nothing was started; `harness-switch account \
+             enable {cli} <name>` brings back one you disabled, `harness-switch account restore {cli} <name>` one whose \
+             provider restored it, and the config's `cordon` and `ends_at` the others",
             why.join(", "),
             cli = adapter.name,
         );
@@ -528,6 +537,21 @@ mod tests {
                 .expect("block");
         }
         assert_eq!(world.start(None, Priming::Off, NOW), "spare");
+    }
+
+    #[test]
+    fn with_no_open_account_nothing_new_starts_but_a_warm_session_stays() {
+        let mut world = world("none-open", false);
+        world.setup.accounts[0].cordon = true;
+        world.setup.accounts[1].ends_at = Some(NOW - 1);
+        world.setup.accounts[2].cordon = true;
+        world
+            .sessions
+            .bind(S1, &AccountId::new("busy"), NOW - 600)
+            .expect("bind");
+        assert_eq!(world.start(None, Priming::Off, NOW), "-");
+        assert_eq!(world.start(Some(S2), Priming::Off, NOW), "-");
+        assert_eq!(world.start(Some(S1), Priming::Off, NOW), "busy");
     }
 
     #[test]
