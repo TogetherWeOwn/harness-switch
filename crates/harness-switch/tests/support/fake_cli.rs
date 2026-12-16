@@ -7,7 +7,8 @@
 //! from its environment or, as Claude Code applies it, from `settings.json` in its config folder. Like Claude Code, a
 //! stream-json turn appends its user line to
 //! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
-//! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `exit3` or `die`. As
+//! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `exit3` or `die`;
+//! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation. As
 //! Antigravity, `disabled` ends a print-mode turn with the 403 of an account its provider disabled.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
@@ -169,6 +170,10 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         .or_else(|| flag_value(args, "--resume"))
         .unwrap_or_default();
     let behavior = behavior_of(name, dir);
+    if behavior == "missing" && flag_value(args, "--resume").is_some() {
+        eprintln!("No conversation found with session ID: {session}");
+        return 1;
+    }
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         append(&dir.join(format!("{name}.stdin")), &line);
         if line.contains(r#""subtype":"initialize""#) {

@@ -250,8 +250,9 @@ fn disable_and_enable_move_an_account_out_of_rotation_and_back_for_every_cli() {
         assert_eq!(refused.status.code(), Some(1), "{cli}");
         assert!(refused.stdout.is_empty(), "{cli}: nothing started");
         assert!(
-            String::from_utf8_lossy(&refused.stderr)
-                .contains(&format!("every {cli} account is disabled")),
+            String::from_utf8_lossy(&refused.stderr).contains(&format!(
+                "no {cli} account takes new sessions (acctA disabled by you, acctB disabled by you)"
+            )),
             "{cli}"
         );
 

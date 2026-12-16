@@ -191,6 +191,78 @@ fn a_host_line_sent_after_a_switch_reaches_the_new_account() {
 }
 
 #[test]
+fn a_later_turn_returns_to_an_account_whose_limit_lifted_and_never_cycles() {
+    let sandbox = Sandbox::new("later-turn");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "limited");
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    assert_eq!(result_text(&host.seen), "ok from acctB");
+
+    // A running fake reads its behavior once, so a later turn's limit comes from its script.
+    let limited = [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of);
+    sandbox.seed("acctA", &[], Some(harness_switch::clock::now() - 1));
+    sandbox.set_behavior("acctA", "ok");
+    sandbox.set_script("acctB", &limited);
+    host.send(&user_message("Reply with just: two"));
+    host.read_until_type("result");
+    assert_eq!(result_text(&host.seen), "ok from acctA");
+
+    sandbox.set_script("acctA", &limited);
+    host.send(&user_message("Reply with just: three"));
+    host.read_until_type("result");
+    let (lines, status) = host.finish();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(
+        result_text(&lines),
+        "You've hit your weekly limit · resets Dec 11, 6am (UTC)"
+    );
+
+    let log = sandbox.decision_log();
+    let switches: Vec<_> = log
+        .lines()
+        .filter_map(|line| line.split_once(" switch from=").map(|(_, rest)| rest))
+        .map(|rest| rest.split(" session=").next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        switches,
+        ["acctA to=acctB", "acctB to=acctA", "acctA to=acctB"],
+        "{log}"
+    );
+    assert_eq!(log.matches("no-account-left").count(), 1, "{log}");
+    let a_stdin = sandbox.fake_note("acctA.stdin");
+    assert_eq!(
+        a_stdin.matches("Reply with just: ok").count(),
+        1,
+        "{a_stdin}"
+    );
+    assert!(!a_stdin.contains("Reply with just: two"), "{a_stdin}");
+    assert_eq!(
+        a_stdin.matches(r#""content":"continue""#).count(),
+        1,
+        "{a_stdin}"
+    );
+}
+
+#[test]
+fn a_resume_that_finds_no_conversation_ends_the_turn_with_the_limit() {
+    let sandbox = Sandbox::new("missing-conversation");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "limited");
+    sandbox.set_behavior("acctB", "missing");
+    let mut host = start(&sandbox);
+    host.read_until_type("assistant");
+    let (lines, status) = host.finish();
+    assert_eq!(status.code(), Some(1));
+    assert!(lines.contains(&line_of(ASSISTANT_LIMIT)), "{lines:#?}");
+    let log = sandbox.decision_log();
+    assert!(
+        log.contains(&format!("resume-failed account=acctB session={SESSION}")),
+        "{log}"
+    );
+}
+
+#[test]
 fn a_binding_a_cleanup_removed_comes_back_on_the_sessions_next_turn() {
     let sandbox = Sandbox::new("rebind");
     sandbox.write_config(&["acctA"]);
