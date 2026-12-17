@@ -15,7 +15,7 @@ use crate::proc;
 use crate::rank;
 use crate::sessions::Sessions;
 use crate::store::Store;
-use crate::usage::{self, AccountId, UsageUpdate};
+use crate::usage::{AccountId, UsageUpdate};
 
 // Billing has no quota reset. Retry independently of full model-specific windows.
 const BILLING_RETRY_SECONDS: i64 = 3600;
@@ -147,6 +147,7 @@ struct Supervisor<'a> {
     shared: Arc<Shared>,
     child: Child,
     account: AccountId,
+    /// Accounts this turn already ran on. A new turn starts over, so an account whose limit lifted can take it.
     tried: Vec<AccountId>,
     session: Option<String>,
     machine: Machine,
@@ -208,6 +209,8 @@ impl Supervisor<'_> {
         let mut out = io::stdout().lock();
         let mut line = Vec::new();
         let mut billing_reported = false;
+        // The limit lines of the last switch, until the new account shows the host anything.
+        let mut unresumed: Option<Vec<Vec<u8>>> = None;
         loop {
             line.clear();
             if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
@@ -238,6 +241,7 @@ impl Supervisor<'_> {
             };
             let delivered = match self.machine.step(signal, std::mem::take(&mut line)) {
                 Step::Forward(lines) => {
+                    unresumed = None;
                     if let Some(id) = answered {
                         lock(&self.shared.link)
                             .replay
@@ -249,12 +253,14 @@ impl Supervisor<'_> {
                 Step::Hold | Step::Drop => Ok(()),
                 Step::Switch { held, cause } => match self.switch(cause) {
                     Some(switched) => {
+                        unresumed = Some(held);
                         billing_reported = false;
                         self.machine.swallow(switched.replayed);
                         reader = switched.reader;
                         Ok(())
                     }
                     None => {
+                        unresumed = None;
                         lock(&self.shared.link).replay.pending.clear();
                         self.emit(&mut out, &held)
                     }
@@ -265,7 +271,23 @@ impl Supervisor<'_> {
                 return 1;
             }
         }
-        let released = self.machine.take_held();
+        let mut released = self.machine.take_held();
+        if let Some(mut held) = unresumed {
+            // The new account stopped before it showed anything, as when the CLI finds no saved conversation to resume.
+            // The host gets the limit that ended the turn, so it can send the turn again.
+            let session = self.session.as_deref().unwrap_or("-");
+            self.store.log(
+                clock::now(),
+                &format!("resume-failed account={} session={session}", self.account),
+            );
+            eprintln!(
+                "harness-switch: {} ended before it resumed session {session}, so this turn ends with the usage limit; \
+                 send it again to retry",
+                self.account
+            );
+            held.append(&mut released);
+            released = held;
+        }
         if self.emit(&mut out, &released).is_err() {
             proc::terminate(&mut self.child);
             return 1;
@@ -274,7 +296,10 @@ impl Supervisor<'_> {
     }
 
     fn emit(&self, out: &mut impl Write, lines: &[Vec<u8>]) -> io::Result<()> {
-        let view = || self.store.view(&self.setup.accounts, &self.account);
+        let view = || {
+            self.store
+                .view(&self.setup.accounts, &self.account, self.model.as_deref())
+        };
         for line in lines {
             let rewritten = (self.adapter.rewrite)(line, &view);
             out.write_all(rewritten.as_deref().unwrap_or(line))?;
@@ -291,24 +316,40 @@ impl Supervisor<'_> {
             }
             Signal::Rejected(update) => self.update_usage(update.clone()),
             Signal::SessionId(session)
-            | Signal::LimitReached {
+            | Signal::Response {
+                session: Some(session),
+                ..
+            } => {
+                self.session = Some(session.clone());
+                self.bind();
+            }
+            // A limit can come before the line that names the session. Its own session id fills that gap, but never
+            // replaces the session the start or the CLI already named.
+            Signal::LimitReached {
                 session: Some(session),
                 ..
             }
             | Signal::Disabled {
                 session: Some(session),
             } => {
-                self.session = Some(session.clone());
+                match &self.session {
+                    None => self.session = Some(session.clone()),
+                    Some(known) if known != session => self.store.log(
+                        clock::now(),
+                        &format!(
+                            "session-kept account={} session={known} limit-named={session}",
+                            self.account
+                        ),
+                    ),
+                    Some(_) => {}
+                }
                 self.bind();
             }
-            Signal::Response {
-                session: Some(session),
-                ..
-            } => {
-                self.session = Some(session.clone());
+            Signal::TurnEnd => {
+                self.tried = vec![self.account.clone()];
                 self.bind();
             }
-            Signal::TurnEnd | Signal::Response { .. } => self.bind(),
+            Signal::Response { .. } => self.bind(),
             _ => {}
         }
     }
@@ -337,21 +378,19 @@ impl Supervisor<'_> {
                 now,
                 &format!("switch-skipped account={} reason=no-session", self.account),
             );
+            eprintln!(
+                "harness-switch: {} hit its limit before {} named a valid session id, so the session cannot move to \
+                 another account; send the turn again to retry",
+                self.account, self.adapter.name
+            );
             return None;
         };
-        let usages = self.store.load_all(&self.setup.accounts);
-        let census = self.sessions.census(now, self.setup.sticky_seconds);
-        let cands = launch::candidates(self.setup, &usages, &census);
-        let picked = rank::pick(
-            &cands,
-            &self.setup.rules,
-            self.model.as_deref(),
-            now,
-            &self.tried,
-        );
-        let Some(next_id) = picked.cloned() else {
+        let Some(next_id) = self.reserve(now) else {
             self.store.log(now, "no-account-left");
-            let free_at = usage::pool(&usages, now)
+            let free_at = self
+                .store
+                .view(&self.setup.accounts, &self.account, self.model.as_deref())
+                .pool
                 .all_out_until
                 .map_or_else(String::new, |at| {
                     format!("; the first account frees up at {}", clock::rfc3339(at))
@@ -409,15 +448,33 @@ impl Supervisor<'_> {
 
         self.shared.pid.store(spawned.child.id(), Ordering::SeqCst);
         self.child = spawned.child;
-        if let Err(error) = self.sessions.started(&next_id, now) {
-            eprintln!("harness-switch: cannot record the session start: {error}");
-        }
         self.account = next_id;
         self.bind();
         Some(Switched {
             reader: BufReader::new(spawned.stdout),
             replayed,
         })
+    }
+
+    /// The best account this turn has not tried, with its start recorded under the pick lock, so switches and launches
+    /// that pick at once see each other.
+    fn reserve(&self, now: i64) -> Option<AccountId> {
+        let _picking = launch::hold_picks(self.sessions);
+        let usages = self.store.load_all(&self.setup.accounts);
+        let census = self.sessions.census(now, self.setup.sticky_seconds);
+        let cands = launch::candidates(self.setup, &usages, &census);
+        let next = rank::pick(
+            &cands,
+            &self.setup.rules,
+            self.model.as_deref(),
+            now,
+            &self.tried,
+        )
+        .cloned()?;
+        if let Err(error) = self.sessions.started(&next, now) {
+            eprintln!("harness-switch: cannot record the session start: {error}");
+        }
+        Some(next)
     }
 }
 

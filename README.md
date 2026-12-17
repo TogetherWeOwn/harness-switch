@@ -121,14 +121,14 @@ A short throttle or an overloaded error never moves a session: only a spent usag
 
 1. `priority`, lowest first;
 2. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. When every account is over it, this step is skipped;
-3. storm control: an account that took `storm_starts_per_minute` starts (new, resumed or switched sessions) in the last minute goes behind the others, so a burst of sessions moved off a spent account spreads out instead of landing on one fresh account at once;
+3. storm control: an account that took `storm_starts_per_minute` starts (new, resumed or switched sessions) in the last minute goes behind the others, so a burst of sessions moved off a spent account spreads out instead of landing on one fresh account at once. Starts at the same moment take turns to pick, so each one counts the others;
 4. the `strategy`:
    - `drain-soonest` (default): earliest deadline first. The deadline is the weekly reset, or `ends_at` when that comes first. Weekly usage that would expire unspent is spent first. Accounts with no weekly reading come after known ones.
    - `most-headroom`: the most usage left on the tightest window.
    - `fill-first`: config order.
 5. config order.
 
-When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only the `--model` it runs counts it; another model's full bucket does not rule an account out. When every account is blocked, the start uses the open account that unblocks first, so the CLI shows its own limit message. A disabled account, by you or its provider, is never that fallback: when every account is disabled, nothing starts and harness-switch says so on stderr, naming who disabled each one.
+When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only the `--model` it runs counts it; another model's full bucket does not rule an account out. When every open account is blocked or full, the start uses the one that frees up first, so the CLI shows its own limit message, with that same time. An account frees up when its block ends and each full window that limits the model has reset, whichever comes last. A disabled, cordoned or ended account is never that fallback: when no account takes new sessions, nothing starts and harness-switch says so on stderr, naming why for each one. A session already bound to a cordoned or ended account still resumes there.
 
 ```toml
 [claude]
@@ -187,7 +187,7 @@ Codex prints the same facts in two places harness-switch reads: `codex app-serve
 Switching needs `--input-format stream-json` and `--output-format stream-json`, the mode T3 Code and the Agent SDK use. When the CLI reports that the account hit its usage limit:
 
 1. harness-switch holds the limit messages back from your tool and stops the CLI.
-2. It starts the CLI on the best account not yet tried, ranked as for a new session, with `--resume <session id>`, and binds the session to it.
+2. It starts the CLI on the best account this turn has not run on, ranked as for a new session, with `--resume <session id>`, and binds the session to it. A later turn starts over, so an account whose limit has lifted can take it again. Within one turn each account is tried once, so a limit that persists never cycles. The session id comes from the CLI's own lines, or from the limit line when the limit comes first. Without a valid one, the session stays and harness-switch says so on stderr.
 3. It replays your tool's setup messages (`initialize` and later model or permission changes), drops the duplicate replies, and sends the message `continue`.
 4. The answer streams to your tool as if nothing happened, in the same session.
 
@@ -195,7 +195,7 @@ Claude Code also switches when it reports a 403 saying the subscription payment 
 
 Antigravity switches when `agy` reports a 403 saying the service "has been disabled in this account for violation of Terms of Service". Other 403s pass through. Unlike a limit, this has no reset: the account is marked disabled in its state file and left out of every start, switch and `agy usage --json` check, across restarts, until you run `harness-switch account restore antigravity <name>` once Google restores its access. harness-switch never checks on its own whether access is back. `harness-switch status` shows the account as `provider-disabled`. When every account is disabled, a start stops with an error instead of starting `agy`.
 
-If no account is left, your tool gets the CLI's own limit message, with the time the first account comes back, and harness-switch says on stderr that no other account can take the session.
+If no account is left, your tool gets the CLI's own limit message, with the time the first account comes back, and harness-switch says on stderr that no other account can take the session. If the new account's CLI stops before it shows anything, as when it finds no saved conversation to resume, your tool gets the limit message instead and harness-switch names the session on stderr.
 
 Antigravity switches in print mode with json or stream-json output (`agy -p <prompt> --output-format stream-json`). Every account shares `conversations/` and `brain/`, so on `agy`'s quota message harness-switch stops `agy`, marks the account blocked, and starts the same command on the best account not yet tried with `--conversation <id>`: the turn that hit the limit runs again in the same conversation. Your tool sees the cut-off output, then a second `init` event and the rerun. With `--input-format stream-json` harness-switch cannot tell which message the limit stopped, so that mode only marks the account blocked, as a text-output start does.
 

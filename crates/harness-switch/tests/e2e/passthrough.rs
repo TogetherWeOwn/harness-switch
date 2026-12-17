@@ -643,3 +643,29 @@ fn a_claude_too_old_to_keep_the_sign_in_apart_is_not_started_on_an_added_account
     assert!(String::from_utf8_lossy(&output.stderr).contains("2.1.144 or newer"));
     assert!(sandbox.fake_note("acctA.args").is_empty());
 }
+
+#[test]
+fn starts_at_the_same_moment_spread_at_the_storm_threshold() {
+    for (threshold, starts, expected) in [(1, 2, [1, 1]), (4, 5, [4, 1])] {
+        let sandbox = Sandbox::new("simultaneous");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let config = std::fs::read_to_string(&sandbox.config).expect("config");
+        sandbox.write_raw_config(&format!(
+            "{config}strategy = 'fill-first'\nprime_idle_windows = false\nstorm_starts_per_minute = {threshold}\n"
+        ));
+        let gate = std::sync::Barrier::new(starts);
+        std::thread::scope(|scope| {
+            for _ in 0..starts {
+                scope.spawn(|| {
+                    let mut command = sandbox.wrapper(&[]);
+                    command.args(["claude", "-p", "hi"]);
+                    gate.wait();
+                    command.output().expect("run wrapper")
+                });
+            }
+        });
+        let log = sandbox.decision_log();
+        let picks = |name| log.matches(&format!(" pick account={name} ")).count();
+        assert_eq!([picks("acctA"), picks("acctB")], expected, "{log}");
+    }
+}

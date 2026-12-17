@@ -51,7 +51,7 @@ impl Store {
 
     /// What the host may see of `accounts` together, for a line from `own`. The pool holds the accounts new work can
     /// go to, so a cordoned, ended or disabled account neither adds usage nor keeps the pool from being out.
-    pub fn view(&self, accounts: &[Account], own: &AccountId) -> View {
+    pub fn view(&self, accounts: &[Account], own: &AccountId, model: Option<&str>) -> View {
         let now = clock::now();
         let open: Vec<_> = accounts
             .iter()
@@ -59,7 +59,7 @@ impl Store {
             .map(|account| (account.id.clone(), self.load(&account.id)))
             .collect();
         View {
-            pool: usage::pool(&open, now),
+            pool: usage::pool(&open, model, now),
             own: self.load(own),
             now,
         }

@@ -143,9 +143,68 @@ pub fn can_continue(usage: &Usage, model: Option<&str>, now: i64) -> bool {
             .all(|(_, window)| window.used < 1.0)
 }
 
+/// Why new sessions may not start on an account, whatever its usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    DisabledByUser,
+    DisabledByProvider,
+    Cordoned,
+    Ended,
+}
+
+impl Closed {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::DisabledByUser => "disabled by you",
+            Self::DisabledByProvider => "disabled by its provider",
+            Self::Cordoned => "cordoned",
+            Self::Ended => "past its ends_at",
+        }
+    }
+}
+
+pub fn closed(cand: &Candidate<'_>, now: i64) -> Option<Closed> {
+    if cand.usage.disabled_by_user {
+        Some(Closed::DisabledByUser)
+    } else if cand.usage.disabled_at.is_some() {
+        Some(Closed::DisabledByProvider)
+    } else if cand.cordon {
+        Some(Closed::Cordoned)
+    } else if cand.ends_at.is_some_and(|end| end <= now) {
+        Some(Closed::Ended)
+    } else {
+        None
+    }
+}
+
 /// Whether new sessions may start here: not disabled, not cordoned and not past its end date.
 pub fn takes_new_sessions(cand: &Candidate<'_>, now: i64) -> bool {
-    !cand.usage.disabled_by_user && !cand.cordon && cand.ends_at.is_none_or(|end| end > now)
+    closed(cand, now).is_none()
+}
+
+/// When a new session could run here again: the end of a live block or the latest reset among the full windows that
+/// limit `model`, whichever comes later. `None` when nothing holds the account back now.
+pub fn free_at(usage: &Usage, model: Option<&str>, now: i64) -> Option<i64> {
+    let block = usage.blocked_until.filter(|&until| until > now);
+    let full = live(usage, model, now)
+        .filter(|(_, window)| window.used >= 1.0)
+        .map(|(_, window)| window.resets_at)
+        .max();
+    block.max(full)
+}
+
+/// When no account a new session may use has room: the one that frees up first, and when. Ties go by config order.
+pub fn soonest_free(
+    cands: &[Candidate<'_>],
+    model: Option<&str>,
+    now: i64,
+) -> Option<(usize, i64)> {
+    cands
+        .iter()
+        .enumerate()
+        .filter(|(_, cand)| takes_new_sessions(cand, now))
+        .map(|(index, cand)| (index, free_at(cand.usage, model, now).unwrap_or(now)))
+        .min_by_key(|&(index, at)| (at, index))
 }
 
 /// Indices of the accounts a new session may start on, best first. Blocked, disabled, cordoned and ended accounts are
@@ -488,6 +547,92 @@ mod tests {
             None,
             NOW
         ));
+    }
+
+    #[test]
+    fn with_no_room_anywhere_the_account_that_frees_first_is_used_and_shown() {
+        let full = |resets_at| usage(&[("seven_day", 1.0, resets_at)], None);
+        let blocked = |until| usage(&[], Some(until));
+        for (why, a, b, expected) in [
+            (
+                "full windows",
+                full(NOW + 9_900),
+                full(NOW + 3_100),
+                ("b", NOW + 3_100),
+            ),
+            (
+                "reversed",
+                full(NOW + 3_100),
+                full(NOW + 9_900),
+                ("a", NOW + 3_100),
+            ),
+            (
+                "blocks",
+                blocked(NOW + 9_900),
+                blocked(NOW + 3_100),
+                ("b", NOW + 3_100),
+            ),
+            (
+                "a full window outlasts the block",
+                usage(&[("seven_day", 1.0, NOW + 9_900)], Some(NOW + 100)),
+                blocked(NOW + 3_100),
+                ("b", NOW + 3_100),
+            ),
+            (
+                "an expired full window holds nothing",
+                usage(&[("seven_day", 1.0, NOW - 5)], Some(NOW + 200)),
+                full(NOW + 3_100),
+                ("a", NOW + 200),
+            ),
+            (
+                "another model's bucket holds nothing",
+                usage(
+                    &[
+                        ("seven_day_sonnet", 1.0, NOW + 9_900),
+                        ("five_hour", 1.0, NOW + 100),
+                    ],
+                    None,
+                ),
+                full(NOW + 3_100),
+                ("a", NOW + 100),
+            ),
+        ] {
+            let pool = Pool::new(vec![("a", a), ("b", b)]);
+            let cands = pool.cands();
+            let model = Some("claude-opus-5-5");
+            assert_eq!(
+                pick(&cands, &Rules::default(), model, NOW, &[]),
+                None,
+                "{why}"
+            );
+            let (index, at) = soonest_free(&cands, model, NOW).expect(why);
+            assert_eq!((cands[index].id.as_str(), at), expected, "{why}");
+            let accounts: Vec<_> = pool
+                .ids
+                .iter()
+                .cloned()
+                .zip(pool.usages.iter().cloned())
+                .collect();
+            let shown = crate::usage::pool(&accounts, model, NOW).all_out_until;
+            assert_eq!(
+                shown,
+                Some(at),
+                "{why}: the limit message shows the same time"
+            );
+        }
+        let pool = Pool::new(vec![("a", full(NOW + 100)), ("b", full(NOW + 3_100))]);
+        let mut cands = pool.cands();
+        cands[0].cordon = true;
+        assert_eq!(
+            soonest_free(&cands, None, NOW).map(|(index, _)| index),
+            Some(1)
+        );
+        cands[1].ends_at = Some(NOW);
+        assert_eq!(
+            soonest_free(&cands, None, NOW),
+            None,
+            "never a closed account"
+        );
     }
 
     fn read_at(mut usage: Usage, updated_at: i64) -> Usage {

@@ -8,6 +8,9 @@
 //! id, so storm control sees a burst of starts before any of them has a session id.
 //!
 //! A priming pick claims its minute in `<state>/<cli>-sessions/primes/<minute>.prime`, holding the account id.
+//!
+//! Every pick holds `<state>/<cli>-sessions/.pick.lock` from reading the starts to writing its own, so wrappers that
+//! start at once each see the others' picks.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -80,6 +83,19 @@ impl Sessions {
                 seen_at: now,
             },
         )
+    }
+
+    /// Holds this CLI's pick lock until the returned file drops. The operating system releases it when its holder dies,
+    /// so a crashed wrapper never keeps others waiting.
+    pub fn hold_picks(&self) -> io::Result<fs::File> {
+        fs::create_dir_all(&self.dir)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join(".pick.lock"))?;
+        file.lock()?;
+        Ok(file)
     }
 
     /// Records one session start on `account`, for storm control.

@@ -96,6 +96,7 @@ pub fn run(
     };
     proc::forward_signals(Arc::new(AtomicU32::new(child.id())));
 
+    let model = crate::adapter::model_arg(args);
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
@@ -105,7 +106,9 @@ pub fn run(
             break;
         }
         record(store, account, (adapter.classify)(&line));
-        let rewritten = (adapter.rewrite)(&line, &|| store.view(&setup.accounts, &account.id));
+        let rewritten = (adapter.rewrite)(&line, &|| {
+            store.view(&setup.accounts, &account.id, model.as_deref())
+        });
         let shown = rewritten.as_deref().unwrap_or(&line);
         if out.write_all(shown).and_then(|()| out.flush()).is_err() {
             proc::terminate(&mut child);

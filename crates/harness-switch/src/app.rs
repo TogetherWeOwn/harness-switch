@@ -119,10 +119,15 @@ fn set_disabled(cli: &str, name: &str, disabled: bool) -> Result<i32, i32> {
             "harness-switch: new and resumed {cli} sessions skip it, running ones keep going; `harness-switch account \
              enable {cli} {name}` brings it back"
         );
-        if setup.accounts.iter().all(|a| store.load(&a.id).disabled()) {
+        let usages = store.load_all(&setup.accounts);
+        let cands = launch::candidates(&setup, &usages, &Default::default());
+        if !cands
+            .iter()
+            .any(|cand| crate::rank::takes_new_sessions(cand, now))
+        {
             eprintln!(
-                "harness-switch: every {cli} account is disabled now, so `harness-switch {cli}` starts nothing until \
-                 one is back"
+                "harness-switch: no {cli} account takes new sessions now, so `harness-switch {cli}` starts nothing \
+                 new until one is back"
             );
         }
     } else if usage.disabled_at.is_some() {

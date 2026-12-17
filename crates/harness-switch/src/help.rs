@@ -133,11 +133,11 @@ starts nothing on it, usage checks included, until `account enable`. Its
 home, sign-in and config options stay, so enabling needs no new sign-in, and
 a usage limit it is under still holds after it. The choice is kept in the
 state folder, so it survives restarts, and repeating either command changes
-nothing. With every account of a CLI disabled, a start fails with an error
-instead of using one. `cordon = true` in the config is the gentler setting:
-no new sessions, but sessions bound to the account still resume there. A
-provider's disable is separate: `account enable` does not undo it, and
-`account restore` does not undo yours.
+nothing. With no account of a CLI taking new sessions, a start fails with
+an error instead of using one. `cordon = true` in the config is the gentler
+setting: no new sessions, but sessions bound to the account still resume
+there. A provider's disable is separate: `account enable` does not undo it,
+and `account restore` does not undo yours.
 
 Examples:
   harness-switch account disable claude work

@@ -229,7 +229,7 @@ fn with_every_account_disabled_nothing_starts_and_the_error_says_so() {
     let stderr = text(&again.stderr);
     assert!(
         stderr.contains(
-            "every antigravity account is disabled (acctA by its provider, acctB by its provider)"
+            "no antigravity account takes new sessions (acctA disabled by its provider, acctB disabled by its provider)"
         ),
         "{stderr}"
     );
