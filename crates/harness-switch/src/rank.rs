@@ -100,7 +100,7 @@ fn live<'u>(
 }
 
 fn is_out(usage: &Usage, now: i64) -> bool {
-    usage.disabled_at.is_some() || usage.blocked_until.is_some_and(|until| until > now)
+    usage.disabled() || usage.blocked_until.is_some_and(|until| until > now)
 }
 
 /// Remaining fraction of the tightest window that limits `model`, or `None` while the account is blocked or disabled.
@@ -436,13 +436,20 @@ mod tests {
         assert_eq!(first(&cands, &Rules::default()).as_deref(), Some("fresh"));
         let blocked = Pool::new(vec![("a", usage(&[], Some(NOW + 1)))]);
         assert_eq!(first(&blocked.cands(), &Rules::default()), None);
-        let disabled = Usage {
+        let by_provider = Usage {
             disabled_at: Some(NOW - DAY),
             ..usage(&[], None)
         };
-        assert!(!can_continue(&disabled, None, NOW));
-        let disabled = Pool::new(vec![("a", disabled)]);
-        assert_eq!(first(&disabled.cands(), &Rules::default()), None);
+        let by_user = Usage {
+            disabled_by_user: true,
+            ..usage(&[], None)
+        };
+        for disabled in [by_provider, by_user] {
+            assert!(!can_continue(&disabled, None, NOW), "{disabled:?}");
+            assert_eq!(headroom(&disabled, None, NOW), None, "{disabled:?}");
+            let disabled = Pool::new(vec![("a", disabled)]);
+            assert_eq!(first(&disabled.cands(), &Rules::default()), None);
+        }
     }
 
     #[test]

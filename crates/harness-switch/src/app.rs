@@ -56,11 +56,17 @@ fn check_sign_in(adapter: &Adapter, paths: &Paths, config: &Config, name: &str) 
         return;
     };
     let store = Store::new(&paths.state_dir, adapter.name);
-    if store.load(&account.id).disabled_at.is_some() {
-        eprintln!(
-            "harness-switch: account {name} stays disabled; once its provider restores it, run `harness-switch account restore {} {name}`",
-            adapter.name
-        );
+    let usage = store.load(&account.id);
+    if usage.disabled() {
+        let cli = adapter.name;
+        let next = if usage.disabled_by_user {
+            format!("run `harness-switch account enable {cli} {name}` to use it again")
+        } else {
+            format!(
+                "once its provider restores it, run `harness-switch account restore {cli} {name}`"
+            )
+        };
+        eprintln!("harness-switch: account {name} stays disabled; {next}");
         return;
     }
     if refresh::account_now(adapter, &setup, &store, account) {
