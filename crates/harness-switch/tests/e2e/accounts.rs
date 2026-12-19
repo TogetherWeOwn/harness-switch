@@ -237,7 +237,20 @@ fn disable_and_enable_move_an_account_out_of_rotation_and_back_for_every_cli() {
         let accounts = &status["clis"][0]["accounts"];
         assert_eq!(accounts[0]["disabled"], true, "{cli}");
         assert_eq!(accounts[0]["rank"], serde_json::Value::Null, "{cli}");
+        assert_eq!(
+            accounts[0]["headroom_percent"],
+            serde_json::Value::Null,
+            "{cli}: a launch refuses it, so status shows no room"
+        );
         assert_eq!(accounts[1]["disabled"], false, "{cli}");
+        assert!(accounts[1]["headroom_percent"].is_number(), "{cli}");
+        let table = String::from_utf8_lossy(&run(&sandbox, &["status", cli]).stdout).into_owned();
+        let headroom = table
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .find(|cells| cells.get(1) == Some(&"acctA"))
+            .and_then(|cells| cells.get(2).map(|cell| (*cell).to_owned()));
+        assert_eq!(headroom.as_deref(), Some("disabled"), "{cli}: {table}");
         assert_eq!(picked(), "acct=acctB", "{cli}");
         assert_eq!(
             sandbox.usage_of("acctA").updated_at,

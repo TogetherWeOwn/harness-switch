@@ -288,6 +288,31 @@ fn account_add_signs_in_with_agy_shares_conversations_and_checks_the_sign_in() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn signing_in_again_runs_no_usage_check_on_an_account_the_user_disabled() {
+    let sandbox = Sandbox::for_cli("agy-add-disabled", "antigravity");
+    sandbox.install_fake_as("agy");
+    let add = || run(&sandbox, &["account", "add", "antigravity", "work"]);
+    add();
+    assert!(sandbox.fake_note("work.args").contains("usage"));
+    run(&sandbox, &["account", "disable", "antigravity", "work"]);
+
+    let again = add();
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
+    assert!(!sandbox.fake_note("work.args").contains("usage"));
+    assert!(
+        text(&again.stderr).contains("harness-switch account enable antigravity work"),
+        "{}",
+        text(&again.stderr)
+    );
+    assert!(sandbox.usage_of("work").disabled_by_user);
+
+    run(&sandbox, &["account", "enable", "antigravity", "work"]);
+    add();
+    assert!(sandbox.fake_note("work.args").contains("usage"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn account_add_says_so_when_the_sign_in_did_not_land() {
     let sandbox = Sandbox::for_cli("agy-account-signed-out", "antigravity");
     sandbox.install_fake_as("agy");
