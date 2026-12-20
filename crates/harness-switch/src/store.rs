@@ -69,6 +69,15 @@ impl Store {
         self.change(id, |usage| usage::apply(usage, update, now))
     }
 
+    /// Makes the next start check the account's usage, as after a sign-in, which may have put another account behind
+    /// the home. The old windows and any limit hold until that check.
+    pub fn expire(&self, id: &AccountId) -> io::Result<()> {
+        self.change(id, |usage| Usage {
+            updated_at: 0,
+            ..usage
+        })
+    }
+
     pub fn disable(&self, id: &AccountId, now: i64) -> io::Result<()> {
         self.change(id, |usage| Usage {
             disabled_at: usage.disabled_at.or(Some(now)),
@@ -193,6 +202,41 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, [".a.lock", "a.json"]);
+    }
+
+    #[test]
+    fn expiring_a_reading_amid_other_writers_loses_no_flag_limit_or_window() {
+        let dir = scratch("expire");
+        let store = Store::new(&dir, "antigravity");
+        let id = AccountId::new("a");
+        let limit = UsageUpdate {
+            windows: [(
+                "five_hour".to_owned(),
+                Window {
+                    used: 0.5,
+                    resets_at: 99,
+                },
+            )]
+            .into(),
+            blocked_until: Some(99),
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| (0..50).for_each(|_| store.expire(&id).expect("expire")));
+            scope.spawn(|| store.update(&id, limit.clone(), 10).expect("limit"));
+            scope.spawn(|| store.disable(&id, 10).expect("provider"));
+            scope.spawn(|| store.set_disabled_by_user(&id, true).expect("user"));
+        });
+        store.expire(&id).expect("expire");
+        assert_eq!(
+            store.load(&id),
+            Usage {
+                windows: limit.windows,
+                blocked_until: limit.blocked_until,
+                disabled_at: Some(10),
+                updated_at: 0,
+                disabled_by_user: true,
+            }
+        );
     }
 
     #[test]

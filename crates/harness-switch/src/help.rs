@@ -70,9 +70,9 @@ to sign the account in again. harness-switch never reads what the login writes.
 
 Antigravity: `agy` starts with no arguments. Pick Google OAuth, sign in with
 that account, then leave with /exit. harness-switch then runs `agy usage
---json` to confirm the sign-in, unless the account is disabled. On macOS and
-Windows `agy` keeps one sign-in in the system keychain, so only its default
-account can be used there.
+--json` to confirm the sign-in. A disabled account is checked at the first
+start after it is back in use. On macOS and Windows `agy` keeps one sign-in in
+the system keychain, so only its default account can be used there.
 
 Examples:
   harness-switch account add claude work

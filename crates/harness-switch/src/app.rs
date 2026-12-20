@@ -6,7 +6,7 @@ use crate::config::{self, CliSetup, Config};
 use crate::paths::Paths;
 use crate::sessions::Sessions;
 use crate::store::Store;
-use crate::usage::AccountId;
+use crate::usage::{AccountId, Usage};
 use crate::{accounts, clock, help, launch, refresh, status};
 
 fn fail(message: impl std::fmt::Display, code: i32) -> i32 {
@@ -44,6 +44,18 @@ fn selected(cli: Option<&str>) -> Result<Vec<&'static Adapter>, i32> {
     }
 }
 
+/// What puts a disabled account back in use: one step per disable that holds it.
+fn way_back(cli: &str, name: &str, usage: &Usage) -> String {
+    let enable = format!("run `harness-switch account enable {cli} {name}`");
+    let restore =
+        format!("once its provider restores it, run `harness-switch account restore {cli} {name}`");
+    match (usage.disabled_by_user, usage.disabled_at.is_some()) {
+        (true, true) => format!("to use it again, {enable} and, {restore}"),
+        (true, false) => format!("to use it again, {enable}"),
+        (false, _) => restore,
+    }
+}
+
 fn check_sign_in(adapter: &Adapter, paths: &Paths, config: &Config, name: &str) {
     let Ok(setup) = setup_for(adapter, paths, config) else {
         return;
@@ -58,15 +70,10 @@ fn check_sign_in(adapter: &Adapter, paths: &Paths, config: &Config, name: &str) 
     let store = Store::new(&paths.state_dir, adapter.name);
     let usage = store.load(&account.id);
     if usage.disabled() {
-        let cli = adapter.name;
-        let next = if usage.disabled_by_user {
-            format!("run `harness-switch account enable {cli} {name}` to use it again")
-        } else {
-            format!(
-                "once its provider restores it, run `harness-switch account restore {cli} {name}`"
-            )
-        };
-        eprintln!("harness-switch: account {name} stays disabled; {next}");
+        eprintln!(
+            "harness-switch: account {name} stays disabled; {}",
+            way_back(adapter.name, name, &usage)
+        );
         return;
     }
     if refresh::account_now(adapter, &setup, &store, account) {
@@ -122,8 +129,8 @@ fn set_disabled(cli: &str, name: &str, disabled: bool) -> Result<i32, i32> {
     let usage = store.load(&id);
     if disabled {
         eprintln!(
-            "harness-switch: new and resumed {cli} sessions skip it, running ones keep going; `harness-switch account \
-             enable {cli} {name}` brings it back"
+            "harness-switch: new and resumed {cli} sessions skip it, running ones keep going; {}",
+            way_back(cli, name, &usage)
         );
         let usages = store.load_all(&setup.accounts);
         let cands = launch::candidates(&setup, &usages, &Default::default());
@@ -242,8 +249,15 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let config = load_config(&paths)?;
             let binary = config::binary(adapter, config.get(adapter.name));
             let code = accounts::add(adapter, &paths, &binary, &name).map_err(|e| fail(e, 1))?;
-            if code == 0 && adapter.usage_args.is_some() {
-                check_sign_in(adapter, &paths, &config, &name);
+            if adapter.usage_args.is_some() {
+                // Whatever the login's exit code: `agy` left with Ctrl-C may still have signed in.
+                let store = Store::new(&paths.state_dir, adapter.name);
+                if let Err(error) = store.expire(&AccountId::new(name.as_str())) {
+                    eprintln!("harness-switch: cannot record the sign-in: {error}");
+                }
+                if code == 0 {
+                    check_sign_in(adapter, &paths, &config, &name);
+                }
             }
             Ok(code)
         }

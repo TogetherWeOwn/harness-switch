@@ -43,6 +43,7 @@ pub struct Usage {
     pub blocked_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_at: Option<i64>,
+    /// 0 when no reading or check has come in since the account was last signed in.
     pub updated_at: i64,
     /// Set by `account disable`, cleared only by `account enable`. No session starts or resumes here meanwhile.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
