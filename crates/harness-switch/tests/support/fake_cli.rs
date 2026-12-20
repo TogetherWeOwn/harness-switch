@@ -14,7 +14,8 @@
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out`.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
-//! `~/.gemini`; it answers `usage --json`, `conversations list`, print mode and `acp`, and writes
+//! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
+//! `conversations list`, print mode and `acp`, and writes
 //! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`.
 //! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
 
@@ -441,6 +442,10 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
         Some("usage") if behavior == "signed-out" => {
             eprintln!("Error: Please sign in to view account usage.");
             1
+        }
+        Some("usage") if behavior == "spent" => {
+            emit(&AGY_USAGE.replace(r#""remaining_fraction":0.58"#, r#""remaining_fraction":0"#));
+            0
         }
         Some("usage") => {
             emit(AGY_USAGE);

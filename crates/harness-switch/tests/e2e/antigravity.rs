@@ -311,6 +311,120 @@ fn signing_in_again_runs_no_usage_check_on_an_account_the_user_disabled() {
     assert!(sandbox.fake_note("work.args").contains("usage"));
 }
 
+/// `acctA` and `acctB`, added and signed in, with `acctA` first in line.
+#[cfg(target_os = "linux")]
+fn signed_in_pair(name: &str) -> Sandbox {
+    let sandbox = Sandbox::for_cli(name, "antigravity");
+    sandbox.install_fake_as("agy");
+    sandbox.write_raw_config("[antigravity]\ndefault_account = false\nstrategy = 'fill-first'\n");
+    for account in ["acctA", "acctB"] {
+        run(&sandbox, &["account", "add", "antigravity", account]);
+    }
+    sandbox
+}
+
+#[cfg(target_os = "linux")]
+fn start(sandbox: &Sandbox) -> String {
+    let output = run(sandbox, &["antigravity", "-p", "hi"]);
+    let stdout = text(&output.stdout);
+    stdout.lines().next().unwrap_or_default().to_owned()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_first_start_after_a_sign_in_while_disabled_picks_on_a_new_reading() {
+    for (behavior, login_exit, picked, used) in [
+        ("spent", "0", "acct=acctB", 1.0),
+        ("ok", "0", "acct=acctA", 0.42),
+        ("spent", "130", "acct=acctB", 1.0),
+    ] {
+        let sandbox = signed_in_pair(&format!("agy-add-enable-{behavior}-{login_exit}"));
+        sandbox.seed("acctA", &[("five_hour", 0.1, FAR_RESET)], None);
+        run(&sandbox, &["account", "disable", "antigravity", "acctA"]);
+        sandbox.set_behavior("acctA", behavior);
+        let add = sandbox
+            .wrapper(&[])
+            .env("FAKE_LOGIN_EXIT", login_exit)
+            .args(["account", "add", "antigravity", "acctA"])
+            .status()
+            .expect("run wrapper");
+        assert_eq!(
+            add.code().map(|code| code.to_string()).as_deref(),
+            Some(login_exit)
+        );
+        let five_hour = || sandbox.usage_of("acctA").windows["five_hour"].used;
+        assert!((five_hour() - 0.1).abs() < 1e-9, "no check while disabled");
+
+        run(&sandbox, &["account", "enable", "antigravity", "acctA"]);
+        assert_eq!(
+            start(&sandbox),
+            picked,
+            "{behavior}, login exit {login_exit}"
+        );
+        assert!((five_hour() - used).abs() < 1e-9, "{behavior}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_check_after_a_sign_in_while_disabled_keeps_the_limit_and_is_not_repeated() {
+    let sandbox = signed_in_pair("agy-add-enable-failed");
+    sandbox.seed("acctA", &[], Some(FAR_RESET));
+    run(&sandbox, &["account", "disable", "antigravity", "acctA"]);
+    sandbox.set_behavior("acctA", "signed-out");
+    run(&sandbox, &["account", "add", "antigravity", "acctA"]);
+    run(&sandbox, &["account", "enable", "antigravity", "acctA"]);
+
+    let args = sandbox.fake_dir.join("acctA.args");
+    assert_eq!(start(&sandbox), "acct=acctB");
+    assert!(sandbox.fake_note("acctA.args").contains("usage"));
+    assert_eq!(sandbox.usage_of("acctA").blocked_until, Some(FAR_RESET));
+    fs::remove_file(&args).expect("clear note");
+    assert_eq!(start(&sandbox), "acct=acctB");
+    assert!(!args.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_account_disabled_by_both_is_checked_only_once_both_are_lifted_in_either_order() {
+    const ENABLE: &str = "harness-switch account enable antigravity acctA";
+    const RESTORE: &str = "harness-switch account restore antigravity acctA";
+    for (first, then, still_needed) in [
+        ("enable", "restore", RESTORE),
+        ("restore", "enable", ENABLE),
+    ] {
+        let sandbox = signed_in_pair(&format!("agy-both-{first}"));
+        let account = AccountId::new("acctA");
+        sandbox
+            .store()
+            .disable(&account, harness_switch::clock::now())
+            .expect("provider disable");
+        let account_command = |verb: &str| {
+            let output = run(&sandbox, &["account", verb, "antigravity", "acctA"]);
+            assert_eq!(output.status.code(), Some(0), "{verb}");
+            text(&output.stderr)
+        };
+        for verb in ["disable", "add"] {
+            let told = account_command(verb);
+            assert!(
+                told.contains(ENABLE) && told.contains(RESTORE),
+                "{verb}: {told}"
+            );
+        }
+        sandbox.set_behavior("acctA", "spent");
+        let args = sandbox.fake_dir.join("acctA.args");
+        fs::remove_file(&args).expect("clear note");
+
+        let told = account_command(first);
+        assert!(told.contains(still_needed), "{first}: {told}");
+        assert_eq!(start(&sandbox), "acct=acctB");
+        assert!(!args.exists(), "still disabled after {first}");
+        account_command(then);
+        assert_eq!(start(&sandbox), "acct=acctB", "{first}, then {then}");
+        assert!(sandbox.fake_note("acctA.args").contains("usage"));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn account_add_says_so_when_the_sign_in_did_not_land() {
