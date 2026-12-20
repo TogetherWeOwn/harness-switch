@@ -266,6 +266,7 @@ pub fn table(report: &Report) -> String {
             account.account.clone(),
             match (&account.disabled_since, account.headroom_percent) {
                 (Some(_), _) => "provider-disabled".to_owned(),
+                (None, _) if account.disabled => "disabled".to_owned(),
                 (None, Some(room)) => format!("{room:.0}%"),
                 (None, None) => "blocked".to_owned(),
             },

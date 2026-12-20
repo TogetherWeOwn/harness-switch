@@ -15,8 +15,8 @@ Usage: harness-switch status [<cli>] [--json]
 
 The table lists, per account: its rank for a new session (- when it takes
 none: blocked, provider-disabled, full, disabled, cordoned or ended), headroom
-on its tightest window (or blocked, or provider-disabled), deadline (weekly
-reset or ends_at), sessions bound to it, options (disabled, priority,
+on its tightest window (or blocked, disabled or provider-disabled), deadline
+(weekly reset or ends_at), sessions bound to it, options (disabled, priority,
 cordoned, ends), and the short window's state (running, idle or unknown).
 `disabled` is your `account disable`; `provider-disabled` is the provider's.
 Usage is known only for accounts that ran through harness-switch with
@@ -70,8 +70,9 @@ to sign the account in again. harness-switch never reads what the login writes.
 
 Antigravity: `agy` starts with no arguments. Pick Google OAuth, sign in with
 that account, then leave with /exit. harness-switch then runs `agy usage
---json` to confirm the sign-in. On macOS and Windows `agy` keeps one sign-in
-in the system keychain, so only its default account can be used there.
+--json` to confirm the sign-in. A disabled account is checked at the first
+start after it is back in use. On macOS and Windows `agy` keeps one sign-in in
+the system keychain, so only its default account can be used there.
 
 Examples:
   harness-switch account add claude work
