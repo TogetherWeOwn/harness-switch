@@ -297,12 +297,11 @@ fn signing_in_again_runs_no_usage_check_on_an_account_the_user_disabled() {
     run(&sandbox, &["account", "disable", "antigravity", "work"]);
 
     let again = add();
-    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
+    assert_eq!(again.status.code(), Some(0));
     assert!(!sandbox.fake_note("work.args").contains("usage"));
     assert!(
         text(&again.stderr).contains("harness-switch account enable antigravity work"),
-        "{}",
-        text(&again.stderr)
+        "sign-in names no `account enable`"
     );
     assert!(sandbox.usage_of("work").disabled_by_user);
 
@@ -386,40 +385,53 @@ fn a_failed_check_after_a_sign_in_while_disabled_keeps_the_limit_and_is_not_repe
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_failed_check_with_no_known_limit_leaves_the_last_reading_until_the_next_check() {
+    let sandbox = signed_in_pair("agy-add-enable-failed-open");
+    run(&sandbox, &["account", "disable", "antigravity", "acctA"]);
+    sandbox.set_behavior("acctA", "signed-out");
+    run(&sandbox, &["account", "add", "antigravity", "acctA"]);
+    run(&sandbox, &["account", "enable", "antigravity", "acctA"]);
+    assert_eq!(start(&sandbox), "acct=acctA");
+
+    sandbox.set_behavior("acctA", "spent");
+    assert_eq!(start(&sandbox), "acct=acctA", "the failed check counts");
+    make_stale(&sandbox, "acctA");
+    assert_eq!(start(&sandbox), "acct=acctB", "checked again once stale");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn an_account_disabled_by_both_is_checked_only_once_both_are_lifted_in_either_order() {
     const ENABLE: &str = "harness-switch account enable antigravity acctA";
     const RESTORE: &str = "harness-switch account restore antigravity acctA";
-    for (first, then, still_needed) in [
-        ("enable", "restore", RESTORE),
-        ("restore", "enable", ENABLE),
-    ] {
+    for (first, then) in [("enable", "restore"), ("restore", "enable")] {
         let sandbox = signed_in_pair(&format!("agy-both-{first}"));
         let account = AccountId::new("acctA");
         sandbox
             .store()
             .disable(&account, harness_switch::clock::now())
             .expect("provider disable");
-        let account_command = |verb: &str| {
+        let steps_named_by = |verb: &str| {
             let output = run(&sandbox, &["account", verb, "antigravity", "acctA"]);
             assert_eq!(output.status.code(), Some(0), "{verb}");
-            text(&output.stderr)
+            let told = text(&output.stderr);
+            [("enable", ENABLE), ("restore", RESTORE)]
+                .into_iter()
+                .filter_map(|(step, line)| told.contains(line).then_some(step))
+                .collect::<Vec<_>>()
         };
         for verb in ["disable", "add"] {
-            let told = account_command(verb);
-            assert!(
-                told.contains(ENABLE) && told.contains(RESTORE),
-                "{verb}: {told}"
-            );
+            let steps = steps_named_by(verb);
+            assert_eq!(steps, ["enable", "restore"], "after {verb}");
         }
         sandbox.set_behavior("acctA", "spent");
         let args = sandbox.fake_dir.join("acctA.args");
         fs::remove_file(&args).expect("clear note");
 
-        let told = account_command(first);
-        assert!(told.contains(still_needed), "{first}: {told}");
+        assert_eq!(steps_named_by(first), [then], "after {first}");
         assert_eq!(start(&sandbox), "acct=acctB");
         assert!(!args.exists(), "still disabled after {first}");
-        account_command(then);
+        assert!(steps_named_by(then).is_empty(), "after {first}, {then}");
         assert_eq!(start(&sandbox), "acct=acctB", "{first}, then {then}");
         assert!(sandbox.fake_note("acctA.args").contains("usage"));
     }

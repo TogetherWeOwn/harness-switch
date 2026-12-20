@@ -6,7 +6,7 @@ use crate::config::{self, CliSetup, Config};
 use crate::paths::Paths;
 use crate::sessions::Sessions;
 use crate::store::Store;
-use crate::usage::{AccountId, Usage};
+use crate::usage::AccountId;
 use crate::{accounts, clock, help, launch, refresh, status};
 
 fn fail(message: impl std::fmt::Display, code: i32) -> i32 {
@@ -45,11 +45,11 @@ fn selected(cli: Option<&str>) -> Result<Vec<&'static Adapter>, i32> {
 }
 
 /// What puts a disabled account back in use: one step per disable that holds it.
-fn way_back(cli: &str, name: &str, usage: &Usage) -> String {
+fn way_back(cli: &str, name: &str, by_user: bool, by_provider: bool) -> String {
     let enable = format!("run `harness-switch account enable {cli} {name}`");
     let restore =
         format!("once its provider restores it, run `harness-switch account restore {cli} {name}`");
-    match (usage.disabled_by_user, usage.disabled_at.is_some()) {
+    match (by_user, by_provider) {
         (true, true) => format!("to use it again, {enable} and, {restore}"),
         (true, false) => format!("to use it again, {enable}"),
         (false, _) => restore,
@@ -72,7 +72,12 @@ fn check_sign_in(adapter: &Adapter, paths: &Paths, config: &Config, name: &str) 
     if usage.disabled() {
         eprintln!(
             "harness-switch: account {name} stays disabled; {}",
-            way_back(adapter.name, name, &usage)
+            way_back(
+                adapter.name,
+                name,
+                usage.disabled_by_user,
+                usage.disabled_at.is_some()
+            )
         );
         return;
     }
@@ -89,12 +94,8 @@ fn check_sign_in(adapter: &Adapter, paths: &Paths, config: &Config, name: &str) 
     }
 }
 
-/// The account `name` of `cli`'s pool, with that CLI's setup and state store.
-fn pool_account(
-    cli: &str,
-    name: &str,
-) -> Result<(&'static Adapter, CliSetup, Store, AccountId), i32> {
-    let adapter = adapter_named(cli)?;
+/// The account `name` of the adapter's pool, with that CLI's setup and state store.
+fn pool_account(adapter: &Adapter, name: &str) -> Result<(CliSetup, Store, AccountId), i32> {
     let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
     let setup = setup_for(adapter, &paths, &load_config(&paths)?)?;
     let cli = adapter.name;
@@ -107,14 +108,15 @@ fn pool_account(
         ));
     };
     let id = account.id.clone();
-    Ok((adapter, setup, Store::new(&paths.state_dir, cli), id))
+    Ok((setup, Store::new(&paths.state_dir, cli), id))
 }
 
 /// `account disable` (`disabled`) and `account enable`. Only the user's own flag changes: the account's usage, any
 /// limit on it, a provider's disable, its config options and its home stay as they are, so a repeat is harmless.
 fn set_disabled(cli: &str, name: &str, disabled: bool) -> Result<i32, i32> {
-    let (adapter, setup, store, id) = pool_account(cli, name)?;
+    let adapter = adapter_named(cli)?;
     let cli = adapter.name;
+    let (setup, store, id) = pool_account(adapter, name)?;
     let was = store
         .set_disabled_by_user(&id, disabled)
         .map_err(|e| fail(format!("cannot record account {name}: {e}"), 1))?;
@@ -130,7 +132,12 @@ fn set_disabled(cli: &str, name: &str, disabled: bool) -> Result<i32, i32> {
     if disabled {
         eprintln!(
             "harness-switch: new and resumed {cli} sessions skip it, running ones keep going; {}",
-            way_back(cli, name, &usage)
+            way_back(
+                cli,
+                name,
+                usage.disabled_by_user,
+                usage.disabled_at.is_some()
+            )
         );
         let usages = store.load_all(&setup.accounts);
         let cands = launch::candidates(&setup, &usages, &Default::default());
@@ -159,7 +166,8 @@ fn set_disabled(cli: &str, name: &str, disabled: bool) -> Result<i32, i32> {
 
 /// `account restore`: lifts only the provider's disable, never the user's own.
 fn restore(cli: &str, name: &str) -> Result<i32, i32> {
-    let (adapter, _, store, id) = pool_account(cli, name)?;
+    let adapter = adapter_named(cli)?;
+    let (_, store, id) = pool_account(adapter, name)?;
     if !store.restore(&id).map_err(|e| fail(e, 1))? {
         eprintln!("harness-switch: account {name} was not disabled by its provider");
         return Ok(0);
