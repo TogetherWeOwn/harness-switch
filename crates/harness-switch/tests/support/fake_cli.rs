@@ -466,6 +466,7 @@ fn agy_conversations(home: &Path) -> i32 {
 /// error too. With a script it shows those lines for a prompt and stops without an answer; `closing` does so once it has
 /// answered the id `open`, and `leaving` once the next line is there too, which it never looks at. `repeating` shows
 /// them for a prompt, and again once the next line is there, which it never looks at either. `stuck` answers nothing.
+/// `asking` answers `authenticate` once the host has filled in a form about it, or fails it once the host cancels it.
 /// Only `session/new` answers with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
     let mut input = io::stdin().lock();
@@ -528,6 +529,21 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                 );
             }
             Some("session/list") if behavior_of(name, dir) == "limited" => fail(AGY_LIMIT),
+            Some("authenticate") if behavior_of(name, dir) == "asking" => {
+                // agy writes the method of a request before the id.
+                emit(&format!(
+                    r#"{{"jsonrpc":"2.0","method":"elicitation/create","params":{{"requestId":{id},"message":"Which workspace?"}},"id":43}}"#
+                ));
+                let mut line = String::new();
+                let _ = input.read_line(&mut line);
+                let next = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
+                if next["id"] == 43 && next["result"]["action"] == "accept" {
+                    reply(serde_json::json!({}));
+                } else if next["method"] == "$/cancel_request" && next["params"]["requestId"] == id
+                {
+                    fail("Request cancelled");
+                }
+            }
             Some("session/prompt") => {
                 let error = match behavior_of(name, dir).as_str() {
                     "limited" => Some(AGY_LIMIT),

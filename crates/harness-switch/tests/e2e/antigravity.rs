@@ -944,6 +944,97 @@ fn a_cancellation_names_only_the_latest_acp_request_with_its_id() {
 }
 
 #[cfg(target_os = "linux")]
+const ACCEPT: &str = r#"{"jsonrpc":"2.0","id":43,"result":{"action":"accept"}}"#;
+
+/// Sends each request in `requests`, an id and a method. Then answers the form that the CLI shows for `asking` with
+/// `end`, and checks that the form names the host's own id for the request it is about.
+#[cfg(target_os = "linux")]
+fn check_form(sandbox: &Sandbox, requests: &[(&str, &str)], about: &str, end: &str) -> Vec<String> {
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["agy", "acp"]);
+    let mut host = Host::start(command);
+    for (id, method) in requests {
+        host.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"sessionId":"{CONVERSATION}"}}}}"#
+        ));
+    }
+    host.read_until("the form", |line| id_of(line) == 43);
+    host.send(end);
+    let (lines, _) = host.finish();
+    let form = lines.iter().find(|line| id_of(line) == 43).expect("form");
+    let form: serde_json::Value = serde_json::from_str(form).expect("json");
+    let about: serde_json::Value = serde_json::from_str(about).expect("json");
+    let params = serde_json::json!({"requestId": about, "message": "Which workspace?"});
+    assert_eq!(form["params"], params);
+    lines
+}
+
+#[cfg(target_os = "linux")]
+fn cancel(id: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","method":"$/cancel_request","params":{{"requestId":{id}}}}}"#)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_form_about_an_acp_request_with_a_used_id_names_the_id_the_host_gave_it() {
+    for id in ["9", "\"r\""] {
+        for (end, reply) in [(ACCEPT, "ok"), (&cancel(id), "refused")] {
+            let sandbox = sandbox("agy-acp-form");
+            sandbox.set_behavior("acctA", "asking");
+            let requests = [(id, "initialize"), (id, "authenticate")];
+            let lines = check_form(&sandbox, &requests, id, end);
+            let id: serde_json::Value = serde_json::from_str(id).expect("json");
+            let expected = [(id.clone(), "ok"), (43.into(), "ok"), (id, reply)];
+            assert_eq!(replies(&lines), expected);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn asking_after_a_limit() -> Sandbox {
+    let sandbox = sandbox("agy-acp-form-again");
+    sandbox.set_behavior("acctA", "limited");
+    sandbox.set_behavior("acctB", "asking");
+    sandbox
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_next_account_can_ask_about_an_acp_request_that_the_old_one_had_answered() {
+    let methods = [
+        "initialize",
+        "session/load",
+        "authenticate",
+        "session/prompt",
+    ];
+    let requests = methods.map(|method| ("1", method));
+    let lines = check_form(&asking_after_a_limit(), &requests, "1", ACCEPT);
+    assert_eq!(
+        replies(&lines),
+        [1, 1, 1, 43, 1].map(|id| (id.into(), "ok"))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_host_can_cancel_an_acp_request_that_the_next_account_asks_about() {
+    let requests = [
+        ("1", "session/load"),
+        ("\"open\"", "authenticate"),
+        ("2", "session/prompt"),
+    ];
+    let end = cancel("\"open\"");
+    let lines = check_form(&asking_after_a_limit(), &requests, "\"open\"", &end);
+    let expected = [
+        (1.into(), "ok"),
+        (43.into(), "ok"),
+        ("open".into(), "refused"),
+        (2.into(), "ok"),
+    ];
+    assert_eq!(replies(&lines), expected);
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn an_acp_prompt_with_an_empty_session_id_does_not_stop_the_wrapper() {
     let sandbox = sandbox("agy-acp-empty-id");
