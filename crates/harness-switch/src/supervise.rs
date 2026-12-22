@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -61,11 +62,11 @@ impl ReplayLog {
     }
 }
 
-/// What the host-stdin thread and the switch share. One lock covers the child's stdin and the replay log,
-/// so a host line is either recorded and written to the old child before a switch, or written to the new child after it.
+/// What the host-stdin thread and the switch share. One lock covers the queue to the child's stdin and the replay log,
+/// so a host line is either recorded and queued for the old child before a switch, or queued for the new child after it.
 /// A switch holds the lock from its first step, so a line the host sends meanwhile waits for the new child.
 struct Link {
-    stdin: Option<ChildStdin>,
+    stdin: Option<Sender<Vec<u8>>>,
     replay: ReplayLog,
     host_closed: bool,
 }
@@ -81,7 +82,7 @@ fn lock(link: &Mutex<Link>) -> MutexGuard<'_, Link> {
 
 struct Spawned {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Sender<Vec<u8>>,
     stdout: ChildStdout,
 }
 
@@ -94,11 +95,27 @@ fn spawn(mut command: Command) -> io::Result<Spawned> {
     match (child.stdin.take(), child.stdout.take()) {
         (Some(stdin), Some(stdout)) => Ok(Spawned {
             child,
-            stdin,
+            stdin: feed(stdin),
             stdout,
         }),
         _ => Err(io::Error::other("child pipes missing")),
     }
+}
+
+/// Writes what is queued to the child, in order, on a thread of its own. A child whose output nobody reads stops
+/// reading its input, so the thread that reads the output must never wait for a write, nor for a lock held during one.
+/// Dropping the sender closes the child's stdin after the last queued line.
+fn feed(mut stdin: ChildStdin) -> Sender<Vec<u8>> {
+    let (sender, queue) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        for line in queue {
+            // A failed write means the child is gone; a switch replays what matters.
+            if stdin.write_all(&line).is_err() {
+                break;
+            }
+        }
+    });
+    sender
 }
 
 fn with_newline(line: &[u8]) -> Vec<u8> {
@@ -111,9 +128,8 @@ fn with_newline(line: &[u8]) -> Vec<u8> {
 
 fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
     let mut input = io::stdin().lock();
-    let mut line = Vec::new();
     loop {
-        line.clear();
+        let mut line = Vec::new();
         if !matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
         }
@@ -128,9 +144,8 @@ fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
             }
             Replay::No => {}
         }
-        if let Some(stdin) = link.stdin.as_mut() {
-            // A failed write means the child is gone; a switch replays what matters.
-            let _ = stdin.write_all(&line).and_then(|()| stdin.flush());
+        if let Some(stdin) = &link.stdin {
+            let _ = stdin.send(line);
         }
     }
     let mut link = lock(&shared.link);
@@ -480,18 +495,17 @@ impl<'a> Supervisor<'a> {
         };
 
         let mut replayed = Vec::new();
-        let mut stdin = spawned.stdin;
+        let stdin = spawned.stdin;
         for entry in &link.replay.entries {
-            let _ = stdin.write_all(&(self.switching.reopen)(&entry.line, &session));
+            let _ = stdin.send((self.switching.reopen)(&entry.line, &session));
             if entry.answered {
                 replayed.push(entry.request_id.clone());
             }
         }
-        let _ = stdin.write_all(&(self.switching.continue_line)(&session));
+        let _ = stdin.send((self.switching.continue_line)(&session));
         for (_, line) in &link.replay.pending {
-            let _ = stdin.write_all(line);
+            let _ = stdin.send(line.clone());
         }
-        let _ = stdin.flush();
         // Dropping stdin tells the child the host is done, as the host already told the old one.
         link.stdin = (!link.host_closed).then_some(stdin);
         drop(link);
