@@ -582,6 +582,7 @@ mod tests {
                 windows: map(own),
                 ..Default::default()
             },
+            model: None,
             now: 0,
         }
     }

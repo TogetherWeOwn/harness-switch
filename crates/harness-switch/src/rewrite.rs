@@ -12,6 +12,8 @@ use crate::usage::{Pool, Usage};
 pub struct View {
     pub pool: Pool,
     pub own: Usage,
+    /// The model the session works with, when known.
+    pub model: Option<String>,
     pub now: i64,
 }
 

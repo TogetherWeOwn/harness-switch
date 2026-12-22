@@ -960,6 +960,7 @@ mod tests {
                 all_out_until: None,
             },
             own: Default::default(),
+            model: None,
             now: 0,
         };
         let rewritten = rewrite(USAGE.as_bytes(), &pool).expect("changed");

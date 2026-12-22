@@ -617,13 +617,8 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
             }
         }
         Some("result") if field(root, "is_error").map(RawValue::get) == Some("true") => {
-            let model_reset = || {
-                let own = view.own.windows.iter();
-                own.filter(|(name, window)| window.used >= 1.0 && rank::family(name).is_some())
-                    .map(|(_, window)| window.resets_at)
-                    .max()
-            };
-            let shown = view.own.blocked_until.or_else(model_reset);
+            let free_at = || rank::free_at(&view.own, view.model.as_deref(), view.now);
+            let shown = view.own.blocked_until.or_else(free_at);
             retime(&mut line, field(root, "result")?, shown, &view);
         }
         _ => {}
@@ -1018,6 +1013,7 @@ mod tests {
                 blocked_until: Some(SHOWN),
                 ..Default::default()
             },
+            model: None,
             now: NOW,
         }
     }
@@ -1057,6 +1053,23 @@ mod tests {
         assert_eq!(
             shown(RESULT_LIMIT, &out),
             RESULT_LIMIT.replace("resets Dec 11, 6am", "resets Dec 10, 6:30pm")
+        );
+        let two_models_out = || {
+            let mut view = out();
+            view.own.blocked_until = None;
+            let resets = [
+                ("seven_day_opus", SHOWN + 4 * 86_400),
+                ("seven_day_sonnet", SHOWN),
+            ];
+            view.own.windows = resets
+                .map(|(name, at)| (name.to_owned(), window(1.0, at)))
+                .into();
+            view.model = Some("claude-sonnet-5-6".to_owned());
+            view
+        };
+        assert_eq!(
+            shown(RESULT_LIMIT, &two_models_out),
+            shown(RESULT_LIMIT, &out)
         );
         assert_eq!(shown(ASSISTANT_TEXT, &out), ASSISTANT_TEXT);
         assert_eq!(shown(SYSTEM_INIT, &out), SYSTEM_INIT);

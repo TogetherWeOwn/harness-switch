@@ -59,6 +59,7 @@ impl Store {
         View {
             pool: usage::pool(&cands, model, now),
             own: self.load(own),
+            model: model.map(str::to_owned),
             now,
         }
     }
