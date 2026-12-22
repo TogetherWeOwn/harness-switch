@@ -81,7 +81,8 @@ pub enum Replay {
         /// The session it runs in.
         session: Option<String>,
     },
-    /// Any other request. No later child gets it, but it can have the id of an earlier request.
+    /// Any other request. No later child gets it, because running it twice could do harm. It can have the id of an
+    /// earlier request.
     Once {
         request_id: String,
     },
@@ -119,7 +120,13 @@ pub struct Switching {
     /// The session's model after a kept line, given the one before it. `None` is the CLI's own default, which depends on
     /// the account, so it could be any model.
     pub chosen_model: fn(&[u8], Option<String>) -> Option<String>,
+    /// The error the host gets for the request with this id when no child is left to answer it.
+    pub unanswered: fn(&str) -> Vec<u8>,
 }
+
+/// What such an error says.
+pub const UNANSWERED: &str =
+    "harness-switch: the CLI stopped before it answered this request, which may have run.";
 
 /// How a CLI is pointed at an account home.
 pub enum HomeVia {

@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching};
+use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching, UNANSWERED};
 use crate::rewrite::{LazyView, Line, field, items, string_field};
 use crate::usage::{UsageUpdate, Window};
 use crate::{clock, proc};
@@ -54,6 +54,7 @@ pub static ADAPTER: Adapter = Adapter {
         reopen,
         // Its windows are not per model, so the model never changes the ranking.
         chosen_model: |_, model| model,
+        unanswered,
     }),
     usage_args: Some(&["usage", "--json"]),
 };
@@ -503,6 +504,12 @@ fn reopen(line: &[u8], session: &str) -> Vec<u8> {
     let mut reopened = value.to_string().into_bytes();
     reopened.push(b'\n');
     reopened
+}
+
+fn unanswered(id: &str) -> Vec<u8> {
+    let message = Value::from(UNANSWERED);
+    let error = format!(r#"{{"code":-32603,"message":{message}}}"#);
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{error}}}\n").into_bytes()
 }
 
 /// The window a Gemini bucket counts toward, which gates `agy`'s default models. Other buckets are not ranked on.

@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching, named_model};
+use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching, UNANSWERED, named_model};
 use crate::clock::{self, MONTHS};
 use crate::proc;
 use crate::rank;
@@ -51,6 +51,7 @@ pub static ADAPTER: Adapter = Adapter {
         replay,
         reopen: |line, _| line.to_vec(),
         chosen_model,
+        unanswered,
     }),
     usage_args: None,
 };
@@ -304,6 +305,16 @@ fn continue_line(session_id: &str) -> Vec<u8> {
         "session_id": session_id,
     });
     let mut line = message.to_string().into_bytes();
+    line.push(b'\n');
+    line
+}
+
+fn unanswered(id: &str) -> Vec<u8> {
+    let response = serde_json::json!({
+        "type": "control_response",
+        "response": { "subtype": "error", "request_id": id, "error": UNANSWERED },
+    });
+    let mut line = response.to_string().into_bytes();
     line.push(b'\n');
     line
 }

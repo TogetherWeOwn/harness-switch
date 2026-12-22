@@ -52,13 +52,15 @@ struct Prompt {
 struct ReplayLog {
     entries: Vec<ReplayEntry>,
     pending: Vec<Prompt>,
+    /// The ids of the other requests the current CLI has yet to answer. No later CLI gets those.
+    others: Vec<String>,
     /// How many answers the current CLI still owes to each id it got from this log. The host has them all at 0, until it
     /// uses the id for a new request.
     owed: HashMap<String, usize>,
 }
 
 impl ReplayLog {
-    /// Returns whether a later CLI gets `line` again.
+    /// Returns whether the log has `line` now.
     fn note(&mut self, line: &HostLine) -> bool {
         if let Some(id) = line.replay.request_id() {
             self.owed.remove(id);
@@ -87,9 +89,17 @@ impl ReplayLog {
                 session,
                 line: bytes,
             }),
-            Replay::Once { .. } | Replay::Answer | Replay::No => return false,
+            Replay::Once { request_id } => self.others.push(request_id),
+            Replay::Answer | Replay::No => return false,
         }
         true
+    }
+
+    /// The current CLI did not get the noted ordinary request `id` after all.
+    fn withdraw(&mut self, id: &str) {
+        if let Some(at) = self.others.iter().rposition(|other| other == id) {
+            self.others.remove(at);
+        }
     }
 
     /// A new CLI gets the setup in this log.
@@ -127,13 +137,28 @@ impl ReplayLog {
             .position(|entry| !entry.answered && entry.request_id == id)
     }
 
+    /// Whether a later CLI gets the request `id`, which has no answer yet, and so can answer it instead.
+    fn goes_again(&self, id: &str) -> bool {
+        self.open(id).is_some() || self.pending.iter().any(|prompt| prompt.request_id == id)
+    }
+
+    /// The ids of the requests the host still waits on.
+    fn unanswered(&self) -> impl Iterator<Item = &String> {
+        let setup = self.entries.iter().filter(|entry| !entry.answered);
+        setup
+            .map(|entry| &entry.request_id)
+            .chain(self.pending.iter().map(|prompt| &prompt.request_id))
+            .chain(&self.others)
+    }
+
     /// The session the open request `id` opens.
     fn session_of(&self, id: &str) -> Option<String> {
         self.entries[self.open(id)?].session.clone()
     }
 
-    /// Notes the answer to `id` that the host gets. Of the accepted setup requests in a slot only the last one sent
-    /// still counts, a refused one changed nothing, and an open one stays. Returns whether the answer ended a turn.
+    /// Notes the answer to `id` that the host gets. It belongs to one request, also when more have that id. Of the
+    /// accepted setup requests in a slot only the last one sent still counts, a refused one changed nothing, and an open
+    /// one stays. Returns whether the answer ended a turn.
     fn answer(
         &mut self,
         id: &str,
@@ -154,10 +179,20 @@ impl ReplayLog {
                 self.entries.push(entry);
             }
             self.entries.append(&mut later);
+            return false;
         }
-        let waiting = self.pending.len();
-        self.pending.retain(|prompt| prompt.request_id != id);
-        self.pending.len() < waiting
+        if let Some(at) = self
+            .pending
+            .iter()
+            .position(|prompt| prompt.request_id == id)
+        {
+            self.pending.remove(at);
+            return true;
+        }
+        if let Some(at) = self.others.iter().position(|other| other == id) {
+            self.others.remove(at);
+        }
+        false
     }
 }
 
@@ -165,7 +200,7 @@ impl ReplayLog {
 struct HostLine {
     bytes: Vec<u8>,
     replay: Replay,
-    /// The replay log has it, so a later CLI gets it from there.
+    /// The replay log has it.
     recorded: bool,
 }
 
@@ -176,9 +211,9 @@ struct Link {
     /// The current CLI's stdin, until that CLI has everything or takes no more.
     input: Option<Arc<Input>>,
     /// The lines the current CLI gets before the host's next one. The replay log has them.
-    replaying: VecDeque<Vec<u8>>,
+    replaying: VecDeque<HostLine>,
     /// The lines it gets after its setup, until it has answered that. Up to then it gets nothing that could start a turn.
-    after_setup: Option<Vec<Vec<u8>>>,
+    after_setup: Option<Vec<HostLine>>,
     /// The line on its way to the current CLI.
     next: Option<HostLine>,
     /// How much of `next` the current CLI has.
@@ -190,6 +225,8 @@ struct Link {
     /// How many bytes came from the host since the current CLI got its setup.
     ahead: usize,
     host_closed: bool,
+    /// The sessions of the prompts the current CLI has in full, until a line of its own names them.
+    prompted: Vec<String>,
     replay: ReplayLog,
 }
 
@@ -284,12 +321,8 @@ impl Link {
 
     /// The next line the current CLI may have.
     fn pop(&mut self) -> Option<HostLine> {
-        let replayed = self.replaying.pop_front().map(|bytes| HostLine {
-            bytes,
-            replay: Replay::No,
-            recorded: true,
-        });
-        replayed
+        self.replaying
+            .pop_front()
             .or_else(|| self.answers.pop_front())
             .or_else(|| match self.after_setup {
                 Some(_) => None,
@@ -318,9 +351,36 @@ impl Link {
             next.recorded = self.replay.note(next);
         }
         input.write(&next.bytes[last..])?;
+        if let Replay::Pending { session, .. } = &mut next.replay {
+            self.prompted.extend(session.take());
+        }
         self.next = None;
         self.sent = 0;
         Ok(())
+    }
+
+    /// The sessions `line` of the current CLI shows at work: it answers a prompt for one, or names one that has a prompt.
+    fn at_work(&mut self, line: &[u8], answers: Option<&str>) -> Vec<String> {
+        let named = |session: &mut String| {
+            let id = session.as_bytes();
+            line.windows(id.len()).any(|part| part == id)
+        };
+        let mut sessions: Vec<_> = self.prompted.extract_if(.., named).collect();
+        let mut prompts = self.replay.pending.iter();
+        let answered = prompts.find(|prompt| Some(prompt.request_id.as_str()) == answers);
+        sessions.extend(answered.and_then(|prompt| prompt.session.clone()));
+        sessions
+    }
+
+    /// The ids of the requests the host still waits on, with those no CLI has in full.
+    fn unanswered(&self) -> Vec<String> {
+        let unsent = self.next.iter().filter(|next| !next.recorded);
+        let unsent = unsent.chain(&self.waiting);
+        self.replay
+            .unanswered()
+            .cloned()
+            .chain(unsent.filter_map(|line| line.replay.request_id().map(str::to_owned)))
+            .collect()
     }
 
     /// Ends the input of a CLI that has stopped, though a process it left behind may still hold the other end. The next
@@ -331,13 +391,20 @@ impl Link {
         let kept = self.next.take().filter(|next| {
             let only_last_missing = self.sent + 1 == next.bytes.len();
             let landed = || only_last_missing && input.is_some_and(|input| input.landed());
-            !next.recorded && next.replay != Replay::Answer && !landed()
+            let once = matches!(next.replay, Replay::Once { .. });
+            (once || !next.recorded) && next.replay != Replay::Answer && !landed()
         });
-        if let Some(line) = kept {
+        if let Some(mut line) = kept {
+            if let Replay::Once { request_id } = &line.replay
+                && std::mem::take(&mut line.recorded)
+            {
+                self.replay.withdraw(request_id);
+            }
             self.waiting.push_front(line);
         }
         self.answers.clear();
         self.replaying.clear();
+        self.prompted.clear();
         self.sent = 0;
     }
 }
@@ -414,6 +481,8 @@ struct Supervisor<'a> {
     opened: HashSet<String>,
     /// The model the last switch picked its account for.
     picked_for: Option<String>,
+    /// The wrapper stopped a CLI, so what that left unanswered is the wrapper's to answer.
+    moved: bool,
     machine: Machine,
 }
 
@@ -452,6 +521,7 @@ pub fn run(
             answers: VecDeque::new(),
             ahead: 0,
             host_closed: false,
+            prompted: Vec::new(),
             replay: ReplayLog::default(),
         }),
         changed: Condvar::new(),
@@ -477,6 +547,7 @@ pub fn run(
         tried: vec![first.id.clone()],
         opened: HashSet::new(),
         picked_for: None,
+        moved: false,
         machine: Machine::new(),
     };
     supervisor.pump_stdout(BufReader::new(spawned.stdout))
@@ -525,13 +596,20 @@ impl<'a> Supervisor<'a> {
             if matches!(signal, Signal::TurnEnd | Signal::SessionId(_)) {
                 billing_reported = false;
             }
-            if let Some(id) = signal.answers()
-                && lock(&self.shared.link).replay.repeats(id)
-            {
+            let setting_up = self.machine.setting_up();
+            let mut link = lock(&self.shared.link);
+            if signal.answers().is_some_and(|id| link.replay.repeats(id)) {
                 continue;
             }
+            let at_work = link.at_work(&line, signal.answers().filter(|_| !setting_up));
+            drop(link);
             self.record(&signal);
-            let setting_up = self.machine.setting_up();
+            for session in at_work
+                .iter()
+                .filter(|session| self.opened.contains(*session))
+            {
+                self.bind_to(session);
+            }
             let delivered = match self.machine.step(signal.clone(), line) {
                 Step::Forward(lines) => {
                     if !setting_up {
@@ -556,8 +634,21 @@ impl<'a> Supervisor<'a> {
                         None => "ended the turn".to_owned(),
                     });
                 }
-                Step::Switch { held, cause } => match self.switch(cause) {
+                Step::Switch { mut held, cause } => match self.switch(cause) {
                     Some(switched) => {
+                        // The host gets an answer now to what no later account answers.
+                        let mut replies = Vec::new();
+                        let mut link = lock(&self.shared.link);
+                        if let Some(id) = signal.answers()
+                            && !setting_up
+                            && !link.replay.goes_again(id)
+                        {
+                            link.replay.answer(id, true, None, Vec::new());
+                            replies.append(&mut held);
+                        }
+                        let lost = std::mem::take(&mut link.replay.others);
+                        drop(link);
+                        replies.extend(lost.iter().map(|id| (self.switching.unanswered)(id)));
                         // No turn ran on an account that was still setting up, so the host's turn ended with the limit
                         // before this one.
                         unresumed = unresumed.filter(|_| setting_up).or(Some(held));
@@ -565,7 +656,7 @@ impl<'a> Supervisor<'a> {
                         self.machine.replayed(switched.replayed);
                         deadline = Instant::now() + ANSWER_WAIT;
                         reader = switched.reader;
-                        Ok(())
+                        self.emit(&mut out, &replies)
                     }
                     None if setting_up => break Some("hit its own limit".to_owned()),
                     None => {
@@ -615,6 +706,17 @@ impl<'a> Supervisor<'a> {
             held.append(&mut released);
             released = held;
         }
+        if self.moved {
+            let mut link = lock(&self.shared.link);
+            for line in &released {
+                if let Some(id) = (self.adapter.classify)(line).answers() {
+                    link.replay.answer(id, true, None, Vec::new());
+                }
+            }
+            let lost = link.unanswered();
+            drop(link);
+            released.splice(..0, lost.iter().map(|id| (self.switching.unanswered)(id)));
+        }
         if self.emit(&mut out, &released).is_err() {
             proc::terminate(&mut self.child);
             return 1;
@@ -648,13 +750,12 @@ impl<'a> Supervisor<'a> {
         if self.machine.setting_up() || link.after_setup.is_none() {
             return Ok(());
         }
-        let mut sessions = HashSet::new();
-        for prompt in &link.replay.pending {
-            let opened = |session: &&String| self.opened.contains(*session);
-            let Some(session) = prompt.session.as_ref().filter(opened) else {
-                return Err("did not open the session of a prompt");
-            };
-            sessions.insert(session.clone());
+        let opened = |prompt: &Prompt| {
+            let session = prompt.session.as_ref();
+            session.is_some_and(|session| self.opened.contains(session))
+        };
+        if !link.replay.pending.iter().all(opened) {
+            return Err("did not open the session of a prompt");
         }
         let model = self.model(&link.replay);
         if model != self.picked_for && !self.has_room(model.as_deref()) {
@@ -667,9 +768,6 @@ impl<'a> Supervisor<'a> {
         drop(link);
         self.shared.changed.notify_all();
         self.bind();
-        for session in &sessions {
-            self.bind_to(session);
-        }
         Ok(())
     }
 
@@ -877,6 +975,7 @@ impl<'a> Supervisor<'a> {
         // The old CLI stops first: both share the session's files, and it may still be writing them.
         self.shared.pid.store(0, Ordering::SeqCst);
         proc::terminate(&mut self.child);
+        self.moved = true;
         link.end_input();
         let spawned = match spawn(command) {
             Ok(spawned) => spawned,
@@ -892,6 +991,11 @@ impl<'a> Supervisor<'a> {
         link.replay.resend_setup();
         let mut replayed = VecDeque::new();
         let mut setup = VecDeque::new();
+        let replaying = |bytes, replay| HostLine {
+            bytes,
+            replay,
+            recorded: true,
+        };
         for entry in &link.replay.entries {
             let (line, before) = if entry.answered {
                 let left_out = entry.left_out.clone();
@@ -900,7 +1004,7 @@ impl<'a> Supervisor<'a> {
             } else {
                 (entry.line.clone(), Before::Open)
             };
-            setup.push_back(line);
+            setup.push_back(replaying(line, Replay::No));
             replayed.push_back(Replayed {
                 slot: entry.slot.clone(),
                 request_id: entry.request_id.clone(),
@@ -908,9 +1012,18 @@ impl<'a> Supervisor<'a> {
                 before,
             });
         }
-        let mut turn = vec![(self.switching.continue_line)(&session)];
-        turn.extend(link.replay.pending.iter().map(|prompt| prompt.line.clone()));
-        turn.retain(|line| !line.is_empty());
+        let mut turn = vec![replaying(
+            (self.switching.continue_line)(&session),
+            Replay::No,
+        )];
+        turn.extend(link.replay.pending.iter().map(|prompt| {
+            let replay = Replay::Pending {
+                request_id: prompt.request_id.clone(),
+                session: prompt.session.clone(),
+            };
+            replaying(prompt.line.clone(), replay)
+        }));
+        turn.retain(|line| !line.bytes.is_empty());
         link.replaying = setup;
         link.after_setup = Some(turn);
         link.input = Some(spawned.stdin);
