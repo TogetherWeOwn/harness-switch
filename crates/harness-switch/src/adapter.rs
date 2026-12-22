@@ -94,11 +94,14 @@ pub enum Replay {
         /// The session it runs in.
         session: Option<String>,
     },
-    /// Any other request. No later child gets it, because running it twice could do harm. It can have the id of an
-    /// earlier request.
+    /// Any other request. No later child gets it, because running it twice could do harm.
     Once {
         request_id: String,
         opens: Opens,
+    },
+    /// It cancels the open request with this id.
+    Cancel {
+        request_id: String,
     },
     /// The host's answer to a request of the CLI's own. A CLI may need it before it answers its setup.
     Answer,
@@ -132,7 +135,7 @@ impl Replay {
             Self::Keep { request_id, .. }
             | Self::Pending { request_id, .. }
             | Self::Once { request_id, .. } => Some(request_id),
-            Self::Answer | Self::No => None,
+            Self::Cancel { .. } | Self::Answer | Self::No => None,
         }
     }
 }
@@ -149,6 +152,10 @@ pub struct Switching {
     pub resume_args: fn(&[OsString], &str) -> Vec<OsString>,
     pub continue_line: fn(&str) -> Vec<u8>,
     pub replay: fn(&[u8]) -> Replay,
+    /// Makes an id from a number, of the same kind as the host's id it replaces.
+    pub new_id: fn(&str, u32) -> String,
+    /// A request, its cancellation or its answer with this request id instead. `None` when it cannot have another.
+    pub with_id: fn(&[u8], &str) -> Option<Vec<u8>>,
     /// A kept line the old child had accepted as the new child gets it, given the session it moves.
     pub reopen: fn(&[u8], &str) -> Vec<u8>,
     /// The session's model after a kept line, given the one before it. `None` is the CLI's own default, which depends on

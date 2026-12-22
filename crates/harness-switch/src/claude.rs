@@ -49,6 +49,8 @@ pub static ADAPTER: Adapter = Adapter {
         resume_args,
         continue_line,
         replay,
+        new_id: |_, number| format!("harness-switch-{number}"),
+        with_id,
         reopen: |line, _| line.to_vec(),
         chosen_model,
         unanswered,
@@ -307,6 +309,13 @@ fn continue_line(session_id: &str) -> Vec<u8> {
     let mut line = message.to_string().into_bytes();
     line.push(b'\n');
     line
+}
+
+fn with_id(line: &[u8], id: &str) -> Option<Vec<u8>> {
+    let mut line = Line::new(line)?;
+    let holder = field(line.root, "response").unwrap_or(line.root);
+    line.set_string(field(holder, "request_id"), id, |_| false);
+    line.finish()
 }
 
 fn unanswered(id: &str) -> Vec<u8> {
@@ -980,6 +989,18 @@ mod tests {
             blocked_until: Some(50),
         };
         assert_eq!(classify(line), Signal::Rejected(expected));
+    }
+
+    #[test]
+    fn a_new_id_replaces_only_the_id_of_the_request() {
+        for line in [
+            r#"{"type":"control_request","request_id":"a","request":{"subtype":"set_model","model":"a"}}"#,
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"a"}}"#,
+        ] {
+            let changed = with_id(line.as_bytes(), "b\"").expect("an id");
+            let expected = line.replace(r#""request_id":"a""#, r#""request_id":"b\"""#);
+            assert_eq!(String::from_utf8(changed).expect("utf-8"), expected);
+        }
     }
 
     #[test]

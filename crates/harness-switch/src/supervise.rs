@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind::{Interrupted, WouldBlock};
 use std::io::{self, BufRead, BufReader, Write};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::adapter::{Adapter, Opens, Replay, Signal, Switching, model_arg};
 use crate::clock;
 use crate::config::{Account, CliSetup};
+use crate::ids::Ids;
 use crate::launch;
 use crate::machine::{Before, Machine, Replayed, Step};
 use crate::observe;
@@ -59,22 +60,15 @@ struct ReplayLog {
     pending: Vec<Prompt>,
     /// The other requests the current CLI has yet to answer.
     others: Vec<Other>,
-    /// The answers of the current CLI to each id it got from this log, until the host uses the id for a new request.
-    owed: HashMap<String, Owed>,
-}
-
-#[derive(Default)]
-struct Owed {
-    due: usize,
-    given: usize,
+    /// The ids of all requests the current CLI has yet to answer, also of those whose answer the host has already.
+    owed: HashSet<String>,
 }
 
 impl ReplayLog {
     /// Returns whether the log has `line` now.
     fn note(&mut self, line: &HostLine) -> bool {
-        if let Some(id) = line.replay.request_id() {
-            self.owed.remove(id);
-        }
+        self.owed
+            .extend(line.replay.request_id().map(str::to_owned));
         let bytes = with_newline(&line.bytes);
         match line.replay.clone() {
             Replay::Keep {
@@ -100,7 +94,7 @@ impl ReplayLog {
                 line: bytes,
             }),
             Replay::Once { request_id, opens } => self.others.push(Other { request_id, opens }),
-            Replay::Answer | Replay::No => return false,
+            Replay::Cancel { .. } | Replay::Answer | Replay::No => return false,
         }
         true
     }
@@ -115,36 +109,18 @@ impl ReplayLog {
 
     /// A new CLI gets the setup in this log.
     fn resend_setup(&mut self) {
-        self.owed.clear();
-        for entry in &self.entries {
-            self.owed.entry(entry.request_id.clone()).or_default().due += 1;
-        }
+        let setup = self.entries.iter().map(|entry| entry.request_id.clone());
+        self.owed = setup.collect();
     }
 
     /// It gets the prompts too.
     fn resend_prompts(&mut self) {
-        for prompt in &self.pending {
-            let owed = self.owed.entry(prompt.request_id.clone()).or_default();
-            owed.due += 1;
-        }
+        let prompts = self.pending.iter();
+        self.owed
+            .extend(prompts.map(|prompt| prompt.request_id.clone()));
     }
 
-    /// Counts an answer of the current CLI. Returns whether it only repeats an earlier one, as when no more are due. A
-    /// prompt can have the id of an answered setup request, so an answer that does not `fit` a prompt is a repeat too.
-    fn repeats(&mut self, id: &str, fits: bool) -> bool {
-        let Some(owed) = self.owed.get_mut(id) else {
-            return false;
-        };
-        if owed.due == 0 || owed.given > 0 && !fits {
-            return true;
-        }
-        owed.due -= 1;
-        owed.given += 1;
-        false
-    }
-
-    /// The open setup request an answer to `id` belongs to. An answered one is done with its id, which the host can have
-    /// used again for a request this log does not keep.
+    /// The setup request an answer to `id` belongs to, unless it has one.
     fn open(&self, id: &str) -> Option<usize> {
         self.entries
             .iter()
@@ -177,18 +153,15 @@ impl ReplayLog {
     }
 
     /// The session of the prompt that `signal` answers. Only that answer proves that the current CLI took the prompt: it
-    /// can tell the host anything else about an open session while the prompt still lies unread in its pipe. With a
-    /// second open request under the same id, the answer can be to that one.
+    /// can tell the host anything else about an open session while the prompt still lies unread in its pipe.
     fn answered_prompt(&self, signal: &Signal) -> Option<String> {
         let id = signal.answers().filter(|_| signal.can_answer_prompt())?;
         let prompt = self.pending.iter().find(|prompt| prompt.request_id == id)?;
-        let open = self.unanswered().filter(|&open| open == id).count();
-        prompt.session.clone().filter(|_| open == 1)
+        prompt.session.clone()
     }
 
-    /// Notes the answer to `id` that the host gets. It belongs to one request, also when more have that id. Of the
-    /// accepted setup requests in a slot only the last one sent still counts, a refused one changed nothing, and an open
-    /// one stays. Returns whether the answer ended a turn.
+    /// Notes the answer to `id` that the host gets. Of the accepted setup requests in a slot only the last one sent still
+    /// counts, a refused one changed nothing, and an open one stays. Returns whether the answer ended a turn.
     fn answer(
         &mut self,
         id: &str,
@@ -257,6 +230,8 @@ struct Link {
     /// How many bytes came from the host since the current CLI got its setup.
     ahead: usize,
     host_closed: bool,
+    /// The ids in the log and in every line here are the ones the CLIs get.
+    ids: Ids,
     replay: ReplayLog,
 }
 
@@ -430,7 +405,7 @@ fn with_newline(line: &[u8]) -> Vec<u8> {
     owned
 }
 
-fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
+fn pump_stdin(switching: &Switching, shared: &Shared) {
     let mut input = io::stdin().lock();
     loop {
         drop(shared.wait_while(|link| link.full()));
@@ -438,12 +413,24 @@ fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
         if !matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
         }
-        let next = HostLine {
-            replay: replay_of(&line),
-            bytes: line,
-            recorded: false,
+        let mut replay = (switching.replay)(&line);
+        let mut link = lock(&shared.link);
+        let new = match &replay {
+            Replay::Cancel { request_id } => link.ids.renamed(request_id),
+            request => request
+                .request_id()
+                .and_then(|id| link.ids.assign(id, switching.new_id)),
         };
-        lock(&shared.link).take(next);
+        if let Some(renamed) = new.and_then(|id| (switching.with_id)(&line, &id)) {
+            replay = (switching.replay)(&renamed);
+            line = renamed;
+        }
+        link.take(HostLine {
+            bytes: line,
+            replay,
+            recorded: false,
+        });
+        drop(link);
         shared.changed.notify_all();
     }
     lock(&shared.link).host_closed = true;
@@ -534,6 +521,7 @@ pub fn run(
             answers: VecDeque::new(),
             ahead: 0,
             host_closed: false,
+            ids: Ids::default(),
             replay: ReplayLog::default(),
         }),
         changed: Condvar::new(),
@@ -541,7 +529,7 @@ pub fn run(
     });
     proc::forward_signals(Arc::clone(&shared.pid));
     let pump_shared = Arc::clone(&shared);
-    thread::spawn(move || pump_stdin(switching.replay, &pump_shared));
+    thread::spawn(move || pump_stdin(switching, &pump_shared));
     let feed_shared = Arc::clone(&shared);
     thread::spawn(move || feed(&feed_shared));
 
@@ -609,14 +597,15 @@ impl<'a> Supervisor<'a> {
                 billing_reported = false;
             }
             let setting_up = self.machine.setting_up();
-            let mut link = lock(&self.shared.link);
-            let fits = setting_up || signal.can_answer_prompt();
-            let repeats = |id: &str| link.replay.repeats(id, fits);
-            if signal.answers().is_some_and(repeats) {
+            let mut guard = lock(&self.shared.link);
+            let link = &mut *guard;
+            // The current CLI answered this one before or never got it, so the line is no answer.
+            let stray = |id: &str| !link.replay.owed.remove(id) && link.ids.used(id);
+            if signal.answers().is_some_and(stray) {
                 continue;
             }
             let answered = link.replay.answered_prompt(&signal);
-            drop(link);
+            drop(guard);
             self.record(&signal);
             let answered = answered.filter(|session| !setting_up && self.opened.contains(session));
             if let Some(session) = answered {
@@ -814,11 +803,23 @@ impl<'a> Supervisor<'a> {
             self.store.view(self.setup, &self.account, model.as_deref())
         };
         for line in lines {
+            let restored = self.with_hosts_id(line);
+            let line = restored.as_ref().unwrap_or(line);
             let rewritten = (self.adapter.rewrite)(line, &view);
             out.write_all(rewritten.as_deref().unwrap_or(line))?;
             out.flush()?;
         }
         Ok(())
+    }
+
+    /// An answer to a request that went to the CLIs under a new id, as the host gets it.
+    fn with_hosts_id(&self, line: &[u8]) -> Option<Vec<u8>> {
+        let ids = &mut lock(&self.shared.link).ids;
+        if ids.all_own() {
+            return None;
+        }
+        let id = ids.restore((self.adapter.classify)(line).answers()?)?;
+        (self.switching.with_id)(line, &id)
     }
 
     fn record(&mut self, signal: &Signal) {
@@ -1128,35 +1129,6 @@ mod tests {
                 ("open last", false)
             ]
         );
-    }
-
-    #[test]
-    fn a_refusal_answers_a_prompt_only_when_no_other_open_request_has_its_id() {
-        let mut log = ReplayLog::default();
-        let mut note = |replay| {
-            log.note(&HostLine {
-                bytes: Vec::new(),
-                replay,
-                recorded: false,
-            });
-            log.answered_prompt(&Signal::Response {
-                id: "9".into(),
-                session: None,
-                refused: true,
-                ends_turn: false,
-                left_out: Vec::new(),
-            })
-        };
-        let prompt = Replay::Pending {
-            request_id: "9".into(),
-            session: Some("s".into()),
-        };
-        let list = Replay::Once {
-            request_id: "9".into(),
-            opens: Opens::Nothing,
-        };
-        assert_eq!(note(prompt).as_deref(), Some("s"));
-        assert_eq!(note(list), None);
     }
 
     #[test]

@@ -47,8 +47,7 @@ pub enum Step {
 /// Decides, line by line, what the host gets to see of the child's stdout.
 pub struct Machine {
     phase: Phase,
-    /// The replayed requests the new CLI has yet to answer. Two share an id when the host used it again after the first
-    /// answer, and a CLI answers them in order.
+    /// The replayed requests the new CLI has yet to answer.
     setup: VecDeque<Replayed>,
 }
 
@@ -75,7 +74,7 @@ impl Machine {
         !self.setup.is_empty()
     }
 
-    /// The replayed request the new CLI's next answer to `id` belongs to.
+    /// The replayed request that an answer to `id` belongs to.
     pub fn asked(&self, id: &str) -> Option<&Replayed> {
         self.setup.iter().find(|asked| asked.request_id == id)
     }

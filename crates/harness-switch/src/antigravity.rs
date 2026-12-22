@@ -51,6 +51,8 @@ pub static ADAPTER: Adapter = Adapter {
         resume_args,
         continue_line,
         replay,
+        new_id,
+        with_id,
         reopen,
         // Its windows are not per model, so the model never changes the ranking.
         chosen_model: |_, model| model,
@@ -312,7 +314,10 @@ fn classify_acp(line: &[u8]) -> Signal {
         return Signal::Pass;
     };
     let id = id.to_string();
-    let error = value.get("error").map(Value::to_string).unwrap_or_default();
+    // Only an error may have this member. A CLI that sets it to null reports none.
+    let error = value.get("error").filter(|error| !error.is_null());
+    let refused = error.is_some();
+    let error = error.map(Value::to_string).unwrap_or_default();
     if error.contains(LIMIT_MESSAGE) {
         return Signal::LimitReached {
             resets_at: None,
@@ -329,7 +334,7 @@ fn classify_acp(line: &[u8]) -> Signal {
     Signal::Response {
         id,
         session: session_of(&value["result"]["sessionId"]),
-        refused: value.get("error").is_some(),
+        refused,
         ends_turn: value["result"]["stopReason"].is_string(),
         left_out: Vec::new(),
     }
@@ -454,7 +459,13 @@ fn replay(line: &[u8]) -> Replay {
         return Replay::No;
     };
     let Some(id) = value.get("id").filter(|id| !id.is_null()) else {
-        return Replay::No;
+        let cancels = value["method"] == CANCEL;
+        return match value["params"].get("requestId").filter(|_| cancels) {
+            Some(id) => Replay::Cancel {
+                request_id: id.to_string(),
+            },
+            None => Replay::No,
+        };
     };
     let Some(method) = value["method"].as_str() else {
         return Replay::Answer;
@@ -496,6 +507,30 @@ fn replay(line: &[u8]) -> Replay {
         request_id,
         opens,
     }
+}
+
+/// The one notification of the host that names a request.
+const CANCEL: &str = "$/cancel_request";
+
+/// ACP takes a number or a string. A CLI that so far got only one kind from this host keeps getting that. The numbers
+/// fit in 32 bits and are far above what a host counts up to.
+fn new_id(id: &str, number: u32) -> String {
+    if id.starts_with('"') {
+        format!(r#""harness-switch-{number}""#)
+    } else {
+        (2_000_000_000 + number).to_string()
+    }
+}
+
+fn with_id(line: &[u8], id: &str) -> Option<Vec<u8>> {
+    let mut line = Line::new(line)?;
+    let old = if string_field(line.root, "method").as_deref() == Some(CANCEL) {
+        field(field(line.root, "params")?, "requestId")
+    } else {
+        field(line.root, "id")
+    };
+    line.replace(old?, id.to_owned());
+    line.finish()
 }
 
 /// The session's opening request becomes `session/resume` of that session: the new account picks it up from the
@@ -905,6 +940,31 @@ mod tests {
         let init = br#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#;
         assert_eq!(reopen(init, CONVERSATION), init.to_vec());
         assert_eq!(resume_args(&args(&["acp"]), CONVERSATION), args(&["acp"]));
+    }
+
+    #[test]
+    fn a_new_acp_id_replaces_only_the_id_of_the_request() {
+        for (line, renamed) in [
+            (
+                r#"{"id": 9 ,"method":"session/prompt","params":{"id":9,"sessionId":"s"}}"#,
+                r#"{"id": 2000000001 ,"method":"session/prompt","params":{"id":9,"sessionId":"s"}}"#,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":9,"result":{"stopReason":"end_turn"}}"#,
+                r#"{"jsonrpc":"2.0","id":2000000001,"result":{"stopReason":"end_turn"}}"#,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":9}}"#,
+                r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":2000000001}}"#,
+            ),
+        ] {
+            let changed = with_id(line.as_bytes(), &new_id("9", 1)).expect("an id");
+            assert_eq!(String::from_utf8(changed).expect("utf-8"), renamed);
+        }
+        assert_eq!(new_id(r#""9""#, 1), r#""harness-switch-1""#);
+        let cancel = br#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"n"}}"#;
+        let request_id = r#""n""#.to_owned();
+        assert_eq!(replay(cancel), Replay::Cancel { request_id });
     }
 
     #[test]
