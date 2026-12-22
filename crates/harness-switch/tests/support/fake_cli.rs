@@ -464,9 +464,11 @@ fn agy_conversations(home: &Path) -> i32 {
 /// fails with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
 /// error, such as quota). `limited` never answers the id `open` and fails `session/list` with the quota error too.
 /// With a script it shows those lines for a prompt and stops without an answer; `closing` does so once it has answered
-/// the id `open`. Only `session/new` answers with a session id, as in the ACP schema.
+/// the id `open`, and `leaving` once the next line is there too, which it never looks at. Only `session/new` answers
+/// with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
-    for line in io::stdin().lock().lines().map_while(Result::ok) {
+    let mut input = io::stdin().lock();
+    while let Some(Ok(line)) = input.by_ref().lines().next() {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
         let id = request["id"].clone();
@@ -540,11 +542,13 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
             Some(_) if !id.is_null() => reply(serde_json::json!({})),
             _ => {}
         }
-        if id == "open"
-            && behavior_of(name, dir) == "closing"
-            && let Some(code) = stop()
-        {
-            return code;
+        if id == "open" && ["closing", "leaving"].contains(&behavior_of(name, dir).as_str()) {
+            if behavior_of(name, dir) == "leaving" {
+                let _ = input.read_line(&mut String::new());
+            }
+            if let Some(code) = stop() {
+                return code;
+            }
         }
     }
     0

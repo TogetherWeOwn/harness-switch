@@ -762,84 +762,107 @@ fn an_ordinary_acp_request_gets_one_reply_and_runs_once_wherever_the_session_goe
     }
 }
 
+/// `acctA` opens `CONVERSATION` and then `LATER`, and hits its limit in a prompt for the first. `acctB` takes over as
+/// `next` says and shows `script` instead of an answer to the prompt, if there is one. Checks the `reply` to the prompt
+/// `id`, the account each session is saved for and the one a new start of it runs on. `LATER` always belongs to `acctB`.
+#[cfg(target_os = "linux")]
+fn check_owner_after_a_move(
+    case: &str,
+    (next, script): (&str, Option<&str>),
+    (id, reply): (u8, &str),
+    earlier: &str,
+) {
+    const LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
+    let sandbox = sandbox("agy-acp-earlier");
+    sandbox.set_behavior("acctA", "limited");
+    sandbox.set_behavior("acctB", next);
+    if let Some(line) = script {
+        sandbox.set_script("acctB", &[line.to_owned()]);
+    }
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["agy", "acp"]);
+    let mut host = Host::start(command);
+    for (id, session) in [("1", CONVERSATION), ("\"open\"", LATER)] {
+        host.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"session/load","params":{{"sessionId":"{session}","cwd":"/w","mcpServers":[]}}}}"#
+        ));
+    }
+    host.read_until("the first session", |line| id_of(line) == 1);
+    // `closing` stops with a part of a prompt that fits in no pipe.
+    let size = if next == "closing" { 1 << 20 } else { 8 };
+    let content = format!(r#"[{{"type":"text","text":"{}"}}]"#, "x".repeat(size));
+    host.send(&prompt(&id.to_string()).replace("[]", &content));
+    host.read_until("the prompt's answer", |line| id_of(line) == id);
+    let (lines, _) = host.finish();
+
+    let mut answers = replies(&lines);
+    answers.retain(|(id, _)| id != "cli");
+    let expected = [(1.into(), "ok"), ("open".into(), "ok"), (id.into(), reply)];
+    assert_eq!(answers, expected, "{case}");
+    // Both accounts have usage again, so a new start goes where its session belongs.
+    sandbox.set_behavior("acctA", "ok");
+    sandbox.seed("acctA", &[], Some(1));
+    for (session, account) in [(CONVERSATION, earlier), (LATER, "acctB")] {
+        assert_eq!(owner(&sandbox, session).as_deref(), Some(account), "{case}");
+        let start = ["agy", "-p", "hi", "--output-format", "json"];
+        let again = run(
+            &sandbox,
+            &[&start[..], &["--conversation", session]].concat(),
+        );
+        let ran = format!("ok from {account}");
+        assert!(text(&again.stdout).contains(&ran), "{case}: {again:?}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn an_earlier_acp_session_changes_its_account_only_once_the_new_one_works_on_its_prompt() {
-    const LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
-    let message = |session: &str, text: &str| {
+fn an_earlier_acp_session_changes_its_account_only_with_an_answer_to_its_prompt() {
+    let update = |update: &str| {
         format!(
-            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session}","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}"}}}}}}}}"#
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{CONVERSATION}","update":{{{update}"content":{{"type":"text","text":"MCP server unavailable."}}}}}}}}"#
         )
     };
-    let working = message(CONVERSATION, "hi");
+    // The protocol lets an agent say this at any time, so it is the same line whether or not the CLI read the prompt.
+    let warning = update(r#""sessionUpdate":"agent_message_chunk","#);
     let asking = format!(
         r#"{{"jsonrpc":"2.0","id":"cli","method":"session/request_permission","params":{{"sessionId":"{CONVERSATION}","toolCall":{{"toolCallId":"t"}},"options":[]}}}}"#
     );
-    let commands = format!(
-        r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{CONVERSATION}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[]}}}}}}"#
-    );
-    let listing = format!(
-        r#"{{"jsonrpc":"2.0","id":"cli","result":{{"sessions":[{{"sessionId":"{CONVERSATION}"}}]}}}}"#
-    );
-    // The new account answers the prompt, or shows this one line of it and stops. `closing` stops with a part of the
-    // prompt, which fits in no pipe.
-    for (case, next, shown, earlier) in [
-        ("an answer", "ok", None, "acctB"),
-        ("a message", "ok", Some(&working), "acctB"),
-        ("a question", "ok", Some(&asking), "acctB"),
-        ("a part", "closing", Some(&working), "acctA"),
+    for (case, next, script, reply, earlier) in [
+        ("an answer", "ok", None, "ok", "acctB"),
         (
-            "a quote",
-            "ok",
-            Some(&message(LATER, CONVERSATION)),
+            "a warning, unread",
+            "leaving",
+            Some(&warning),
+            "lost",
             "acctA",
         ),
-        ("no id", "ok", Some(&message("", CONVERSATION)), "acctA"),
-        ("commands", "ok", Some(&commands), "acctA"),
-        ("a list", "ok", Some(&listing), "acctA"),
+        ("a warning, read", "ok", Some(&warning), "lost", "acctA"),
+        (
+            "a warning, half read",
+            "closing",
+            Some(&warning),
+            "lost",
+            "acctA",
+        ),
+        ("no kind", "leaving", Some(&update("")), "lost", "acctA"),
+        ("a question", "ok", Some(&asking), "lost", "acctA"),
     ] {
-        let sandbox = sandbox("agy-acp-earlier");
-        sandbox.set_behavior("acctA", "limited");
-        sandbox.set_behavior("acctB", next);
-        if let Some(line) = shown {
-            sandbox.set_script("acctB", std::slice::from_ref(line));
-        }
-        let mut command = sandbox.wrapper(&[]);
-        command.args(["agy", "acp"]);
-        let mut host = Host::start(command);
-        for (id, session) in [("1", CONVERSATION), ("\"open\"", LATER)] {
-            host.send(&format!(
-                r#"{{"jsonrpc":"2.0","id":{id},"method":"session/load","params":{{"sessionId":"{session}","cwd":"/w","mcpServers":[]}}}}"#
-            ));
-        }
-        let long = "x".repeat(1 << 20);
-        host.send(&prompt("2").replace("[]", &format!(r#"[{{"type":"text","text":"{long}"}}]"#)));
-        host.read_until("the prompt's answer", |line| id_of(line) == 2);
-        let (lines, _) = host.finish();
-
-        let mut answers = replies(&lines);
-        answers.retain(|(id, _)| id != "cli");
-        let reply = if shown.is_some() { "lost" } else { "ok" };
-        let expected = [
-            (1.into(), "ok"),
-            ("open".into(), "ok"),
-            (serde_json::json!(2), reply),
-        ];
-        assert_eq!(answers, expected, "{case}");
-        // Both accounts have usage again, so a new start goes where its session belongs.
-        sandbox.set_behavior("acctA", "ok");
-        sandbox.seed("acctA", &[], Some(1));
-        for (session, account) in [(CONVERSATION, earlier), (LATER, "acctB")] {
-            assert_eq!(owner(&sandbox, session).as_deref(), Some(account), "{case}");
-            let start = ["agy", "-p", "hi", "--output-format", "json"];
-            let again = run(
-                &sandbox,
-                &[&start[..], &["--conversation", session]].concat(),
-            );
-            let ran = format!("ok from {account}");
-            assert!(text(&again.stdout).contains(&ran), "{case}: {again:?}");
-        }
+        let next = (next, script.map(String::as_str));
+        check_owner_after_a_move(case, next, (2, reply), earlier);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_answer_to_another_request_moves_no_acp_session_and_answers_no_prompt() {
+    // The host can use the id of an answered request again, here for the prompt. The repeat is dropped, so the new CLI
+    // stopped without a word on the turn and the host gets the limit that ended it.
+    let repeat = Some(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+    check_owner_after_a_move("a repeat", ("leaving", repeat), (1, "quota"), "acctA");
+    let stray =
+        format!(r#"{{"jsonrpc":"2.0","id":"cli","result":{{"sessionId":"{CONVERSATION}"}}}}"#);
+    let next = ("leaving", Some(stray.as_str()));
+    check_owner_after_a_move("a stray answer", next, (2, "lost"), "acctA");
 }
 
 #[cfg(target_os = "linux")]
