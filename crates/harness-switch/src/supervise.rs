@@ -16,7 +16,7 @@ use crate::machine::{Before, Machine, Replayed, Step};
 use crate::observe;
 use crate::proc::{self, Input};
 use crate::rank;
-use crate::sessions::Sessions;
+use crate::sessions::{self, Sessions};
 use crate::store::Store;
 use crate::usage::{AccountId, UsageUpdate};
 
@@ -690,7 +690,7 @@ impl<'a> Supervisor<'a> {
         if let Some(mut held) = unresumed {
             // The new account stopped before it showed anything, as when the CLI finds no saved conversation to resume,
             // or it did not take the setup. The host gets the limit that ended the turn, so it can send the turn again.
-            let session = self.session.as_deref().unwrap_or("-");
+            let session = self.session.as_deref().map_or("-", sessions::shown);
             let why = given_up.as_deref().unwrap_or("ended");
             self.store.log(
                 clock::now(),
@@ -700,10 +700,10 @@ impl<'a> Supervisor<'a> {
                     why.replace(' ', "-")
                 ),
             );
+            // The host can keep this text, and an account's folder can have a person's name. Only the log names it.
             eprintln!(
-                "harness-switch: {} {why} before it resumed session {session}, so this turn ends with the usage limit; \
-                 send it again to retry",
-                self.account
+                "harness-switch: the CLI on the next account {why} before it resumed session {session}, so this turn \
+                 ends with the usage limit; send it again to retry"
             );
             held.append(&mut released);
             released = held;
@@ -969,8 +969,9 @@ impl<'a> Supervisor<'a> {
         self.store.log(
             now,
             &format!(
-                "switch from={} to={next_id} session={session} strategy={}",
+                "switch from={} to={next_id} session={} strategy={}",
                 self.account,
+                sessions::shown(&session),
                 self.setup.rules.strategy.name()
             ),
         );

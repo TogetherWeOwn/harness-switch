@@ -58,6 +58,11 @@ pub fn is_session_id(value: &str) -> bool {
         })
 }
 
+/// A session as messages and the log name it. An ACP host can use any text as an id, so only a real one is shown.
+pub fn shown(session: &str) -> &str {
+    if is_session_id(session) { session } else { "-" }
+}
+
 impl Sessions {
     pub fn new(state_dir: &Path, cli: &str) -> Self {
         Self {
