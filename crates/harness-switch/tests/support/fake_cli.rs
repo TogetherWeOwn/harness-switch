@@ -11,8 +11,10 @@
 //! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
 //! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
 //! `<name>.left`), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
-//! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation. As
-//! Antigravity, `disabled` ends a print-mode turn with the 403 of an account its provider disabled.
+//! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation;
+//! `refusing` refuses every permission mode and MCP server; `asking` asks the host something before it answers
+//! `initialize` and takes the next line as the answer. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
+//! account its provider disabled and `refusing` refuses to load or resume any session.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out`.
@@ -185,13 +187,35 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = line.contains(r#""type":"control_request""#);
         if request && (behavior != "limited" || !line.contains(r#""request_id":"open"#)) {
-            let request_id = serde_json::from_str::<serde_json::Value>(&line)
-                .ok()
-                .and_then(|value| value["request_id"].as_str().map(str::to_owned))
-                .unwrap_or_default();
-            emit(&format!(
-                r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{request_id}","response":{{}}}}}}"#
-            ));
+            let value = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
+            let subtype = value["request"]["subtype"].as_str().unwrap_or_default();
+            let mut response = serde_json::json!({
+                "subtype": "success", "request_id": value["request_id"], "response": {}
+            });
+            match (behavior.as_str(), subtype) {
+                ("refusing", "set_permission_mode") => {
+                    response["subtype"] = "error".into();
+                    response["error"] = "refused".into();
+                }
+                ("refusing", "mcp_set_servers") => {
+                    response["response"] = serde_json::json!({
+                        "added": [], "removed": [],
+                        "errors": {"docs": "Blocked by enterprise policy (allowedMcpServers/deniedMcpServers)"}
+                    });
+                }
+                ("asking", "initialize") => {
+                    emit(
+                        r#"{"type":"control_request","request_id":"cli","request":{"subtype":"mcp_message","server_name":"host","message":{}}}"#,
+                    );
+                    if let Some(Ok(answer)) = input.by_ref().lines().next() {
+                        append(&dir.join(format!("{name}.stdin")), &answer);
+                    }
+                }
+                _ => {}
+            }
+            emit(
+                &serde_json::json!({"type": "control_response", "response": response}).to_string(),
+            );
         } else if line.contains(r#""type":"user""#) {
             if let Some(config) = env::var_os("CLAUDE_CONFIG_DIR")
                 .filter(|dir| !dir.is_empty())
@@ -433,7 +457,8 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
         match request["method"].as_str() {
             Some("session/new") => reply(serde_json::json!({"sessionId": AGY_CONVERSATION})),
             Some("session/load" | "session/resume")
-                if request["params"]["sessionId"] != AGY_CONVERSATION =>
+                if request["params"]["sessionId"] != AGY_CONVERSATION
+                    || behavior_of(name, dir) == "refusing" =>
             {
                 emit(
                     &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use harness_switch::sessions::Sessions;
+use harness_switch::usage::AccountId;
 use serde_json::Value;
 
 use crate::sandbox::{
@@ -205,6 +206,11 @@ fn a_host_line_sent_after_a_switch_reaches_the_new_account() {
 
 fn control_request(id: &str, request: &Value) -> String {
     serde_json::json!({"type": "control_request", "request_id": id, "request": request}).to_string()
+}
+
+fn owner(sandbox: &Sandbox) -> String {
+    let binding = Sessions::new(&sandbox.state, "claude").get(SESSION);
+    binding.expect("session bound").account.to_string()
 }
 
 fn comes_true(test: impl Fn() -> bool) -> bool {
@@ -425,6 +431,101 @@ fn an_account_one_model_used_up_takes_the_session_back_for_another_model() {
 }
 
 #[test]
+fn a_session_back_on_the_default_model_moves_to_an_account_open_to_every_model() {
+    let cases = [
+        (serde_json::json!({"subtype": "set_model"}), "acctC"),
+        (
+            serde_json::json!({"subtype": "apply_flag_settings", "settings": {"model": null}}),
+            "acctC",
+        ),
+        (
+            serde_json::json!({"subtype": "set_model", "model": "haiku"}),
+            "acctB",
+        ),
+    ];
+    for (request, expected) in cases {
+        // The old account answers only the second one before its limit.
+        for id in ["open", "answered"] {
+            let sandbox = Sandbox::new("default-model");
+            sandbox.write_config(&["acctA", "acctB", "acctC"]);
+            sandbox.set_behavior("acctA", "limited");
+            let used = |used| [("five_hour", used, FAR), ("seven_day", used, FAR)];
+            sandbox.seed("acctB", &used(0.1), None);
+            sandbox.seed("acctB", &[("seven_day_sonnet", 1.0, FAR)], None);
+            sandbox.seed("acctC", &used(0.6), None);
+            Sessions::new(&sandbox.state, "claude")
+                .bind(
+                    SESSION,
+                    &AccountId::new("acctA"),
+                    harness_switch::clock::now(),
+                )
+                .expect("bind");
+            let mut command = sandbox.wrapper(&[]);
+            command.args(sandbox.stream_args());
+            let mut host = Host::start(command);
+            host.send(&line_of(INITIALIZE));
+            host.send(&control_request(id, &request));
+            host.send(&user_message("Reply with just: ok"));
+            host.read_until_type("result");
+            let (lines, _) = host.finish();
+            assert_eq!(
+                result_text(&lines),
+                format!("ok from {expected}"),
+                "{id} {request}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_turn_runs_on_an_account_that_refuses_a_setting_the_old_one_took() {
+    for request in [
+        serde_json::json!({"subtype": "set_permission_mode", "mode": "plan"}),
+        serde_json::json!({"subtype": "mcp_set_servers", "servers": {"docs": {}}}),
+    ] {
+        let sandbox = Sandbox::new("refused-setting");
+        sandbox.write_config(&["acctA", "acctB"]);
+        sandbox.set_behavior("acctA", "limited");
+        sandbox.set_behavior("acctB", "refusing");
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args());
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.send(&control_request("setting", &request));
+        host.send(&user_message("Reply with just: ok"));
+        host.read_until("the limit", |line| line == line_of(ASSISTANT_LIMIT));
+        let (lines, status) = host.finish();
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(count_type(&lines, "control_response"), 2, "{lines:#?}");
+        assert_eq!(lines.last(), Some(&line_of(ASSISTANT_LIMIT)));
+        let b_stdin = sandbox.fake_note("acctB.stdin");
+        assert!(!b_stdin.contains(r#""type":"user""#), "{b_stdin}");
+        assert_eq!(owner(&sandbox), "acctA");
+    }
+}
+
+#[test]
+fn a_new_cli_gets_the_hosts_answers_before_anything_that_starts_a_turn() {
+    let sandbox = Sandbox::new("asks-first");
+    sandbox.set_behavior("acctB", "asking");
+    let (mut host, open) = held_switch(&sandbox, &[line_of(INITIALIZE)]);
+    host.send(&user_message("Reply with just: late"));
+    std::fs::write(open, "").expect("let the switch go on");
+    host.read_until_type("control_request");
+    host.send(r#"{"type":"control_response","response":{"subtype":"success","request_id":"cli","response":{}}}"#);
+    host.read_until_type("result");
+    host.read_until_type("result");
+    host.finish();
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    let kinds: Vec<_> = b_stdin.lines().map(type_of).collect();
+    assert_eq!(
+        kinds,
+        ["control_request", "control_response", "user", "user"],
+        "{b_stdin}"
+    );
+}
+
+#[test]
 fn a_session_stays_when_no_other_account_can_start() {
     let sandbox = Sandbox::new("cannot-start");
     sandbox.write_config(&["acctA", "acctB"]);
@@ -548,6 +649,18 @@ fn a_resume_that_finds_no_conversation_ends_the_turn_with_the_limit() {
         log.contains(&format!("resume-failed account=acctB session={SESSION}")),
         "{log}"
     );
+    assert_eq!(owner(&sandbox), "acctA");
+
+    // While acctA is out, the next start is on acctB too and finds no conversation either.
+    sandbox.seed("acctA", &[], Some(FAR));
+    let mut command = sandbox.wrapper(&[]);
+    let args = sandbox.stream_args();
+    command
+        .args(args.iter().filter(|arg| !arg.starts_with("--session-id")))
+        .args(["--resume", SESSION]);
+    let (_, status) = Host::start(command).finish();
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(owner(&sandbox), "acctA");
 }
 
 #[test]

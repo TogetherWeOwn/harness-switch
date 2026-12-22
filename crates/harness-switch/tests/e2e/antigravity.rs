@@ -579,6 +579,42 @@ fn a_loaded_acp_session_moves_and_a_later_turn_can_go_back() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn an_acp_session_the_next_account_cannot_resume_keeps_its_owner_and_ends_with_the_limit() {
+    let sandbox = sandbox("agy-acp-refused");
+    sandbox.set_behavior("acctA", "limited");
+    sandbox.set_behavior("acctB", "refusing");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["agy", "acp"]);
+    let mut host = Host::start(command);
+    let owner = || {
+        harness_switch::sessions::Sessions::new(&sandbox.state, "antigravity")
+            .get(CONVERSATION)
+            .map(|binding| binding.account.to_string())
+    };
+    // As in the ACP schema, the answer names no session.
+    host.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"session/load","params":{{"sessionId":"{CONVERSATION}","cwd":"/w","mcpServers":[]}}}}"#
+    ));
+    host.read_until("the load's answer", |line| id_of(line) == 1);
+    assert_eq!(owner().as_deref(), Some("acctA"));
+    host.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{{"sessionId":"{CONVERSATION}","prompt":[]}}}}"#
+    ));
+    host.read_until("the prompt's answer", |line| id_of(line) == 2);
+    let (lines, status) = host.finish();
+    assert_eq!(status.code(), Some(1));
+    let answers: Vec<_> = lines
+        .iter()
+        .filter(|line| !id_of(line).is_null())
+        .map(|line| (id_of(line), line.contains("exhausted your quota")))
+        .collect();
+    assert_eq!(answers, [(1.into(), false), (2.into(), true)], "{lines:#?}");
+    assert!(!sandbox.fake_note("acctB.stdin").contains("session/prompt"));
+    assert_eq!(owner().as_deref(), Some("acctA"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_prompt_a_limit_already_answered_is_not_sent_again_on_a_later_switch() {
     let sandbox = sandbox("agy-acp-answered");
     sandbox.set_behavior("acctA", "limited");
