@@ -1,6 +1,7 @@
 use std::ffi::OsString;
+use std::io::ErrorKind::{Interrupted, WouldBlock};
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -11,7 +12,7 @@ use crate::config::{Account, CliSetup};
 use crate::launch;
 use crate::machine::{Machine, Step};
 use crate::observe;
-use crate::proc;
+use crate::proc::{self, Input};
 use crate::rank;
 use crate::sessions::Sessions;
 use crate::store::Store;
@@ -43,6 +44,17 @@ impl ReplayLog {
         });
     }
 
+    /// Returns whether a later CLI gets `line` again.
+    fn note(&mut self, line: &HostLine) -> bool {
+        let bytes = with_newline(&line.bytes);
+        match line.replay.clone() {
+            Replay::Keep { slot, request_id } => self.record(slot, request_id, bytes),
+            Replay::Pending { request_id } => self.pending.push((request_id, bytes)),
+            Replay::No => return false,
+        }
+        true
+    }
+
     /// Notes that the host got the answer to `id`. Of the accepted setup requests in a slot only the last one sent still
     /// counts, a refused one changed nothing, and an open one stays. Returns whether the answer ended a turn.
     fn answer(&mut self, id: &str, refused: bool) -> bool {
@@ -65,26 +77,30 @@ impl ReplayLog {
 
 /// The next line from the host. It stays here until a CLI has all of it, so there is never more than one.
 struct HostLine {
-    bytes: Arc<[u8]>,
+    bytes: Vec<u8>,
     replay: Replay,
-    /// Its last byte is on the way to a CLI, which may act on the line from then on.
-    handed_over: bool,
+    /// The replay log has it, so a later CLI gets it from there.
+    recorded: bool,
 }
 
-/// What the thread that reads the host, the threads that write to the CLIs and the switch share. Nobody holds the lock
-/// while reading or writing a pipe. A switch holds it from its first step until the next CLI runs, so a host line either
-/// counts for the old CLI, and is in the replay log if it belongs there, or goes to the new CLI after the replay.
+/// What the thread that reads the host, the thread that writes to the CLIs and the switch share. Nobody holds the lock
+/// while waiting for a pipe. A switch holds it from its first step until the next CLI runs, so the old CLI gets nothing
+/// more from then on: a host line either is the old CLI's, or goes to the new CLI after the replay.
 struct Link {
+    /// The current CLI's stdin, until that CLI has everything or takes no more.
+    input: Option<Arc<Input>>,
+    /// What the current CLI gets before the host's next line.
+    replaying: Vec<u8>,
     next: Option<HostLine>,
+    /// How much of `replaying`, or after it of `next`, the current CLI has.
+    sent: usize,
     host_closed: bool,
     replay: ReplayLog,
-    /// How many CLIs came before the current one. A writer stops once its own CLI is not the current one.
-    switches: usize,
 }
 
 struct Shared {
     link: Mutex<Link>,
-    /// Signalled when `next`, `host_closed` or `switches` changes.
+    /// Signalled when `input`, `next` or `host_closed` changes.
     changed: Condvar,
     pid: Arc<AtomicU32>,
 }
@@ -103,7 +119,7 @@ impl Shared {
 
 struct Spawned {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Arc<Input>,
     stdout: ChildStdout,
 }
 
@@ -116,80 +132,77 @@ fn spawn(mut command: Command) -> io::Result<Spawned> {
     match (child.stdin.take(), child.stdout.take()) {
         (Some(stdin), Some(stdout)) => Ok(Spawned {
             child,
-            stdin,
+            stdin: Arc::new(Input::new(stdin)?),
             stdout,
         }),
         _ => Err(io::Error::other("child pipes missing")),
     }
 }
 
-/// Gives one CLI the `replay` and then the host's lines, on a thread of its own. A CLI whose output nobody reads stops
-/// reading its input, so the thread that reads the output must never wait for a write. Returning closes the CLI's stdin.
-fn feed(mut stdin: ChildStdin, replay: Vec<u8>, switches: usize, shared: &Shared) {
-    if stdin.write_all(&replay).is_err() {
-        return;
-    }
-    drop(replay);
+/// Gives each CLI its replay and then the host's lines. A CLI whose output nobody reads stops reading its input, so the
+/// thread that reads the output must never wait for room in this pipe, nor for a lock held meanwhile.
+fn feed(shared: &Shared) {
     loop {
-        let link = shared.wait_while(|link| {
-            let idle = match &link.next {
-                Some(next) => next.handed_over,
-                None => !link.host_closed,
-            };
-            idle && link.switches == switches
+        let mut link = shared.wait_while(|link| {
+            let idle = link.replaying.is_empty() && link.next.is_none() && !link.host_closed;
+            link.input.is_none() || idle
         });
-        let line = match &link.next {
-            Some(next) if link.switches == switches => Arc::clone(&next.bytes),
-            _ => return,
+        let Some(input) = link.input.clone() else {
+            continue;
         };
-        drop(link);
-        // A CLI acts on a line once it has the end of it. A switch before then leaves the line for the next CLI, and
-        // what the old one got of it means nothing.
-        let Some((last, start)) = line.split_last() else {
-            return;
-        };
-        if stdin.write_all(start).is_err() {
-            return;
-        }
-        let mut link = lock(&shared.link);
-        if link.switches != switches {
-            return;
-        }
-        let replayed = link.hand_over();
-        drop(link);
-        let written = stdin.write_all(&[*last]).is_ok();
-        let mut link = lock(&shared.link);
-        if written || replayed {
-            link.next = None;
-        } else if let Some(next) = &mut link.next {
-            next.handed_over = false;
-        }
-        drop(link);
-        shared.changed.notify_all();
-        if !written {
-            return;
+        match link.write(&input) {
+            Ok(()) => shared.changed.notify_all(),
+            Err(error) if matches!(error.kind(), WouldBlock | Interrupted) => {
+                drop(link);
+                input.wait_for_room();
+            }
+            // This CLI takes no more input. What it does not have in full waits for the next one.
+            Err(_) => link.input = None,
         }
     }
 }
 
 impl Link {
-    /// Marks the next line as the current CLI's. Returns whether the replay log now has it for a later CLI.
-    fn hand_over(&mut self) -> bool {
-        let Some(next) = &mut self.next else {
-            return false;
-        };
-        next.handed_over = true;
-        let line = &next.bytes;
-        match next.replay.clone() {
-            Replay::Keep { slot, request_id } => {
-                self.replay.record(slot, request_id, with_newline(line));
+    /// Writes as much as the current CLI has room for, or closes its stdin when the host is done.
+    fn write(&mut self, input: &Input) -> io::Result<()> {
+        if !self.replaying.is_empty() {
+            self.sent += input.write(&self.replaying[self.sent..])?;
+            if self.sent == self.replaying.len() {
+                self.replaying = Vec::new();
+                self.sent = 0;
             }
-            Replay::Pending { request_id } => {
-                self.replay.pending.push((request_id, with_newline(line)));
-            }
-            Replay::No => return false,
+            return Ok(());
         }
-        true
+        let Some(next) = &mut self.next else {
+            self.input = None;
+            return Ok(());
+        };
+        let last = next.bytes.len() - 1;
+        if self.sent < last {
+            self.sent += input.write(&next.bytes[self.sent..last])?;
+            return Ok(());
+        }
+        // The CLI can act on the line once it has the last byte, so the replay log has the line before that.
+        if !next.recorded {
+            next.recorded = self.replay.note(next);
+        }
+        input.write(&next.bytes[last..])?;
+        self.next = None;
+        self.sent = 0;
+        Ok(())
+    }
+
+    /// Ends the input of a CLI that has stopped, though a process it left behind may still hold the other end. The next
+    /// CLI gets the host's line whole, unless the replay has it or the old CLI had all of it and may have acted on it.
+    fn end_input(&mut self) {
+        let input = self.input.take();
+        self.next = self.next.take().filter(|next| {
+            let only_last_missing = self.replaying.is_empty() && self.sent + 1 == next.bytes.len();
+            let landed = || only_last_missing && input.is_some_and(|input| input.landed());
+            !next.recorded && !landed()
+        });
+        self.replaying = Vec::new();
+        self.sent = 0;
     }
 }
 
@@ -212,8 +225,8 @@ fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
         }
         let next = HostLine {
             replay: replay_of(&line),
-            bytes: line.into(),
-            handed_over: false,
+            bytes: line,
+            recorded: false,
         };
         lock(&shared.link).next = Some(next);
         shared.changed.notify_all();
@@ -269,10 +282,12 @@ pub fn run(
     };
     let shared = Arc::new(Shared {
         link: Mutex::new(Link {
+            input: Some(spawned.stdin),
+            replaying: Vec::new(),
             next: None,
+            sent: 0,
             host_closed: false,
             replay: ReplayLog::default(),
-            switches: 0,
         }),
         changed: Condvar::new(),
         pid: Arc::new(AtomicU32::new(spawned.child.id())),
@@ -281,7 +296,7 @@ pub fn run(
     let pump_shared = Arc::clone(&shared);
     thread::spawn(move || pump_stdin(switching.replay, &pump_shared));
     let feed_shared = Arc::clone(&shared);
-    thread::spawn(move || feed(spawned.stdin, Vec::new(), 0, &feed_shared));
+    thread::spawn(move || feed(&feed_shared));
 
     let mut supervisor = Supervisor {
         adapter,
@@ -562,6 +577,7 @@ impl<'a> Supervisor<'a> {
         // The old CLI stops first: both share the session's files, and it may still be writing them.
         self.shared.pid.store(0, Ordering::SeqCst);
         proc::terminate(&mut self.child);
+        link.end_input();
         let spawned = match spawn(command) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -587,11 +603,10 @@ impl<'a> Supervisor<'a> {
         for (_, line) in &link.replay.pending {
             replay.extend(line);
         }
-        link.switches += 1;
-        let switches = link.switches;
+        link.replaying = replay;
+        link.input = Some(spawned.stdin);
         drop(link);
         shared.changed.notify_all();
-        thread::spawn(move || feed(spawned.stdin, replay, switches, &shared));
 
         self.shared.pid.store(spawned.child.id(), Ordering::SeqCst);
         self.child = spawned.child;

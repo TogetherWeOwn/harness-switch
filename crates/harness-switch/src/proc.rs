@@ -16,6 +16,10 @@ pub fn terminate(child: &mut Child) {
     imp::terminate(child);
 }
 
+/// The write end of a child's stdin, for one thread that writes. `write` takes what fits now and never waits for the
+/// child; `wait_for_room` waits a moment. Dropping it closes the child's stdin.
+pub use imp::Input;
+
 /// Runs `command` with no stdin and no stderr and returns its stdout, or `None` when it cannot start, fails to
 /// finish within `wait` (it is stopped then), or leaves its stdout open after it exits.
 pub fn stdout_within(command: &mut Command, wait: Duration) -> Option<Vec<u8>> {
@@ -57,12 +61,16 @@ pub fn wait_in_foreground(child: &mut Child) -> i32 {
 
 #[cfg(unix)]
 mod imp {
+    use std::io::{self, Write};
+    use std::os::fd::AsFd;
     use std::os::unix::process::ExitStatusExt;
-    use std::process::{Child, ExitStatus};
+    use std::process::{Child, ChildStdin, ExitStatus};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
 
@@ -99,6 +107,34 @@ mod imp {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    pub struct Input(ChildStdin);
+
+    impl Input {
+        pub fn new(stdin: ChildStdin) -> io::Result<Self> {
+            // The flag belongs to this end of the pipe only, so the child still reads as before.
+            let flags = OFlag::from_bits_retain(fcntl(&stdin, FcntlArg::F_GETFL)?);
+            fcntl(&stdin, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+            Ok(Self(stdin))
+        }
+
+        pub fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+            (&self.0).write(bytes)
+        }
+
+        pub fn wait_for_room(&self) {
+            let moment = PollTimeout::try_from(POLL).unwrap_or(PollTimeout::ZERO);
+            let _ = poll(
+                &mut [PollFd::new(self.0.as_fd(), PollFlags::POLLOUT)],
+                moment,
+            );
+        }
+
+        /// Whether a write that had not ended when the child stopped still got through. There is none here.
+        pub fn landed(&self) -> bool {
+            false
+        }
     }
 
     pub fn wait_in_foreground(child: &mut Child) -> i32 {
@@ -146,9 +182,17 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
-    use std::process::{Child, ExitStatus};
-    use std::sync::Arc;
+    use std::io::{self, Write};
+    use std::process::{Child, ChildStdin, ExitStatus};
     use std::sync::atomic::AtomicU32;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
+
+    const POLL: Duration = Duration::from_millis(20);
+    /// Far longer than a write that got through takes to report it.
+    const REPORT: Duration = Duration::from_secs(1);
+    const PIECE: usize = 64 * 1024;
 
     pub fn exit_code(status: ExitStatus) -> i32 {
         status.code().unwrap_or(1)
@@ -157,6 +201,76 @@ mod imp {
     pub fn terminate(child: &mut Child) {
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// Windows has no write that gives up when the pipe is full, so each one waits on a thread of its own. When a process
+    /// the child left behind holds its stdin, a write under way ends only once that process reads on or exits.
+    pub struct Input {
+        pieces: Sender<Vec<u8>>,
+        writes: Mutex<Writes>,
+    }
+
+    struct Writes {
+        reports: Receiver<io::Result<usize>>,
+        under_way: bool,
+        report: Option<io::Result<usize>>,
+    }
+
+    impl Input {
+        pub fn new(mut stdin: ChildStdin) -> io::Result<Self> {
+            let (pieces, queue) = mpsc::channel::<Vec<u8>>();
+            let (reporter, reports) = mpsc::channel();
+            std::thread::spawn(move || {
+                for piece in queue {
+                    let _ = reporter.send(stdin.write_all(&piece).map(|()| piece.len()));
+                }
+            });
+            Ok(Self {
+                pieces,
+                writes: Mutex::new(Writes {
+                    reports,
+                    under_way: false,
+                    report: None,
+                }),
+            })
+        }
+
+        fn writes(&self) -> MutexGuard<'_, Writes> {
+            self.writes.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Starts to write `bytes`, or says how much of them the write under way took once it has ended.
+        pub fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+            let mut writes = self.writes();
+            if !writes.under_way {
+                let piece = bytes[..bytes.len().min(PIECE)].to_vec();
+                let sent = self.pieces.send(piece);
+                sent.map_err(|_| io::ErrorKind::BrokenPipe)?;
+            }
+            let report = writes
+                .report
+                .take()
+                .or_else(|| writes.reports.try_recv().ok());
+            writes.under_way = report.is_none();
+            report.unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
+        }
+
+        pub fn wait_for_room(&self) {
+            let mut writes = self.writes();
+            if writes.under_way && writes.report.is_none() {
+                writes.report = writes.reports.recv_timeout(POLL).ok();
+            }
+        }
+
+        /// Whether a write that had not ended when the child stopped still got through.
+        pub fn landed(&self) -> bool {
+            let mut writes = self.writes();
+            let report = writes.report.take();
+            writes.under_way
+                && report
+                    .or_else(|| writes.reports.recv_timeout(REPORT).ok())
+                    .is_some_and(|report| report.is_ok())
+        }
     }
 
     pub fn forward_signals(_pid: Arc<AtomicU32>) {}
