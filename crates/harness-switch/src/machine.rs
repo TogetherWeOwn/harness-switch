@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::adapter::Signal;
+use crate::adapter::{Opens, Signal};
 
 enum Phase {
     Forwarding,
@@ -12,8 +12,7 @@ enum Phase {
 pub struct Replayed {
     pub slot: String,
     pub request_id: String,
-    /// The session it opens, when that is known before the answer.
-    pub session: Option<String>,
+    pub opens: Opens,
     pub before: Before,
 }
 
@@ -249,6 +248,7 @@ mod tests {
             id: "mcp".to_owned(),
             session: None,
             refused,
+            ends_turn: false,
             left_out: left_out.iter().map(|&name| name.to_owned()).collect(),
         }
     }
@@ -260,7 +260,7 @@ mod tests {
         let request = Replayed {
             slot: "mcp_set_servers".to_owned(),
             request_id: "mcp".to_owned(),
-            session: None,
+            opens: Opens::Nothing,
             before: Before::Accepted { left_out },
         };
         machine.replayed([request].into());

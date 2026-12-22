@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching, UNANSWERED};
+use crate::adapter::{Adapter, HomeVia, Opens, Replay, Signal, Switching, UNANSWERED};
 use crate::rewrite::{LazyView, Line, field, items, string_field};
 use crate::usage::{UsageUpdate, Window};
 use crate::{clock, proc};
@@ -54,7 +54,6 @@ pub static ADAPTER: Adapter = Adapter {
         reopen,
         // Its windows are not per model, so the model never changes the ranking.
         chosen_model: |_, model| model,
-        turn_of,
         unanswered,
     }),
     usage_args: Some(&["usage", "--json"]),
@@ -294,16 +293,6 @@ const SESSION_PREFIXES: [&[u8]; 3] = [
     br#"{"conversation_id""#,
 ];
 
-/// What an update of a session can only report while a turn runs. The other kinds describe the session itself, so an
-/// agent can send them as soon as it has opened one.
-const TURN_UPDATES: [&str; 5] = [
-    "agent_message_chunk",
-    "agent_thought_chunk",
-    "tool_call",
-    "tool_call_update",
-    "plan",
-];
-
 fn session_of(id: &Value) -> Option<String> {
     id.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
 }
@@ -341,6 +330,7 @@ fn classify_acp(line: &[u8]) -> Signal {
         id,
         session: session_of(&value["result"]["sessionId"]),
         refused: value.get("error").is_some(),
+        ends_turn: value["result"]["stopReason"].is_string(),
         left_out: Vec::new(),
     }
 }
@@ -483,16 +473,28 @@ fn replay(line: &[u8]) -> Replay {
         }
         "session/new" | "session/load" | "session/resume" => "session".to_owned(),
         "session/set_config_option" => format!("{method}:{}", value["params"]["configId"]),
-        _ => return Replay::Once { request_id },
+        _ => {
+            let forks = method == "session/fork";
+            let opens = if forks {
+                Opens::Unnamed
+            } else {
+                Opens::Nothing
+            };
+            return Replay::Once { request_id, opens };
+        }
     };
     // `session/load` and `session/resume` name the session they open, and their answers do not. With `session/new` it
     // is the other way round.
-    let session = names.filter(|_| slot == "session");
+    let opens = match names {
+        _ if slot != "session" => Opens::Nothing,
+        Some(session) => Opens::Session(session),
+        None => Opens::Unnamed,
+    };
     Replay::Keep {
         slot,
         merges: false,
         request_id,
-        session,
+        opens,
     }
 }
 
@@ -516,19 +518,6 @@ fn reopen(line: &[u8], session: &str) -> Vec<u8> {
     let mut reopened = value.to_string().into_bytes();
     reopened.push(b'\n');
     reopened
-}
-
-fn turn_of(line: &[u8]) -> Option<String> {
-    let value = serde_json::from_slice::<Value>(line).ok()?;
-    let params = &value["params"];
-    let in_turn = match value["method"].as_str()? {
-        "session/request_permission" => true,
-        "session/update" => params["update"]["sessionUpdate"]
-            .as_str()
-            .is_none_or(|kind| TURN_UPDATES.contains(&kind)),
-        _ => false,
-    };
-    session_of(&params["sessionId"]).filter(|_| in_turn)
 }
 
 fn unanswered(id: &str) -> Vec<u8> {
@@ -759,6 +748,7 @@ mod tests {
                 id: "3".to_owned(),
                 session: None,
                 refused: true,
+                ends_turn: false,
                 left_out: Vec::new(),
             }
         );
@@ -843,40 +833,35 @@ mod tests {
     #[test]
     fn acp_keeps_its_setup_and_running_prompts_and_reopens_the_session() {
         let line = |text: &str| text.as_bytes().to_vec();
-        let keep = |slot: &str, id: &str| Replay::Keep {
+        let keep = |slot: &str, id: &str, opens: Opens| Replay::Keep {
             slot: slot.to_owned(),
             merges: false,
             request_id: id.to_owned(),
-            session: None,
+            opens,
         };
         assert_eq!(
             replay(&line(
                 r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#
             )),
-            keep("initialize", "0")
+            keep("initialize", "0", Opens::Nothing)
         );
         assert_eq!(
             replay(&line(
                 r#"{"jsonrpc":"2.0","id":"n","method":"session/new","params":{"cwd":"/w"}}"#
             )),
-            keep("session", r#""n""#)
+            keep("session", r#""n""#, Opens::Unnamed)
         );
         assert_eq!(
             replay(&line(
                 r#"{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s"}}"#
             )),
-            Replay::Keep {
-                slot: "session".to_owned(),
-                merges: false,
-                request_id: "2".to_owned(),
-                session: Some("s".to_owned()),
-            }
+            keep("session", "2", Opens::Session("s".to_owned()))
         );
         assert_eq!(
             replay(&line(
                 r#"{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"s","configId":"model"}}"#
             )),
-            keep(r#"session/set_config_option:"model""#, "4")
+            keep(r#"session/set_config_option:"model""#, "4", Opens::Nothing)
         );
         assert_eq!(
             replay(&line(
@@ -892,7 +877,8 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":6,"method":"session/list","params":{}}"#
             )),
             Replay::Once {
-                request_id: "6".to_owned()
+                request_id: "6".to_owned(),
+                opens: Opens::Nothing
             }
         );
         assert_eq!(
@@ -923,10 +909,11 @@ mod tests {
 
     #[test]
     fn acp_answers_name_their_request_and_the_quota_error_is_a_limit() {
-        let response = |id: &str, session: Option<&str>, refused| Signal::Response {
+        let response = |id: &str, session: Option<&str>, refused, ends_turn| Signal::Response {
             id: id.to_owned(),
             session: session.map(str::to_owned),
             refused,
+            ends_turn,
             left_out: Vec::new(),
         };
         assert_eq!(
@@ -936,11 +923,11 @@ mod tests {
                 )
                 .as_bytes()
             ),
-            response(r#""n""#, Some(CONVERSATION), false)
+            response(r#""n""#, Some(CONVERSATION), false, false)
         );
         assert_eq!(
             classify(br#"{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":3}"#),
-            response("3", None, false)
+            response("3", None, false, true)
         );
         assert_eq!(
             classify(
@@ -954,7 +941,7 @@ mod tests {
         );
         assert_eq!(
             classify(br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"Session not found"}}"#),
-            response("3", None, true)
+            response("3", None, true, false)
         );
         let prose = br#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"content":{"text":"You have exhausted your quota on this model."}}}}"#;
         assert_eq!(classify(prose), Signal::Pass);

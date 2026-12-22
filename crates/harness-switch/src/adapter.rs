@@ -41,6 +41,8 @@ pub enum Signal {
         session: Option<String>,
         /// Whether the CLI refused the request.
         refused: bool,
+        /// Whether it says how a turn ended, as only the answer to a prompt does.
+        ends_turn: bool,
         /// The MCP servers the CLI would not take, though it took the request.
         left_out: Vec<String>,
     },
@@ -59,6 +61,18 @@ impl Signal {
             _ => None,
         }
     }
+
+    /// Whether the line can be the answer to a prompt. A refusal can answer any request.
+    pub fn can_answer_prompt(&self) -> bool {
+        !matches!(
+            self,
+            Self::Response {
+                refused: false,
+                ends_turn: false,
+                ..
+            }
+        )
+    }
 }
 
 /// Whether a stdin line must be replayed to a new child after a switch.
@@ -72,8 +86,7 @@ pub enum Replay {
         /// It adds to the earlier ones in its slot instead, so the new child needs them all.
         merges: bool,
         request_id: String,
-        /// The session it opens, when it names one.
-        session: Option<String>,
+        opens: Opens,
     },
     /// A request the host still waits on. Sent again as it is until its answer reaches the host.
     Pending {
@@ -85,10 +98,31 @@ pub enum Replay {
     /// earlier request.
     Once {
         request_id: String,
+        opens: Opens,
     },
     /// The host's answer to a request of the CLI's own. A CLI may need it before it answers its setup.
     Answer,
     No,
+}
+
+/// Which session a request opens once the CLI accepts it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Opens {
+    Nothing,
+    Session(String),
+    /// Only the answer names it.
+    Unnamed,
+}
+
+impl Opens {
+    /// The session, given the one the answer names. A name in the answer to any other request opens nothing.
+    pub fn session(&self, named: Option<String>) -> Option<String> {
+        match self {
+            Self::Nothing => None,
+            Self::Session(session) => named.or_else(|| Some(session.clone())),
+            Self::Unnamed => named,
+        }
+    }
 }
 
 impl Replay {
@@ -97,7 +131,7 @@ impl Replay {
         match self {
             Self::Keep { request_id, .. }
             | Self::Pending { request_id, .. }
-            | Self::Once { request_id } => Some(request_id),
+            | Self::Once { request_id, .. } => Some(request_id),
             Self::Answer | Self::No => None,
         }
     }
@@ -120,9 +154,6 @@ pub struct Switching {
     /// The session's model after a kept line, given the one before it. `None` is the CLI's own default, which depends on
     /// the account, so it could be any model.
     pub chosen_model: fn(&[u8], Option<String>) -> Option<String>,
-    /// The session whose turn a stdout line belongs to, when only a running turn can send that line. An id in its text or
-    /// in what it reports proves nothing.
-    pub turn_of: fn(&[u8]) -> Option<String>,
     /// The error the host gets for the request with this id when no child is left to answer it.
     pub unanswered: fn(&str) -> Vec<u8>,
 }

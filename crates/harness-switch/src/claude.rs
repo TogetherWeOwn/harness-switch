@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching, UNANSWERED, named_model};
+use crate::adapter::{Adapter, HomeVia, Opens, Replay, Signal, Switching, UNANSWERED, named_model};
 use crate::clock::{self, MONTHS};
 use crate::proc;
 use crate::rank;
@@ -51,8 +51,6 @@ pub static ADAPTER: Adapter = Adapter {
         replay,
         reopen: |line, _| line.to_vec(),
         chosen_model,
-        // One process runs one session, so no line is about an earlier one.
-        turn_of: |_| None,
         unanswered,
     }),
     usage_args: None,
@@ -361,13 +359,18 @@ fn replay(line: &[u8]) -> Replay {
         | "set_max_thinking_tokens"
         | "mcp_set_servers" => false,
         "apply_flag_settings" => true,
-        _ => return Replay::Once { request_id },
+        _ => {
+            return Replay::Once {
+                request_id,
+                opens: Opens::Nothing,
+            };
+        }
     };
     Replay::Keep {
         slot: body.subtype,
         merges,
         request_id,
-        session: None,
+        opens: Opens::Nothing,
     }
 }
 
@@ -612,6 +615,7 @@ fn classify(line: &[u8]) -> Signal {
                     id: response.request_id?,
                     session: None,
                     refused: response.subtype.as_deref() == Some("error"),
+                    ends_turn: false,
                     left_out: servers.map(McpServers::left_out).unwrap_or_default(),
                 })
             })
@@ -906,6 +910,7 @@ mod tests {
             id: id.to_owned(),
             session: None,
             refused,
+            ends_turn: false,
             left_out: Vec::new(),
         };
         assert_eq!(
@@ -985,7 +990,7 @@ mod tests {
                 slot: "initialize".to_owned(),
                 merges: false,
                 request_id: "zm3zhbwdpx".to_owned(),
-                session: None,
+                opens: Opens::Nothing,
             }
         );
         let set_model = br#"{"type":"control_request","request_id":"r2","request":{"subtype":"set_model","model":"x"}}"#;
@@ -995,7 +1000,7 @@ mod tests {
                 slot: "set_model".to_owned(),
                 merges: false,
                 request_id: "r2".to_owned(),
-                session: None,
+                opens: Opens::Nothing,
             }
         );
         let settings = br#"{"type":"control_request","request_id":"r4","request":{"subtype":"apply_flag_settings","settings":{}}}"#;
@@ -1010,7 +1015,8 @@ mod tests {
         assert_eq!(
             replay(interrupt),
             Replay::Once {
-                request_id: "r3".to_owned()
+                request_id: "r3".to_owned(),
+                opens: Opens::Nothing
             }
         );
         let user = br#"{"type":"user","message":{"role":"user","content":"control_request, control_response"}}"#;

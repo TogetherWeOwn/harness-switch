@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::adapter::{Adapter, Replay, Signal, Switching, model_arg};
+use crate::adapter::{Adapter, Opens, Replay, Signal, Switching, model_arg};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch;
@@ -34,11 +34,16 @@ struct ReplayEntry {
     merges: bool,
     request_id: String,
     line: Vec<u8>,
-    /// The session it opens, once the request or its answer names one.
-    session: Option<String>,
+    opens: Opens,
     answered: bool,
     /// The MCP servers its answer left out.
     left_out: Vec<String>,
+}
+
+/// A request that no later CLI gets.
+struct Other {
+    request_id: String,
+    opens: Opens,
 }
 
 /// A prompt the host still waits on.
@@ -52,11 +57,16 @@ struct Prompt {
 struct ReplayLog {
     entries: Vec<ReplayEntry>,
     pending: Vec<Prompt>,
-    /// The ids of the other requests the current CLI has yet to answer. No later CLI gets those.
-    others: Vec<String>,
-    /// How many answers the current CLI still owes to each id it got from this log. The host has them all at 0, until it
-    /// uses the id for a new request.
-    owed: HashMap<String, usize>,
+    /// The other requests the current CLI has yet to answer.
+    others: Vec<Other>,
+    /// The answers of the current CLI to each id it got from this log, until the host uses the id for a new request.
+    owed: HashMap<String, Owed>,
+}
+
+#[derive(Default)]
+struct Owed {
+    due: usize,
+    given: usize,
 }
 
 impl ReplayLog {
@@ -71,13 +81,13 @@ impl ReplayLog {
                 slot,
                 merges,
                 request_id,
-                session,
+                opens,
             } => self.entries.push(ReplayEntry {
                 slot,
                 merges,
                 request_id,
                 line: bytes,
-                session,
+                opens,
                 answered: false,
                 left_out: Vec::new(),
             }),
@@ -89,7 +99,7 @@ impl ReplayLog {
                 session,
                 line: bytes,
             }),
-            Replay::Once { request_id } => self.others.push(request_id),
+            Replay::Once { request_id, opens } => self.others.push(Other { request_id, opens }),
             Replay::Answer | Replay::No => return false,
         }
         true
@@ -97,7 +107,8 @@ impl ReplayLog {
 
     /// The current CLI did not get the noted ordinary request `id` after all.
     fn withdraw(&mut self, id: &str) {
-        if let Some(at) = self.others.iter().rposition(|other| other == id) {
+        let mut others = self.others.iter();
+        if let Some(at) = others.rposition(|other| other.request_id == id) {
             self.others.remove(at);
         }
     }
@@ -106,27 +117,30 @@ impl ReplayLog {
     fn resend_setup(&mut self) {
         self.owed.clear();
         for entry in &self.entries {
-            *self.owed.entry(entry.request_id.clone()).or_default() += 1;
+            self.owed.entry(entry.request_id.clone()).or_default().due += 1;
         }
     }
 
     /// It gets the prompts too.
     fn resend_prompts(&mut self) {
         for prompt in &self.pending {
-            *self.owed.entry(prompt.request_id.clone()).or_default() += 1;
+            let owed = self.owed.entry(prompt.request_id.clone()).or_default();
+            owed.due += 1;
         }
     }
 
-    /// Counts an answer of the current CLI. Returns whether it only repeats an earlier one.
-    fn repeats(&mut self, id: &str) -> bool {
-        match self.owed.get_mut(id) {
-            Some(0) => true,
-            Some(owed) => {
-                *owed -= 1;
-                false
-            }
-            None => false,
+    /// Counts an answer of the current CLI. Returns whether it only repeats an earlier one, as when no more are due. A
+    /// prompt can have the id of an answered setup request, so an answer that does not `fit` a prompt is a repeat too.
+    fn repeats(&mut self, id: &str, fits: bool) -> bool {
+        let Some(owed) = self.owed.get_mut(id) else {
+            return false;
+        };
+        if owed.due == 0 || owed.given > 0 && !fits {
+            return true;
         }
+        owed.due -= 1;
+        owed.given += 1;
+        false
     }
 
     /// The open setup request an answer to `id` belongs to. An answered one is done with its id, which the host can have
@@ -148,12 +162,28 @@ impl ReplayLog {
         setup
             .map(|entry| &entry.request_id)
             .chain(self.pending.iter().map(|prompt| &prompt.request_id))
-            .chain(&self.others)
+            .chain(self.others.iter().map(|other| &other.request_id))
     }
 
-    /// The session the open request `id` opens.
-    fn session_of(&self, id: &str) -> Option<String> {
-        self.entries[self.open(id)?].session.clone()
+    /// What the open request `id` opens. An answer nobody waits for opens nothing.
+    fn opens(&self, id: &str) -> &Opens {
+        let mut others = self.others.iter();
+        match self.open(id) {
+            Some(at) => &self.entries[at].opens,
+            None => others
+                .find(|other| other.request_id == id)
+                .map_or(&Opens::Nothing, |other| &other.opens),
+        }
+    }
+
+    /// The session of the prompt that `signal` answers. Only that answer proves that the current CLI took the prompt: it
+    /// can tell the host anything else about an open session while the prompt still lies unread in its pipe. With a
+    /// second open request under the same id, the answer can be to that one.
+    fn answered_prompt(&self, signal: &Signal) -> Option<String> {
+        let id = signal.answers().filter(|_| signal.can_answer_prompt())?;
+        let prompt = self.pending.iter().find(|prompt| prompt.request_id == id)?;
+        let open = self.unanswered().filter(|&open| open == id).count();
+        prompt.session.clone().filter(|_| open == 1)
     }
 
     /// Notes the answer to `id` that the host gets. It belongs to one request, also when more have that id. Of the
@@ -170,7 +200,8 @@ impl ReplayLog {
             let mut later = self.entries.split_off(at);
             let mut entry = later.remove(0);
             entry.answered = true;
-            entry.session = session.or(entry.session);
+            let session = entry.opens.session(session);
+            entry.opens = session.map_or(Opens::Nothing, Opens::Session);
             entry.left_out = left_out;
             let replaces =
                 |old: &ReplayEntry| old.answered && !old.merges && old.slot == entry.slot;
@@ -189,7 +220,8 @@ impl ReplayLog {
             self.pending.remove(at);
             return true;
         }
-        if let Some(at) = self.others.iter().position(|other| other == id) {
+        let mut others = self.others.iter();
+        if let Some(at) = others.position(|other| other.request_id == id) {
             self.others.remove(at);
         }
         false
@@ -225,8 +257,6 @@ struct Link {
     /// How many bytes came from the host since the current CLI got its setup.
     ahead: usize,
     host_closed: bool,
-    /// The sessions of the prompts the current CLI has in full, until it shows a part of their turn.
-    prompted: HashSet<String>,
     replay: ReplayLog,
 }
 
@@ -351,29 +381,9 @@ impl Link {
             next.recorded = self.replay.note(next);
         }
         input.write(&next.bytes[last..])?;
-        if let Replay::Pending { session, .. } = &mut next.replay {
-            self.prompted.extend(session.take());
-        }
         self.next = None;
         self.sent = 0;
         Ok(())
-    }
-
-    /// The session whose prompt the current CLI works on, when this line of its proves it: the line answers that prompt
-    /// or shows a part of its turn.
-    fn at_work(
-        &mut self,
-        answers: Option<&str>,
-        turn_of: impl FnOnce() -> Option<String>,
-    ) -> Option<String> {
-        let mut prompts = self.replay.pending.iter();
-        if let Some(prompt) = prompts.find(|prompt| Some(prompt.request_id.as_str()) == answers) {
-            return prompt.session.clone();
-        }
-        if self.prompted.is_empty() {
-            return None;
-        }
-        self.prompted.take(&turn_of()?)
     }
 
     /// The ids of the requests the host still waits on, with those no CLI has in full.
@@ -399,7 +409,7 @@ impl Link {
             (once || !next.recorded) && next.replay != Replay::Answer && !landed()
         });
         if let Some(mut line) = kept {
-            if let Replay::Once { request_id } = &line.replay
+            if let Replay::Once { request_id, .. } = &line.replay
                 && std::mem::take(&mut line.recorded)
             {
                 self.replay.withdraw(request_id);
@@ -408,7 +418,6 @@ impl Link {
         }
         self.answers.clear();
         self.replaying.clear();
-        self.prompted.clear();
         self.sent = 0;
     }
 }
@@ -525,7 +534,6 @@ pub fn run(
             answers: VecDeque::new(),
             ahead: 0,
             host_closed: false,
-            prompted: HashSet::new(),
             replay: ReplayLog::default(),
         }),
         changed: Condvar::new(),
@@ -602,14 +610,16 @@ impl<'a> Supervisor<'a> {
             }
             let setting_up = self.machine.setting_up();
             let mut link = lock(&self.shared.link);
-            if signal.answers().is_some_and(|id| link.replay.repeats(id)) {
+            let fits = setting_up || signal.can_answer_prompt();
+            let repeats = |id: &str| link.replay.repeats(id, fits);
+            if signal.answers().is_some_and(repeats) {
                 continue;
             }
-            let answers = signal.answers().filter(|_| !setting_up);
-            let at_work = link.at_work(answers, || (self.switching.turn_of)(&line));
+            let answered = link.replay.answered_prompt(&signal);
             drop(link);
             self.record(&signal);
-            if let Some(session) = at_work.filter(|session| self.opened.contains(session)) {
+            let answered = answered.filter(|session| !setting_up && self.opened.contains(session));
+            if let Some(session) = answered {
                 self.bind_to(&session);
             }
             let delivered = match self.machine.step(signal.clone(), line) {
@@ -650,7 +660,8 @@ impl<'a> Supervisor<'a> {
                         }
                         let lost = std::mem::take(&mut link.replay.others);
                         drop(link);
-                        replies.extend(lost.iter().map(|id| (self.switching.unanswered)(id)));
+                        let ids = lost.iter().map(|other| &other.request_id);
+                        replies.extend(ids.map(|id| (self.switching.unanswered)(id)));
                         // No turn ran on an account that was still setting up, so the host's turn ended with the limit
                         // before this one.
                         unresumed = unresumed.filter(|_| setting_up).or(Some(held));
@@ -735,6 +746,7 @@ impl<'a> Supervisor<'a> {
             session,
             refused,
             left_out,
+            ..
         } = signal
             && lock(&self.shared.link)
                 .replay
@@ -827,10 +839,13 @@ impl<'a> Supervisor<'a> {
                 ..
             } => {
                 let asked = self.machine.asked(id);
-                let opens = session.clone().or_else(|| match asked {
-                    Some(replayed) => replayed.session.clone(),
-                    None => lock(&self.shared.link).replay.session_of(id),
-                });
+                let opens = match asked {
+                    Some(replayed) => replayed.opens.session(session.clone()),
+                    None => lock(&self.shared.link)
+                        .replay
+                        .opens(id)
+                        .session(session.clone()),
+                };
                 if asked.is_some_and(|replayed| matches!(replayed.before, Before::Accepted { .. }))
                 {
                     // The host opened this one before the move, so it is not the latest.
@@ -912,7 +927,12 @@ impl<'a> Supervisor<'a> {
         let model = self.model(&link.replay);
         let opened = |answered: bool| {
             let mut entries = link.replay.entries.iter();
-            entries.find_map(|entry| entry.session.clone().filter(|_| entry.answered == answered))
+            entries.find_map(|entry| {
+                entry
+                    .opens
+                    .session(None)
+                    .filter(|_| entry.answered == answered)
+            })
         };
         let session = opened(true)
             .or_else(|| self.session.clone())
@@ -1011,7 +1031,7 @@ impl<'a> Supervisor<'a> {
             replayed.push_back(Replayed {
                 slot: entry.slot.clone(),
                 request_id: entry.request_id.clone(),
-                session: entry.session.clone(),
+                opens: entry.opens.clone(),
                 before,
             });
         }
@@ -1084,7 +1104,7 @@ mod tests {
                     slot: slot.into(),
                     merges: false,
                     request_id: id.into(),
-                    session: None,
+                    opens: Opens::Nothing,
                 },
                 recorded: false,
             });
@@ -1108,6 +1128,35 @@ mod tests {
                 ("open last", false)
             ]
         );
+    }
+
+    #[test]
+    fn a_refusal_answers_a_prompt_only_when_no_other_open_request_has_its_id() {
+        let mut log = ReplayLog::default();
+        let mut note = |replay| {
+            log.note(&HostLine {
+                bytes: Vec::new(),
+                replay,
+                recorded: false,
+            });
+            log.answered_prompt(&Signal::Response {
+                id: "9".into(),
+                session: None,
+                refused: true,
+                ends_turn: false,
+                left_out: Vec::new(),
+            })
+        };
+        let prompt = Replay::Pending {
+            request_id: "9".into(),
+            session: Some("s".into()),
+        };
+        let list = Replay::Once {
+            request_id: "9".into(),
+            opens: Opens::Nothing,
+        };
+        assert_eq!(note(prompt).as_deref(), Some("s"));
+        assert_eq!(note(list), None);
     }
 
     #[test]
