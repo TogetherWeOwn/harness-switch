@@ -195,6 +195,7 @@ mod tests {
         let response = || Signal::Response {
             id: "init-1".to_owned(),
             session: None,
+            refused: false,
         };
         assert_eq!(machine.step(response(), line("x")), Step::Drop);
         assert_eq!(
@@ -212,7 +213,8 @@ mod tests {
             machine.step(
                 Signal::Response {
                     id: "init-1".to_owned(),
-                    session: None
+                    session: None,
+                    refused: false
                 },
                 line("x")
             ),

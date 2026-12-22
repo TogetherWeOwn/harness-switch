@@ -381,6 +381,7 @@ struct ApiErrorParams {
 
 #[derive(Deserialize)]
 struct ControlResponseBody {
+    subtype: Option<String>,
     request_id: Option<String>,
 }
 
@@ -548,8 +549,14 @@ fn classify(line: &[u8]) -> Signal {
         }
         "control_response" => parsed
             .response
-            .and_then(|response| response.request_id)
-            .map_or(Signal::Pass, |id| Signal::Response { id, session: None }),
+            .and_then(|response| {
+                Some(Signal::Response {
+                    id: response.request_id?,
+                    session: None,
+                    refused: response.subtype.as_deref() == Some("error"),
+                })
+            })
+            .unwrap_or(Signal::Pass),
         _ => Signal::Pass,
     }
 }
@@ -839,14 +846,18 @@ mod tests {
     }
 
     #[test]
-    fn control_response_yields_its_request_id() {
+    fn control_response_yields_its_request_id_and_whether_it_was_refused() {
+        let response = |id: &str, refused| Signal::Response {
+            id: id.to_owned(),
+            session: None,
+            refused,
+        };
         assert_eq!(
             classify(INITIALIZE_RESPONSE.as_bytes()),
-            Signal::Response {
-                id: "zm3zhbwdpx".to_owned(),
-                session: None
-            }
+            response("zm3zhbwdpx", false)
         );
+        let error = br#"{"type":"control_response","response":{"subtype":"error","request_id":"r2","error":"no"}}"#;
+        assert_eq!(classify(error), response("r2", true));
     }
 
     #[test]
@@ -891,11 +902,20 @@ mod tests {
                 request_id: "r2".to_owned()
             }
         );
-        let settings = |id: &str| {
-            replay(format!(r#"{{"type":"control_request","request_id":"{id}","request":{{"subtype":"apply_flag_settings","settings":{{}}}}}}"#).as_bytes())
+        let settings_slot = |id: &str| {
+            let line = format!(
+                r#"{{"type":"control_request","request_id":"{id}","request":{{"subtype":"apply_flag_settings","settings":{{}}}}}}"#
+            );
+            match replay(line.as_bytes()) {
+                Replay::Keep { slot, .. } => slot,
+                other => panic!("{other:?}"),
+            }
         };
-        assert_ne!(settings("r4"), Replay::No);
-        assert_ne!(settings("r4"), settings("r5"), "each one adds to the last");
+        assert_ne!(
+            settings_slot("r4"),
+            settings_slot("r5"),
+            "each one adds to the last"
+        );
         let servers = br#"{"type":"control_request","request_id":"r6","request":{"subtype":"mcp_set_servers","servers":{}}}"#;
         assert_ne!(replay(servers), Replay::No);
         let interrupt =

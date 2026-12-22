@@ -323,6 +323,7 @@ fn classify_acp(line: &[u8]) -> Signal {
     Signal::Response {
         id: id.to_string(),
         session: value["result"]["sessionId"].as_str().map(str::to_owned),
+        refused: value.get("error").is_some(),
     }
 }
 
@@ -710,7 +711,8 @@ mod tests {
             classify(other_acp),
             Signal::Response {
                 id: "3".to_owned(),
-                session: None
+                session: None,
+                refused: true
             }
         );
         let said = RESULT_PROSE.replace(
@@ -852,9 +854,10 @@ mod tests {
 
     #[test]
     fn acp_answers_name_their_request_and_the_quota_error_is_a_limit() {
-        let response = |id: &str, session: Option<&str>| Signal::Response {
+        let response = |id: &str, session: Option<&str>, refused| Signal::Response {
             id: id.to_owned(),
             session: session.map(str::to_owned),
+            refused,
         };
         assert_eq!(
             classify(
@@ -863,11 +866,11 @@ mod tests {
                 )
                 .as_bytes()
             ),
-            response(r#""n""#, Some(CONVERSATION))
+            response(r#""n""#, Some(CONVERSATION), false)
         );
         assert_eq!(
             classify(br#"{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":3}"#),
-            response("3", None)
+            response("3", None, false)
         );
         assert_eq!(
             classify(
@@ -880,7 +883,7 @@ mod tests {
         );
         assert_eq!(
             classify(br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"Session not found"}}"#),
-            response("3", None)
+            response("3", None, true)
         );
         let prose = br#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"content":{"text":"You have exhausted your quota on this model."}}}}"#;
         assert_eq!(classify(prose), Signal::Pass);

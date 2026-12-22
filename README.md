@@ -186,7 +186,7 @@ Codex prints the same facts in two places harness-switch reads: `codex app-serve
 
 Switching needs `--input-format stream-json` and `--output-format stream-json`, the mode T3 Code and the Agent SDK use. When the CLI reports that the account hit its usage limit:
 
-1. harness-switch holds the limit messages back from your tool and stops the CLI, once the next one is ready to start. An account it cannot start the CLI on is skipped, and with none left the session stays where it is.
+1. harness-switch holds the limit messages back from your tool and stops the CLI, once the next start is prepared. An account it cannot prepare a start for, as when the CLI is too old, is skipped, and with none left the session stays where it is.
 2. It starts the CLI on the best account this turn has not run on, ranked as for a new session, with `--resume <session id>`, and binds the session to it. A later turn starts over, so an account whose limit has lifted can take it again. Within one turn each account is tried once, so a limit that persists never cycles. The session id comes from the CLI's own lines, or from the limit line when the limit comes first. Without a valid one, the session stays and harness-switch says so on stderr. A `--resume-session-at` from the first start is dropped, so the session goes on from its end.
 3. It replays your tool's setup messages (`initialize`, the MCP servers it set, and later model, permission and settings changes), drops the replies your tool already has, sends the message `continue`, and then passes on what your tool sent meanwhile.
 4. The answer streams to your tool as if nothing happened, in the same session.

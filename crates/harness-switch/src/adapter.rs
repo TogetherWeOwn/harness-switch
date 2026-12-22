@@ -31,10 +31,11 @@ pub enum Signal {
         session: Option<String>,
     },
     SessionId(String),
-    /// The answer to a host request, and the session it names.
+    /// The answer to a host request, the session it names, and whether the CLI refused the request.
     Response {
         id: String,
         session: Option<String>,
+        refused: bool,
     },
     /// A turn finished: the session is active, so its account binding stays fresh.
     TurnEnd,
@@ -43,8 +44,9 @@ pub enum Signal {
 /// Whether a stdin line must be replayed to a new child after a switch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Replay {
-    /// Setup the new child needs too. Only the latest line per `slot` is kept, in first-seen order, and the new
-    /// child's answer is shown to the host only when it has none yet.
+    /// Setup the new child needs too, in the order the host sent it. A request the CLI accepts takes the place of the
+    /// earlier ones in its `slot`; one it refuses is dropped. The new child's answer is shown to the host only when it
+    /// has none yet.
     Keep {
         slot: String,
         request_id: String,
@@ -68,7 +70,7 @@ pub struct Switching {
     pub resume_args: fn(&[OsString], &str) -> Vec<OsString>,
     pub continue_line: fn(&str) -> Vec<u8>,
     pub replay: fn(&[u8]) -> Replay,
-    /// A kept line as the new child gets it, given the session it moves.
+    /// A kept line the old child had accepted as the new child gets it, given the session it moves.
     pub reopen: fn(&[u8], &str) -> Vec<u8>,
     /// The session a kept line opens, when it names one.
     pub opened_session: fn(&[u8]) -> Option<String>,

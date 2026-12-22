@@ -36,25 +36,26 @@ struct ReplayLog {
 
 impl ReplayLog {
     fn record(&mut self, slot: String, request_id: String, line: Vec<u8>) {
-        match self.entries.iter_mut().find(|entry| entry.slot == slot) {
-            Some(entry) => {
-                entry.request_id = request_id;
-                entry.line = line;
-                entry.answered = false;
-            }
-            None => self.entries.push(ReplayEntry {
-                slot,
-                request_id,
-                line,
-                answered: false,
-            }),
-        }
+        self.entries.push(ReplayEntry {
+            slot,
+            request_id,
+            line,
+            answered: false,
+        });
     }
 
-    /// Notes that the host got the answer to `id`. Returns whether that ended a turn.
-    fn answer(&mut self, id: &str) -> bool {
-        for entry in &mut self.entries {
-            entry.answered |= entry.request_id == id;
+    /// Notes that the host got the answer to `id`. An accepted setup request takes the place of the earlier ones in its
+    /// slot, and a refused one changed nothing. Returns whether the answer ended a turn.
+    fn answer(&mut self, id: &str, refused: bool) -> bool {
+        if let Some(at) = self.entries.iter().rposition(|e| e.request_id == id) {
+            let mut later = self.entries.split_off(at);
+            if refused {
+                later.remove(0);
+            } else {
+                later[0].answered = true;
+                self.entries.retain(|earlier| earlier.slot != later[0].slot);
+            }
+            self.entries.append(&mut later);
         }
         let waiting = self.pending.len();
         self.pending.retain(|(pending, _)| pending != id);
@@ -259,13 +260,15 @@ impl<'a> Supervisor<'a> {
             }
             self.record(&signal);
             let answered = match &signal {
-                Signal::Response { id, .. } => Some(id.clone()),
+                Signal::Response { id, refused, .. } => Some((id.clone(), *refused)),
                 _ => None,
             };
             let delivered = match self.machine.step(signal, std::mem::take(&mut line)) {
                 Step::Forward(lines) => {
                     unresumed = None;
-                    if answered.is_some_and(|id| lock(&self.shared.link).replay.answer(&id)) {
+                    if answered.is_some_and(|(id, refused)| {
+                        lock(&self.shared.link).replay.answer(&id, refused)
+                    }) {
                         self.start_over();
                     }
                     self.emit(&mut out, &lines)
@@ -320,11 +323,11 @@ impl<'a> Supervisor<'a> {
     }
 
     /// The model the host last chose, else the one the start asked for.
-    fn model(&self) -> Option<String> {
-        lock(&self.shared.link)
-            .replay
+    fn model(&self, replay: &ReplayLog) -> Option<String> {
+        replay
             .entries
             .iter()
+            .rev()
             .find_map(|entry| (self.switching.chosen_model)(&entry.line))
             .or_else(|| model_arg(&self.args))
     }
@@ -335,8 +338,8 @@ impl<'a> Supervisor<'a> {
 
     fn emit(&self, out: &mut impl Write, lines: &[Vec<u8>]) -> io::Result<()> {
         let view = || {
-            self.store
-                .view(self.setup, &self.account, self.model().as_deref())
+            let model = self.model(&lock(&self.shared.link).replay);
+            self.store.view(self.setup, &self.account, model.as_deref())
         };
         for line in lines {
             let rewritten = (self.adapter.rewrite)(line, &view);
@@ -415,15 +418,19 @@ impl<'a> Supervisor<'a> {
         if let Some(current) = self.setup.accounts.iter().find(|a| a.id == self.account) {
             observe::record(self.store, current, cause);
         }
-        let model = self.model();
         let shared = Arc::clone(&self.shared);
         let mut link = lock(&shared.link);
-        let opened = link
-            .replay
-            .entries
-            .iter()
-            .find_map(|entry| (self.switching.opened_session)(&entry.line));
-        let Some(session) = opened.or_else(|| self.session.clone()) else {
+        let model = self.model(&link.replay);
+        let opened = |answered: bool| {
+            let mut entries = link.replay.entries.iter();
+            entries.find_map(|entry| {
+                (self.switching.opened_session)(&entry.line).filter(|_| entry.answered == answered)
+            })
+        };
+        let session = opened(true)
+            .or_else(|| self.session.clone())
+            .or_else(|| opened(false));
+        let Some(session) = session else {
             self.store.log(
                 now,
                 &format!("switch-skipped account={} reason=no-session", self.account),
@@ -497,10 +504,12 @@ impl<'a> Supervisor<'a> {
         let mut replayed = Vec::new();
         let stdin = spawned.stdin;
         for entry in &link.replay.entries {
-            let _ = stdin.send((self.switching.reopen)(&entry.line, &session));
-            if entry.answered {
+            let _ = stdin.send(if entry.answered {
                 replayed.push(entry.request_id.clone());
-            }
+                (self.switching.reopen)(&entry.line, &session)
+            } else {
+                entry.line.clone()
+            });
         }
         let _ = stdin.send((self.switching.continue_line)(&session));
         for (_, line) in &link.replay.pending {
@@ -543,17 +552,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replay_log_keeps_the_latest_line_per_slot_in_first_seen_order() {
+    fn replay_log_keeps_accepted_and_open_requests_in_the_order_the_host_sent_them() {
         let mut log = ReplayLog::default();
-        log.record("initialize".into(), "1".into(), b"init\n".to_vec());
-        log.record("set_model".into(), "2".into(), b"model-a\n".to_vec());
-        log.record("set_model".into(), "3".into(), b"model-b\n".to_vec());
-        let lines: Vec<_> = log
+        for (slot, id) in [
+            ("initialize", "init"),
+            ("model", "replaced"),
+            ("settings", "settings"),
+            ("model", "accepted"),
+            ("model", "refused"),
+            ("model", "open"),
+        ] {
+            log.record(slot.into(), id.into(), Vec::new());
+        }
+        for id in ["init", "replaced", "settings", "accepted"] {
+            log.answer(id, false);
+        }
+        log.answer("refused", true);
+        let kept: Vec<_> = log
             .entries
             .iter()
-            .map(|e| (e.request_id.as_str(), e.line.as_slice()))
+            .map(|entry| (entry.request_id.as_str(), entry.answered))
             .collect();
-        assert_eq!(lines, [("1", &b"init\n"[..]), ("3", &b"model-b\n"[..])]);
+        assert_eq!(
+            kept,
+            [
+                ("init", true),
+                ("settings", true),
+                ("accepted", true),
+                ("open", false)
+            ]
+        );
     }
 
     #[test]
