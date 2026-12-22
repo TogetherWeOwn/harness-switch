@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::io::ErrorKind::{Interrupted, WouldBlock};
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -96,7 +96,7 @@ impl ReplayLog {
             Replay::Once {
                 request_id, opens, ..
             } => self.others.push(Other { request_id, opens }),
-            Replay::Cancel(_) | Replay::Answer { .. } | Replay::No => return false,
+            Replay::Cancel(_) | Replay::Turn | Replay::Answer { .. } | Replay::No => return false,
         }
         true
     }
@@ -253,7 +253,17 @@ struct Link {
     questions: Ids,
     /// The host's requests that it cancelled. A CLI that has one may still answer it. No other CLI gets it.
     cancelled: HashSet<String>,
+    /// The host's messages whose turn has yet to end.
+    turns: usize,
+    interrupts: Vec<Interrupt>,
     replay: ReplayLog,
+}
+
+/// A request of the host to stop the turn that runs.
+struct Interrupt {
+    request_id: String,
+    /// Whether a turn has ended since the CLI got it.
+    turn_ended: bool,
 }
 
 struct Shared {
@@ -333,6 +343,8 @@ impl Link {
             requests: Ids::default(),
             questions: Ids::default(),
             cancelled: HashSet::new(),
+            turns: 0,
+            interrupts: Vec::new(),
             replay: ReplayLog::default(),
         }
     }
@@ -381,10 +393,23 @@ impl Link {
             replay = (switching.replay)(&renamed);
             bytes = renamed;
         }
-        if let Some(Cancels::Session(session)) = replay.cancels() {
-            let prompts = self.prompts().filter(|(_, of)| *of == Some(session));
-            let prompts: Vec<_> = prompts.map(|(id, _)| id.to_owned()).collect();
-            self.cancelled.extend(prompts);
+        if replay == Replay::Turn {
+            self.turns += 1;
+        }
+        match replay.cancels() {
+            Some(Cancels::Session(session)) => {
+                let prompts = self.prompts().filter(|(_, of)| *of == Some(session));
+                let prompts: Vec<_> = prompts.map(|(id, _)| id.to_owned()).collect();
+                self.cancelled.extend(prompts);
+            }
+            Some(Cancels::Turn) if self.turns > 0 => {
+                self.interrupts
+                    .extend(replay.request_id().map(|id| Interrupt {
+                        request_id: id.to_owned(),
+                        turn_ended: false,
+                    }));
+            }
+            Some(Cancels::Turn | Cancels::Request(_)) | None => {}
         }
         Some(HostLine {
             bytes,
@@ -498,6 +523,35 @@ impl Link {
             .collect()
     }
 
+    /// Whether the current CLI has all of this request of the host.
+    fn arrived(&self, id: &str) -> bool {
+        let mut unsent = self.next.iter().chain(&self.waiting);
+        !unsent.any(|line| line.replay.request_id() == Some(id))
+    }
+
+    fn end_turn(&mut self) {
+        self.turns = self.turns.saturating_sub(1);
+        let mut interrupts = std::mem::take(&mut self.interrupts);
+        if self.turns == 0 {
+            return;
+        }
+        for interrupt in &mut interrupts {
+            interrupt.turn_ended |= self.arrived(&interrupt.request_id);
+        }
+        self.interrupts = interrupts;
+    }
+
+    /// Whether the host stopped the turn that runs, so that the current CLI ends it. The CLI can answer an interrupt before
+    /// or after the end of its turn, and only both together free the next turn.
+    fn interrupted(&self) -> bool {
+        self.interrupts.iter().any(|interrupt| {
+            let id = &interrupt.request_id;
+            let mut others = self.replay.others.iter();
+            self.arrived(id)
+                && (!interrupt.turn_ended || others.any(|other| other.request_id == *id))
+        })
+    }
+
     /// Ends the input of a CLI that has stopped, though a process it left behind may still hold the other end. The next
     /// CLI gets the host's line whole, unless the replay has it, the old CLI had all of it and may have acted on it, or
     /// it answers the old CLI.
@@ -601,6 +655,8 @@ struct Supervisor<'a> {
     /// The model the last switch picked its account for.
     picked_for: Option<String>,
     machine: Machine,
+    /// Something told the wrapper to stop.
+    signalled: Arc<AtomicBool>,
 }
 
 /// Runs the CLI with its stdio piped through us and moves the session to another account when one hits its limit.
@@ -632,7 +688,7 @@ pub fn run(
         changed: Condvar::new(),
         pid: Arc::new(AtomicU32::new(spawned.child.id())),
     });
-    proc::forward_signals(Arc::clone(&shared.pid));
+    let signalled = proc::forward_signals(Arc::clone(&shared.pid));
     let pump_shared = Arc::clone(&shared);
     thread::spawn(move || pump_stdin(switching, &pump_shared));
     let feed_shared = Arc::clone(&shared);
@@ -653,6 +709,7 @@ pub fn run(
         opened: HashSet::new(),
         picked_for: None,
         machine: Machine::new(),
+        signalled,
     };
     supervisor.pump_stdout(BufReader::new(spawned.stdout))
 }
@@ -683,12 +740,14 @@ impl<'a> Supervisor<'a> {
             }
             // With no replacement, Claude can repeat the assistant error in the final result.
             // Try once per turn, including when only the result carries the error.
+            let mut limit_ends_turn = false;
             let signal = match (self.adapter.classify)(&line) {
                 Signal::BillingSuspended { turn_end: true, .. } if billing_reported => {
                     Signal::TurnEnd
                 }
                 Signal::BillingSuspended { session, turn_end } => {
                     billing_reported = !turn_end;
+                    limit_ends_turn = turn_end;
                     Signal::LimitReached {
                         resets_at: Some(clock::now() + BILLING_RETRY_SECONDS),
                         session,
@@ -736,6 +795,9 @@ impl<'a> Supervisor<'a> {
                 continue;
             }
             let answered = link.replay.answered_prompt(&signal);
+            if signal == Signal::TurnEnd {
+                link.end_turn();
+            }
             drop(guard);
             self.record(&signal);
             let answered = answered.filter(|session| !setting_up && self.opened.contains(session));
@@ -796,6 +858,9 @@ impl<'a> Supervisor<'a> {
                         unresumed = None;
                         // The host gets the limit, or hears that the request it cancelled is over. When that answers an
                         // open turn, the host's next turn is a new one.
+                        if limit_ends_turn {
+                            lock(&self.shared.link).end_turn();
+                        }
                         let ended_turn = signal.answers().is_some_and(|id| {
                             let mut link = lock(&self.shared.link);
                             if link.cancelled.contains(id) {
@@ -1096,12 +1161,18 @@ impl<'a> Supervisor<'a> {
         let answers_cancelled = cause
             .answers()
             .is_some_and(|id| link.cancelled.contains(id));
+        let cancelled = answers_cancelled || link.interrupted();
         if let Some(current) = self.setup.accounts.iter().find(|a| a.id == self.account) {
             observe::record(self.store, current, cause);
         }
         // What hit the limit is over for the host. Anything else that runs here hits it too, and then moves.
-        if answers_cancelled && !self.machine.setting_up() {
-            let entry = format!("switch-skipped account={} reason=cancelled", self.account);
+        let why = if self.signalled.load(Ordering::SeqCst) {
+            Some("stopped")
+        } else {
+            (cancelled && !self.machine.setting_up()).then_some("cancelled")
+        };
+        if let Some(why) = why {
+            let entry = format!("switch-skipped account={} reason={why}", self.account);
             self.store.log(now, &entry);
             return None;
         }

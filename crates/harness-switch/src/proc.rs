@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::{Duration, Instant};
 
 /// Exit code to report for a child that ended: its own code, or 128 plus the signal that killed it.
@@ -47,10 +47,10 @@ pub fn stdout_within(command: &mut Command, wait: Duration) -> Option<Vec<u8>> {
     rx.recv_timeout(Duration::from_secs(2)).ok()
 }
 
-/// Forwards termination signals to the process whose id is in `pid` (0 means none yet).
+/// Forwards termination signals to the process whose id is in `pid` (0 means none yet). The flag is true once one came.
 /// A no-op on Windows, where the child shares our console group.
-pub fn forward_signals(pid: Arc<AtomicU32>) {
-    imp::forward_signals(pid);
+pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
+    imp::forward_signals(pid)
 }
 
 /// Waits for a child that shares our terminal and returns its exit code. Ctrl-C already reaches the whole
@@ -154,8 +154,13 @@ mod imp {
         child.wait().map_or(1, exit_code)
     }
 
-    pub fn forward_signals(pid: Arc<AtomicU32>) {
+    pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
+        let came = Arc::new(AtomicBool::new(false));
+        for signal in FORWARDED {
+            let _ = signal_hook::flag::register(signal as i32, Arc::clone(&came));
+        }
         forward(pid, &FORWARDED);
+        came
     }
 
     fn forward(pid: Arc<AtomicU32>, signals: &[Signal]) {
@@ -191,7 +196,7 @@ mod imp {
     use std::io::{self, Write};
     use std::os::windows::io::AsHandle;
     use std::process::{Child, ChildStdin, ExitStatus};
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
@@ -312,7 +317,9 @@ mod imp {
         }
     }
 
-    pub fn forward_signals(_pid: Arc<AtomicU32>) {}
+    pub fn forward_signals(_pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
+        Arc::default()
+    }
 
     /// Ctrl-C and Ctrl-Break reach every process on the console; the handler keeps this one alive for the child.
     pub fn wait_in_foreground(child: &mut Child) -> i32 {

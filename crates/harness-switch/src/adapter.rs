@@ -111,6 +111,8 @@ pub enum Replay {
         cancels: Option<Cancels>,
     },
     Cancel(Cancels),
+    /// A message that a turn answers, in a CLI whose host never names a turn.
+    Turn,
     /// The host's answer to a question of the CLI's. A CLI may need it before it answers its setup.
     Answer {
         /// The question's id, for a CLI whose questions `Signal::Asks` tells of.
@@ -126,6 +128,8 @@ pub enum Cancels {
     Request(String),
     /// Every prompt of this session so far.
     Session(String),
+    /// The turn that runs, in a CLI whose host never names it.
+    Turn,
 }
 
 /// Which session a request opens once the CLI accepts it.
@@ -163,7 +167,7 @@ impl Replay {
             Self::Keep { request_id, .. }
             | Self::Pending { request_id, .. }
             | Self::Once { request_id, .. } => Some(request_id),
-            Self::Cancel(_) | Self::Answer { .. } | Self::No => None,
+            Self::Cancel(_) | Self::Turn | Self::Answer { .. } | Self::No => None,
         }
     }
 }

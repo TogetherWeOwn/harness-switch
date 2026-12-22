@@ -8,7 +8,9 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, HomeVia, Opens, Replay, Signal, Switching, UNANSWERED, named_model};
+use crate::adapter::{
+    Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching, UNANSWERED, named_model,
+};
 use crate::clock::{self, MONTHS};
 use crate::proc;
 use crate::rank;
@@ -58,7 +60,7 @@ pub static ADAPTER: Adapter = Adapter {
         reopen: |line, _| line.to_vec(),
         chosen_model,
         unanswered,
-        // `replay` tells of no cancellation.
+        // `replay` names no request that one cancels.
         cancelled: |_, _| Vec::new(),
     }),
     usage_args: None,
@@ -361,15 +363,17 @@ fn control_request(line: &[u8]) -> Option<(String, ControlRequestBody)> {
 }
 
 fn replay(line: &[u8]) -> Replay {
-    let Some((request_id, body)) = control_request(line) else {
-        let answer = contains(line, b"control_response")
-            && serde_json::from_slice::<ControlRequestLine>(line)
-                .is_ok_and(|parsed| parsed.r#type == "control_response");
-        return if answer {
-            Replay::Answer { id: None }
-        } else {
-            Replay::No
-        };
+    let Ok(parsed) = serde_json::from_slice::<ControlRequestLine>(line) else {
+        return Replay::No;
+    };
+    let (request_id, body) = match (
+        parsed.r#type.as_str(),
+        parsed.request_id.zip(parsed.request),
+    ) {
+        ("control_request", Some(request)) => request,
+        ("control_response", _) => return Replay::Answer { id: None },
+        ("user", _) => return Replay::Turn,
+        _ => return Replay::No,
     };
     let merges = match body.subtype.as_str() {
         "initialize"
@@ -378,11 +382,11 @@ fn replay(line: &[u8]) -> Replay {
         | "set_max_thinking_tokens"
         | "mcp_set_servers" => false,
         "apply_flag_settings" => true,
-        _ => {
+        other => {
             return Replay::Once {
                 request_id,
                 opens: Opens::Nothing,
-                cancels: None,
+                cancels: (other == "interrupt").then_some(Cancels::Turn),
             };
         }
     };
@@ -1049,11 +1053,11 @@ mod tests {
             Replay::Once {
                 request_id: "r3".to_owned(),
                 opens: Opens::Nothing,
-                cancels: None,
+                cancels: Some(Cancels::Turn),
             }
         );
         let user = br#"{"type":"user","message":{"role":"user","content":"control_request, control_response"}}"#;
-        assert_eq!(replay(user), Replay::No);
+        assert_eq!(replay(user), Replay::Turn);
         assert_eq!(
             replay(INITIALIZE_RESPONSE.as_bytes()),
             Replay::Answer { id: None }
