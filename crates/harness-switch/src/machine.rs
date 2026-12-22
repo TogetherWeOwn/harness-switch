@@ -10,6 +10,7 @@ enum Phase {
 /// A request a new CLI gets again from its replay.
 #[derive(Debug)]
 pub struct Replayed {
+    pub slot: String,
     pub request_id: String,
     /// The session it opens, when that is known before the answer.
     pub session: Option<String>,
@@ -34,8 +35,9 @@ pub enum Step {
     Accepted,
     /// The answer to a replayed request that was still open. The host gets it now, whatever is held.
     Answered(Vec<u8>),
-    /// The new CLI did not take the setup the old one had, so no turn may run on it.
-    Refused,
+    /// The new CLI did not take the setup the old one had, so no turn may run on it. Names the slot of the request it
+    /// refused, if it was one.
+    Refused(Option<String>),
     /// `held` is every line withheld from the host so far, including the triggering one.
     Switch {
         held: Vec<Vec<u8>>,
@@ -88,21 +90,20 @@ impl Machine {
                 ..
             } => {
                 let at = self.setup.iter().position(|asked| asked.request_id == *id);
-                match at.and_then(|at| self.setup.remove(at)).map(|r| r.before) {
-                    Some(Before::Open) => return Step::Answered(line),
-                    Some(Before::Accepted { left_out: before }) => {
-                        let lost = left_out.iter().any(|server| !before.contains(server));
-                        return if *refused || lost {
-                            Step::Refused
-                        } else {
-                            Step::Accepted
-                        };
-                    }
-                    None => {}
+                if let Some(asked) = at.and_then(|at| self.setup.remove(at)) {
+                    let Before::Accepted { left_out: before } = asked.before else {
+                        return Step::Answered(line);
+                    };
+                    let lost = left_out.iter().any(|server| !before.contains(server));
+                    return if *refused || lost {
+                        Step::Refused(Some(asked.slot))
+                    } else {
+                        Step::Accepted
+                    };
                 }
             }
             // No turn runs yet, so this one tells of a start that failed.
-            Signal::TurnEnd if self.setting_up() => return Step::Refused,
+            Signal::TurnEnd if self.setting_up() => return Step::Refused(None),
             _ => {}
         }
         match std::mem::replace(&mut self.phase, Phase::Forwarding) {
@@ -257,6 +258,7 @@ mod tests {
         let mut machine = Machine::new();
         let left_out = vec!["old".to_owned()];
         let request = Replayed {
+            slot: "mcp_set_servers".to_owned(),
             request_id: "mcp".to_owned(),
             session: None,
             before: Before::Accepted { left_out },
@@ -267,11 +269,12 @@ mod tests {
 
     #[test]
     fn only_a_first_answer_that_takes_all_the_old_cli_took_accepts_a_replayed_request() {
+        let refused_servers = || Step::Refused(Some("mcp_set_servers".to_owned()));
         for (refused, left_out, expected) in [
             (false, &[][..], Step::Accepted),
             (false, &["old"][..], Step::Accepted),
-            (false, &["old", "new"][..], Step::Refused),
-            (true, &[][..], Step::Refused),
+            (false, &["old", "new"][..], refused_servers()),
+            (true, &[][..], refused_servers()),
         ] {
             assert_eq!(
                 setting_up().step(answer(refused, left_out), line("x")),
@@ -281,7 +284,7 @@ mod tests {
         let mut machine = setting_up();
         assert_eq!(
             machine.step(Signal::TurnEnd, line("failed start")),
-            Step::Refused
+            Step::Refused(None)
         );
         assert!(machine.setting_up());
         machine.step(answer(false, &[]), line("x"));

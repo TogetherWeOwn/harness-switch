@@ -119,13 +119,17 @@ impl ReplayLog {
         }
     }
 
-    /// The session the request `id` opens.
+    /// The open setup request an answer to `id` belongs to. An answered one is done with its id, which the host can have
+    /// used again for a request this log does not keep.
+    fn open(&self, id: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|entry| !entry.answered && entry.request_id == id)
+    }
+
+    /// The session the open request `id` opens.
     fn session_of(&self, id: &str) -> Option<String> {
-        let mut entries = self.entries.iter().rev();
-        entries
-            .find(|entry| entry.request_id == id)?
-            .session
-            .clone()
+        self.entries[self.open(id)?].session.clone()
     }
 
     /// Notes the answer to `id` that the host gets. Of the accepted setup requests in a slot only the last one sent
@@ -137,7 +141,7 @@ impl ReplayLog {
         session: Option<String>,
         left_out: Vec<String>,
     ) -> bool {
-        if let Some(at) = self.entries.iter().rposition(|e| e.request_id == id) {
+        if let Some(at) = self.open(id) {
             let mut later = self.entries.split_off(at);
             let mut entry = later.remove(0);
             entry.answered = true;
@@ -546,7 +550,12 @@ impl<'a> Supervisor<'a> {
                     self.note_answer(signal);
                     self.emit(&mut out, &[line])
                 }
-                Step::Refused => break Some(self.refusal(&signal)),
+                Step::Refused(slot) => {
+                    break Some(match &slot {
+                        Some(slot) => format!("refused {}", slot.split(':').next().unwrap_or(slot)),
+                        None => "ended the turn".to_owned(),
+                    });
+                }
                 Step::Switch { held, cause } => match self.switch(cause) {
                     Some(switched) => {
                         // No turn ran on an account that was still setting up, so the host's turn ended with the limit
@@ -561,9 +570,12 @@ impl<'a> Supervisor<'a> {
                     None if setting_up => break Some("hit its own limit".to_owned()),
                     None => {
                         unresumed = None;
-                        // The limit is the answer to an open turn, so the host's next turn is a new one.
-                        let open = std::mem::take(&mut lock(&self.shared.link).replay.pending);
-                        if !open.is_empty() {
+                        // The host gets the limit. When that answers an open turn, the host's next turn is a new one.
+                        let ended_turn = signal.answers().is_some_and(|id| {
+                            let mut link = lock(&self.shared.link);
+                            link.replay.answer(id, true, None, Vec::new())
+                        });
+                        if ended_turn {
                             self.start_over();
                         }
                         self.emit(&mut out, &held)
@@ -667,17 +679,6 @@ impl<'a> Supervisor<'a> {
         rank::order(&cands, &self.setup.rules, model, clock::now())
             .into_iter()
             .any(|index| cands[index].id == &self.account)
-    }
-
-    /// Which part of the setup the new CLI refused.
-    fn refusal(&self, signal: &Signal) -> String {
-        let Signal::Response { id, .. } = signal else {
-            return "ended the turn".to_owned();
-        };
-        let link = lock(&self.shared.link);
-        let entry = link.replay.entries.iter().find(|e| &e.request_id == id);
-        let slot = entry.map_or("the setup", |entry| entry.slot.as_str());
-        format!("refused {}", slot.split(':').next().unwrap_or(slot))
     }
 
     /// The model the session runs after the start and everything a later CLI gets again, in that order. A request still
@@ -901,6 +902,7 @@ impl<'a> Supervisor<'a> {
             };
             setup.push_back(line);
             replayed.push_back(Replayed {
+                slot: entry.slot.clone(),
                 request_id: entry.request_id.clone(),
                 session: entry.session.clone(),
                 before,
