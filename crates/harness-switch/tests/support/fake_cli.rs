@@ -14,7 +14,9 @@
 //! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation;
 //! `refusing` refuses every permission mode, every MCP server and the request `open`; `repeating` gives each of its answers
 //! twice until its first turn; `asking` asks the host something before it answers
-//! `initialize` and takes the next line as the answer. Every behavior refuses a control request or ACP method named
+//! `initialize` and takes the next line as the answer; `interrupted` leaves a turn open until the next line, an
+//! `interrupt`, hits its limit then and answers the request after that, `confirming` before that; `stopping` says `ready` in a turn and hits its
+//! limit once SIGTERM comes. Every behavior refuses a control request or ACP method named
 //! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
@@ -258,6 +260,27 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     emit(RESULT_LIMIT);
                 }
                 "partway" => stop_at_limit(name, &mut input),
+                "interrupted" | "confirming" => {
+                    let next = input.by_ref().lines().next();
+                    let next = next.and_then(Result::ok).unwrap_or_default();
+                    let next = serde_json::from_str::<serde_json::Value>(&next).unwrap_or_default();
+                    let receipt = serde_json::json!({"type": "control_response", "response": {
+                        "subtype": "success", "request_id": next["request_id"], "response": {}}});
+                    let receipt = receipt.to_string();
+                    let mut lines = vec![REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT];
+                    lines.insert(if behavior == "confirming" { 0 } else { 3 }, &receipt);
+                    for line in lines {
+                        emit(line);
+                    }
+                }
+                #[cfg(unix)]
+                "stopping" => {
+                    wait_for_sigterm();
+                    emit(REJECTED);
+                    emit(ASSISTANT_LIMIT);
+                    emit(RESULT_LIMIT);
+                    return 1;
+                }
                 "exit3" => {
                     finish_ok(name, &session);
                     return 3;
@@ -373,6 +396,18 @@ fn settings_file_mode() -> Option<u32> {
     let at = args.iter().rposition(|arg| arg == "--settings")?;
     let mode = fs::metadata(args.get(at + 1)?).ok()?.permissions().mode();
     Some(mode & 0o777)
+}
+
+#[cfg(unix)]
+fn wait_for_sigterm() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let got = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&got));
+    emit(r#"{"type":"system","subtype":"ready"}"#);
+    while !got.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[cfg(unix)]

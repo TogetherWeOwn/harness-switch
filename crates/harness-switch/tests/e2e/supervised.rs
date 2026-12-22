@@ -485,6 +485,30 @@ fn an_ordinary_request_open_at_a_switch_gets_one_error_and_runs_on_no_other_acco
 }
 
 #[test]
+fn a_turn_the_host_interrupts_goes_on_on_no_other_account() {
+    for behavior in ["interrupted", "confirming"] {
+        let sandbox = Sandbox::new(behavior);
+        sandbox.write_config(&["acctA", "acctB"]);
+        sandbox.set_behavior("acctA", behavior);
+        let mut host = start(&sandbox);
+        host.read_until_type("system");
+        let interrupt = serde_json::json!({"subtype": "interrupt"});
+        host.send(&control_request("stop", &interrupt));
+        let (lines, status) = host.finish();
+
+        assert!(status.success(), "{lines:#?}");
+        let end = result_text(&[line_of(RESULT_LIMIT)]);
+        assert_eq!(result_text(&lines), end, "{behavior}: {lines:#?}");
+        assert_eq!(count_type(&lines, "result"), 1, "{lines:#?}");
+        let answers = lines.iter().map(|line| parsed(line)["response"].clone());
+        let answers: Vec<_> = answers.filter(|a| a["request_id"] == "stop").collect();
+        assert_eq!(answers.len(), 1, "{lines:#?}");
+        assert_eq!(answers[0]["subtype"], "success");
+        assert_eq!(sandbox.fake_note("acctB.stdin"), "");
+    }
+}
+
+#[test]
 fn the_host_gets_each_answer_once_from_an_account_that_repeats_its_answers() {
     let sandbox = Sandbox::new("repeated-answers");
     sandbox.write_config(&["acctA", "acctB"]);
@@ -1090,6 +1114,22 @@ fn a_termination_signal_sent_to_the_wrapper_reaches_the_cli() {
     host.terminate_wrapper();
     let (_, status) = host.wait();
     assert_eq!(status.code(), Some(128 + 15));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_limit_after_a_termination_signal_starts_no_other_account() {
+    let sandbox = Sandbox::new("signal-limit");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "stopping");
+    let mut host = start(&sandbox);
+    host.read_until("the turn", |line| line.contains("ready"));
+    host.terminate_wrapper();
+    let (lines, status) = host.finish();
+
+    assert_eq!(status.code(), Some(1), "{lines:#?}");
+    assert_eq!(result_text(&lines), result_text(&[line_of(RESULT_LIMIT)]));
+    assert_eq!(sandbox.fake_note("acctB.stdin"), "");
 }
 
 #[test]
