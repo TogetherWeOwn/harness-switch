@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::adapter::Signal;
 
@@ -12,7 +12,10 @@ enum Phase {
 pub enum Step {
     Forward(Vec<Vec<u8>>),
     Hold,
-    Drop,
+    /// The answer to a replayed request, which the host already has from the old CLI.
+    Accepted,
+    /// The new CLI did not take the setup the old one had, so no turn may run on it.
+    Refused,
     /// `held` is every line withheld from the host so far, including the triggering one.
     Switch {
         held: Vec<Vec<u8>>,
@@ -23,7 +26,8 @@ pub enum Step {
 /// Decides, line by line, what the host gets to see of the child's stdout.
 pub struct Machine {
     phase: Phase,
-    swallow: HashSet<String>,
+    /// The replayed requests the new CLI has yet to accept, each with the MCP servers the old one left out.
+    setup: HashMap<String, Vec<String>>,
 }
 
 impl Default for Machine {
@@ -36,20 +40,39 @@ impl Machine {
     pub fn new() -> Self {
         Self {
             phase: Phase::Forwarding,
-            swallow: HashSet::new(),
+            setup: HashMap::new(),
         }
     }
 
-    /// Responses to these request ids answer replayed requests the host already got answers to.
-    pub fn swallow(&mut self, request_ids: impl IntoIterator<Item = String>) {
-        self.swallow.extend(request_ids);
+    /// A new CLI gets these requests again. The host already has the old CLI's answers to them.
+    pub fn replayed(&mut self, setup: HashMap<String, Vec<String>>) {
+        self.setup = setup;
+    }
+
+    /// Whether the new CLI has yet to accept some of the replayed setup.
+    pub fn setting_up(&self) -> bool {
+        !self.setup.is_empty()
     }
 
     pub fn step(&mut self, signal: Signal, line: Vec<u8>) -> Step {
-        if let Signal::Response { id, .. } = &signal
-            && self.swallow.remove(id)
-        {
-            return Step::Drop;
+        match &signal {
+            Signal::Response {
+                id,
+                refused,
+                left_out,
+                ..
+            } if self.setup.contains_key(id) => {
+                let before = self.setup.remove(id).unwrap_or_default();
+                let lost = left_out.iter().any(|server| !before.contains(server));
+                return if *refused || lost {
+                    Step::Refused
+                } else {
+                    Step::Accepted
+                };
+            }
+            // No turn runs yet, so this one tells of a start that failed.
+            Signal::TurnEnd if self.setting_up() => return Step::Refused,
+            _ => {}
         }
         match std::mem::replace(&mut self.phase, Phase::Forwarding) {
             Phase::Forwarding => match signal {
@@ -188,38 +211,56 @@ mod tests {
         assert!(machine.take_held().is_empty());
     }
 
-    #[test]
-    fn responses_to_replayed_requests_are_dropped_once() {
-        let mut machine = Machine::new();
-        machine.swallow(["init-1".to_owned()]);
-        let response = || Signal::Response {
-            id: "init-1".to_owned(),
+    fn answer(refused: bool, left_out: &[&str]) -> Signal {
+        Signal::Response {
+            id: "mcp".to_owned(),
             session: None,
-            refused: false,
-        };
-        assert_eq!(machine.step(response(), line("x")), Step::Drop);
-        assert_eq!(
-            machine.step(response(), line("y")),
-            Step::Forward(vec![line("y")])
-        );
+            refused,
+            left_out: left_out.iter().map(|&name| name.to_owned()).collect(),
+        }
+    }
+
+    /// A new CLI that has yet to take one request, of which the old one left out the MCP server `old`.
+    fn setting_up() -> Machine {
+        let mut machine = Machine::new();
+        machine.replayed([("mcp".to_owned(), vec!["old".to_owned()])].into());
+        machine
     }
 
     #[test]
-    fn a_dropped_response_does_not_release_held_lines() {
-        let mut machine = Machine::new();
-        machine.swallow(["init-1".to_owned()]);
-        machine.step(rejected(), line("r"));
+    fn only_a_first_answer_that_takes_all_the_old_cli_took_accepts_a_replayed_request() {
+        for (refused, left_out, expected) in [
+            (false, &[][..], Step::Accepted),
+            (false, &["old"][..], Step::Accepted),
+            (false, &["old", "new"][..], Step::Refused),
+            (true, &[][..], Step::Refused),
+        ] {
+            assert_eq!(
+                setting_up().step(answer(refused, left_out), line("x")),
+                expected
+            );
+        }
+        let mut machine = setting_up();
         assert_eq!(
-            machine.step(
-                Signal::Response {
-                    id: "init-1".to_owned(),
-                    session: None,
-                    refused: false
-                },
-                line("x")
-            ),
-            Step::Drop
+            machine.step(Signal::TurnEnd, line("failed start")),
+            Step::Refused
         );
+        assert!(machine.setting_up());
+        machine.step(answer(false, &[]), line("x"));
+        assert!(!machine.setting_up());
+        for signal in [answer(true, &[]), Signal::TurnEnd] {
+            assert_eq!(
+                machine.step(signal, line("y")),
+                Step::Forward(vec![line("y")])
+            );
+        }
+    }
+
+    #[test]
+    fn an_accepted_replayed_request_does_not_release_held_lines() {
+        let mut machine = setting_up();
+        machine.step(rejected(), line("r"));
+        assert_eq!(machine.step(answer(false, &[]), line("x")), Step::Accepted);
         assert_eq!(
             machine.step(limit(), line("l")),
             Step::Switch {

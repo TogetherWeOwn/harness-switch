@@ -50,7 +50,6 @@ pub static ADAPTER: Adapter = Adapter {
         continue_line,
         replay,
         reopen: |line, _| line.to_vec(),
-        opened_session: |_| None,
         chosen_model,
     }),
     usage_args: None,
@@ -337,7 +336,10 @@ fn control_request(line: &[u8]) -> Option<(String, ControlRequestBody)> {
 
 fn replay(line: &[u8]) -> Replay {
     let Some((request_id, body)) = control_request(line) else {
-        return Replay::No;
+        let answer = contains(line, b"control_response")
+            && serde_json::from_slice::<ControlRequestLine>(line)
+                .is_ok_and(|parsed| parsed.r#type == "control_response");
+        return if answer { Replay::Answer } else { Replay::No };
     };
     let slot = match body.subtype.as_str() {
         "initialize"
@@ -349,7 +351,11 @@ fn replay(line: &[u8]) -> Replay {
         "apply_flag_settings" => format!("{}:{request_id}", body.subtype),
         _ => return Replay::No,
     };
-    Replay::Keep { slot, request_id }
+    Replay::Keep {
+        slot,
+        request_id,
+        session: None,
+    }
 }
 
 /// Both requests can name a model. Without a name, or with `null` or `default`, Claude Code goes back to its own default
@@ -395,6 +401,29 @@ struct ApiErrorParams {
 struct ControlResponseBody {
     subtype: Option<String>,
     request_id: Option<String>,
+    response: Option<Box<RawValue>>,
+}
+
+/// The answer to `mcp_set_servers`.
+#[derive(Deserialize)]
+struct McpServers {
+    #[serde(default)]
+    added: Vec<String>,
+    errors: BTreeMap<String, String>,
+}
+
+impl McpServers {
+    /// A server that only failed to connect is set all the same, and `added` lists it. Claude Code documents the text
+    /// that opens the error of one a policy refused.
+    fn left_out(self) -> Vec<String> {
+        self.errors
+            .into_iter()
+            .filter(|(name, error)| {
+                !self.added.contains(name) || error.starts_with("Blocked by enterprise")
+            })
+            .map(|(name, _)| name)
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -562,10 +591,14 @@ fn classify(line: &[u8]) -> Signal {
         "control_response" => parsed
             .response
             .and_then(|response| {
+                let servers = response
+                    .response
+                    .and_then(|body| serde_json::from_str::<McpServers>(body.get()).ok());
                 Some(Signal::Response {
                     id: response.request_id?,
                     session: None,
                     refused: response.subtype.as_deref() == Some("error"),
+                    left_out: servers.map(McpServers::left_out).unwrap_or_default(),
                 })
             })
             .unwrap_or(Signal::Pass),
@@ -853,11 +886,12 @@ mod tests {
     }
 
     #[test]
-    fn control_response_yields_its_request_id_and_whether_it_was_refused() {
+    fn control_response_yields_its_request_id_and_what_was_refused() {
         let response = |id: &str, refused| Signal::Response {
             id: id.to_owned(),
             session: None,
             refused,
+            left_out: Vec::new(),
         };
         assert_eq!(
             classify(INITIALIZE_RESPONSE.as_bytes()),
@@ -865,6 +899,11 @@ mod tests {
         );
         let error = br#"{"type":"control_response","response":{"subtype":"error","request_id":"r2","error":"no"}}"#;
         assert_eq!(classify(error), response("r2", true));
+        let servers = br#"{"type":"control_response","response":{"subtype":"success","request_id":"r3","response":{"added":["down","managed"],"removed":[],"errors":{"down":"connection refused","managed":"Blocked by enterprise managed policy","policy":"Blocked by enterprise policy"}}}}"#;
+        let Signal::Response { left_out, .. } = classify(servers) else {
+            panic!("not a response");
+        };
+        assert_eq!(left_out, ["managed", "policy"]);
     }
 
     #[test]
@@ -929,7 +968,8 @@ mod tests {
             replay(INITIALIZE_REQUEST.as_bytes()),
             Replay::Keep {
                 slot: "initialize".to_owned(),
-                request_id: "zm3zhbwdpx".to_owned()
+                request_id: "zm3zhbwdpx".to_owned(),
+                session: None,
             }
         );
         let set_model = br#"{"type":"control_request","request_id":"r2","request":{"subtype":"set_model","model":"x"}}"#;
@@ -937,7 +977,8 @@ mod tests {
             replay(set_model),
             Replay::Keep {
                 slot: "set_model".to_owned(),
-                request_id: "r2".to_owned()
+                request_id: "r2".to_owned(),
+                session: None,
             }
         );
         let settings_slot = |id: &str| {
@@ -959,8 +1000,9 @@ mod tests {
         let interrupt =
             br#"{"type":"control_request","request_id":"r3","request":{"subtype":"interrupt"}}"#;
         assert_eq!(replay(interrupt), Replay::No);
-        let user = br#"{"type":"user","message":{"role":"user","content":"control_request"}}"#;
+        let user = br#"{"type":"user","message":{"role":"user","content":"control_request, control_response"}}"#;
         assert_eq!(replay(user), Replay::No);
+        assert_eq!(replay(INITIALIZE_RESPONSE.as_bytes()), Replay::Answer);
     }
 
     #[test]

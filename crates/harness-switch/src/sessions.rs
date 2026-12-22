@@ -32,7 +32,7 @@ pub struct Binding {
     pub account: AccountId,
     /// When the session started on this account.
     pub bound_at: i64,
-    /// The session's latest activity: a launch, a usage reading or the end of a turn.
+    /// The session's latest activity there, such as a usage reading or the end of a turn.
     pub seen_at: i64,
 }
 

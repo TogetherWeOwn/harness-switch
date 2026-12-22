@@ -31,11 +31,15 @@ pub enum Signal {
         session: Option<String>,
     },
     SessionId(String),
-    /// The answer to a host request, the session it names, and whether the CLI refused the request.
+    /// The answer to a host request.
     Response {
         id: String,
+        /// The session it names.
         session: Option<String>,
+        /// Whether the CLI refused the request.
         refused: bool,
+        /// The MCP servers the CLI would not take, though it took the request.
+        left_out: Vec<String>,
     },
     /// A turn finished: the session is active, so its account binding stays fresh.
     TurnEnd,
@@ -50,11 +54,15 @@ pub enum Replay {
     Keep {
         slot: String,
         request_id: String,
+        /// The session it opens, when it names one.
+        session: Option<String>,
     },
     /// A request the host still waits on. Sent again as it is until its answer reaches the host.
     Pending {
         request_id: String,
     },
+    /// The host's answer to a request of the CLI's own. A CLI may need it before it answers its setup.
+    Answer,
     No,
 }
 
@@ -72,8 +80,6 @@ pub struct Switching {
     pub replay: fn(&[u8]) -> Replay,
     /// A kept line the old child had accepted as the new child gets it, given the session it moves.
     pub reopen: fn(&[u8], &str) -> Vec<u8>,
-    /// The session a kept line opens, when it names one.
-    pub opened_session: fn(&[u8]) -> Option<String>,
     /// The session's model after a kept line, given the one before it. `None` is the CLI's own default, which depends on
     /// the account, so it could be any model.
     pub chosen_model: fn(&[u8], Option<String>) -> Option<String>,

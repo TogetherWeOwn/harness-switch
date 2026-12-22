@@ -52,7 +52,6 @@ pub static ADAPTER: Adapter = Adapter {
         continue_line,
         replay,
         reopen,
-        opened_session,
         // Its windows are not per model, so the model never changes the ranking.
         chosen_model: |_, model| model,
     }),
@@ -324,6 +323,7 @@ fn classify_acp(line: &[u8]) -> Signal {
         id: id.to_string(),
         session: value["result"]["sessionId"].as_str().map(str::to_owned),
         refused: value.get("error").is_some(),
+        left_out: Vec::new(),
     }
 }
 
@@ -440,17 +440,14 @@ fn continue_line(_session_id: &str) -> Vec<u8> {
 }
 
 fn replay(line: &[u8]) -> Replay {
-    if !contains(line, br#""method""#) {
-        return Replay::No;
-    }
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return Replay::No;
     };
-    let (Some(method), Some(id)) = (
-        value["method"].as_str(),
-        value.get("id").filter(|id| !id.is_null()),
-    ) else {
+    let Some(id) = value.get("id").filter(|id| !id.is_null()) else {
         return Replay::No;
+    };
+    let Some(method) = value["method"].as_str() else {
+        return Replay::Answer;
     };
     let request_id = id.to_string();
     let slot = match method {
@@ -462,19 +459,17 @@ fn replay(line: &[u8]) -> Replay {
         "session/set_config_option" => format!("{method}:{}", value["params"]["configId"]),
         _ => return Replay::No,
     };
-    Replay::Keep { slot, request_id }
-}
-
-/// `session/load` and `session/resume` name the session they open. Only the answer to `session/new` does.
-fn opened_session(line: &[u8]) -> Option<String> {
-    let value: Value = serde_json::from_slice(line).ok()?;
-    if !matches!(
-        value["method"].as_str(),
-        Some("session/load" | "session/resume")
-    ) {
-        return None;
+    // `session/load` and `session/resume` name the session they open, and their answers do not. With `session/new` it
+    // is the other way round.
+    let session = value["params"]["sessionId"]
+        .as_str()
+        .filter(|_| slot == "session")
+        .map(str::to_owned);
+    Replay::Keep {
+        slot,
+        request_id,
+        session,
     }
-    value["params"]["sessionId"].as_str().map(str::to_owned)
 }
 
 /// The session's opening request becomes `session/resume` of that session: the new account picks it up from the
@@ -712,7 +707,8 @@ mod tests {
             Signal::Response {
                 id: "3".to_owned(),
                 session: None,
-                refused: true
+                refused: true,
+                left_out: Vec::new(),
             }
         );
         let said = RESULT_PROSE.replace(
@@ -799,6 +795,7 @@ mod tests {
         let keep = |slot: &str, id: &str| Replay::Keep {
             slot: slot.to_owned(),
             request_id: id.to_owned(),
+            session: None,
         };
         assert_eq!(
             replay(&line(
@@ -814,7 +811,17 @@ mod tests {
         );
         assert_eq!(
             replay(&line(
-                r#"{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"configId":"model"}}"#
+                r#"{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s"}}"#
+            )),
+            Replay::Keep {
+                slot: "session".to_owned(),
+                request_id: "2".to_owned(),
+                session: Some("s".to_owned()),
+            }
+        );
+        assert_eq!(
+            replay(&line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"s","configId":"model"}}"#
             )),
             keep(r#"session/set_config_option:"model""#, "4")
         );
@@ -834,7 +841,7 @@ mod tests {
         );
         assert_eq!(
             replay(&line(r#"{"jsonrpc":"2.0","id":9,"result":{"outcome":{}}}"#)),
-            Replay::No
+            Replay::Answer
         );
 
         let reopened = reopen(
@@ -858,6 +865,7 @@ mod tests {
             id: id.to_owned(),
             session: session.map(str::to_owned),
             refused,
+            left_out: Vec::new(),
         };
         assert_eq!(
             classify(
