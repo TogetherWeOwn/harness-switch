@@ -409,14 +409,15 @@ impl<'a> Supervisor<'a> {
         self.child.wait().map_or(1, proc::exit_code)
     }
 
-    /// The model the host last chose, else the one the start asked for.
+    /// The model the session runs after the start and everything a later CLI gets again, in that order. A request still
+    /// open counts too: a later CLI gets it as well.
     fn model(&self, replay: &ReplayLog) -> Option<String> {
         replay
             .entries
             .iter()
-            .rev()
-            .find_map(|entry| (self.switching.chosen_model)(&entry.line))
-            .or_else(|| model_arg(&self.args))
+            .fold(model_arg(&self.args), |model, entry| {
+                (self.switching.chosen_model)(&entry.line, model)
+            })
     }
 
     fn start_over(&mut self) {

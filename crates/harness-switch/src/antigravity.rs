@@ -54,7 +54,7 @@ pub static ADAPTER: Adapter = Adapter {
         reopen,
         opened_session,
         // Its windows are not per model, so the model never changes the ranking.
-        chosen_model: |_| None,
+        chosen_model: |_, model| model,
     }),
     usage_args: Some(&["usage", "--json"]),
 };

@@ -74,8 +74,9 @@ pub struct Switching {
     pub reopen: fn(&[u8], &str) -> Vec<u8>,
     /// The session a kept line opens, when it names one.
     pub opened_session: fn(&[u8]) -> Option<String>,
-    /// The model a kept line switches the session to.
-    pub chosen_model: fn(&[u8]) -> Option<String>,
+    /// The session's model after a kept line, given the one before it. `None` is the CLI's own default, which depends on
+    /// the account, so it could be any model.
+    pub chosen_model: fn(&[u8], Option<String>) -> Option<String>,
 }
 
 /// How a CLI is pointed at an account home.
@@ -151,15 +152,20 @@ impl Adapter {
     }
 }
 
+/// `default` stands for the CLI's own default model, as no name at all does.
+pub fn named_model(name: &str) -> Option<String> {
+    (name != "default").then(|| name.to_owned())
+}
+
 /// The model a launch asks for (`--model x`, `--model=x` or `-m x`), used to rank by that model's own bucket.
 pub fn model_arg(args: &[OsString]) -> Option<String> {
     let mut iter = args.iter().filter_map(|arg| arg.to_str());
     while let Some(arg) = iter.next() {
         if arg == "--model" || arg == "-m" {
-            return iter.next().map(str::to_owned);
+            return iter.next().and_then(named_model);
         }
         if let Some(value) = arg.strip_prefix("--model=") {
-            return Some(value.to_owned());
+            return named_model(value);
         }
     }
     None
@@ -192,6 +198,7 @@ mod tests {
         );
         assert_eq!(model_arg(&args(&["-m", "gpt"])).as_deref(), Some("gpt"));
         assert_eq!(model_arg(&args(&["-p", "hi"])), None);
+        assert_eq!(model_arg(&args(&["--model", "default"])), None);
     }
 
     #[test]

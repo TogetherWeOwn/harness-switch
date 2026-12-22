@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching};
+use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching, named_model};
 use crate::clock::{self, MONTHS};
 use crate::proc;
 use crate::rank;
@@ -320,6 +320,8 @@ struct ControlRequestLine {
 struct ControlRequestBody {
     subtype: String,
     model: Option<String>,
+    #[serde(default)]
+    settings: serde_json::Value,
 }
 
 fn control_request(line: &[u8]) -> Option<(String, ControlRequestBody)> {
@@ -350,11 +352,21 @@ fn replay(line: &[u8]) -> Replay {
     Replay::Keep { slot, request_id }
 }
 
-/// No name, `null` and `default` go back to the session's own default model.
-fn chosen_model(line: &[u8]) -> Option<String> {
-    let (_, body) = control_request(line)?;
-    body.model
-        .filter(|model| body.subtype == "set_model" && model != "default")
+/// Both requests can name a model. Without a name, or with `null` or `default`, Claude Code goes back to its own default
+/// model, not to the one it was started with. Settings that say nothing about the model leave it as it is.
+fn chosen_model(line: &[u8], before: Option<String>) -> Option<String> {
+    match control_request(line) {
+        Some((_, body)) if body.subtype == "set_model" => {
+            body.model.as_deref().and_then(named_model)
+        }
+        Some((_, body)) if body.subtype == "apply_flag_settings" => {
+            match body.settings.get("model") {
+                Some(model) => model.as_str().and_then(named_model),
+                None => before,
+            }
+        }
+        _ => before,
+    }
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -853,6 +865,37 @@ mod tests {
         );
         let error = br#"{"type":"control_response","response":{"subtype":"error","request_id":"r2","error":"no"}}"#;
         assert_eq!(classify(error), response("r2", true));
+    }
+
+    #[test]
+    fn a_reset_goes_to_the_default_model_and_other_settings_keep_the_model() {
+        for (request, expected) in [
+            (r#"{"subtype":"set_model","model":"opus"}"#, Some("opus")),
+            (r#"{"subtype":"set_model","model":null}"#, None),
+            (r#"{"subtype":"set_model","model":"default"}"#, None),
+            (r#"{"subtype":"set_model"}"#, None),
+            (
+                r#"{"subtype":"apply_flag_settings","settings":{"model":"opus"}}"#,
+                Some("opus"),
+            ),
+            (
+                r#"{"subtype":"apply_flag_settings","settings":{"model":null}}"#,
+                None,
+            ),
+            (
+                r#"{"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}}"#,
+                Some("before"),
+            ),
+            (
+                r#"{"subtype":"initialize","settings":"any"}"#,
+                Some("before"),
+            ),
+        ] {
+            let line =
+                format!(r#"{{"type":"control_request","request_id":"r","request":{request}}}"#);
+            let model = chosen_model(line.as_bytes(), Some("before".to_owned()));
+            assert_eq!(model.as_deref(), expected, "{request}");
+        }
     }
 
     #[test]
