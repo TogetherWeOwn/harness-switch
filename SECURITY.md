@@ -27,7 +27,7 @@ The wrapper picks a per-account CLI home folder and starts the official harness 
 - Rate severity by what the attacker gains. Reading or leaking a token, rewriting a request, or any outbound connection by the wrapper is critical, because each breaks the hard rule.
 - Check the reported commit against `main`. Reports often trail fixes.
 - Prove a finding with a failing test at the lowest layer that shows it, as
-  [Verifying](AGENTS.md#verifying) describes. Do not run a PoC against
+  [Testing](docs/internals/15_testing.md#what-to-test) describes. Do not run a PoC against
   the per-account CLI home folders or any live environment; use a dev server on seeded data.
 - Treat report attachments as untrusted. Extract them into an empty directory
   outside the worktree and read PoCs before running anything.
