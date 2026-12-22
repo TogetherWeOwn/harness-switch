@@ -46,6 +46,10 @@ pub enum Signal {
         /// The MCP servers the CLI would not take, though it took the request.
         left_out: Vec<String>,
     },
+    /// The CLI asks the host something about the host's request `about`.
+    Asks {
+        about: String,
+    },
     /// A turn finished: the session is active, so its account binding stays fresh.
     TurnEnd,
 }
@@ -154,7 +158,7 @@ pub struct Switching {
     pub replay: fn(&[u8]) -> Replay,
     /// Makes an id from a number, of the same kind as the host's id it replaces.
     pub new_id: fn(&str, u32) -> String,
-    /// A request, its cancellation or its answer with this request id instead. `None` when it cannot have another.
+    /// A request of the host, or a line about it, with this request id instead. `None` when it cannot have another.
     pub with_id: fn(&[u8], &str) -> Option<Vec<u8>>,
     /// A kept line the old child had accepted as the new child gets it, given the session it moves.
     pub reopen: fn(&[u8], &str) -> Vec<u8>,

@@ -1,14 +1,17 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Gives every request of the host an id that no earlier one had. A host may use an id again once it has the answer, and
 /// a CLI that repeats an old answer would then answer the new request without having read it. So a request with a used id
-/// goes to the CLIs under a new one, and its answer goes to the host under the host's own.
+/// goes to the CLIs under a new one. The host gets its answer, and every question about it, under the host's own.
 #[derive(Default)]
 pub struct Ids {
     used: HashSet<String>,
     made: u32,
-    /// The new id and the host's own, until the host has the answer.
-    renamed: Vec<(String, String)>,
+    /// The host's own id of each request that has a new one. It stays after the answer, because the next CLI can get an
+    /// accepted request again and ask the host about it.
+    own: HashMap<String, String>,
+    /// The new ids of the requests the host still waits on.
+    open: Vec<String>,
 }
 
 impl Ids {
@@ -21,7 +24,8 @@ impl Ids {
             self.made += 1;
             let new = make(id, self.made);
             if self.used.insert(new.clone()) {
-                self.renamed.push((new.clone(), id.to_owned()));
+                self.own.insert(new.clone(), id.to_owned());
+                self.open.push(new.clone());
                 return Some(new);
             }
         }
@@ -34,19 +38,23 @@ impl Ids {
 
     /// The id under which the CLIs have the open request the host calls `id`, when that is not the same.
     pub fn renamed(&self, id: &str) -> Option<String> {
-        let (new, _) = self.renamed.iter().rfind(|(_, own)| own == id)?;
-        Some(new.clone())
+        let mut open = self.open.iter();
+        open.rfind(|new| self.own(new) == Some(id)).cloned()
     }
 
-    /// Whether every open request has the id the host gave it.
+    /// Whether every request has the id the host gave it.
     pub fn all_own(&self) -> bool {
-        self.renamed.is_empty()
+        self.own.is_empty()
     }
 
-    /// The host's own id for the request `id`, whose answer the host gets now, when that is not the same.
-    pub fn restore(&mut self, id: &str) -> Option<String> {
-        let at = self.renamed.iter().position(|(new, _)| new == id)?;
-        Some(self.renamed.remove(at).1)
+    /// The host's own id of the request `id`, when that is not the same.
+    pub fn own(&self, id: &str) -> Option<&str> {
+        self.own.get(id).map(String::as_str)
+    }
+
+    /// Closes the request `id`, whose answer the host gets now.
+    pub fn close(&mut self, id: &str) {
+        self.open.retain(|open| open != id);
     }
 }
 
@@ -63,9 +71,9 @@ mod tests {
         assert_eq!(ids.assign("a", make).as_deref(), Some("new 2"));
         assert_eq!(ids.assign("a", make).as_deref(), Some("new 3"));
         assert_eq!(ids.renamed("a").as_deref(), Some("new 3"));
-        assert_eq!(ids.restore("new 3").as_deref(), Some("a"));
-        assert_eq!(ids.restore("new 3"), None);
+        ids.close("new 3");
         assert_eq!(ids.renamed("a").as_deref(), Some("new 2"));
+        assert_eq!(ids.own("new 3"), Some("a"));
         assert_eq!(ids.assign("new 2", make).as_deref(), Some("new 4"));
     }
 }

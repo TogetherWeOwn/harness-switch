@@ -307,6 +307,12 @@ fn classify_acp(line: &[u8]) -> Signal {
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return Signal::Pass;
     };
+    if value["method"] == FORM
+        && let Some(about) = value["params"].get("requestId")
+    {
+        let about = about.to_string();
+        return Signal::Asks { about };
+    }
     let Some(id) = value
         .get("id")
         .filter(|id| !id.is_null() && value.get("method").is_none())
@@ -341,9 +347,9 @@ fn classify_acp(line: &[u8]) -> Signal {
 }
 
 fn classify(line: &[u8]) -> Signal {
-    // Notifications and agy's own requests open with their method; only answers are read.
     if contains(line, br#""jsonrpc""#) {
-        return if line.starts_with(br#"{"jsonrpc":"2.0","method""#) {
+        // Most lines are updates of a session, which need no parsing.
+        return if line.starts_with(br#"{"jsonrpc":"2.0","method":"session/update""#) {
             Signal::Pass
         } else {
             classify_acp(line)
@@ -512,6 +518,9 @@ fn replay(line: &[u8]) -> Replay {
 /// The one notification of the host that names a request.
 const CANCEL: &str = "$/cancel_request";
 
+/// The one request of the CLI that names a request of the host, unless it is about a session.
+const FORM: &str = "elicitation/create";
+
 /// ACP takes a number or a string. A CLI that so far got only one kind from this host keeps getting that. The numbers
 /// fit in 32 bits and are far above what a host counts up to.
 fn new_id(id: &str, number: u32) -> String {
@@ -524,10 +533,9 @@ fn new_id(id: &str, number: u32) -> String {
 
 fn with_id(line: &[u8], id: &str) -> Option<Vec<u8>> {
     let mut line = Line::new(line)?;
-    let old = if string_field(line.root, "method").as_deref() == Some(CANCEL) {
-        field(field(line.root, "params")?, "requestId")
-    } else {
-        field(line.root, "id")
+    let old = match string_field(line.root, "method").as_deref() {
+        Some(CANCEL | FORM) => field(field(line.root, "params")?, "requestId"),
+        _ => field(line.root, "id"),
     };
     line.replace(old?, id.to_owned());
     line.finish()
@@ -957,6 +965,10 @@ mod tests {
                 r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":9}}"#,
                 r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":2000000001}}"#,
             ),
+            (
+                r#"{"id":9,"method":"elicitation/create","params":{"requestId":9,"_meta":{"requestId":9}}}"#,
+                r#"{"id":9,"method":"elicitation/create","params":{"requestId":2000000001,"_meta":{"requestId":9}}}"#,
+            ),
         ] {
             let changed = with_id(line.as_bytes(), &new_id("9", 1)).expect("an id");
             assert_eq!(String::from_utf8(changed).expect("utf-8"), renamed);
@@ -965,6 +977,17 @@ mod tests {
         let cancel = br#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"n"}}"#;
         let request_id = r#""n""#.to_owned();
         assert_eq!(replay(cancel), Replay::Cancel { request_id });
+        // From the CLI, a cancellation names a request of its own.
+        assert_eq!(classify(cancel), Signal::Pass);
+        for form in [
+            r#"{"jsonrpc":"2.0","id":43,"method":"elicitation/create","params":{"requestId":"n"}}"#,
+            r#"{"jsonrpc":"2.0","method":"elicitation/create","params":{"requestId":"n"},"id":43}"#,
+        ] {
+            let about = r#""n""#.to_owned();
+            assert_eq!(classify(form.as_bytes()), Signal::Asks { about });
+        }
+        let form = br#"{"jsonrpc":"2.0","id":43,"method":"elicitation/create","params":{"sessionId":"s"}}"#;
+        assert_eq!(classify(form), Signal::Pass);
     }
 
     #[test]

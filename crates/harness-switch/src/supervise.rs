@@ -812,14 +812,21 @@ impl<'a> Supervisor<'a> {
         Ok(())
     }
 
-    /// An answer to a request that went to the CLIs under a new id, as the host gets it.
+    /// An answer to a request that went to the CLIs under a new id, or a question about it, as the host gets it.
     fn with_hosts_id(&self, line: &[u8]) -> Option<Vec<u8>> {
         let ids = &mut lock(&self.shared.link).ids;
         if ids.all_own() {
             return None;
         }
-        let id = ids.restore((self.adapter.classify)(line).answers()?)?;
-        (self.switching.with_id)(line, &id)
+        let signal = (self.adapter.classify)(line);
+        let id = if let Signal::Asks { about } = &signal {
+            about
+        } else {
+            let id = signal.answers()?;
+            ids.close(id);
+            id
+        };
+        (self.switching.with_id)(line, ids.own(id)?)
     }
 
     fn record(&mut self, signal: &Signal) {
