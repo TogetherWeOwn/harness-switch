@@ -55,6 +55,8 @@ pub enum Signal {
     /// The CLI cancels its question `id`.
     Withdraws {
         id: String,
+        /// Whether the question is over then. In ACP the host still has to answer it.
+        over: bool,
     },
     /// A turn finished: the session is active, so its account binding stays fresh.
     TurnEnd,
@@ -115,7 +117,7 @@ pub enum Replay {
     Turn,
     /// The host's answer to a question of the CLI's. A CLI may need it before it answers its setup.
     Answer {
-        /// The question's id, for a CLI whose questions `Signal::Asks` tells of.
+        /// The question's id, when it names one.
         id: Option<String>,
     },
     No,

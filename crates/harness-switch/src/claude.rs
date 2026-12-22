@@ -53,10 +53,10 @@ pub static ADAPTER: Adapter = Adapter {
         replay,
         new_id: |_, number| format!("harness-switch-{number}"),
         with_id,
-        // Its questions pass as they are: `classify` tells of none.
+        // Its questions name no request of the host.
         with_about: |_, _| None,
         dismissed: |_| Vec::new(),
-        withdrawn: |_| Vec::new(),
+        withdrawn,
         reopen: |line, _| line.to_vec(),
         chosen_model,
         unanswered,
@@ -326,6 +326,11 @@ fn with_id(line: &[u8], id: &str) -> Option<Vec<u8>> {
     line.finish()
 }
 
+fn withdrawn(id: &str) -> Vec<u8> {
+    let cancel = serde_json::json!({ "type": "control_cancel_request", "request_id": id });
+    format!("{cancel}\n").into_bytes()
+}
+
 fn unanswered(id: &str) -> Vec<u8> {
     let response = serde_json::json!({
         "type": "control_response",
@@ -363,17 +368,23 @@ fn control_request(line: &[u8]) -> Option<(String, ControlRequestBody)> {
 }
 
 fn replay(line: &[u8]) -> Replay {
-    let Ok(parsed) = serde_json::from_slice::<ControlRequestLine>(line) else {
+    let Some(message) = Line::new(line).map(|line| entries(line.root)) else {
         return Replay::No;
     };
-    let (request_id, body) = match (
-        parsed.r#type.as_str(),
-        parsed.request_id.zip(parsed.request),
-    ) {
-        ("control_request", Some(request)) => request,
-        ("control_response", _) => return Replay::Answer { id: None },
-        ("user", _) => return Replay::Turn,
-        _ => return Replay::No,
+    let kind = message.get("type").and_then(|kind| string(kind));
+    let request = match kind.as_deref() {
+        Some("control_request") => control_request(line),
+        Some("control_response") => {
+            let response = message.get("response");
+            return Replay::Answer {
+                id: response.and_then(|response| string_field(response, "request_id")),
+            };
+        }
+        Some("user") => return Replay::Turn,
+        _ => None,
+    };
+    let Some((request_id, body)) = request else {
+        return Replay::No;
     };
     let merges = match body.subtype.as_str() {
         "initialize"
@@ -425,6 +436,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 struct StdoutLine {
     r#type: String,
     subtype: Option<String>,
+    request_id: Option<String>,
     session_id: Option<String>,
     rate_limit_info: Option<RateLimitInfo>,
     api_error: Option<String>,
@@ -554,7 +566,7 @@ const PARSE_MARKERS: [&[u8]; 4] = [
     b"rate_limit",
     b"usage_limit_reached",
     br#""subtype":"init""#,
-    b"control_response",
+    b"control_",
 ];
 
 fn billing_suspension(event: &serde_json::Value) -> bool {
@@ -644,6 +656,12 @@ fn classify(line: &[u8]) -> Signal {
                 })
             })
             .unwrap_or(Signal::Pass),
+        "control_request" => parsed
+            .request_id
+            .map_or(Signal::Pass, |id| Signal::Asks { id, about: None }),
+        "control_cancel_request" => parsed
+            .request_id
+            .map_or(Signal::Pass, |id| Signal::Withdraws { id, over: true }),
         _ => Signal::Pass,
     }
 }
@@ -951,6 +969,28 @@ mod tests {
     }
 
     #[test]
+    fn a_question_and_its_cancellation_have_an_id_and_so_does_the_answer() {
+        let id = || "q".to_owned();
+        let asks = br#"{"type":"control_request","request_id":"q","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"\ud800","request_id":"x"}}}"#;
+        let about = None;
+        assert_eq!(classify(asks), Signal::Asks { id: id(), about });
+        let cancels = withdrawn("q");
+        let over = true;
+        assert_eq!(classify(&cancels), Signal::Withdraws { id: id(), over });
+        let allows = br#"{"type":"control_response","response":{"subtype":"success","request_id":"q","response":{"behavior":"allow","updatedInput":{"command":"\ud800"}}}}"#;
+        assert_eq!(replay(allows), Replay::Answer { id: Some(id()) });
+        for (line, renamed) in [
+            (&asks[..], r#""request_id":"r","request":"#),
+            (&cancels, r#""request_id":"r""#),
+            (allows, r#""request_id":"r","response":"#),
+        ] {
+            let renamed_line = with_id(line, "r").expect("an id");
+            let renamed_line = String::from_utf8(renamed_line).expect("utf-8");
+            assert!(renamed_line.contains(renamed), "{renamed_line}");
+        }
+    }
+
+    #[test]
     fn a_reset_goes_to_the_default_model_and_other_settings_keep_the_model() {
         for (request, expected) in [
             (r#"{"subtype":"set_model","model":"opus"}"#, Some("opus")),
@@ -1060,7 +1100,9 @@ mod tests {
         assert_eq!(replay(user), Replay::Turn);
         assert_eq!(
             replay(INITIALIZE_RESPONSE.as_bytes()),
-            Replay::Answer { id: None }
+            Replay::Answer {
+                id: Some("zm3zhbwdpx".to_owned())
+            }
         );
     }
 

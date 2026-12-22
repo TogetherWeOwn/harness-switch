@@ -365,14 +365,20 @@ impl Link {
         }
     }
 
-    /// A line of the host as the current CLI gets it. `None` for an answer it has already, or to a CLI before it, and for
-    /// the cancellation of a request that only a CLI before it had.
-    fn for_cli(&mut self, switching: &Switching, mut bytes: Vec<u8>) -> Option<HostLine> {
+    /// A line of the host as the current CLI gets it. `None` for an answer to a question that is over or that a CLI before
+    /// it asked, and for the cancellation of a request that only a CLI before it had.
+    fn for_cli(&mut self, switching: &Switching, bytes: Vec<u8>) -> Option<HostLine> {
+        // The CLIs take a line with a byte that is no UTF-8 and read U+FFFD there.
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        let mut bytes = text.into_bytes();
         let mut replay = (switching.replay)(&bytes);
         let id = match &replay {
-            Replay::Answer { id: Some(id) } => {
-                let own = self.questions.close(id);
-                if own.is_none() && (self.moved || self.questions.used(id)) {
+            Replay::Answer { id } => {
+                let id = id.as_deref();
+                let own = id.and_then(|id| self.questions.close(id));
+                let over = id.is_some_and(|id| self.questions.used(id));
+                if own.is_none() && (self.moved || over) {
                     return None;
                 }
                 own
@@ -788,8 +794,8 @@ impl<'a> Supervisor<'a> {
                 self.store.log(clock::now(), &entry);
                 continue;
             }
-            // The host has answered it already.
-            if let Signal::Withdraws { id } = &signal
+            // The question is over already.
+            if let Signal::Withdraws { id, .. } = &signal
                 && link.questions.latest(id).is_none()
             {
                 continue;
@@ -1046,6 +1052,10 @@ impl<'a> Supervisor<'a> {
         let with_id = self.switching.with_id;
         match (self.adapter.classify)(line) {
             Signal::Asks { id, about } => {
+                // A CLI waits for one answer under an id, so its question before this one is over.
+                if let Some(before) = link.questions.latest(&id).map(str::to_owned) {
+                    link.questions.close(&before);
+                }
                 let id = link.questions.open(&id, self.switching.new_id);
                 let asked = with_id(line, &id);
                 let own = about.and_then(|about| link.requests.own(&about));
@@ -1053,7 +1063,13 @@ impl<'a> Supervisor<'a> {
                 own.and_then(|own| (self.switching.with_about)(line, own))
                     .or(asked)
             }
-            Signal::Withdraws { id } => with_id(line, link.questions.latest(&id)?),
+            Signal::Withdraws { id, over } => {
+                let shown = link.questions.latest(&id)?.to_owned();
+                if over {
+                    link.questions.close(&shown);
+                }
+                with_id(line, &shown)
+            }
             answer => with_id(line, &link.requests.close(answer.answers()?)?),
         }
     }

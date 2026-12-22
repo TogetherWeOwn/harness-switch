@@ -334,7 +334,9 @@ fn classify_acp(line: &[u8]) -> Signal {
                 id,
                 about: (method == FORM).then(named).flatten(),
             },
-            (None, Some(CANCEL)) => named().map_or(Signal::Pass, |id| Signal::Withdraws { id }),
+            (None, Some(CANCEL)) => {
+                named().map_or(Signal::Pass, |id| Signal::Withdraws { id, over: false })
+            }
             _ => Signal::Pass,
         };
     }
@@ -1070,7 +1072,8 @@ mod tests {
         let cancel = br#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"n"}}"#;
         // From the CLI, a cancellation names a question of its own.
         let id = r#""n""#.to_owned();
-        assert_eq!(classify(cancel), Signal::Withdraws { id });
+        let over = false;
+        assert_eq!(classify(cancel), Signal::Withdraws { id, over });
     }
 
     #[test]
