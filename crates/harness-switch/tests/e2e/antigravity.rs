@@ -640,6 +640,43 @@ fn an_acp_session_the_next_account_cannot_resume_keeps_its_owner_and_ends_with_t
 }
 
 #[cfg(target_os = "linux")]
+fn prompt(id: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"session/prompt","params":{{"sessionId":"{CONVERSATION}","prompt":[]}}}}"#
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_request_with_the_id_of_the_load_does_not_close_the_acp_session() {
+    let sandbox = sandbox("agy-acp-used-id");
+    sandbox.write_config(&["acctA", "acctB", "acctC"]);
+    sandbox.set_behavior("acctA", "limited");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["agy", "acp"]);
+    let mut host = Host::start(command);
+    host.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"session/load","params":{{"sessionId":"{CONVERSATION}","cwd":"/w","mcpServers":[]}}}}"#
+    ));
+    host.read_until("the load's answer", |line| id_of(line) == 1);
+    host.send(&prompt("2"));
+    host.read_until("the first prompt's answer", |line| id_of(line) == 2);
+    host.send(r#"{"jsonrpc":"2.0","id":1,"method":"unknown","params":{}}"#);
+    host.read_until("the refusal", |line| id_of(line) == 1);
+    sandbox.set_behavior("acctB", "limited");
+    host.send(&prompt("3"));
+    host.read_until("the second prompt's answer", |line| id_of(line) == 3);
+    let (lines, status) = host.finish();
+
+    assert_eq!(status.code(), Some(0), "{lines:#?}");
+    assert!(lines.iter().any(|line| line.contains("ok from acctC")));
+    let c_stdin = sandbox.fake_note("acctC.stdin");
+    let requests: Vec<_> = c_stdin.lines().map(id_of).collect();
+    assert_eq!(requests, [1, 3], "{c_stdin}");
+    assert!(c_stdin.contains("session/resume"), "{c_stdin}");
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn a_prompt_a_limit_already_answered_is_not_sent_again_on_a_later_switch() {
     let sandbox = sandbox("agy-acp-answered");
@@ -648,30 +685,28 @@ fn a_prompt_a_limit_already_answered_is_not_sent_again_on_a_later_switch() {
     let mut command = sandbox.wrapper(&[]);
     command.args(["agy", "acp"]);
     let mut host = Host::start(command);
-    let prompt = |id: u32| {
-        format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"session/prompt","params":{{"sessionId":"{CONVERSATION}","prompt":[]}}}}"#
-        )
-    };
     host.send(
         r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#,
     );
-    host.send(&prompt(2));
+    // The old account never answers this one, so the new one has to.
+    host.send(&prompt("\"open\""));
+    host.send(&prompt("2"));
     host.read_until("the limit's answer", |line| id_of(line) == 2);
     sandbox.seed("acctB", &[], Some(1));
-    host.send(&prompt(3));
+    host.send(&prompt("3"));
     host.read_until("the next prompt's answer", |line| id_of(line) == 3);
     let (lines, _) = host.finish();
 
-    for id in 1..=3 {
-        assert_eq!(
-            lines.iter().filter(|line| id_of(line) == id).count(),
-            1,
-            "{lines:#?}"
-        );
-    }
+    let mut answered: Vec<_> = lines.iter().map(|line| id_of(line)).collect();
+    answered.retain(|id| !id.is_null());
+    assert_eq!(
+        answered,
+        [1.into(), 2.into(), "open".into(), serde_json::json!(3)],
+        "{lines:#?}"
+    );
     let b_stdin = sandbox.fake_note("acctB.stdin");
-    assert!(!b_stdin.lines().any(|line| line == prompt(2)), "{b_stdin}");
+    let prompts: Vec<_> = b_stdin.lines().filter(|l| l.contains("prompt")).collect();
+    assert_eq!(prompts, [prompt("\"open\""), prompt("3")]);
     assert!(
         sandbox
             .decision_log()

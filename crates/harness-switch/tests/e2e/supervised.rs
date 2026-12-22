@@ -501,6 +501,67 @@ fn the_host_gets_each_answer_once_from_an_account_that_repeats_its_answers() {
 }
 
 #[test]
+fn an_unrelated_request_with_a_used_id_changes_no_setting() {
+    // Every account that is `refusing` leaves the MCP server out.
+    for (setting, behavior) in [
+        (
+            serde_json::json!({"subtype": "set_permission_mode", "mode": "plan"}),
+            "ok",
+        ),
+        (
+            serde_json::json!({"subtype": "set_model", "model": "sonnet"}),
+            "ok",
+        ),
+        (
+            serde_json::json!({"subtype": "mcp_set_servers", "servers": {"docs": {}}}),
+            "refusing",
+        ),
+    ] {
+        // The CLI refuses the first one and accepts the second one.
+        for unrelated in ["unknown", "interrupt"] {
+            let sandbox = Sandbox::new("used-id");
+            let accounts = ["acctA", "acctB", "acctC"];
+            sandbox.write_config(&accounts);
+            let limit = [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of);
+            sandbox.set_script("acctA", &limit);
+            for account in accounts {
+                sandbox.set_behavior(account, behavior);
+            }
+            let mut command = sandbox.wrapper(&[]);
+            command.args(sandbox.stream_args());
+            let mut host = Host::start(command);
+            let setting = control_request("used", &setting);
+            for request in [&line_of(INITIALIZE), &setting] {
+                host.send(request);
+                host.read_until_type("control_response");
+            }
+            host.send(&user_message("one"));
+            host.read_until_type("result");
+            host.send(&control_request(
+                "used",
+                &serde_json::json!({"subtype": unrelated}),
+            ));
+            host.read_until_type("control_response");
+            sandbox.set_script("acctB", &limit);
+            host.send(&user_message("two"));
+            host.read_until_type("result");
+            let (lines, status) = host.finish();
+
+            assert_eq!(status.code(), Some(0), "{lines:#?}");
+            assert_eq!(result_text(&lines), "ok from acctC");
+            assert_eq!(count_type(&lines, "control_response"), 3, "{lines:#?}");
+            let c_stdin = sandbox.fake_note("acctC.stdin");
+            let requests: Vec<_> = c_stdin
+                .lines()
+                .filter(|line| type_of(line) == "control_request")
+                .collect();
+            assert_eq!(requests, [line_of(INITIALIZE), setting]);
+            assert_eq!(owner(&sandbox), "acctC");
+        }
+    }
+}
+
+#[test]
 fn an_account_one_model_used_up_takes_the_session_back_for_another_model() {
     let sandbox = Sandbox::new("model-limit");
     sandbox.write_config(&["acctA", "acctB"]);

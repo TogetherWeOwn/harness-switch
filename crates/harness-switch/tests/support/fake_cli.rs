@@ -14,7 +14,8 @@
 //! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation;
 //! `refusing` refuses every permission mode, every MCP server and the request `open`; `repeating` gives each of its answers
 //! twice until its first turn; `asking` asks the host something before it answers
-//! `initialize` and takes the next line as the answer. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
+//! `initialize` and takes the next line as the answer. Every behavior refuses a control request or ACP method named
+//! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
@@ -195,8 +196,10 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 "subtype": "success", "request_id": value["request_id"], "response": {}
             });
             match (behavior.as_str(), subtype) {
-                ("refusing", kind)
-                    if kind == "set_permission_mode" || value["request_id"] == "open" =>
+                (behavior, kind)
+                    if kind == "unknown"
+                        || behavior == "refusing"
+                            && (kind == "set_permission_mode" || value["request_id"] == "open") =>
                 {
                     response["subtype"] = "error".into();
                     response["error"] = "refused".into();
@@ -507,6 +510,11 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                     reply(serde_json::json!({"stopReason": "end_turn"}));
                 }
             }
+            Some("unknown") => emit(
+                &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+                    "code": -32601, "message": "Method not found"}})
+                .to_string(),
+            ),
             Some(_) if !id.is_null() => reply(serde_json::json!({})),
             _ => {}
         }
