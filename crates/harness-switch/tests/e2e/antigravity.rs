@@ -550,9 +550,12 @@ fn a_loaded_acp_session_moves_and_a_later_turn_can_go_back() {
     let mut command = sandbox.wrapper(&[]);
     command.args(["agy", "acp"]);
     let mut host = Host::start(command);
-    host.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"session/load","params":{{"sessionId":"{CONVERSATION}","cwd":"/w","mcpServers":[]}}}}"#
-    ));
+    // The CLI refuses the second one, so the first session stays the open one.
+    for (id, session) in [(0, CONVERSATION), (1, "gone")] {
+        host.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"session/load","params":{{"sessionId":"{session}","cwd":"/w","mcpServers":[]}}}}"#
+        ));
+    }
     let mut turn = |id: u32, expected: &str| {
         host.send(&format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":"session/prompt","params":{{"sessionId":"{CONVERSATION}","prompt":[]}}}}"#
@@ -562,6 +565,11 @@ fn a_loaded_acp_session_moves_and_a_later_turn_can_go_back() {
         assert!(seen.iter().any(|line| line.contains(expected)), "{seen:#?}");
     };
     turn(2, "ok from acctB");
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    assert!(
+        b_stdin.contains("session/resume") && !b_stdin.contains("gone"),
+        "{b_stdin}"
+    );
 
     sandbox.seed("acctA", &[], Some(1));
     sandbox.set_behavior("acctA", "ok");

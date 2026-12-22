@@ -16,7 +16,7 @@
 //! every byte it writes to stdout in `<name>.out`.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
-//! `conversations list`, print mode and `acp`, and writes
+//! `conversations list`, print mode and `acp`, where it can load one session only, and writes
 //! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`.
 //! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
 //! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
@@ -399,6 +399,15 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
         };
         match request["method"].as_str() {
             Some("session/new") => reply(serde_json::json!({"sessionId": AGY_CONVERSATION})),
+            Some("session/load" | "session/resume")
+                if request["params"]["sessionId"] != AGY_CONVERSATION =>
+            {
+                emit(
+                    &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+                        "code": -32002, "message": "Session not found"}})
+                    .to_string(),
+                );
+            }
             Some("session/prompt") => {
                 let error = match behavior_of(name, dir).as_str() {
                     "limited" => Some("You have exhausted your quota on this model."),

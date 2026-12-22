@@ -296,16 +296,18 @@ fn a_switch_and_the_host_can_each_send_more_than_the_pipes_hold() {
 }
 
 #[test]
-fn a_request_open_at_a_switch_is_answered_by_the_new_account() {
+fn requests_open_at_a_switch_are_answered_by_the_new_account() {
     let sandbox = Sandbox::new("open-request");
     sandbox.write_config(&["acctA", "acctB"]);
     sandbox.set_behavior("acctA", "limited");
     let mut command = sandbox.wrapper(&[]);
     command.args(sandbox.stream_args());
     let mut host = Host::start(command);
-    let plan = serde_json::json!({"subtype": "set_permission_mode", "mode": "plan"});
     host.send(&line_of(INITIALIZE));
-    host.send(&control_request("open", &plan));
+    for mode in ["plan", "acceptEdits"] {
+        let request = serde_json::json!({"subtype": "set_permission_mode", "mode": mode});
+        host.send(&control_request(mode, &request));
+    }
     host.send(&user_message("Reply with just: ok"));
     host.read_until_type("result");
     let (lines, _) = host.finish();
@@ -314,7 +316,11 @@ fn a_request_open_at_a_switch_is_answered_by_the_new_account() {
         .filter(|line| type_of(line) == "control_response")
         .map(|line| parsed(line)["response"]["request_id"].clone())
         .collect();
-    assert_eq!(answered, ["zm3zhbwdpx", "open"], "{lines:#?}");
+    assert_eq!(
+        answered,
+        ["zm3zhbwdpx", "plan", "acceptEdits"],
+        "{lines:#?}"
+    );
 }
 
 #[test]
