@@ -901,11 +901,30 @@ impl<'a> Supervisor<'a> {
                 }
             }
         };
-        if given_up.is_some() || self.machine.setting_up() {
+        let failed = given_up.is_some() || self.machine.setting_up();
+        if failed {
             proc::terminate(&mut self.child);
         }
-        let mut released = self.machine.take_held();
-        if let Some(mut held) = unresumed {
+        let resumed = unresumed.is_none();
+        let mut released = unresumed.unwrap_or_default();
+        released.append(&mut self.machine.take_held());
+        let mut link = lock(&self.shared.link);
+        if link.moved {
+            released.retain(|line| match (self.adapter.classify)(line).answers() {
+                // A new account has answered it, or the host cancelled it and hears that below.
+                Some(id) if link.requests.closed(id) || link.cancelled.contains(id) => false,
+                Some(id) => {
+                    link.replay.answer(id, true, None, Vec::new());
+                    true
+                }
+                None => true,
+            });
+            let lost = link.unanswered();
+            let lost = lost.iter().map(|id| link.answer_for(self.switching, id));
+            released.splice(..0, lost.collect::<Vec<_>>());
+        }
+        drop(link);
+        if !resumed && (failed || !released.is_empty()) {
             // The new account stopped before it showed anything, as when the CLI finds no saved conversation to resume,
             // or it did not take the setup. The host gets the limit that ended the turn, so it can send the turn again.
             let session = self.session.as_deref().map_or("-", sessions::shown);
@@ -923,24 +942,7 @@ impl<'a> Supervisor<'a> {
                 "harness-switch: the CLI on the next account {why} before it resumed session {session}, so this turn \
                  ends with the usage limit; send it again to retry"
             );
-            held.append(&mut released);
-            released = held;
         }
-        let mut link = lock(&self.shared.link);
-        if link.moved {
-            released.retain(|line| match (self.adapter.classify)(line).answers() {
-                Some(id) if link.cancelled.contains(id) => false,
-                Some(id) => {
-                    link.replay.answer(id, true, None, Vec::new());
-                    true
-                }
-                None => true,
-            });
-            let lost = link.unanswered();
-            let lost = lost.iter().map(|id| link.answer_for(self.switching, id));
-            released.splice(..0, lost.collect::<Vec<_>>());
-        }
-        drop(link);
         if self.emit(&mut out, &released).is_err() {
             proc::terminate(&mut self.child);
             return 1;
