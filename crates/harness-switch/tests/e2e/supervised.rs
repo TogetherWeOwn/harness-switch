@@ -529,17 +529,17 @@ fn the_host_gets_each_answer_once_from_an_account_that_repeats_its_answers() {
     let b_stdin = sandbox.fake_note("acctB.stdin");
     let requests: Vec<_> = b_stdin
         .lines()
-        .map(|line| parsed(line)["request_id"].clone())
+        .map(|line| parsed(line)["request"]["subtype"].clone())
         .collect();
     assert_eq!(
         requests,
         [
-            "zm3zhbwdpx".into(),
-            "again".into(),
-            "again".into(),
-            "open".into(),
+            "initialize".into(),
+            "apply_flag_settings".into(),
+            "apply_flag_settings".into(),
+            "set_permission_mode".into(),
             Value::Null,
-            "again".into()
+            "apply_flag_settings".into()
         ],
         "{b_stdin}"
     );

@@ -84,6 +84,8 @@ fn launch_refreshes_usage_through_agy_and_starts_on_the_account_with_room() {
 }
 
 const CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
+#[cfg(target_os = "linux")]
+const LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -714,7 +716,7 @@ fn an_ordinary_acp_request_gets_one_reply_and_runs_once_wherever_the_session_goe
     ];
     let moved_twice = [
         (1.into(), "quota"),
-        ("open".into(), "lost"),
+        ("open too".into(), "lost"),
         (serde_json::json!(2), "ok"),
     ];
     for opening in [&load, new] {
@@ -736,10 +738,10 @@ fn an_ordinary_acp_request_gets_one_reply_and_runs_once_wherever_the_session_goe
             let mut host = Host::start(command);
             host.send(opening);
             host.read_until("the session", |line| id_of(line) == 1);
-            // Each account that is `limited` leaves `open` without an answer. The id 1 is free again.
+            // Each account that is `limited` leaves one of these without an answer. The id 1 is free again.
             let mut lists = 0;
-            for _ in 0..if next == "limited" { 2 } else { 1 } {
-                host.send(&list("\"open\""));
+            for open in &["\"open\"", "\"open too\""][..if next == "limited" { 2 } else { 1 }] {
+                host.send(&list(open));
                 host.send(&list("1"));
                 host.read_until("the quota error", |line| id_of(line) == 1);
                 lists += 2;
@@ -764,7 +766,7 @@ fn an_ordinary_acp_request_gets_one_reply_and_runs_once_wherever_the_session_goe
 
 /// `acctA` opens `CONVERSATION` and then `LATER`, and hits its limit in a prompt for the first. `acctB` takes over as
 /// `next` says and shows `script` instead of an answer to the prompt, if there is one. Checks the `reply` to the prompt
-/// `id`, the account each session is saved for and the one a new start of it runs on. `LATER` always belongs to `acctB`.
+/// `id` and whose the sessions are. `LATER` always belongs to `acctB`.
 #[cfg(target_os = "linux")]
 fn check_owner_after_a_move(
     case: &str,
@@ -772,22 +774,13 @@ fn check_owner_after_a_move(
     (id, reply): (u8, &str),
     earlier: &str,
 ) {
-    const LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
     let sandbox = sandbox("agy-acp-earlier");
     sandbox.set_behavior("acctA", "limited");
     sandbox.set_behavior("acctB", next);
     if let Some(line) = script {
         sandbox.set_script("acctB", &[line.to_owned()]);
     }
-    let mut command = sandbox.wrapper(&[]);
-    command.args(["agy", "acp"]);
-    let mut host = Host::start(command);
-    for (id, session) in [("1", CONVERSATION), ("\"open\"", LATER)] {
-        host.send(&format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"session/load","params":{{"sessionId":"{session}","cwd":"/w","mcpServers":[]}}}}"#
-        ));
-    }
-    host.read_until("the first session", |line| id_of(line) == 1);
+    let mut host = open_two_sessions(&sandbox);
     // `closing` stops with a part of a prompt that fits in no pipe.
     let size = if next == "closing" { 1 << 20 } else { 8 };
     let content = format!(r#"[{{"type":"text","text":"{}"}}]"#, "x".repeat(size));
@@ -799,14 +792,34 @@ fn check_owner_after_a_move(
     answers.retain(|(id, _)| id != "cli");
     let expected = [(1.into(), "ok"), ("open".into(), "ok"), (id.into(), reply)];
     assert_eq!(answers, expected, "{case}");
+    check_owners(&sandbox, case, earlier);
+}
+
+#[cfg(target_os = "linux")]
+fn open_two_sessions(sandbox: &Sandbox) -> Host {
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["agy", "acp"]);
+    let mut host = Host::start(command);
+    for (id, session) in [("1", CONVERSATION), ("\"open\"", LATER)] {
+        host.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"session/load","params":{{"sessionId":"{session}","cwd":"/w","mcpServers":[]}}}}"#
+        ));
+    }
+    host.read_until("the first session", |line| id_of(line) == 1);
+    host
+}
+
+/// Checks the account each session is saved for and the one a new start of it runs on.
+#[cfg(target_os = "linux")]
+fn check_owners(sandbox: &Sandbox, case: &str, earlier: &str) {
     // Both accounts have usage again, so a new start goes where its session belongs.
     sandbox.set_behavior("acctA", "ok");
     sandbox.seed("acctA", &[], Some(1));
     for (session, account) in [(CONVERSATION, earlier), (LATER, "acctB")] {
-        assert_eq!(owner(&sandbox, session).as_deref(), Some(account), "{case}");
+        assert_eq!(owner(sandbox, session).as_deref(), Some(account), "{case}");
         let start = ["agy", "-p", "hi", "--output-format", "json"];
         let again = run(
-            &sandbox,
+            sandbox,
             &[&start[..], &["--conversation", session]].concat(),
         );
         let ran = format!("ok from {account}");
@@ -863,6 +876,71 @@ fn an_answer_to_another_request_moves_no_acp_session_and_answers_no_prompt() {
         format!(r#"{{"jsonrpc":"2.0","id":"cli","result":{{"sessionId":"{CONVERSATION}"}}}}"#);
     let next = ("leaving", Some(stray.as_str()));
     check_owner_after_a_move("a stray answer", next, (2, "lost"), "acctA");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_old_answer_is_not_the_answer_to_a_later_acp_prompt_with_the_same_id() {
+    // `acctB` answers a prompt for `LATER`. The host then uses the id again for `CONVERSATION`, and `acctB` answers that
+    // prompt or only repeats its old answer. The host sees the same two lines either way.
+    let ended = r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#;
+    let refused =
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}"#;
+    for (case, script, expected, earlier) in [
+        ("an answer", None, ["ok", "ok"], "acctB"),
+        ("an old answer", Some(ended), ["ok", "lost"], "acctA"),
+        (
+            "an old refusal",
+            Some(refused),
+            ["refused", "lost"],
+            "acctA",
+        ),
+    ] {
+        let sandbox = sandbox("agy-acp-id-again");
+        sandbox.set_behavior("acctA", "limited");
+        if let Some(line) = script {
+            sandbox.set_behavior("acctB", "repeating");
+            sandbox.set_script("acctB", &[line.to_owned()]);
+        }
+        let mut host = open_two_sessions(&sandbox);
+        host.send(&prompt("2").replace(CONVERSATION, LATER));
+        host.read_until("the first answer", |line| id_of(line) == 2);
+        host.send(&prompt("2"));
+        host.read_until("the second answer", |line| id_of(line) == 2);
+        let (lines, _) = host.finish();
+
+        let answers = replies(&lines).into_iter().filter(|(id, _)| id == 2);
+        let answers: Vec<_> = answers.map(|(_, reply)| reply).collect();
+        assert_eq!(answers, expected, "{case}");
+        check_owners(&sandbox, case, earlier);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancellation_names_only_the_latest_acp_request_with_its_id() {
+    let sandbox = sandbox("agy-acp-cancel");
+    sandbox.set_behavior("acctA", "stuck");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["agy", "acp"]);
+    let mut host = Host::start(command);
+    let list = r#"{"jsonrpc":"2.0","id":"list","method":"session/list","params":{}}"#;
+    host.send(list);
+    host.send(list);
+    host.send(r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"list"}}"#);
+    host.finish();
+
+    let got = sandbox.fake_note("acctA.stdin");
+    let got: Vec<serde_json::Value> = got
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json"))
+        .collect();
+    let cancelled = &got[2]["params"]["requestId"];
+    assert_eq!(
+        [&got[0]["id"], &got[1]["id"]].map(|id| id == cancelled),
+        [false, true],
+        "{got:?}"
+    );
 }
 
 #[cfg(target_os = "linux")]

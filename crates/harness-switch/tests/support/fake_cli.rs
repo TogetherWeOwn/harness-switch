@@ -462,23 +462,33 @@ fn agy_conversations(home: &Path) -> i32 {
 
 /// `agy acp`: answers every request. A prompt streams one update, then ends the turn, or with `limited` or `disabled`
 /// fails with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
-/// error, such as quota). `limited` never answers the id `open` and fails `session/list` with the quota error too.
-/// With a script it shows those lines for a prompt and stops without an answer; `closing` does so once it has answered
-/// the id `open`, and `leaving` once the next line is there too, which it never looks at. Only `session/new` answers
-/// with a session id, as in the ACP schema.
+/// error, such as quota). `limited` never answers the ids `open` and `open too`, and fails `session/list` with the quota
+/// error too. With a script it shows those lines for a prompt and stops without an answer; `closing` does so once it has
+/// answered the id `open`, and `leaving` once the next line is there too, which it never looks at. `repeating` shows
+/// them for a prompt, and again once the next line is there, which it never looks at either. `stuck` answers nothing.
+/// Only `session/new` answers with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
     let mut input = io::stdin().lock();
     while let Some(Ok(line)) = input.by_ref().lines().next() {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
         let id = request["id"].clone();
-        if id == "open" && behavior_of(name, dir) == "limited" {
+        let unanswered = match behavior_of(name, dir).as_str() {
+            "stuck" => true,
+            "limited" => id == "open" || id == "open too",
+            _ => false,
+        };
+        if unanswered {
             continue;
         }
         let stop = || {
             emit(&script_of(name, dir)?);
             Some(1)
         };
+        if request["method"] == "session/prompt" && behavior_of(name, dir) == "repeating" {
+            stop();
+            let _ = input.read_line(&mut String::new());
+        }
         if request["method"] == "session/prompt"
             && let Some(code) = stop()
         {

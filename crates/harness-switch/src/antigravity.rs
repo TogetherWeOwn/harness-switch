@@ -943,6 +943,10 @@ mod tests {
             classify(br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"Session not found"}}"#),
             response("3", None, true, false)
         );
+        assert_eq!(
+            classify(br#"{"jsonrpc":"2.0","id":3,"result":{},"error":null}"#),
+            response("3", None, false, false)
+        );
         let prose = br#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"content":{"text":"You have exhausted your quota on this model."}}}}"#;
         assert_eq!(classify(prose), Signal::Pass);
         let asks = br#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{}}"#;
