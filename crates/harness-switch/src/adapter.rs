@@ -46,9 +46,15 @@ pub enum Signal {
         /// The MCP servers the CLI would not take, though it took the request.
         left_out: Vec<String>,
     },
-    /// The CLI asks the host something about the host's request `about`.
+    /// A question: a request of the CLI's own, which the host answers.
     Asks {
-        about: String,
+        id: String,
+        /// The host's request it is about, when it names one.
+        about: Option<String>,
+    },
+    /// The CLI cancels its question `id`.
+    Withdraws {
+        id: String,
     },
     /// A turn finished: the session is active, so its account binding stays fresh.
     TurnEnd,
@@ -107,8 +113,11 @@ pub enum Replay {
     Cancel {
         request_id: String,
     },
-    /// The host's answer to a request of the CLI's own. A CLI may need it before it answers its setup.
-    Answer,
+    /// The host's answer to a question of the CLI's. A CLI may need it before it answers its setup.
+    Answer {
+        /// The question's id, for a CLI whose questions `Signal::Asks` tells of.
+        id: Option<String>,
+    },
     No,
 }
 
@@ -139,7 +148,7 @@ impl Replay {
             Self::Keep { request_id, .. }
             | Self::Pending { request_id, .. }
             | Self::Once { request_id, .. } => Some(request_id),
-            Self::Cancel { .. } | Self::Answer | Self::No => None,
+            Self::Cancel { .. } | Self::Answer { .. } | Self::No => None,
         }
     }
 }
@@ -156,10 +165,16 @@ pub struct Switching {
     pub resume_args: fn(&[OsString], &str) -> Vec<OsString>,
     pub continue_line: fn(&str) -> Vec<u8>,
     pub replay: fn(&[u8]) -> Replay,
-    /// Makes an id from a number, of the same kind as the host's id it replaces.
+    /// Makes an id from a number, of the same kind as the id it replaces.
     pub new_id: fn(&str, u32) -> String,
-    /// A request of the host, or a line about it, with this request id instead. `None` when it cannot have another.
+    /// A request, its answer or its cancellation with this request id. `None` when it has that id or cannot have it.
     pub with_id: fn(&[u8], &str) -> Option<Vec<u8>>,
+    /// A question of the CLI's with this id for the host's request it is about. `None` as for `with_id`.
+    pub with_about: fn(&[u8], &str) -> Option<Vec<u8>>,
+    /// The answer to the CLI's question with this id when the host cannot be asked.
+    pub dismissed: fn(&str) -> Vec<u8>,
+    /// Tells the host that nobody waits for its answer to the question with this id any more.
+    pub withdrawn: fn(&str) -> Vec<u8>,
     /// A kept line the old child had accepted as the new child gets it, given the session it moves.
     pub reopen: fn(&[u8], &str) -> Vec<u8>,
     /// The session's model after a kept line, given the one before it. `None` is the CLI's own default, which depends on

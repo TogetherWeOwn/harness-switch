@@ -21,9 +21,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::adapter::{Adapter, HomeVia, Opens, Replay, Signal, Switching, UNANSWERED};
-use crate::rewrite::{LazyView, Line, field, items, string_field};
+use crate::rewrite::{LazyView, Line, entries, field, items, string, string_field};
 use crate::usage::{UsageUpdate, Window};
 use crate::{clock, proc};
 
@@ -53,6 +54,9 @@ pub static ADAPTER: Adapter = Adapter {
         replay,
         new_id,
         with_id,
+        with_about,
+        dismissed,
+        withdrawn,
         reopen,
         // Its windows are not per model, so the model never changes the ranking.
         chosen_model: |_, model| model,
@@ -303,45 +307,61 @@ fn conversation(value: &Value) -> Option<String> {
     session_of(&value["conversation_id"])
 }
 
+/// A request id as `replay` and `classify` compare it. A null id tells no request from another.
+fn id_text(id: &RawValue) -> Option<String> {
+    let id: Value = serde_json::from_str(id.get()).ok()?;
+    (!id.is_null()).then(|| id.to_string())
+}
+
+fn session_in(params: Option<&&RawValue>) -> Option<String> {
+    string_field(params?, "sessionId").filter(|id| !id.is_empty())
+}
+
+/// Reads the members one by one, as `replay` does. A line that `Value` cannot hold, such as text with half a surrogate
+/// pair, is still about a request.
 fn classify_acp(line: &[u8]) -> Signal {
-    let Ok(value) = serde_json::from_slice::<Value>(line) else {
+    let Some(line) = Line::new(line) else {
         return Signal::Pass;
     };
-    if value["method"] == FORM
-        && let Some(about) = value["params"].get("requestId")
-    {
-        let about = about.to_string();
-        return Signal::Asks { about };
+    let message = entries(line.root);
+    let id = message.get("id").and_then(|id| id_text(id));
+    if let Some(method) = message.get("method") {
+        let method = string(method);
+        let named = || id_text(field(message.get("params")?, "requestId")?);
+        return match (id, method.as_deref()) {
+            (Some(id), Some(method)) => Signal::Asks {
+                id,
+                about: (method == FORM).then(named).flatten(),
+            },
+            (None, Some(CANCEL)) => named().map_or(Signal::Pass, |id| Signal::Withdraws { id }),
+            _ => Signal::Pass,
+        };
     }
-    let Some(id) = value
-        .get("id")
-        .filter(|id| !id.is_null() && value.get("method").is_none())
-    else {
+    let Some(id) = id else {
         return Signal::Pass;
     };
-    let id = id.to_string();
     // Only an error may have this member. A CLI that sets it to null reports none.
-    let error = value.get("error").filter(|error| !error.is_null());
-    let refused = error.is_some();
-    let error = error.map(Value::to_string).unwrap_or_default();
-    if error.contains(LIMIT_MESSAGE) {
+    let error = message.get("error").map(|error| error.get());
+    let error = error.filter(|error| *error != "null");
+    if error.is_some_and(|error| error.contains(LIMIT_MESSAGE)) {
         return Signal::LimitReached {
             resets_at: None,
             session: None,
             request_id: Some(id),
         };
     }
-    if error.contains(DISABLED_MESSAGE) {
+    if error.is_some_and(|error| error.contains(DISABLED_MESSAGE)) {
         return Signal::Disabled {
             session: None,
             request_id: Some(id),
         };
     }
+    let result = message.get("result");
     Signal::Response {
         id,
-        session: session_of(&value["result"]["sessionId"]),
-        refused,
-        ends_turn: value["result"]["stopReason"].is_string(),
+        session: session_in(result),
+        refused: error.is_some(),
+        ends_turn: result.is_some_and(|result| string_field(result, "stopReason").is_some()),
         left_out: Vec::new(),
     }
 }
@@ -461,23 +481,25 @@ fn continue_line(_session_id: &str) -> Vec<u8> {
 }
 
 fn replay(line: &[u8]) -> Replay {
-    let Ok(value) = serde_json::from_slice::<Value>(line) else {
+    let Some(line) = Line::new(line) else {
         return Replay::No;
     };
-    let Some(id) = value.get("id").filter(|id| !id.is_null()) else {
-        let cancels = value["method"] == CANCEL;
-        return match value["params"].get("requestId").filter(|_| cancels) {
-            Some(id) => Replay::Cancel {
-                request_id: id.to_string(),
-            },
+    let message = entries(line.root);
+    let method = message.get("method").and_then(|method| string(method));
+    let params = message.get("params");
+    let Some(id) = message.get("id").and_then(|id| id_text(id)) else {
+        let named = || id_text(field(params?, "requestId")?);
+        let cancels = method.as_deref() == Some(CANCEL);
+        return match cancels.then(named).flatten() {
+            Some(request_id) => Replay::Cancel { request_id },
             None => Replay::No,
         };
     };
-    let Some(method) = value["method"].as_str() else {
-        return Replay::Answer;
+    let Some(method) = method.as_deref() else {
+        return Replay::Answer { id: Some(id) };
     };
-    let request_id = id.to_string();
-    let names = session_of(&value["params"]["sessionId"]);
+    let request_id = id;
+    let names = session_in(params);
     let slot = match method {
         "session/prompt" => {
             return Replay::Pending {
@@ -489,7 +511,10 @@ fn replay(line: &[u8]) -> Replay {
             method.to_owned()
         }
         "session/new" | "session/load" | "session/resume" => "session".to_owned(),
-        "session/set_config_option" => format!("{method}:{}", value["params"]["configId"]),
+        "session/set_config_option" => {
+            let option = params.and_then(|params| field(params, "configId"));
+            format!("{method}:{}", option.map_or("", RawValue::get))
+        }
         _ => {
             let forks = method == "session/fork";
             let opens = if forks {
@@ -515,7 +540,7 @@ fn replay(line: &[u8]) -> Replay {
     }
 }
 
-/// The one notification of the host that names a request.
+/// The one notification that names a request. Either side sends it, to cancel a request of its own.
 const CANCEL: &str = "$/cancel_request";
 
 /// The one request of the CLI that names a request of the host, unless it is about a session.
@@ -533,12 +558,39 @@ fn new_id(id: &str, number: u32) -> String {
 
 fn with_id(line: &[u8], id: &str) -> Option<Vec<u8>> {
     let mut line = Line::new(line)?;
-    let old = match string_field(line.root, "method").as_deref() {
-        Some(CANCEL | FORM) => field(field(line.root, "params")?, "requestId"),
-        _ => field(line.root, "id"),
+    let message = entries(line.root);
+    let method = message.get("method").and_then(|method| string(method));
+    let old = if method.as_deref() == Some(CANCEL) {
+        field(message.get("params")?, "requestId")?
+    } else {
+        message.get("id")?
     };
-    line.replace(old?, id.to_owned());
+    replace_id(&mut line, old, id);
     line.finish()
+}
+
+fn with_about(line: &[u8], id: &str) -> Option<Vec<u8>> {
+    let mut line = Line::new(line)?;
+    let old = field(field(line.root, "params")?, "requestId")?;
+    replace_id(&mut line, old, id);
+    line.finish()
+}
+
+fn replace_id(line: &mut Line, old: &RawValue, id: &str) {
+    if id_text(old).as_deref() != Some(id) {
+        line.replace(old, id.to_owned());
+    }
+}
+
+/// Only a form is about a request. `decline` would say that the user chose.
+fn dismissed(id: &str) -> Vec<u8> {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"action\":\"cancel\"}}}}\n")
+        .into_bytes()
+}
+
+fn withdrawn(id: &str) -> Vec<u8> {
+    let params = format!(r#"{{"requestId":{id}}}"#);
+    format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{CANCEL}\",\"params\":{params}}}\n").into_bytes()
 }
 
 /// The session's opening request becomes `session/resume` of that session: the new account picks it up from the
@@ -932,7 +984,9 @@ mod tests {
         );
         assert_eq!(
             replay(&line(r#"{"jsonrpc":"2.0","id":9,"result":{"outcome":{}}}"#)),
-            Replay::Answer
+            Replay::Answer {
+                id: Some("9".into())
+            }
         );
 
         let reopened = reopen(
@@ -965,10 +1019,6 @@ mod tests {
                 r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":9}}"#,
                 r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":2000000001}}"#,
             ),
-            (
-                r#"{"id":9,"method":"elicitation/create","params":{"requestId":9,"_meta":{"requestId":9}}}"#,
-                r#"{"id":9,"method":"elicitation/create","params":{"requestId":2000000001,"_meta":{"requestId":9}}}"#,
-            ),
         ] {
             let changed = with_id(line.as_bytes(), &new_id("9", 1)).expect("an id");
             assert_eq!(String::from_utf8(changed).expect("utf-8"), renamed);
@@ -977,17 +1027,57 @@ mod tests {
         let cancel = br#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"n"}}"#;
         let request_id = r#""n""#.to_owned();
         assert_eq!(replay(cancel), Replay::Cancel { request_id });
-        // From the CLI, a cancellation names a request of its own.
-        assert_eq!(classify(cancel), Signal::Pass);
-        for form in [
-            r#"{"jsonrpc":"2.0","id":43,"method":"elicitation/create","params":{"requestId":"n"}}"#,
-            r#"{"jsonrpc":"2.0","method":"elicitation/create","params":{"requestId":"n"},"id":43}"#,
+        // From the CLI, a cancellation names a question of its own.
+        let id = r#""n""#.to_owned();
+        assert_eq!(classify(cancel), Signal::Withdraws { id });
+    }
+
+    #[test]
+    fn an_acp_answer_with_half_a_surrogate_pair_still_has_its_id() {
+        let answer = br#"{"jsonrpc":"2.0","id":9,"result":{"text":"\ud800"}}"#;
+        let id = Some("9".to_owned());
+        assert_eq!(replay(answer), Replay::Answer { id });
+        assert_eq!(classify(answer).answers(), Some("9"));
+    }
+
+    #[test]
+    fn an_acp_question_keeps_its_own_id_apart_from_the_request_it_is_about() {
+        let asks = |about: Option<&str>| Signal::Asks {
+            id: "9".to_owned(),
+            about: about.map(str::to_owned),
+        };
+        for (question, about) in [
+            (
+                r#"{"jsonrpc":"2.0","id":9,"method":"elicitation/create","params":{"requestId":"n"}}"#,
+                Some(r#""n""#),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"elicitation/create","params":{"requestId":"n"},"id":9}"#,
+                Some(r#""n""#),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":9,"method":"elicitation/create","params":{"requestId":null}}"#,
+                None,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":9,"method":"elicitation/create","params":{"sessionId":"s"}}"#,
+                None,
+            ),
+            // The id inside `mcp/message` is a request of another protocol. Half a surrogate pair is no reason to miss
+            // a question.
+            (
+                r#"{"jsonrpc":"2.0","id":9,"method":"mcp/message","params":{"requestId":"n","text":"\ud800"}}"#,
+                None,
+            ),
         ] {
-            let about = r#""n""#.to_owned();
-            assert_eq!(classify(form.as_bytes()), Signal::Asks { about });
+            assert_eq!(classify(question.as_bytes()), asks(about), "{question}");
         }
-        let form = br#"{"jsonrpc":"2.0","id":43,"method":"elicitation/create","params":{"sessionId":"s"}}"#;
-        assert_eq!(classify(form), Signal::Pass);
+        let form = br#"{"id":9,"method":"elicitation/create","params":{"requestId":9,"_meta":{"requestId":9}}}"#;
+        assert_eq!(with_about(form, "9"), None);
+        assert_eq!(
+            with_about(form, "7").as_deref(),
+            Some(&br#"{"id":9,"method":"elicitation/create","params":{"requestId":7,"_meta":{"requestId":9}}}"#[..])
+        );
     }
 
     #[test]
@@ -1032,8 +1122,6 @@ mod tests {
         );
         let prose = br#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"content":{"text":"You have exhausted your quota on this model."}}}}"#;
         assert_eq!(classify(prose), Signal::Pass);
-        let asks = br#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{}}"#;
-        assert_eq!(classify(asks), Signal::Pass);
     }
 
     #[test]

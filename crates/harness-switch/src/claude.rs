@@ -51,6 +51,10 @@ pub static ADAPTER: Adapter = Adapter {
         replay,
         new_id: |_, number| format!("harness-switch-{number}"),
         with_id,
+        // Its questions pass as they are: `classify` tells of none.
+        with_about: |_, _| None,
+        dismissed: |_| Vec::new(),
+        withdrawn: |_| Vec::new(),
         reopen: |line, _| line.to_vec(),
         chosen_model,
         unanswered,
@@ -314,7 +318,7 @@ fn continue_line(session_id: &str) -> Vec<u8> {
 fn with_id(line: &[u8], id: &str) -> Option<Vec<u8>> {
     let mut line = Line::new(line)?;
     let holder = field(line.root, "response").unwrap_or(line.root);
-    line.set_string(field(holder, "request_id"), id, |_| false);
+    line.set_string(field(holder, "request_id"), id, |old| old == id);
     line.finish()
 }
 
@@ -359,7 +363,11 @@ fn replay(line: &[u8]) -> Replay {
         let answer = contains(line, b"control_response")
             && serde_json::from_slice::<ControlRequestLine>(line)
                 .is_ok_and(|parsed| parsed.r#type == "control_response");
-        return if answer { Replay::Answer } else { Replay::No };
+        return if answer {
+            Replay::Answer { id: None }
+        } else {
+            Replay::No
+        };
     };
     let merges = match body.subtype.as_str() {
         "initialize"
@@ -1042,7 +1050,10 @@ mod tests {
         );
         let user = br#"{"type":"user","message":{"role":"user","content":"control_request, control_response"}}"#;
         assert_eq!(replay(user), Replay::No);
-        assert_eq!(replay(INITIALIZE_RESPONSE.as_bytes()), Replay::Answer);
+        assert_eq!(
+            replay(INITIALIZE_RESPONSE.as_bytes()),
+            Replay::Answer { id: None }
+        );
     }
 
     #[test]

@@ -94,7 +94,7 @@ impl ReplayLog {
                 line: bytes,
             }),
             Replay::Once { request_id, opens } => self.others.push(Other { request_id, opens }),
-            Replay::Cancel { .. } | Replay::Answer | Replay::No => return false,
+            Replay::Cancel { .. } | Replay::Answer { .. } | Replay::No => return false,
         }
         true
     }
@@ -231,8 +231,12 @@ struct Link {
     /// How many bytes came from the host since the current CLI got its setup.
     ahead: usize,
     host_closed: bool,
-    /// The ids in the log and in every line here are the ones the CLIs get.
-    ids: Ids,
+    /// The wrapper stopped a CLI. What that left unanswered is the wrapper's to answer, and what it asked needs none.
+    moved: bool,
+    /// The host's requests. The ids in the log and in every line here are the ones the CLIs get.
+    requests: Ids,
+    /// The current CLI's questions. The host gets an answer to each into this CLI only.
+    questions: Ids,
     replay: ReplayLog,
 }
 
@@ -298,6 +302,24 @@ fn feed(shared: &Shared) {
 }
 
 impl Link {
+    fn new(input: Option<Arc<Input>>) -> Self {
+        Self {
+            input,
+            replaying: VecDeque::new(),
+            after_setup: None,
+            next: None,
+            sent: 0,
+            waiting: VecDeque::new(),
+            at_once: VecDeque::new(),
+            ahead: 0,
+            host_closed: false,
+            moved: false,
+            requests: Ids::default(),
+            questions: Ids::default(),
+            replay: ReplayLog::default(),
+        }
+    }
+
     fn idle(&self) -> bool {
         let setting_up = self.after_setup.is_some();
         self.replaying.is_empty()
@@ -314,11 +336,38 @@ impl Link {
         }
     }
 
+    /// A line of the host as the current CLI gets it. `None` for an answer it has already, or to a CLI before it.
+    fn for_cli(&mut self, switching: &Switching, mut bytes: Vec<u8>) -> Option<HostLine> {
+        let mut replay = (switching.replay)(&bytes);
+        let id = match &replay {
+            Replay::Answer { id: Some(id) } => {
+                let own = self.questions.close(id);
+                if own.is_none() && (self.moved || self.questions.used(id)) {
+                    return None;
+                }
+                own
+            }
+            Replay::Cancel { request_id } => self.requests.latest(request_id).map(str::to_owned),
+            request => request
+                .request_id()
+                .map(|id| self.requests.open(id, switching.new_id)),
+        };
+        if let Some(renamed) = id.and_then(|id| (switching.with_id)(&bytes, &id)) {
+            replay = (switching.replay)(&renamed);
+            bytes = renamed;
+        }
+        Some(HostLine {
+            bytes,
+            replay,
+            recorded: false,
+        })
+    }
+
     fn take(&mut self, line: HostLine) {
         if self.after_setup.is_some() {
             self.ahead += line.bytes.len();
             let at_once = match &line.replay {
-                Replay::Answer => true,
+                Replay::Answer { .. } => true,
                 Replay::Cancel { request_id } => self.replay.open(request_id).is_some(),
                 _ => false,
             };
@@ -382,12 +431,14 @@ impl Link {
     /// CLI gets the host's line whole, unless the replay has it, the old CLI had all of it and may have acted on it, or
     /// it answers the old CLI.
     fn end_input(&mut self) {
+        self.moved = true;
         let input = self.input.take();
         let kept = self.next.take().filter(|next| {
             let only_last_missing = self.sent + 1 == next.bytes.len();
             let landed = || only_last_missing && input.is_some_and(|input| input.landed());
             let once = matches!(next.replay, Replay::Once { .. });
-            (once || !next.recorded) && next.replay != Replay::Answer && !landed()
+            let answer = matches!(next.replay, Replay::Answer { .. });
+            (once || !next.recorded) && !answer && !landed()
         });
         if let Some(mut line) = kept {
             if let Replay::Once { request_id, .. } = &line.replay
@@ -397,6 +448,8 @@ impl Link {
             }
             self.waiting.push_front(line);
         }
+        self.waiting
+            .retain(|line| !matches!(line.replay, Replay::Answer { .. }));
         self.at_once.clear();
         self.replaying.clear();
         self.sent = 0;
@@ -419,23 +472,10 @@ fn pump_stdin(switching: &Switching, shared: &Shared) {
         if !matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
         }
-        let mut replay = (switching.replay)(&line);
         let mut link = lock(&shared.link);
-        let new = match &replay {
-            Replay::Cancel { request_id } => link.ids.renamed(request_id),
-            request => request
-                .request_id()
-                .and_then(|id| link.ids.assign(id, switching.new_id)),
-        };
-        if let Some(renamed) = new.and_then(|id| (switching.with_id)(&line, &id)) {
-            replay = (switching.replay)(&renamed);
-            line = renamed;
+        if let Some(line) = link.for_cli(switching, line) {
+            link.take(line);
         }
-        link.take(HostLine {
-            bytes: line,
-            replay,
-            recorded: false,
-        });
         drop(link);
         shared.changed.notify_all();
     }
@@ -468,6 +508,8 @@ fn next_line(reader: &mut BufReader<ChildStdout>) -> Vec<u8> {
 struct Switched {
     reader: BufReader<ChildStdout>,
     replayed: VecDeque<Replayed>,
+    /// The questions the old CLI left open.
+    withdrawn: Vec<String>,
 }
 
 struct Supervisor<'a> {
@@ -487,8 +529,6 @@ struct Supervisor<'a> {
     opened: HashSet<String>,
     /// The model the last switch picked its account for.
     picked_for: Option<String>,
-    /// The wrapper stopped a CLI, so what that left unanswered is the wrapper's to answer.
-    moved: bool,
     machine: Machine,
 }
 
@@ -517,19 +557,7 @@ pub fn run(
         }
     };
     let shared = Arc::new(Shared {
-        link: Mutex::new(Link {
-            input: Some(spawned.stdin),
-            replaying: VecDeque::new(),
-            after_setup: None,
-            next: None,
-            sent: 0,
-            waiting: VecDeque::new(),
-            at_once: VecDeque::new(),
-            ahead: 0,
-            host_closed: false,
-            ids: Ids::default(),
-            replay: ReplayLog::default(),
-        }),
+        link: Mutex::new(Link::new(Some(spawned.stdin))),
         changed: Condvar::new(),
         pid: Arc::new(AtomicU32::new(spawned.child.id())),
     });
@@ -553,7 +581,6 @@ pub fn run(
         tried: vec![first.id.clone()],
         opened: HashSet::new(),
         picked_for: None,
-        moved: false,
         machine: Machine::new(),
     };
     supervisor.pump_stdout(BufReader::new(spawned.stdout))
@@ -606,8 +633,35 @@ impl<'a> Supervisor<'a> {
             let mut guard = lock(&self.shared.link);
             let link = &mut *guard;
             // The current CLI answered this one before or never got it, so the line is no answer.
-            let stray = |id: &str| !link.replay.owed.remove(id) && link.ids.used(id);
+            let stray = |id: &str| !link.replay.owed.remove(id) && link.requests.used(id);
             if signal.answers().is_some_and(stray) {
+                continue;
+            }
+            // The host has the answer to what this question is about, and may have used that id again for another request.
+            if let Signal::Asks {
+                id,
+                about: Some(about),
+            } = &signal
+                && link.requests.closed(about)
+            {
+                link.at_once.push_back(HostLine {
+                    bytes: (self.switching.dismissed)(id),
+                    replay: Replay::Answer { id: None },
+                    recorded: false,
+                });
+                drop(guard);
+                self.shared.changed.notify_all();
+                let entry = format!(
+                    "question-dismissed account={} reason=request-answered",
+                    self.account
+                );
+                self.store.log(clock::now(), &entry);
+                continue;
+            }
+            // The host has answered it already.
+            if let Signal::Withdraws { id } = &signal
+                && link.questions.latest(id).is_none()
+            {
                 continue;
             }
             let answered = link.replay.answered_prompt(&signal);
@@ -644,7 +698,9 @@ impl<'a> Supervisor<'a> {
                 Step::Switch { mut held, cause } => match self.switch(cause) {
                     Some(switched) => {
                         // The host gets an answer now to what no later account answers.
-                        let mut replies = Vec::new();
+                        let withdrawn = switched.withdrawn.iter();
+                        let mut replies: Vec<_> =
+                            withdrawn.map(|id| (self.switching.withdrawn)(id)).collect();
                         let mut link = lock(&self.shared.link);
                         if let Some(id) = signal.answers()
                             && !setting_up
@@ -714,17 +770,17 @@ impl<'a> Supervisor<'a> {
             held.append(&mut released);
             released = held;
         }
-        if self.moved {
-            let mut link = lock(&self.shared.link);
+        let mut link = lock(&self.shared.link);
+        if link.moved {
             for line in &released {
                 if let Some(id) = (self.adapter.classify)(line).answers() {
                     link.replay.answer(id, true, None, Vec::new());
                 }
             }
             let lost = link.unanswered();
-            drop(link);
             released.splice(..0, lost.iter().map(|id| (self.switching.unanswered)(id)));
         }
+        drop(link);
         if self.emit(&mut out, &released).is_err() {
             proc::terminate(&mut self.child);
             return 1;
@@ -809,8 +865,8 @@ impl<'a> Supervisor<'a> {
             self.store.view(self.setup, &self.account, model.as_deref())
         };
         for line in lines {
-            let restored = self.with_hosts_id(line);
-            let line = restored.as_ref().unwrap_or(line);
+            let changed = self.for_host(line);
+            let line = changed.as_ref().unwrap_or(line);
             let rewritten = (self.adapter.rewrite)(line, &view);
             out.write_all(rewritten.as_deref().unwrap_or(line))?;
             out.flush()?;
@@ -818,21 +874,22 @@ impl<'a> Supervisor<'a> {
         Ok(())
     }
 
-    /// An answer to a request that went to the CLIs under a new id, or a question about it, as the host gets it.
-    fn with_hosts_id(&self, line: &[u8]) -> Option<Vec<u8>> {
-        let ids = &mut lock(&self.shared.link).ids;
-        if ids.all_own() {
-            return None;
+    /// A line of the CLI with the ids the host knows, when it has others.
+    fn for_host(&self, line: &[u8]) -> Option<Vec<u8>> {
+        let link = &mut *lock(&self.shared.link);
+        let with_id = self.switching.with_id;
+        match (self.adapter.classify)(line) {
+            Signal::Asks { id, about } => {
+                let id = link.questions.open(&id, self.switching.new_id);
+                let asked = with_id(line, &id);
+                let own = about.and_then(|about| link.requests.own(&about));
+                let line = asked.as_deref().unwrap_or(line);
+                own.and_then(|own| (self.switching.with_about)(line, own))
+                    .or(asked)
+            }
+            Signal::Withdraws { id } => with_id(line, link.questions.latest(&id)?),
+            answer => with_id(line, &link.requests.close(answer.answers()?)?),
         }
-        let signal = (self.adapter.classify)(line);
-        let id = if let Signal::Asks { about } = &signal {
-            about
-        } else {
-            let id = signal.answers()?;
-            ids.close(id);
-            id
-        };
-        (self.switching.with_id)(line, ids.own(id)?)
     }
 
     fn record(&mut self, signal: &Signal) {
@@ -1012,8 +1069,8 @@ impl<'a> Supervisor<'a> {
         // The old CLI stops first: both share the session's files, and it may still be writing them.
         self.shared.pid.store(0, Ordering::SeqCst);
         proc::terminate(&mut self.child);
-        self.moved = true;
         link.end_input();
+        let withdrawn = link.questions.close_all();
         let spawned = match spawn(command) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -1076,6 +1133,7 @@ impl<'a> Supervisor<'a> {
         Some(Switched {
             reader: BufReader::new(spawned.stdout),
             replayed,
+            withdrawn,
         })
     }
 
@@ -1099,6 +1157,21 @@ impl<'a> Supervisor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_that_waits_when_its_cli_stops_does_not_wait_for_the_next_one() {
+        let line = |replay| HostLine {
+            bytes: b"\n".to_vec(),
+            replay,
+            recorded: false,
+        };
+        let answer = Replay::Answer { id: None };
+        let mut link = Link::new(None);
+        link.waiting.extend([line(answer), line(Replay::No)]);
+        link.end_input();
+        let kept: Vec<_> = link.waiting.iter().map(|line| &line.replay).collect();
+        assert_eq!(kept, [&Replay::No]);
+    }
 
     #[test]
     fn replay_log_keeps_accepted_and_open_requests_in_the_order_the_host_sent_them() {
