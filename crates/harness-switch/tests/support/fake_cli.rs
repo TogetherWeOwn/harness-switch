@@ -470,10 +470,13 @@ fn agy_conversations(home: &Path) -> i32 {
 /// either.
 /// `consulting <id>` asks for a permission under that id in every prompt, ends the prompt with the host's choice, and
 /// cancels both once the host cancels the prompt. It fails `session/list` with the quota error.
+/// `deaf` leaves each prompt and `session/list` open until the host cancels or closes something. Then the last one fails with
+/// the quota error, which proves that the cancellation is there, and so does every later prompt.
 /// Only `session/new` answers with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
     let mut input = io::stdin().lock();
     let mut prompt = serde_json::Value::Null;
+    let mut cancelled = false;
     while let Some(Ok(line)) = input.by_ref().lines().next() {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
@@ -548,6 +551,26 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                 }
                 Some("session/list") => {
                     fail(AGY_LIMIT);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if behavior == "deaf" {
+            match request["method"].as_str() {
+                Some("session/prompt") if cancelled => {
+                    fail(AGY_LIMIT);
+                    continue;
+                }
+                Some("session/prompt" | "session/list") => {
+                    prompt = id.clone();
+                    continue;
+                }
+                Some("$/cancel_request" | "session/cancel" | "session/close") => {
+                    cancelled = true;
+                    emit(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{prompt},"error":{{"code":-32603,"message":"{AGY_LIMIT}"}}}}"#
+                    ));
                     continue;
                 }
                 _ => {}

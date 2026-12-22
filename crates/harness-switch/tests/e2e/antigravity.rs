@@ -1140,6 +1140,118 @@ fn a_cancelled_acp_question_has_the_id_the_host_knows() {
 }
 
 #[cfg(target_os = "linux")]
+fn about_the_session(head: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0",{head},"params":{{"sessionId":"{CONVERSATION}"}}}}"#)
+}
+
+/// How each prompt that was not refused ended.
+#[cfg(target_os = "linux")]
+fn stop_reasons(lines: &[String]) -> Vec<(serde_json::Value, String)> {
+    let ends = lines.iter().filter(|line| line.contains("stopReason"));
+    let ends = ends.map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json"));
+    ends.map(|end| {
+        let reason = end["result"]["stopReason"].as_str().expect("a stop reason");
+        (end["id"].clone(), reason.to_owned())
+    })
+    .collect()
+}
+
+/// Nothing here depends on time. The limit of `acctA` proves that it has the cancellation, and the form that `acctB`
+/// shows proves that it still sets up when the host cancels.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_prompt_the_host_cancelled_never_runs_on_the_next_account() {
+    let list = r#"{"jsonrpc":"2.0","id":"list","method":"session/list","params":{}}"#;
+    for the_limit in ["ends another request", "ends the prompt", "comes first"] {
+        for id in ["1", "\"p\""] {
+            for stop in [
+                cancel(id),
+                about_the_session(r#""method":"session/cancel""#),
+                about_the_session(r#""id":"close","method":"session/close""#),
+            ] {
+                let comes_first = the_limit == "comes first";
+                let sandbox = if comes_first {
+                    asking_after_a_limit()
+                } else {
+                    let sandbox = sandbox("agy-acp-cancelled-prompt");
+                    sandbox.set_behavior("acctA", "deaf");
+                    sandbox
+                };
+                let mut command = sandbox.wrapper(&[]);
+                command.args(["agy", "acp"]);
+                let mut host = Host::start(command);
+                // The prompt uses this id again, so the CLIs know it under another one.
+                let load = format!(r#""id":{id},"method":"session/load""#);
+                host.send(&about_the_session(&load));
+                if comes_first {
+                    host.send(&about_the_session(r#""id":"open","method":"authenticate""#));
+                }
+                host.send(&prompt(id));
+                if the_limit == "ends another request" {
+                    host.send(list);
+                }
+                if comes_first {
+                    host.read_until("the form", |line| id_of(line) == 43);
+                }
+                host.send(&stop);
+                if comes_first {
+                    host.send(ACCEPT);
+                }
+                host.read_until("the end of the prompt", |line| line.contains("stopReason"));
+                host.send(&prompt(id));
+                let (lines, status) = host.finish();
+
+                let case = format!("the limit {the_limit}, {stop}: {lines:#?}");
+                assert!(status.success(), "{case}");
+                let id: serde_json::Value = serde_json::from_str(id).expect("json");
+                let ends = ["cancelled", "end_turn"].map(|reason| (id.clone(), reason.to_owned()));
+                assert_eq!(stop_reasons(&lines), ends, "{case}");
+                let closed = lines.iter().filter(|line| id_of(line) == "close");
+                assert_eq!(
+                    closed.count(),
+                    usize::from(stop.contains("close")),
+                    "{case}"
+                );
+                let b_stdin = sandbox.fake_note("acctB.stdin");
+                assert_eq!(b_stdin.matches("session/prompt").count(), 1, "{b_stdin}");
+                assert!(!b_stdin.contains("cancel"), "{b_stdin}");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancellation_leaves_the_other_acp_prompt_to_the_next_account() {
+    for (cancelled, other) in [("2", "4"), ("4", "2")] {
+        let sandbox = sandbox("agy-acp-other-prompt");
+        sandbox.set_behavior("acctA", "deaf");
+        let mut command = sandbox.wrapper(&[]);
+        command.args(["agy", "acp"]);
+        let mut host = Host::start(command);
+        host.send(&about_the_session(r#""id":1,"method":"session/load""#));
+        host.send(&prompt("2"));
+        host.send(&prompt("4"));
+        host.send(r#"{"jsonrpc":"2.0","id":"list","method":"session/list","params":{}}"#);
+        host.send(&cancel(cancelled));
+        let (lines, status) = host.finish();
+
+        assert!(status.success(), "{lines:#?}");
+        let id = |id: &str| serde_json::from_str::<serde_json::Value>(id).expect("json");
+        let ends = [
+            (id(cancelled), "cancelled".to_owned()),
+            (id(other), "end_turn".to_owned()),
+        ];
+        assert_eq!(stop_reasons(&lines), ends, "{lines:#?}");
+        let b_stdin = sandbox.fake_note("acctB.stdin");
+        let prompts = b_stdin
+            .lines()
+            .filter(|line| line.contains("session/prompt"));
+        assert_eq!(prompts.map(id_of).collect::<Vec<_>>(), [id(other)]);
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn an_acp_prompt_with_an_empty_session_id_does_not_stop_the_wrapper() {
     let sandbox = sandbox("agy-acp-empty-id");
