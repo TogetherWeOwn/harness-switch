@@ -258,6 +258,8 @@ impl Link {
             self.sent += input.write(&next.bytes[self.sent..last])?;
             return Ok(());
         }
+        // A last byte that has to wait could still reach a process the CLI leaves behind, after the next CLI got the line.
+        input.room_for_one()?;
         // The CLI can act on the line once it has the last byte, so the replay log has the line before that.
         if !next.recorded {
             next.recorded = self.replay.note(next);

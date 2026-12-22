@@ -301,10 +301,7 @@ fn a_host_line_the_old_cli_has_only_the_start_of_goes_to_the_new_account_once() 
         std::fs::write(sandbox.fake_dir.join("drain"), "").expect("let the process read");
         let left = sandbox.fake_dir.join("acctA.left");
         assert!(comes_true(|| left.exists()), "the old stdin is still open");
-        // Windows cannot take a write back once it is under way.
-        if cfg!(unix) {
-            assert!(!sandbox.fake_note("acctA.left").contains('\n'));
-        }
+        assert!(!sandbox.fake_note("acctA.left").contains('\n'));
         let (lines, status) = host.finish();
         assert_eq!(status.code(), Some(0));
         let answers = lines

@@ -131,6 +131,11 @@ mod imp {
             );
         }
 
+        /// Fails with `WouldBlock` while a write of one more byte might have to wait. None waits here.
+        pub fn room_for_one(&self) -> io::Result<()> {
+            Ok(())
+        }
+
         /// Whether a write that had not ended when the child stopped still got through. There is none here.
         pub fn landed(&self) -> bool {
             false
@@ -182,7 +187,9 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
+    use std::fs::File;
     use std::io::{self, Write};
+    use std::os::windows::io::AsHandle;
     use std::process::{Child, ChildStdin, ExitStatus};
     use std::sync::atomic::AtomicU32;
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -192,7 +199,8 @@ mod imp {
     const POLL: Duration = Duration::from_millis(20);
     /// Far longer than a write that got through takes to report it.
     const REPORT: Duration = Duration::from_secs(1);
-    const PIECE: usize = 64 * 1024;
+    /// What a child's stdin pipe holds.
+    const PIPE: usize = 64 * 1024;
 
     pub fn exit_code(status: ExitStatus) -> i32 {
         status.code().unwrap_or(1)
@@ -206,31 +214,44 @@ mod imp {
     /// Windows has no write that gives up when the pipe is full, so each one waits on a thread of its own. When a process
     /// the child left behind holds its stdin, a write under way ends only once that process reads on or exits.
     pub struct Input {
-        pieces: Sender<Vec<u8>>,
+        jobs: Sender<Job>,
         writes: Mutex<Writes>,
+    }
+
+    enum Job {
+        Write(Vec<u8>),
+        /// Waits until the child has read everything.
+        Drain,
     }
 
     struct Writes {
         reports: Receiver<io::Result<usize>>,
         under_way: bool,
         report: Option<io::Result<usize>>,
+        /// At most how much of what was written the child has yet to read.
+        unread: usize,
     }
 
     impl Input {
         pub fn new(mut stdin: ChildStdin) -> io::Result<Self> {
-            let (pieces, queue) = mpsc::channel::<Vec<u8>>();
+            let (jobs, queue) = mpsc::channel();
             let (reporter, reports) = mpsc::channel();
+            let pipe = File::from(stdin.as_handle().try_clone_to_owned()?);
             std::thread::spawn(move || {
-                for piece in queue {
-                    let _ = reporter.send(stdin.write_all(&piece).map(|()| piece.len()));
+                for job in queue {
+                    let _ = reporter.send(match job {
+                        Job::Write(piece) => stdin.write_all(&piece).map(|()| piece.len()),
+                        Job::Drain => pipe.sync_data().map(|()| 0),
+                    });
                 }
             });
             Ok(Self {
-                pieces,
+                jobs,
                 writes: Mutex::new(Writes {
                     reports,
                     under_way: false,
                     report: None,
+                    unread: 0,
                 }),
             })
         }
@@ -239,12 +260,10 @@ mod imp {
             self.writes.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
-        /// Starts to write `bytes`, or says how much of them the write under way took once it has ended.
-        pub fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-            let mut writes = self.writes();
+        /// Starts a job, or takes the report of the one under way once it has ended.
+        fn run(&self, writes: &mut Writes, job: impl FnOnce() -> Job) -> io::Result<usize> {
             if !writes.under_way {
-                let piece = bytes[..bytes.len().min(PIECE)].to_vec();
-                let sent = self.pieces.send(piece);
+                let sent = self.jobs.send(job());
                 sent.map_err(|_| io::ErrorKind::BrokenPipe)?;
             }
             let report = writes
@@ -253,6 +272,25 @@ mod imp {
                 .or_else(|| writes.reports.try_recv().ok());
             writes.under_way = report.is_none();
             report.unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
+        }
+
+        /// Starts to write `bytes`, or says how much of them the write under way took once it has ended.
+        pub fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+            let mut writes = self.writes();
+            let piece = || Job::Write(bytes[..bytes.len().min(PIPE)].to_vec());
+            let written = self.run(&mut writes, piece)?;
+            writes.unread += written;
+            Ok(written)
+        }
+
+        /// Fails with `WouldBlock` while a write of one more byte might have to wait.
+        pub fn room_for_one(&self) -> io::Result<()> {
+            let mut writes = self.writes();
+            if writes.unread >= PIPE {
+                self.run(&mut writes, || Job::Drain)?;
+                writes.unread = 0;
+            }
+            Ok(())
         }
 
         pub fn wait_for_room(&self) {
@@ -266,7 +304,8 @@ mod imp {
         pub fn landed(&self) -> bool {
             let mut writes = self.writes();
             let report = writes.report.take();
-            writes.under_way
+            let writing = writes.under_way && writes.unread < PIPE;
+            writing
                 && report
                     .or_else(|| writes.reports.recv_timeout(REPORT).ok())
                     .is_some_and(|report| report.is_ok())
