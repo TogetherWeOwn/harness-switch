@@ -9,7 +9,8 @@
 //! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `early` (limited before
 //! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
-//! more), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
+//! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
+//! `<name>.left`), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
 //! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation. As
 //! Antigravity, `disabled` ends a print-mode turn with the 403 of an account its provider disabled.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
@@ -27,6 +28,7 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 const REJECTED: &str = include_str!("../fixtures/rate_limit_rejected.json");
 const ASSISTANT_LIMIT: &str = include_str!("../fixtures/assistant_limit.json");
@@ -214,6 +216,13 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
             }
             if behavior == "partway" {
                 let _ = input.fill_buf();
+                let _ = env::current_exe().and_then(|exe| {
+                    Command::new(exe)
+                        .env("FAKE_LEFT_BY", name)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                });
             }
             match behavior.as_str() {
                 "limited" | "partway" => {
@@ -239,6 +248,20 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         }
     }
     0
+}
+
+fn left_behind(note: &Path, drain: &Path) {
+    for _ in 0..3000 {
+        if drain.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut rest = Vec::new();
+    let _ = io::stdin().lock().read_to_end(&mut rest);
+    let part = note.with_extension("part");
+    let _ = fs::write(&part, rest);
+    let _ = fs::rename(&part, note);
 }
 
 #[cfg(unix)]
@@ -514,6 +537,9 @@ fn main() {
         args.drain(..2.min(args.len()));
     }
     let dir = PathBuf::from(env::var_os("FAKE_DIR").unwrap_or_default());
+    if let Ok(name) = env::var("FAKE_LEFT_BY") {
+        return left_behind(&dir.join(format!("{name}.left")), &dir.join("drain"));
+    }
     let program = env::args_os().next().map(PathBuf::from).unwrap_or_default();
     let is_agy = program.file_stem().is_some_and(|stem| stem == "agy")
         || args.first().is_some_and(|arg| arg.starts_with(AGY_FLAG));

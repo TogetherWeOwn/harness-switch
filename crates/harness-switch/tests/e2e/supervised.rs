@@ -207,6 +207,13 @@ fn control_request(id: &str, request: &Value) -> String {
     serde_json::json!({"type": "control_request", "request_id": id, "request": request}).to_string()
 }
 
+fn comes_true(test: impl Fn() -> bool) -> bool {
+    (0..1000).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        test()
+    })
+}
+
 /// Starts a session on the user's own account, sends `history`, and returns once a limit has the switch to `acctB`
 /// under way. The first start on an added account asks the CLI for its version, so the switch waits until the
 /// returned file exists.
@@ -228,11 +235,11 @@ fn held_switch(sandbox: &Sandbox, history: &[String]) -> (Host, PathBuf) {
         host.read_until_type("control_response");
     }
     host.send(&user_message("Reply with just: ok"));
-    let asked = (0..1000).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        gate.with_extension("asked").exists()
-    });
-    assert!(asked, "{}", sandbox.decision_log());
+    assert!(
+        comes_true(|| gate.with_extension("asked").exists()),
+        "{}",
+        sandbox.decision_log()
+    );
     (host, gate.with_extension("open"))
 }
 
@@ -253,30 +260,53 @@ fn a_host_line_sent_during_a_switch_reaches_the_new_account() {
 
 #[test]
 fn a_host_line_the_old_cli_has_only_the_start_of_goes_to_the_new_account_once() {
-    let sandbox = Sandbox::new("partway");
-    sandbox.write_config(&["acctA", "acctB"]);
-    sandbox.set_behavior("acctA", "partway");
-    let mut host = start(&sandbox);
-    // More than a pipe holds, so the old CLI cannot have got the end of it.
-    let large = user_message(&"late ".repeat(60_000));
-    let mode = serde_json::json!({"subtype": "set_permission_mode", "mode": "plan"});
-    let after = control_request("after", &mode);
-    host.send_all_and_close(vec![large.clone(), after.clone()]);
-    host.read_until_type("result");
-    host.read_until_type("result");
-    let (lines, status) = host.wait();
+    fn mode(id: &str, note: &str) -> String {
+        let mode =
+            serde_json::json!({"subtype": "set_permission_mode", "mode": "plan", "note": note});
+        control_request(id, &mode)
+    }
+    fn large_mode(note: &str) -> String {
+        mode("large", note)
+    }
+    // One byte more than the old CLI reads at once and its pipe then holds, so only the last byte is missing.
+    let length = if cfg!(windows) { 12288 } else { 8192 } + 65536 + 1;
+    for line in [user_message as fn(&str) -> String, large_mode] {
+        let large = line(&"x".repeat(length - 1 - line("").len()));
+        let after = mode("after", "");
+        let sandbox = Sandbox::new("partway");
+        sandbox.write_config(&["acctA", "acctB"]);
+        sandbox.set_behavior("acctA", "partway");
+        let mut host = start(&sandbox);
+        assert!(comes_true(|| {
+            sandbox.fake_note("acctA.stdin").lines().count() == 2
+        }));
+        host.send(&large);
+        host.send(&after);
+        // A process the old CLI left behind still holds its stdin, and nothing waits for it.
+        host.read_until("the answer to `after`", |line| line.contains(r#""after""#));
+        let b_stdin = sandbox.fake_note("acctB.stdin");
+        let sent: Vec<_> = b_stdin
+            .lines()
+            .filter(|line| *line == large || *line == after)
+            .map(str::len)
+            .collect();
+        assert_eq!(sent, [large.len(), after.len()]);
 
-    assert_eq!(status.code(), Some(0));
-    assert_eq!(count_type(&lines, "result"), 2);
-    let answers = lines.iter().filter(|line| line.contains(r#""after""#));
-    assert_eq!(answers.count(), 1, "{lines:#?}");
-    let b_stdin = sandbox.fake_note("acctB.stdin");
-    let sent: Vec<_> = b_stdin.lines().skip(2).collect();
-    assert!(
-        sent == [large, after],
-        "acctB got lines of {:?} bytes",
-        sent.iter().map(|line| line.len()).collect::<Vec<_>>()
-    );
+        std::fs::write(sandbox.fake_dir.join("drain"), "").expect("let the process read");
+        let left = sandbox.fake_dir.join("acctA.left");
+        assert!(comes_true(|| left.exists()), "the old stdin is still open");
+        // Windows cannot take a write back once it is under way.
+        if cfg!(unix) {
+            assert!(!sandbox.fake_note("acctA.left").contains('\n'));
+        }
+        let (lines, status) = host.finish();
+        assert_eq!(status.code(), Some(0));
+        let answers = lines
+            .iter()
+            .filter(|line| type_of(line) == "control_response");
+        let expected = if large.contains(r#""large""#) { 3 } else { 2 };
+        assert_eq!(answers.count(), expected, "{lines:#?}");
+    }
 }
 
 #[test]
