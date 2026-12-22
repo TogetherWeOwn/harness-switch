@@ -237,9 +237,12 @@ pub fn resolve(
         storm_starts_per_minute: section
             .and_then(|s| s.storm_starts_per_minute)
             .unwrap_or(defaults.storm_starts_per_minute),
-        prime_idle_windows: section
-            .and_then(|s| s.prime_idle_windows)
-            .unwrap_or(defaults.prime_idle_windows),
+        // Only a CLI whose own sessions report usage and stay on their account can show that a primed window started.
+        prime_idle_windows: adapter.switching.is_some()
+            && adapter.usage_args.is_none()
+            && section
+                .and_then(|s| s.prime_idle_windows)
+                .unwrap_or(defaults.prime_idle_windows),
     };
     if !(0.0..=1.0).contains(&rules.new_session_max_used) {
         return Err(invalid(
@@ -423,6 +426,18 @@ homes = ["/a/x", "/b/x"]"#,
         assert!(load(&file).expect("wrapper view").contains_key("claude"));
         fs::write(&file, "[api]\nlistn = '1'\n").expect("write");
         assert!(load_file(&file).is_err());
+    }
+
+    #[test]
+    fn only_claude_primes_idle_windows() {
+        let primes = |adapter| {
+            let section = section("[claude]\nhomes = ['/h/a']\nprime_idle_windows = true");
+            let setup = resolve(adapter, Some(&section), Path::new("/nowhere")).expect("setup");
+            setup.rules.prime_idle_windows
+        };
+        assert!(primes(&claude::ADAPTER));
+        assert!(!primes(&crate::codex::ADAPTER));
+        assert!(!primes(&crate::antigravity::ADAPTER));
     }
 
     #[test]

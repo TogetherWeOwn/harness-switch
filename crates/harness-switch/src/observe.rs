@@ -106,9 +106,8 @@ pub fn run(
             break;
         }
         record(store, account, (adapter.classify)(&line));
-        let rewritten = (adapter.rewrite)(&line, &|| {
-            store.view(&setup.accounts, &account.id, model.as_deref())
-        });
+        let rewritten =
+            (adapter.rewrite)(&line, &|| store.view(setup, &account.id, model.as_deref()));
         let shown = rewritten.as_deref().unwrap_or(&line);
         if out.write_all(shown).and_then(|()| out.flush()).is_err() {
             proc::terminate(&mut child);

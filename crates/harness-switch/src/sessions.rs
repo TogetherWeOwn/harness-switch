@@ -40,6 +40,15 @@ pub struct Sessions {
     dir: PathBuf,
 }
 
+/// One account pick, holding the CLI's pick lock from before the census was read until it drops. Only a pick can
+/// record a start, so no pick leaves the lock out.
+pub struct Picking<'a> {
+    pub census: BTreeMap<AccountId, Census>,
+    sessions: &'a Sessions,
+    /// `None` when the lock could not be taken: the pick still happens.
+    _lock: Option<fs::File>,
+}
+
 /// Claude and Codex session ids are UUIDs. Anything else is never used as a file name.
 pub fn is_session_id(value: &str) -> bool {
     value.len() == 36
@@ -85,9 +94,21 @@ impl Sessions {
         )
     }
 
-    /// Holds this CLI's pick lock until the returned file drops. The operating system releases it when its holder dies,
-    /// so a crashed wrapper never keeps others waiting.
-    pub fn hold_picks(&self) -> io::Result<fs::File> {
+    /// Waits for this CLI's other picks, then starts one. `ttl` is the census's.
+    pub fn pick(&self, now: i64, ttl: i64) -> Picking<'_> {
+        let lock = self
+            .lock_picks()
+            .inspect_err(|error| eprintln!("harness-switch: cannot lock the account pick: {error}"))
+            .ok();
+        Picking {
+            census: self.census(now, ttl),
+            sessions: self,
+            _lock: lock,
+        }
+    }
+
+    /// The operating system releases the lock when its holder dies, so a crashed wrapper never keeps others waiting.
+    fn lock_picks(&self) -> io::Result<fs::File> {
         fs::create_dir_all(&self.dir)?;
         let file = fs::OpenOptions::new()
             .create(true)
@@ -96,19 +117,6 @@ impl Sessions {
             .open(self.dir.join(".pick.lock"))?;
         file.lock()?;
         Ok(file)
-    }
-
-    /// Records one session start on `account`, for storm control.
-    pub fn started(&self, account: &AccountId, now: i64) -> io::Result<()> {
-        let dir = self.dir.join("starts");
-        fs::create_dir_all(&dir)?;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.subsec_nanos());
-        fs::write(
-            dir.join(format!("{now}-{}-{nanos}.start", std::process::id())),
-            account.as_str(),
-        )
     }
 
     fn recent_starts(&self, now: i64) -> BTreeMap<AccountId, u32> {
@@ -242,6 +250,21 @@ impl Sessions {
     }
 }
 
+impl Picking<'_> {
+    /// Records one session start on `account`, for storm control.
+    pub fn started(&self, account: &AccountId, now: i64) -> io::Result<()> {
+        let dir = self.sessions.dir.join("starts");
+        fs::create_dir_all(&dir)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.subsec_nanos());
+        fs::write(
+            dir.join(format!("{now}-{}-{nanos}.start", std::process::id())),
+            account.as_str(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Primes {
     pub accounts: BTreeMap<AccountId, i64>,
@@ -301,9 +324,10 @@ mod tests {
         let sessions = scratch("census");
         let a = AccountId::new("a");
         sessions.bind(S1, &a, 1_000).expect("bind");
-        sessions.started(&a, 1_000).expect("start");
+        let start = |now| sessions.pick(now, 3_600).started(&a, now).expect("start");
+        start(1_000);
         sessions.bind(S2, &a, 1_050).expect("bind");
-        sessions.started(&a, 1_050).expect("start");
+        start(1_050);
         let census = sessions.census(1_070, 3_600);
         assert_eq!(
             census[&a],

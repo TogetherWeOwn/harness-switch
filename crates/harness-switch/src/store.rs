@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::clock;
-use crate::config::Account;
+use crate::config::{Account, CliSetup};
+use crate::launch;
 use crate::rewrite::View;
 use crate::usage::{self, AccountId, Usage, UsageUpdate};
 
@@ -49,17 +51,13 @@ impl Store {
             .collect()
     }
 
-    /// What the host may see of `accounts` together, for a line from `own`. The pool holds the accounts new work can
-    /// go to, so a cordoned, ended or disabled account neither adds usage nor keeps the pool from being out.
-    pub fn view(&self, accounts: &[Account], own: &AccountId, model: Option<&str>) -> View {
+    /// What the host may see of `setup`'s accounts together, for a line from `own`.
+    pub fn view(&self, setup: &CliSetup, own: &AccountId, model: Option<&str>) -> View {
         let now = clock::now();
-        let open: Vec<_> = accounts
-            .iter()
-            .filter(|account| !account.cordon && account.ends_at.is_none_or(|end| end > now))
-            .map(|account| (account.id.clone(), self.load(&account.id)))
-            .collect();
+        let usages = self.load_all(&setup.accounts);
+        let cands = launch::candidates(setup, &usages, &BTreeMap::new());
         View {
-            pool: usage::pool(&open, model, now),
+            pool: usage::pool(&cands, model, now),
             own: self.load(own),
             now,
         }

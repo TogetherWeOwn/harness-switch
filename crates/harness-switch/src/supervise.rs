@@ -298,7 +298,7 @@ impl Supervisor<'_> {
     fn emit(&self, out: &mut impl Write, lines: &[Vec<u8>]) -> io::Result<()> {
         let view = || {
             self.store
-                .view(&self.setup.accounts, &self.account, self.model.as_deref())
+                .view(self.setup, &self.account, self.model.as_deref())
         };
         for line in lines {
             let rewritten = (self.adapter.rewrite)(line, &view);
@@ -389,7 +389,7 @@ impl Supervisor<'_> {
             self.store.log(now, "no-account-left");
             let free_at = self
                 .store
-                .view(&self.setup.accounts, &self.account, self.model.as_deref())
+                .view(self.setup, &self.account, self.model.as_deref())
                 .pool
                 .all_out_until
                 .map_or_else(String::new, |at| {
@@ -459,10 +459,9 @@ impl Supervisor<'_> {
     /// The best account this turn has not tried, with its start recorded under the pick lock, so switches and launches
     /// that pick at once see each other.
     fn reserve(&self, now: i64) -> Option<AccountId> {
-        let _picking = launch::hold_picks(self.sessions);
+        let picking = self.sessions.pick(now, self.setup.sticky_seconds);
         let usages = self.store.load_all(&self.setup.accounts);
-        let census = self.sessions.census(now, self.setup.sticky_seconds);
-        let cands = launch::candidates(self.setup, &usages, &census);
+        let cands = launch::candidates(self.setup, &usages, &picking.census);
         let next = rank::pick(
             &cands,
             &self.setup.rules,
@@ -471,7 +470,7 @@ impl Supervisor<'_> {
             &self.tried,
         )
         .cloned()?;
-        if let Err(error) = self.sessions.started(&next, now) {
+        if let Err(error) = picking.started(&next, now) {
             eprintln!("harness-switch: cannot record the session start: {error}");
         }
         Some(next)
