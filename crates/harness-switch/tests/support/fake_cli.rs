@@ -10,9 +10,9 @@
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `early` (limited before
 //! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
 //! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
-//! `<name>.left`), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
+//! `<name>.left`), `stuck` (the same, but at `initialize`), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
 //! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation;
-//! `refusing` refuses every permission mode and MCP server; `asking` asks the host something before it answers
+//! `refusing` refuses every permission mode, every MCP server and the request `open`; `asking` asks the host something before it answers
 //! `initialize` and takes the next line as the answer. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
