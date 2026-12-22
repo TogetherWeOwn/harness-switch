@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind::{Interrupted, WouldBlock};
 use std::io::{self, BufRead, BufReader, Write};
@@ -12,7 +12,7 @@ use crate::adapter::{Adapter, Replay, Signal, Switching, model_arg};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch;
-use crate::machine::{Machine, Step};
+use crate::machine::{Machine, Replayed, Step};
 use crate::observe;
 use crate::proc::{self, Input};
 use crate::rank;
@@ -122,13 +122,13 @@ struct Link {
     input: Option<Arc<Input>>,
     /// The lines the current CLI gets before the host's next one. The replay log has them.
     replaying: VecDeque<Vec<u8>>,
-    /// The lines it gets after its setup, until it has accepted that. Up to then it gets nothing that could start a turn.
+    /// The lines it gets after its setup, until it has answered that. Up to then it gets nothing that could start a turn.
     after_setup: Option<Vec<Vec<u8>>>,
     /// The line on its way to the current CLI.
     next: Option<HostLine>,
     /// How much of `next` the current CLI has.
     sent: usize,
-    /// The host's further lines: one at most, unless the current CLI has yet to accept its setup.
+    /// The host's further lines: one at most, unless the current CLI has yet to answer its setup.
     waiting: VecDeque<HostLine>,
     /// The host's answers to the current CLI, which do not wait for the setup because the setup may wait for them.
     answers: VecDeque<HostLine>,
@@ -225,12 +225,6 @@ impl Link {
             }
         }
         self.waiting.push_back(line);
-    }
-
-    fn set_up(&mut self) {
-        self.replaying
-            .extend(self.after_setup.take().unwrap_or_default());
-        self.ahead = 0;
     }
 
     /// The next line the current CLI may have.
@@ -345,7 +339,7 @@ fn next_line(reader: &mut BufReader<ChildStdout>) -> Vec<u8> {
 
 struct Switched {
     reader: BufReader<ChildStdout>,
-    replayed: HashMap<String, Vec<String>>,
+    replayed: HashMap<String, Replayed>,
 }
 
 struct Supervisor<'a> {
@@ -363,6 +357,8 @@ struct Supervisor<'a> {
     session: Option<String>,
     /// Whether the current CLI showed that it has the session.
     opened: bool,
+    /// The model the last switch picked its account for.
+    picked_for: Option<String>,
     machine: Machine,
 }
 
@@ -425,6 +421,7 @@ pub fn run(
         account: first.id.clone(),
         tried: vec![first.id.clone()],
         opened: false,
+        picked_for: None,
         machine: Machine::new(),
     };
     supervisor.pump_stdout(BufReader::new(spawned.stdout))
@@ -479,29 +476,18 @@ impl<'a> Supervisor<'a> {
                     if !setting_up {
                         unresumed = None;
                     }
-                    if let Signal::Response {
-                        id,
-                        session,
-                        refused,
-                        left_out,
-                    } = signal
-                        && lock(&self.shared.link)
-                            .replay
-                            .answer(&id, refused, session, left_out)
-                    {
-                        self.start_over();
-                    }
+                    self.note_answer(signal);
                     self.emit(&mut out, &lines)
                 }
                 Step::Hold => Ok(()),
                 Step::Accepted => {
                     deadline = Instant::now() + ANSWER_WAIT;
-                    if !self.machine.setting_up() {
-                        self.bind();
-                        lock(&self.shared.link).set_up();
-                        self.shared.changed.notify_all();
-                    }
                     Ok(())
+                }
+                Step::Answered(line) => {
+                    deadline = Instant::now() + ANSWER_WAIT;
+                    self.note_answer(signal);
+                    self.emit(&mut out, &[line])
                 }
                 Step::Refused => break Some(self.refusal(&signal)),
                 Step::Switch { held, cause } => match self.switch(cause) {
@@ -530,6 +516,9 @@ impl<'a> Supervisor<'a> {
             if delivered.is_err() {
                 proc::terminate(&mut self.child);
                 return 1;
+            }
+            if let Err(why) = self.start_turn() {
+                break Some(why.to_owned());
             }
         };
         if given_up.is_some() || self.machine.setting_up() {
@@ -565,6 +554,53 @@ impl<'a> Supervisor<'a> {
             return 1;
         }
         self.child.wait().map_or(1, proc::exit_code)
+    }
+
+    fn note_answer(&mut self, signal: Signal) {
+        if let Signal::Response {
+            id,
+            session,
+            refused,
+            left_out,
+        } = signal
+            && lock(&self.shared.link)
+                .replay
+                .answer(&id, refused, session, left_out)
+        {
+            self.start_over();
+        }
+    }
+
+    /// Lets a new CLI run the turn once it has answered its whole setup, or says why no turn may run there. The host has
+    /// heard of a refused open request, but it can leave the CLI without the session, or on another model than the one
+    /// its account was picked for.
+    fn start_turn(&self) -> Result<(), &'static str> {
+        let mut link = lock(&self.shared.link);
+        if self.machine.setting_up() || link.after_setup.is_none() {
+            return Ok(());
+        }
+        if !link.replay.pending.is_empty() && !self.opened {
+            return Err("did not open the session");
+        }
+        let model = self.model(&link.replay);
+        if model != self.picked_for && !self.has_room(model.as_deref()) {
+            return Err("refused the model it was picked for");
+        }
+        let turn = link.after_setup.take();
+        link.replaying.extend(turn.unwrap_or_default());
+        link.ahead = 0;
+        drop(link);
+        self.shared.changed.notify_all();
+        self.bind();
+        Ok(())
+    }
+
+    fn has_room(&self, model: Option<&str>) -> bool {
+        let usages = self.store.load_all(&self.setup.accounts);
+        let cands = launch::candidates(self.setup, &usages, &BTreeMap::new());
+        rank::order(&cands, &self.setup.rules, model, clock::now())
+            .into_iter()
+            .any(|index| cands[index].id == &self.account)
     }
 
     /// Which part of the setup the new CLI refused.
@@ -771,21 +807,21 @@ impl<'a> Supervisor<'a> {
         let mut replayed = HashMap::new();
         let mut setup = VecDeque::new();
         for entry in &link.replay.entries {
-            if entry.answered {
-                replayed.insert(entry.request_id.clone(), entry.left_out.clone());
-                setup.push_back((self.switching.reopen)(&entry.line, &session));
+            let (line, request) = if entry.answered {
+                let left_out = entry.left_out.clone();
+                let line = (self.switching.reopen)(&entry.line, &session);
+                (line, Replayed::Accepted { left_out })
             } else {
-                setup.push_back(entry.line.clone());
-            }
+                (entry.line.clone(), Replayed::Open)
+            };
+            setup.push_back(line);
+            replayed.insert(entry.request_id.clone(), request);
         }
         let mut turn = vec![(self.switching.continue_line)(&session)];
         turn.extend(link.replay.pending.iter().map(|(_, line)| line.clone()));
         turn.retain(|line| !line.is_empty());
         link.replaying = setup;
         link.after_setup = Some(turn);
-        if replayed.is_empty() {
-            link.set_up();
-        }
         link.input = Some(spawned.stdin);
         drop(link);
         shared.changed.notify_all();
@@ -795,6 +831,7 @@ impl<'a> Supervisor<'a> {
         self.account = next_id;
         self.session = Some(session);
         self.opened = false;
+        self.picked_for = model;
         Some(Switched {
             reader: BufReader::new(spawned.stdout),
             replayed,

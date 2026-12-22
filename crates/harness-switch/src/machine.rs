@@ -7,13 +7,24 @@ enum Phase {
     Holding { held: Vec<Vec<u8>> },
 }
 
+/// A request a new CLI gets again from its replay.
+#[derive(Debug)]
+pub enum Replayed {
+    /// The old CLI accepted it, except for these MCP servers. The host has that answer, so the new CLI has to agree.
+    Accepted { left_out: Vec<String> },
+    /// The host still waits for the answer.
+    Open,
+}
+
 /// What the supervisor must do with the line it just fed in.
 #[derive(Debug, PartialEq)]
 pub enum Step {
     Forward(Vec<Vec<u8>>),
     Hold,
-    /// The answer to a replayed request, which the host already has from the old CLI.
+    /// The new CLI agrees with an answer the host already has from the old one.
     Accepted,
+    /// The answer to a replayed request that was still open. The host gets it now, whatever is held.
+    Answered(Vec<u8>),
     /// The new CLI did not take the setup the old one had, so no turn may run on it.
     Refused,
     /// `held` is every line withheld from the host so far, including the triggering one.
@@ -26,8 +37,8 @@ pub enum Step {
 /// Decides, line by line, what the host gets to see of the child's stdout.
 pub struct Machine {
     phase: Phase,
-    /// The replayed requests the new CLI has yet to accept, each with the MCP servers the old one left out.
-    setup: HashMap<String, Vec<String>>,
+    /// The replayed requests the new CLI has yet to answer.
+    setup: HashMap<String, Replayed>,
 }
 
 impl Default for Machine {
@@ -44,12 +55,11 @@ impl Machine {
         }
     }
 
-    /// A new CLI gets these requests again. The host already has the old CLI's answers to them.
-    pub fn replayed(&mut self, setup: HashMap<String, Vec<String>>) {
+    pub fn replayed(&mut self, setup: HashMap<String, Replayed>) {
         self.setup = setup;
     }
 
-    /// Whether the new CLI has yet to accept some of the replayed setup.
+    /// Whether the new CLI has yet to answer some of the replayed setup.
     pub fn setting_up(&self) -> bool {
         !self.setup.is_empty()
     }
@@ -61,15 +71,18 @@ impl Machine {
                 refused,
                 left_out,
                 ..
-            } if self.setup.contains_key(id) => {
-                let before = self.setup.remove(id).unwrap_or_default();
-                let lost = left_out.iter().any(|server| !before.contains(server));
-                return if *refused || lost {
-                    Step::Refused
-                } else {
-                    Step::Accepted
-                };
-            }
+            } => match self.setup.remove(id) {
+                Some(Replayed::Open) => return Step::Answered(line),
+                Some(Replayed::Accepted { left_out: before }) => {
+                    let lost = left_out.iter().any(|server| !before.contains(server));
+                    return if *refused || lost {
+                        Step::Refused
+                    } else {
+                        Step::Accepted
+                    };
+                }
+                None => {}
+            },
             // No turn runs yet, so this one tells of a start that failed.
             Signal::TurnEnd if self.setting_up() => return Step::Refused,
             _ => {}
@@ -223,7 +236,8 @@ mod tests {
     /// A new CLI that has yet to take one request, of which the old one left out the MCP server `old`.
     fn setting_up() -> Machine {
         let mut machine = Machine::new();
-        machine.replayed([("mcp".to_owned(), vec!["old".to_owned()])].into());
+        let left_out = vec!["old".to_owned()];
+        machine.replayed([("mcp".to_owned(), Replayed::Accepted { left_out })].into());
         machine
     }
 
