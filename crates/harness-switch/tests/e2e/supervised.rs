@@ -221,15 +221,13 @@ fn comes_true(test: impl Fn() -> bool) -> bool {
 }
 
 /// Starts a session on the user's own account, sends `history`, and returns once a limit has the switch to `acctB`
-/// under way. The first start on an added account asks the CLI for its version, so the switch waits until the
-/// returned file exists.
-fn held_switch(sandbox: &Sandbox, history: &[String]) -> (Host, PathBuf) {
+/// under way, right after the lines in `shown`. The first start on an added account asks the CLI for its version, so the
+/// switch waits until the returned file exists.
+fn held_switch(sandbox: &Sandbox, history: &[String], shown: &[String]) -> (Host, PathBuf) {
     let own = sandbox.home.join(".claude");
     sandbox.write_config(&[own.to_str().expect("utf-8"), "acctB"]);
-    sandbox.set_script(
-        ".claude",
-        &[REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of),
-    );
+    let limit = [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of);
+    sandbox.set_script(".claude", &[shown, &limit].concat());
     let gate = sandbox.root.join("version");
     let mut command = sandbox.wrapper(&[]);
     command
@@ -252,7 +250,7 @@ fn held_switch(sandbox: &Sandbox, history: &[String]) -> (Host, PathBuf) {
 #[test]
 fn a_host_line_sent_during_a_switch_reaches_the_new_account() {
     let sandbox = Sandbox::new("during-switch");
-    let (mut host, open) = held_switch(&sandbox, &[]);
+    let (mut host, open) = held_switch(&sandbox, &[], &[]);
     let late = user_message("Reply with just: late");
     host.send(&late);
     std::fs::write(open, "").expect("let the switch go on");
@@ -372,7 +370,7 @@ fn a_replay_cut_off_by_a_second_switch_ends_no_line_in_the_old_pipe() {
 #[test]
 fn a_switch_and_the_host_can_each_send_more_than_the_pipes_hold() {
     let sandbox = Sandbox::new("long-replay");
-    let (mut host, open) = held_switch(&sandbox, &long_settings(0..300));
+    let (mut host, open) = held_switch(&sandbox, &long_settings(0..300), &[]);
     let mut late = long_settings(300..600);
     late.push(user_message("late"));
     host.send_all_and_close(late);
@@ -779,7 +777,7 @@ fn a_turn_runs_only_on_a_model_the_new_account_has_room_for() {
 fn a_new_cli_gets_the_hosts_answers_before_anything_that_starts_a_turn() {
     let sandbox = Sandbox::new("asks-first");
     sandbox.set_behavior("acctB", "asking");
-    let (mut host, open) = held_switch(&sandbox, &[line_of(INITIALIZE)]);
+    let (mut host, open) = held_switch(&sandbox, &[line_of(INITIALIZE)], &[]);
     host.send(&user_message("Reply with just: late"));
     std::fs::write(open, "").expect("let the switch go on");
     host.read_until_type("control_request");
@@ -794,6 +792,165 @@ fn a_new_cli_gets_the_hosts_answers_before_anything_that_starts_a_turn() {
         ["control_request", "control_response", "user", "user"],
         "{b_stdin}"
     );
+}
+
+/// Claude Code asks for a permission.
+fn asks(id: &str) -> String {
+    let input = serde_json::json!({"file_path": "/work/note.txt"});
+    control_request(
+        id,
+        &serde_json::json!({"subtype": "can_use_tool", "tool_name": "Write", "input": input}),
+    )
+}
+
+fn decides(id: &str, behavior: &str) -> String {
+    let response = serde_json::json!({"behavior": behavior});
+    serde_json::json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": id, "response": response}})
+    .to_string()
+}
+
+fn cancels(id: &str) -> String {
+    serde_json::json!({"type": "control_cancel_request", "request_id": id}).to_string()
+}
+
+/// Reads up to the next question and returns the id the host has to answer it with.
+fn question(host: &mut Host) -> String {
+    host.read_until_type("control_request");
+    let asked = host.seen.last().map(|line| parsed(line));
+    let id = asked.map(|asked| asked["request_id"].clone());
+    id.as_ref()
+        .and_then(Value::as_str)
+        .expect("an id")
+        .to_owned()
+}
+
+/// Every line `account` got, with only the decision and its id for an answer to a question.
+fn received(sandbox: &Sandbox, account: &str) -> Vec<String> {
+    let stdin = sandbox.fake_note(&format!("{account}.stdin"));
+    let lines = stdin.lines().map(parsed).map(|line| {
+        let text = |value: &Value| value.as_str().unwrap_or("none").to_owned();
+        let answer = &line["response"];
+        match text(&line["type"]).as_str() {
+            "control_request" => text(&line["request"]["subtype"]),
+            "control_response" => {
+                let behavior = text(&answer["response"]["behavior"]);
+                format!("{behavior} {}", text(&answer["request_id"]))
+            }
+            kind => kind.to_owned(),
+        }
+    });
+    lines.collect()
+}
+
+/// The question that `acctB` shows proves that `acctA` has stopped, so its answer is late in every run.
+#[test]
+fn a_permission_answer_reaches_only_the_process_that_asked_and_only_once() {
+    let limit = [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of);
+    for (old, new) in [("old", "new"), ("same", "same")] {
+        for (stale, fresh) in [("allow", "deny"), ("deny", "allow")] {
+            for old_first in [true, false] {
+                let sandbox = Sandbox::new("late-permission");
+                sandbox.write_config(&["acctA", "acctB"]);
+                sandbox.set_script("acctA", &[&[asks(old)][..], &limit].concat());
+                sandbox.set_script("acctB", &[asks(new)]);
+                let mut host = start(&sandbox);
+                let [first, second] = [question(&mut host), question(&mut host)];
+                let mut answers = [decides(&first, stale), decides(&second, fresh)];
+                if !old_first {
+                    answers.reverse();
+                }
+                for answer in answers.iter().chain(&answers) {
+                    host.send(answer);
+                }
+                let (lines, status) = host.finish();
+
+                assert!(status.success(), "{lines:#?}");
+                let only = format!("{fresh} {new}");
+                assert_eq!(
+                    received(&sandbox, "acctB"),
+                    ["initialize", "user", only.as_str()],
+                    "{old} then {new}, the old one {stale}, first: {old_first}"
+                );
+                assert_eq!(received(&sandbox, "acctA"), ["initialize", "user"]);
+                assert_ne!(first, second);
+                let at = |line: &str| lines.iter().position(|l| parsed(l) == parsed(line));
+                let withdrawn = at(&cancels(&first));
+                assert!(withdrawn.is_some(), "{lines:#?}");
+                assert!(withdrawn < at(&asks(&second)), "{lines:#?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_permission_answer_sent_during_a_switch_reaches_no_other_account() {
+    let sandbox = Sandbox::new("permission-during-switch");
+    sandbox.set_script("acctB", &[asks("same")]);
+    let (mut host, open) = held_switch(&sandbox, &[], &[asks("same")]);
+    let first = question(&mut host);
+    host.send(&decides(&first, "allow"));
+    std::fs::write(open, "").expect("let the switch go on");
+    let second = question(&mut host);
+    host.send(&decides(&second, "deny"));
+    host.finish();
+
+    assert_eq!(received(&sandbox, "acctB"), ["user", "deny same"]);
+    assert_eq!(received(&sandbox, ".claude"), ["user"]);
+    assert_ne!(first, second);
+}
+
+#[test]
+fn an_answer_reaches_only_a_question_the_cli_still_waits_on() {
+    let interrupt = control_request("stop", &serde_json::json!({"subtype": "interrupt"}));
+    for (name, script, answers, expected) in [
+        (
+            "both open, the last one answered first",
+            vec![asks("a"), asks("b")],
+            [(1, "deny"), (0, "allow"), (1, "allow"), (0, "deny")],
+            &["deny b", "allow a"][..],
+        ),
+        (
+            "the first one cancelled, then another under its id",
+            vec![asks("a"), cancels("a"), asks("a")],
+            [(0, "allow"), (1, "deny"), (0, "allow"), (1, "allow")],
+            &["deny a"],
+        ),
+        (
+            "another under the id of one that got no answer",
+            vec![asks("a"), asks("a")],
+            [(0, "allow"), (0, "allow"), (1, "deny"), (1, "allow")],
+            &["deny a"],
+        ),
+        (
+            "both cancelled",
+            vec![asks("a"), asks("b"), cancels("b"), cancels("a")],
+            [(0, "allow"), (1, "allow"), (1, "deny"), (0, "deny")],
+            &[],
+        ),
+    ] {
+        let sandbox = Sandbox::new("open-question");
+        sandbox.write_config(&["acctA"]);
+        sandbox.set_script("acctA", &script);
+        let mut host = start(&sandbox);
+        let ids = [question(&mut host), question(&mut host)];
+        if script.last() == Some(&cancels("a")) {
+            host.read_until("the last cancellation", |line| {
+                parsed(line) == parsed(&cancels(&ids[0]))
+            });
+        }
+        host.send(&interrupt);
+        host.read_until_type("control_response");
+        for (at, behavior) in answers {
+            host.send(&decides(&ids[at], behavior));
+        }
+        host.finish();
+
+        let got = received(&sandbox, "acctA");
+        assert_eq!(got[..3], ["initialize", "user", "interrupt"], "{name}");
+        assert_eq!(got[3..], *expected, "{name}");
+        assert_ne!(ids[0], ids[1], "{name}");
+    }
 }
 
 #[test]

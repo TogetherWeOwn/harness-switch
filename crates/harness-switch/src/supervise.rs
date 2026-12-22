@@ -1341,6 +1341,40 @@ mod tests {
     }
 
     #[test]
+    fn after_a_move_only_an_answer_to_an_open_question_goes_on() {
+        let switching = crate::claude::ADAPTER.switching.as_ref();
+        let switching = switching.expect("claude can switch");
+        let answer = |ids: &[u8]| {
+            let head = br#"{"type":"control_response","response":{"response":{"behavior":"allow","#;
+            [&head[..], ids, b"}}\n"].concat()
+        };
+        let mut link = Link::new(None);
+        link.questions.open("open", switching.new_id);
+        for moved in [false, true] {
+            link.moved = moved;
+            for ids in [
+                &br#""x":1},"request_id":"old""#[..],
+                br#""x":1}"#,
+                br#""x":1},"request_id":7"#,
+                br#""x":1},"request_id":"\ud800""#,
+                br#""x":"\ud800"},"request_id":"old""#,
+                b"\"x\":\"\xff\"},\"request_id\":\"old\"",
+                br#""x":1},"request_id":"open","request_id":"old""#,
+                br#""x":1,"request_id":"open"}},"request_id":"open","y":{"z":{}"#,
+            ] {
+                let shown = String::from_utf8_lossy(ids).into_owned();
+                let gone = link.for_cli(switching, answer(ids)).is_none();
+                assert_eq!(gone, moved, "{shown}");
+            }
+        }
+        let bad_byte = answer(b"\"x\":\"\xff\"},\"request_id\":\"open\"");
+        let line = link.for_cli(switching, bad_byte.clone());
+        let read = String::from_utf8_lossy(&bad_byte).into_owned();
+        assert_eq!(line.map(|line| line.bytes), Some(read.into_bytes()));
+        assert!(link.for_cli(switching, bad_byte).is_none());
+    }
+
+    #[test]
     fn replay_log_keeps_accepted_and_open_requests_in_the_order_the_host_sent_them() {
         let mut log = ReplayLog::default();
         for (slot, id) in [
