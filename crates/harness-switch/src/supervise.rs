@@ -120,13 +120,13 @@ struct HostLine {
 struct Link {
     /// The current CLI's stdin, until that CLI has everything or takes no more.
     input: Option<Arc<Input>>,
-    /// What the current CLI gets before the host's next line.
-    replaying: Vec<u8>,
-    /// What it gets after its setup, until it has accepted that. Up to then it gets nothing that could start a turn.
-    after_setup: Option<Vec<u8>>,
-    /// The host line on its way to the current CLI.
+    /// The lines the current CLI gets before the host's next one. The replay log has them.
+    replaying: VecDeque<Vec<u8>>,
+    /// The lines it gets after its setup, until it has accepted that. Up to then it gets nothing that could start a turn.
+    after_setup: Option<Vec<Vec<u8>>>,
+    /// The line on its way to the current CLI.
     next: Option<HostLine>,
-    /// How much of `next`, or while there is none of `replaying`, the current CLI has.
+    /// How much of `next` the current CLI has.
     sent: usize,
     /// The host's further lines: one at most, unless the current CLI has yet to accept its setup.
     waiting: VecDeque<HostLine>,
@@ -233,21 +233,25 @@ impl Link {
         self.ahead = 0;
     }
 
+    /// The next line the current CLI may have.
+    fn pop(&mut self) -> Option<HostLine> {
+        let replayed = self.replaying.pop_front().map(|bytes| HostLine {
+            bytes,
+            replay: Replay::No,
+            recorded: true,
+        });
+        replayed
+            .or_else(|| self.answers.pop_front())
+            .or_else(|| match self.after_setup {
+                Some(_) => None,
+                None => self.waiting.pop_front(),
+            })
+    }
+
     /// Writes as much as the current CLI has room for, or closes its stdin when the host is done.
     fn write(&mut self, input: &Input) -> io::Result<()> {
-        if self.next.is_none() && !self.replaying.is_empty() {
-            self.sent += input.write(&self.replaying[self.sent..])?;
-            if self.sent == self.replaying.len() {
-                self.replaying = Vec::new();
-                self.sent = 0;
-            }
-            return Ok(());
-        }
         if self.next.is_none() {
-            self.next = self.answers.pop_front();
-        }
-        if self.next.is_none() && self.after_setup.is_none() {
-            self.next = self.waiting.pop_front();
+            self.next = self.pop();
         }
         let Some(next) = &mut self.next else {
             self.input = None;
@@ -284,7 +288,7 @@ impl Link {
             self.waiting.push_front(line);
         }
         self.answers.clear();
-        self.replaying = Vec::new();
+        self.replaying.clear();
         self.sent = 0;
     }
 }
@@ -389,7 +393,7 @@ pub fn run(
     let shared = Arc::new(Shared {
         link: Mutex::new(Link {
             input: Some(spawned.stdin),
-            replaying: Vec::new(),
+            replaying: VecDeque::new(),
             after_setup: None,
             next: None,
             sent: 0,
@@ -765,19 +769,18 @@ impl<'a> Supervisor<'a> {
         };
 
         let mut replayed = HashMap::new();
-        let mut setup = Vec::new();
+        let mut setup = VecDeque::new();
         for entry in &link.replay.entries {
             if entry.answered {
                 replayed.insert(entry.request_id.clone(), entry.left_out.clone());
-                setup.extend((self.switching.reopen)(&entry.line, &session));
+                setup.push_back((self.switching.reopen)(&entry.line, &session));
             } else {
-                setup.extend(&entry.line);
+                setup.push_back(entry.line.clone());
             }
         }
-        let mut turn = (self.switching.continue_line)(&session);
-        for (_, line) in &link.replay.pending {
-            turn.extend(line);
-        }
+        let mut turn = vec![(self.switching.continue_line)(&session)];
+        turn.extend(link.replay.pending.iter().map(|(_, line)| line.clone()));
+        turn.retain(|line| !line.is_empty());
         link.replaying = setup;
         link.after_setup = Some(turn);
         if replayed.is_empty() {
