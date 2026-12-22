@@ -503,6 +503,8 @@ fn agy_conversations(home: &Path) -> i32 {
 /// them for a prompt, and again once the next line is there, which it never looks at either. `stuck` answers nothing.
 /// `asking` answers `authenticate` once the host has filled in a form about it, or fails it once the host cancels
 /// either.
+/// `scripted` answers only what its script says. Line n of the script is for when it has read n lines, and names the
+/// lines to answer and how, such as `4 ok, 3 refused`.
 /// `consulting <id>` asks for a permission under that id in every prompt, ends the prompt with the host's choice, and
 /// cancels both once the host cancels the prompt. It fails `session/list` with the quota error.
 /// `deaf` leaves each prompt and `session/list` open until the host cancels or closes something. Then the last one fails with
@@ -512,10 +514,29 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
     let mut input = io::stdin().lock();
     let mut prompt = serde_json::Value::Null;
     let mut cancelled = false;
+    let mut ids = Vec::new();
     while let Some(Ok(line)) = input.by_ref().lines().next() {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
         let id = request["id"].clone();
+        ids.push(id.clone());
+        if behavior_of(name, dir) == "scripted" {
+            let script = script_of(name, dir).unwrap_or_default();
+            let answers = script.lines().nth(ids.len() - 1).unwrap_or_default();
+            for (number, how) in answers.split(", ").filter_map(|it| it.split_once(' ')) {
+                let id = &ids[number.parse::<usize>().expect("a line number") - 1];
+                let message = if how == "quota" { AGY_LIMIT } else { how };
+                let (key, end) = match how {
+                    "ok" => ("result", serde_json::json!({})),
+                    _ => (
+                        "error",
+                        serde_json::json!({"code": -32603, "message": message}),
+                    ),
+                };
+                emit(&serde_json::json!({"jsonrpc": "2.0", "id": id, key: end}).to_string());
+            }
+            continue;
+        }
         let unanswered = match behavior_of(name, dir).as_str() {
             "stuck" => true,
             "limited" => id == "open" || id == "open too",

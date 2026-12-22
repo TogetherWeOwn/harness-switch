@@ -764,6 +764,109 @@ fn an_ordinary_acp_request_gets_one_reply_and_runs_once_wherever_the_session_goe
     }
 }
 
+#[cfg(target_os = "linux")]
+const MODE: &str = "session/set_mode";
+#[cfg(target_os = "linux")]
+const PROMPT: &str = "session/prompt";
+
+/// `acctA` accepts requests 1 to 3, the third for a model. It leaves 4 open and answers 5, a `method`, with the quota
+/// error. Each account in `later` has a script from the end of its setup on. If the first has two lines, the host cancels 5
+/// in between. The host closes its input right after its last line and gets `end` as the replies to 4 and 5, in that order,
+/// also when it uses the ids of 1 and 3 again for them. Only a `code` of 1 tells of a move that failed.
+#[cfg(target_os = "linux")]
+fn check_replies(method: &str, later: &[&[&str]], end: [&str; 2], code: i32) {
+    for ids in [[1, 2, 3, 4, 5], [1, 2, 3, 1, 3]] {
+        let sandbox = sandbox("agy-acp-replies");
+        sandbox.write_config(&["acctA", "acctB", "acctC"]);
+        let script = |account: &str, lines: &[&str]| {
+            sandbox.set_behavior(account, "scripted");
+            sandbox.set_script(account, &[lines.join("\n")]);
+        };
+        script("acctA", &["1 ok", "2 ok", "3 ok", "", "5 quota"]);
+        // A later account gets a prompt only after its setup.
+        let setup = if method == PROMPT { 4 } else { 5 };
+        for (account, lines) in ["acctB", "acctC"].into_iter().zip(later) {
+            script(account, &[&vec![""; setup - 1], *lines].concat());
+        }
+        let mut command = sandbox.wrapper(&[]);
+        command.args(["agy", "acp"]);
+        let mut host = Host::start(command);
+        let first = ["initialize", "session/load", "session/set_model"];
+        let methods = [&first[..], &["authenticate", method]].concat();
+        for (id, method) in ids.into_iter().zip(methods) {
+            host.send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"sessionId":"{CONVERSATION}"}}}}"#
+            ));
+            if first.contains(&method) {
+                host.read_until("the first account", |line| id_of(line) == id);
+            }
+        }
+        if setup == 5 && later[0].len() == 2 {
+            host.read_until("the reply to 4", |line| id_of(line) == ids[3]);
+            host.send(&cancel(&ids[4].to_string()));
+        }
+        let (lines, status) = host.finish();
+
+        let replied = ["1 ok", "2 ok", "3 ok", end[0], end[1]].map(|reply| {
+            let (number, end) = reply.split_once(' ').expect("a number and an end");
+            let number: usize = number.parse().expect("a number");
+            (ids[number - 1].into(), end)
+        });
+        let case = format!("{method} {later:?} {ids:?} {lines:#?}");
+        assert_eq!(replies(&lines), replied, "{case}");
+        assert_eq!(lines.len(), replied.len(), "{case}");
+        assert_eq!(status.code(), Some(code), "{case}");
+        let failed = sandbox.decision_log().contains("resume-failed");
+        assert_eq!(failed, code == 1, "{case}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_limit_answers_an_acp_request_only_if_the_account_that_fails_its_setup_did_not() {
+    for (method, next, end) in [
+        (MODE, &["4 ok, 3 refused, 5 ok"][..], ["4 ok", "5 quota"]),
+        (MODE, &["3 refused, 5 ok"], ["4 lost", "5 quota"]),
+        (PROMPT, &["4 ok, 3 refused"], ["4 ok", "5 quota"]),
+        (MODE, &["4 ok", "3 refused"], ["4 ok", "5 refused"]),
+        (
+            MODE,
+            &["4 ok", "5 refused, 3 refused"],
+            ["4 ok", "5 refused"],
+        ),
+        (MODE, &["4 ok, 5 ok, 3 refused"], ["4 ok", "5 ok"]),
+        (MODE, &["5 ok, 3 refused"], ["5 ok", "4 lost"]),
+        (MODE, &["5 refused, 3 refused"], ["5 refused", "4 lost"]),
+    ] {
+        check_replies(method, &[next], end, 1);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_limit_answers_no_acp_request_once_an_account_took_the_setup() {
+    let all = "1 ok, 2 ok, 3 ok, 4 ok, 5 ok";
+    let prompt = &["1 ok, 2 ok, 3 ok, 4 ok", "5 ok"];
+    check_replies(PROMPT, &[prompt], ["4 ok", "5 ok"], 0);
+    check_replies(MODE, &[&[all]], ["4 ok", "5 ok"], 0);
+    let model_last = &["5 ok, 4 ok, 1 ok, 2 ok, 3 ok"];
+    check_replies(MODE, &[model_last], ["5 ok", "4 ok"], 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_limit_answers_an_acp_request_only_if_neither_later_account_did() {
+    let all = "1 ok, 2 ok, 3 ok, 4 ok, 5 ok";
+    for (next, last, end, code) in [
+        ("5 quota", "3 refused", ["4 lost", "5 quota"], 1),
+        ("4 ok, 5 quota", "5 ok, 3 refused", ["4 ok", "5 ok"], 1),
+        ("4 ok, 5 ok, 3 quota", "3 refused", ["4 ok", "5 ok"], 1),
+        ("4 ok, 5 ok, 3 quota", all, ["4 ok", "5 ok"], 0),
+    ] {
+        check_replies(MODE, &[&[next], &[last]], end, code);
+    }
+}
+
 /// `acctA` opens `CONVERSATION` and then `LATER`, and hits its limit in a prompt for the first. `acctB` takes over as
 /// `next` says and shows `script` instead of an answer to the prompt, if there is one. Checks the `reply` to the prompt
 /// `id` and whose the sessions are. `LATER` always belongs to `acctB`.
