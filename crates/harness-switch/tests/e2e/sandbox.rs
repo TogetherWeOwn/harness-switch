@@ -261,6 +261,19 @@ impl Host {
         stdin.flush().expect("flush");
     }
 
+    /// Sends from another thread and then closes, so a wrapper that stops reading fails the next `read_until` instead of
+    /// holding the test here.
+    pub fn send_all_and_close(&mut self, lines: Vec<String>) {
+        let mut stdin = self.stdin.take().expect("stdin open");
+        thread::spawn(move || {
+            for line in lines {
+                if writeln!(stdin, "{line}").is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     pub fn read_until_type(&mut self, kind: &str) {
         self.read_until(&format!("`type` {kind}"), |line| type_of(line) == kind);
     }
@@ -295,7 +308,15 @@ impl Host {
             self.seen.push(line);
         }
         let status = self.child.wait().expect("wait for wrapper");
-        (self.seen, status)
+        (std::mem::take(&mut self.seen), status)
+    }
+}
+
+impl Drop for Host {
+    /// A failed test leaves no wrapper behind, not even one that hangs.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

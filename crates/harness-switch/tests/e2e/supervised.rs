@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use harness_switch::sessions::Sessions;
 use serde_json::Value;
 
@@ -205,34 +207,92 @@ fn control_request(id: &str, request: &Value) -> String {
     serde_json::json!({"type": "control_request", "request_id": id, "request": request}).to_string()
 }
 
-#[test]
-fn a_host_line_sent_during_a_switch_reaches_the_new_account() {
-    let sandbox = Sandbox::new("during-switch");
-    // The first start on an added account asks the CLI for its version, which holds this switch open.
+/// Starts a session on the user's own account, sends `history`, and returns once a limit has the switch to `acctB`
+/// under way. The first start on an added account asks the CLI for its version, so the switch waits until the
+/// returned file exists.
+fn held_switch(sandbox: &Sandbox, history: &[String]) -> (Host, PathBuf) {
     let own = sandbox.home.join(".claude");
     sandbox.write_config(&[own.to_str().expect("utf-8"), "acctB"]);
-    sandbox.set_behavior(".claude", "limited");
+    sandbox.set_script(
+        ".claude",
+        &[REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of),
+    );
     let gate = sandbox.root.join("version");
     let mut command = sandbox.wrapper(&[]);
     command
         .args(sandbox.stream_args())
         .env("FAKE_VERSION_GATE", &gate);
     let mut host = Host::start(command);
+    for request in history {
+        host.send(request);
+        host.read_until_type("control_response");
+    }
     host.send(&user_message("Reply with just: ok"));
     let asked = (0..1000).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(10));
         gate.with_extension("asked").exists()
     });
     assert!(asked, "{}", sandbox.decision_log());
+    (host, gate.with_extension("open"))
+}
+
+#[test]
+fn a_host_line_sent_during_a_switch_reaches_the_new_account() {
+    let sandbox = Sandbox::new("during-switch");
+    let (mut host, open) = held_switch(&sandbox, &[]);
     let late = user_message("Reply with just: late");
     host.send(&late);
-    std::fs::write(gate.with_extension("open"), "").expect("open the gate");
+    std::fs::write(open, "").expect("let the switch go on");
     host.read_until_type("result");
     host.read_until_type("result");
     host.finish();
     let b_stdin = sandbox.fake_note("acctB.stdin");
     assert_eq!(b_stdin.lines().last(), Some(late.as_str()), "{b_stdin}");
     assert!(!sandbox.fake_note(".claude.stdin").contains(&late));
+}
+
+#[test]
+fn a_switch_and_the_host_can_each_send_more_than_the_pipes_hold() {
+    let sandbox = Sandbox::new("long-replay");
+    // The id is 1,000 digits long and comes back in the answer, so 300 requests overfill the pipes both ways.
+    let settings = |ids: std::ops::Range<usize>| -> Vec<_> {
+        let high = serde_json::json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "high"}});
+        ids.map(|id| control_request(&format!("{id:01000}"), &high))
+            .collect()
+    };
+    let (mut host, open) = held_switch(&sandbox, &settings(0..300));
+    let mut late = settings(300..600);
+    late.push(user_message("late"));
+    host.send_all_and_close(late);
+    std::fs::write(open, "").expect("let the switch go on");
+    host.read_until_type("result");
+    host.read_until_type("result");
+    let (lines, status) = host.wait();
+
+    assert_eq!(status.code(), Some(0));
+    let id = |id: &Value| id.as_str().and_then(|id| id.parse::<usize>().ok());
+    let answered: Vec<_> = lines
+        .iter()
+        .filter(|line| type_of(line) == "control_response")
+        .map(|line| id(&parsed(line)["response"]["request_id"]))
+        .collect();
+    assert_eq!(answered, (0..600).map(Some).collect::<Vec<_>>());
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    let (requests, turns): (Vec<_>, Vec<_>) = b_stdin
+        .lines()
+        .map(parsed)
+        .enumerate()
+        .partition(|(_, line)| line["type"] == "control_request");
+    let requests: Vec<_> = requests
+        .iter()
+        .map(|(_, line)| id(&line["request_id"]))
+        .collect();
+    assert_eq!(requests, (0..600).map(Some).collect::<Vec<_>>());
+    let turns: Vec<_> = turns
+        .iter()
+        .map(|(at, line)| (*at, line["message"]["content"].as_str()))
+        .collect();
+    assert_eq!(turns, [(300, Some("continue")), (601, Some("late"))]);
 }
 
 #[test]
