@@ -204,6 +204,8 @@ fn with_newline(line: &[u8]) -> Vec<u8> {
 fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
     let mut input = io::stdin().lock();
     loop {
+        // Reading no further makes the host wait, as a CLI that does not read would.
+        drop(shared.wait_while(|link| link.next.is_some()));
         let mut line = Vec::new();
         if !matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
@@ -213,8 +215,7 @@ fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
             bytes: line.into(),
             handed_over: false,
         };
-        // Reading no further makes the host wait, as a CLI that does not read would.
-        shared.wait_while(|link| link.next.is_some()).next = Some(next);
+        lock(&shared.link).next = Some(next);
         shared.changed.notify_all();
     }
     lock(&shared.link).host_closed = true;
