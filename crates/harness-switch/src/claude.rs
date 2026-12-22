@@ -58,6 +58,8 @@ pub static ADAPTER: Adapter = Adapter {
         reopen: |line, _| line.to_vec(),
         chosen_model,
         unanswered,
+        // `replay` tells of no cancellation.
+        cancelled: |_, _| Vec::new(),
     }),
     usage_args: None,
 };
@@ -380,6 +382,7 @@ fn replay(line: &[u8]) -> Replay {
             return Replay::Once {
                 request_id,
                 opens: Opens::Nothing,
+                cancels: None,
             };
         }
     };
@@ -1045,7 +1048,8 @@ mod tests {
             replay(interrupt),
             Replay::Once {
                 request_id: "r3".to_owned(),
-                opens: Opens::Nothing
+                opens: Opens::Nothing,
+                cancels: None,
             }
         );
         let user = br#"{"type":"user","message":{"role":"user","content":"control_request, control_response"}}"#;

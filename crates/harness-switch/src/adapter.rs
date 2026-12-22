@@ -108,17 +108,24 @@ pub enum Replay {
     Once {
         request_id: String,
         opens: Opens,
+        cancels: Option<Cancels>,
     },
-    /// It cancels the open request with this id.
-    Cancel {
-        request_id: String,
-    },
+    Cancel(Cancels),
     /// The host's answer to a question of the CLI's. A CLI may need it before it answers its setup.
     Answer {
         /// The question's id, for a CLI whose questions `Signal::Asks` tells of.
         id: Option<String>,
     },
     No,
+}
+
+/// What a line of the host cancels.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cancels {
+    /// The open request with this id.
+    Request(String),
+    /// Every prompt of this session so far.
+    Session(String),
 }
 
 /// Which session a request opens once the CLI accepts it.
@@ -142,13 +149,21 @@ impl Opens {
 }
 
 impl Replay {
+    pub fn cancels(&self) -> Option<&Cancels> {
+        match self {
+            Self::Cancel(cancels) => Some(cancels),
+            Self::Once { cancels, .. } => cancels.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The id the CLI's answer will have.
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::Keep { request_id, .. }
             | Self::Pending { request_id, .. }
             | Self::Once { request_id, .. } => Some(request_id),
-            Self::Cancel { .. } | Self::Answer { .. } | Self::No => None,
+            Self::Cancel(_) | Self::Answer { .. } | Self::No => None,
         }
     }
 }
@@ -182,6 +197,9 @@ pub struct Switching {
     pub chosen_model: fn(&[u8], Option<String>) -> Option<String>,
     /// The error the host gets for the request with this id when no child is left to answer it.
     pub unanswered: fn(&str) -> Vec<u8>,
+    /// The answer to the request with this id when the host cancelled it and no child will answer it. The flag tells a
+    /// prompt from any other request.
+    pub cancelled: fn(&str, bool) -> Vec<u8>,
 }
 
 /// What such an error says.

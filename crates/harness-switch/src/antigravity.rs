@@ -23,7 +23,7 @@ use std::time::Duration;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, HomeVia, Opens, Replay, Signal, Switching, UNANSWERED};
+use crate::adapter::{Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching, UNANSWERED};
 use crate::rewrite::{LazyView, Line, entries, field, items, string, string_field};
 use crate::usage::{UsageUpdate, Window};
 use crate::{clock, proc};
@@ -61,6 +61,7 @@ pub static ADAPTER: Adapter = Adapter {
         // Its windows are not per model, so the model never changes the ranking.
         chosen_model: |_, model| model,
         unanswered,
+        cancelled,
     }),
     usage_args: Some(&["usage", "--json"]),
 };
@@ -488,12 +489,14 @@ fn replay(line: &[u8]) -> Replay {
     let method = message.get("method").and_then(|method| string(method));
     let params = message.get("params");
     let Some(id) = message.get("id").and_then(|id| id_text(id)) else {
-        let named = || id_text(field(params?, "requestId")?);
-        let cancels = method.as_deref() == Some(CANCEL);
-        return match cancels.then(named).flatten() {
-            Some(request_id) => Replay::Cancel { request_id },
-            None => Replay::No,
+        let cancels = match method.as_deref() {
+            Some(CANCEL) => params
+                .and_then(|params| id_text(field(params, "requestId")?))
+                .map(Cancels::Request),
+            Some("session/cancel") => session_in(params).map(Cancels::Session),
+            _ => None,
         };
+        return cancels.map_or(Replay::No, Replay::Cancel);
     };
     let Some(method) = method.as_deref() else {
         return Replay::Answer { id: Some(id) };
@@ -522,7 +525,13 @@ fn replay(line: &[u8]) -> Replay {
             } else {
                 Opens::Nothing
             };
-            return Replay::Once { request_id, opens };
+            // ACP has it cancel the work of the session, as `session/cancel` does.
+            let closed = names.filter(|_| method == "session/close");
+            return Replay::Once {
+                request_id,
+                opens,
+                cancels: closed.map(Cancels::Session),
+            };
         }
     };
     // `session/load` and `session/resume` name the session they open, and their answers do not. With `session/new` it
@@ -619,6 +628,17 @@ fn unanswered(id: &str) -> Vec<u8> {
     let message = Value::from(UNANSWERED);
     let error = format!(r#"{{"code":-32603,"message":{message}}}"#);
     format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{error}}}\n").into_bytes()
+}
+
+/// ACP wants a prompt that was cancelled, in whatever way, to end with this stop reason. A host may show an error to the
+/// user.
+fn cancelled(id: &str, prompt: bool) -> Vec<u8> {
+    let outcome = if prompt {
+        r#""result":{"stopReason":"cancelled"}"#
+    } else {
+        r#""error":{"code":-32800,"message":"Request cancelled"}"#
+    };
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},{outcome}}}\n").into_bytes()
 }
 
 /// The window a Gemini bucket counts toward, which gates `agy`'s default models. Other buckets are not ranked on.
@@ -973,15 +993,38 @@ mod tests {
             )),
             Replay::Once {
                 request_id: "6".to_owned(),
-                opens: Opens::Nothing
+                opens: Opens::Nothing,
+                cancels: None,
             }
         );
-        assert_eq!(
-            replay(&line(
-                r#"{"jsonrpc":"2.0","method":"session/cancel","params":{}}"#
-            )),
-            Replay::No
-        );
+        for (cancel, replayed) in [
+            (
+                r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"n"}}"#,
+                Replay::Cancel(Cancels::Request(r#""n""#.to_owned())),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}"#,
+                Replay::Cancel(Cancels::Session("s".to_owned())),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":8,"method":"session/close","params":{"sessionId":"s"}}"#,
+                Replay::Once {
+                    request_id: "8".to_owned(),
+                    opens: Opens::Nothing,
+                    cancels: Some(Cancels::Session("s".to_owned())),
+                },
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":null}}"#,
+                Replay::No,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"session/cancel","params":{}}"#,
+                Replay::No,
+            ),
+        ] {
+            assert_eq!(replay(&line(cancel)), replayed);
+        }
         assert_eq!(
             replay(&line(r#"{"jsonrpc":"2.0","id":9,"result":{"outcome":{}}}"#)),
             Replay::Answer {
@@ -1025,8 +1068,6 @@ mod tests {
         }
         assert_eq!(new_id(r#""9""#, 1), r#""harness-switch-1""#);
         let cancel = br#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"n"}}"#;
-        let request_id = r#""n""#.to_owned();
-        assert_eq!(replay(cancel), Replay::Cancel { request_id });
         // From the CLI, a cancellation names a question of its own.
         let id = r#""n""#.to_owned();
         assert_eq!(classify(cancel), Signal::Withdraws { id });
