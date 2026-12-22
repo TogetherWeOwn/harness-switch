@@ -440,6 +440,67 @@ fn requests_open_at_a_switch_are_answered_by_the_new_account() {
 }
 
 #[test]
+fn the_host_gets_each_answer_once_from_an_account_that_repeats_its_answers() {
+    let sandbox = Sandbox::new("repeated-answers");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "limited");
+    sandbox.set_behavior("acctB", "repeating");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.read_until_type("control_response");
+    // The host may use an id again once it has the answer.
+    let again = |settings: Value| {
+        let request = serde_json::json!({"subtype": "apply_flag_settings", "settings": settings});
+        control_request("again", &request)
+    };
+    for settings in [
+        serde_json::json!({"effortLevel": "low"}),
+        serde_json::json!({"language": "english"}),
+    ] {
+        host.send(&again(settings));
+        host.read_until_type("control_response");
+    }
+    // The old account never answers this one.
+    let mode = serde_json::json!({"subtype": "set_permission_mode", "mode": "plan"});
+    host.send(&control_request("open", &mode));
+    host.send(&user_message("Reply with just: ok"));
+    host.read_until_type("result");
+    host.send(&again(serde_json::json!({"effortLevel": "high"})));
+    host.read_until_type("control_response");
+    let (lines, _) = host.finish();
+
+    let answered: Vec<_> = lines
+        .iter()
+        .filter(|line| type_of(line) == "control_response")
+        .map(|line| parsed(line)["response"]["request_id"].clone())
+        .collect();
+    assert_eq!(
+        answered,
+        ["zm3zhbwdpx", "again", "again", "open", "again"],
+        "{lines:#?}"
+    );
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    let requests: Vec<_> = b_stdin
+        .lines()
+        .map(|line| parsed(line)["request_id"].clone())
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            "zm3zhbwdpx".into(),
+            "again".into(),
+            "again".into(),
+            "open".into(),
+            Value::Null,
+            "again".into()
+        ],
+        "{b_stdin}"
+    );
+}
+
+#[test]
 fn an_account_one_model_used_up_takes_the_session_back_for_another_model() {
     let sandbox = Sandbox::new("model-limit");
     sandbox.write_config(&["acctA", "acctB"]);

@@ -12,7 +12,8 @@
 //! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
 //! `<name>.left`), `stuck` (the same, but at `initialize`), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
 //! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation;
-//! `refusing` refuses every permission mode, every MCP server and the request `open`; `asking` asks the host something before it answers
+//! `refusing` refuses every permission mode, every MCP server and the request `open`; `repeating` gives each of its answers
+//! twice until its first turn; `asking` asks the host something before it answers
 //! `initialize` and takes the next line as the answer. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
@@ -182,6 +183,7 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         eprintln!("No conversation found with session ID: {session}");
         return 1;
     }
+    let mut copies = if behavior == "repeating" { 2 } else { 1 };
     let mut input = io::stdin().lock();
     while let Some(Ok(line)) = input.by_ref().lines().next() {
         append(&dir.join(format!("{name}.stdin")), &line);
@@ -216,10 +218,12 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 }
                 _ => {}
             }
-            emit(
-                &serde_json::json!({"type": "control_response", "response": response}).to_string(),
-            );
+            let answer = serde_json::json!({"type": "control_response", "response": response});
+            for _ in 0..copies {
+                emit(&answer.to_string());
+            }
         } else if line.contains(r#""type":"user""#) {
+            copies = 1;
             if let Some(config) = env::var_os("CLAUDE_CONFIG_DIR")
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from)

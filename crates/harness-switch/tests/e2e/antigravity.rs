@@ -580,11 +580,25 @@ fn a_loaded_acp_session_moves_and_a_later_turn_can_go_back() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_acp_session_the_next_account_cannot_resume_keeps_its_owner_and_ends_with_the_limit() {
-    // The old account never answers the second one, so the host gets the new account's refusal.
-    for load in [serde_json::json!(1), serde_json::json!("open")] {
+    const OTHER: &str = "0b0e2f7c-3c1d-4b43-9a57-1f0a5c2f9d11";
+    // The old account never answers the load `open`, so the host gets the new account's refusal. In the last case the new
+    // account can resume the first session, but the prompt is for the other one.
+    for (loads, next, prompted) in [
+        (vec![(1.into(), CONVERSATION)], "refusing", CONVERSATION),
+        (
+            vec![("open".into(), CONVERSATION)],
+            "refusing",
+            CONVERSATION,
+        ),
+        (
+            vec![(1.into(), CONVERSATION), ("open".into(), OTHER)],
+            "ok",
+            OTHER,
+        ),
+    ] {
         let sandbox = sandbox("agy-acp-refused");
         sandbox.set_behavior("acctA", "limited");
-        sandbox.set_behavior("acctB", "refusing");
+        sandbox.set_behavior("acctB", next);
         let mut command = sandbox.wrapper(&[]);
         command.args(["agy", "acp"]);
         let mut host = Host::start(command);
@@ -593,28 +607,33 @@ fn an_acp_session_the_next_account_cannot_resume_keeps_its_owner_and_ends_with_t
                 .get(CONVERSATION)
                 .map(|binding| binding.account.to_string())
         };
-        // As in the ACP schema, the answer names no session.
-        host.send(&format!(
-            r#"{{"jsonrpc":"2.0","id":{load},"method":"session/load","params":{{"sessionId":"{CONVERSATION}","cwd":"/w","mcpServers":[]}}}}"#
-        ));
+        let mut answered = Vec::new();
         let mut bound = None;
-        if load == 1 {
-            host.read_until("the load's answer", |line| id_of(line) == 1);
-            bound = Some("acctA");
+        for (id, session) in loads {
+            // As in the ACP schema, the answer names no session.
+            host.send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"session/load","params":{{"sessionId":"{session}","cwd":"/w","mcpServers":[]}}}}"#
+            ));
+            if id == 1 {
+                host.read_until("the load's answer", |line| id_of(line) == 1);
+                bound = Some("acctA");
+            }
+            answered.push((id, false));
         }
         assert_eq!(owner().as_deref(), bound);
         host.send(&format!(
-            r#"{{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{{"sessionId":"{CONVERSATION}","prompt":[]}}}}"#
+            r#"{{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{{"sessionId":"{prompted}","prompt":[]}}}}"#
         ));
         host.read_until("the prompt's answer", |line| id_of(line) == 2);
+        answered.push((2.into(), true));
         let (lines, status) = host.finish();
-        assert_eq!(status.code(), Some(1));
+        assert_eq!(status.code(), Some(1), "{lines:#?}");
         let answers: Vec<_> = lines
             .iter()
             .filter(|line| !id_of(line).is_null())
             .map(|line| (id_of(line), line.contains("exhausted your quota")))
             .collect();
-        assert_eq!(answers, [(load, false), (2.into(), true)], "{lines:#?}");
+        assert_eq!(answers, answered, "{lines:#?}");
         assert!(!sandbox.fake_note("acctB.stdin").contains("session/prompt"));
         assert_eq!(owner().as_deref(), bound);
     }
