@@ -274,9 +274,19 @@ fn a_host_line_the_old_cli_has_only_the_start_of_goes_to_the_new_account_once() 
     fn large_mode(note: &str) -> String {
         mode("large", note)
     }
+    fn large_interrupt(note: &str) -> String {
+        control_request(
+            "large",
+            &serde_json::json!({"subtype": "interrupt", "note": note}),
+        )
+    }
     // One byte more than the old CLI reads at once and its pipe then holds, so only the last byte is missing.
     let length = if cfg!(windows) { 12288 } else { 8192 } + 65536 + 1;
-    for line in [user_message as fn(&str) -> String, large_mode] {
+    for line in [
+        user_message as fn(&str) -> String,
+        large_mode,
+        large_interrupt,
+    ] {
         let large = line(&"x".repeat(length - 1 - line("").len()));
         let after = mode("after", "");
         let sandbox = Sandbox::new("partway");
@@ -329,8 +339,12 @@ fn a_replay_cut_off_by_a_second_switch_ends_no_line_in_the_old_pipe() {
     let mut command = sandbox.wrapper(&[]);
     command.args(sandbox.stream_args());
     let mut host = Host::start(command);
-    let mut setup = vec![line_of(INITIALIZE)];
-    setup.extend(long_settings(0..300));
+    // It is longer than the old pipe holds, and its end is near enough to be in a write that waits at the second switch.
+    let note = "x".repeat(96 << 10);
+    let long = serde_json::json!({"subtype": "set_permission_mode", "mode": "plan", "note": note});
+    let long = control_request("long", &long);
+    let mut setup = vec![line_of(INITIALIZE), long.clone()];
+    setup.extend(long_settings(0..1));
     for request in &setup {
         host.send(request);
         host.read_until_type("control_response");
@@ -347,10 +361,9 @@ fn a_replay_cut_off_by_a_second_switch_ends_no_line_in_the_old_pipe() {
     std::fs::write(sandbox.fake_dir.join("drain"), "").expect("let the process read");
     let left = sandbox.fake_dir.join("acctB.left");
     assert!(comes_true(|| left.exists()), "the old stdin is still open");
-    // What was in the pipe at the switch stays there. Nothing that came later ends a line.
-    let in_pipe = 65536;
-    let last_end = sandbox.fake_note("acctB.left").rfind('\n');
-    assert!(last_end < Some(in_pipe), "{last_end:?}");
+    let left = sandbox.fake_note("acctB.left");
+    // So the old pipe has a part of that one line, whatever it holds, and nothing ended the line later.
+    assert!(!left.is_empty() && long.contains(&left), "{}", left.len());
     let (lines, status) = host.finish();
     assert_eq!(status.code(), Some(0));
     assert_eq!(count_type(&lines, "control_response"), setup.len());
@@ -437,6 +450,38 @@ fn requests_open_at_a_switch_are_answered_by_the_new_account() {
         ],
         "{b_stdin}"
     );
+}
+
+#[test]
+fn an_ordinary_request_open_at_a_switch_gets_one_error_and_runs_on_no_other_account() {
+    for (next, code) in [("ok", 0), ("missing", 1)] {
+        let sandbox = Sandbox::new("open-ordinary");
+        sandbox.write_config(&["acctA", "acctB"]);
+        sandbox.set_behavior("acctA", "limited");
+        sandbox.set_behavior("acctB", next);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args());
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.read_until_type("control_response");
+        let interrupt = control_request("open", &serde_json::json!({"subtype": "interrupt"}));
+        host.send(&interrupt);
+        host.send(&user_message("Reply with just: ok"));
+        host.read_until_type("control_response");
+        let (lines, status) = host.finish();
+
+        assert_eq!(status.code(), Some(code), "{lines:#?}");
+        let answers: Vec<_> = lines
+            .iter()
+            .filter(|line| type_of(line) == "control_response")
+            .collect();
+        assert_eq!(answers.len(), 2, "{lines:#?}");
+        let answer = &parsed(answers[1])["response"];
+        assert_eq!(answer["request_id"], "open");
+        assert_eq!(answer["subtype"], "error");
+        assert!(sandbox.fake_note("acctA.stdin").contains(&interrupt));
+        assert!(!sandbox.fake_note("acctB.stdin").contains("interrupt"));
+    }
 }
 
 #[test]

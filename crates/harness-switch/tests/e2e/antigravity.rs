@@ -676,6 +676,125 @@ fn a_refused_request_with_the_id_of_the_load_does_not_close_the_acp_session() {
     assert!(c_stdin.contains("session/resume"), "{c_stdin}");
 }
 
+/// How a reply ends the request: `ok`, `quota`, or `lost` when the wrapper says that no CLI is left to answer it.
+#[cfg(target_os = "linux")]
+fn replies(lines: &[String]) -> Vec<(serde_json::Value, &'static str)> {
+    let kind = |line: &str| match line {
+        line if line.contains("harness-switch") => "lost",
+        line if line.contains("exhausted your quota") => "quota",
+        line if line.contains("error") => "refused",
+        _ => "ok",
+    };
+    let answers = lines.iter().filter(|line| !id_of(line).is_null());
+    answers.map(|line| (id_of(line), kind(line))).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn owner(sandbox: &Sandbox, session: &str) -> Option<String> {
+    let binding =
+        harness_switch::sessions::Sessions::new(&sandbox.state, "antigravity").get(session);
+    binding.map(|binding| binding.account.to_string())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ordinary_acp_request_gets_one_reply_and_runs_once_wherever_the_session_goes() {
+    let list = |id: &str| {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"session/list","params":{{}}}}"#)
+    };
+    let load = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"session/load","params":{{"sessionId":"{CONVERSATION}","cwd":"/w","mcpServers":[]}}}}"#
+    );
+    let new =
+        r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#;
+    let moved = [
+        (1.into(), "ok"),
+        (1.into(), "quota"),
+        ("open".into(), "lost"),
+    ];
+    let moved_twice = [
+        (1.into(), "quota"),
+        ("open".into(), "lost"),
+        (serde_json::json!(2), "ok"),
+    ];
+    for opening in [&load, new] {
+        for (next, expected, last, code) in [
+            ("limited", [&moved[..], &moved_twice].concat(), "acctC", 0),
+            ("refusing", moved.to_vec(), "acctA", 1),
+            ("full", moved[..2].to_vec(), "acctA", 0),
+        ] {
+            let sandbox = sandbox("agy-acp-ordinary");
+            sandbox.write_config(&["acctA", "acctB", "acctC"]);
+            sandbox.set_behavior("acctA", "limited");
+            sandbox.set_behavior("acctB", next);
+            if next == "full" {
+                sandbox.seed("acctB", &[], Some(FAR_RESET));
+                sandbox.seed("acctC", &[], Some(FAR_RESET));
+            }
+            let mut command = sandbox.wrapper(&[]);
+            command.args(["agy", "acp"]);
+            let mut host = Host::start(command);
+            host.send(opening);
+            host.read_until("the session", |line| id_of(line) == 1);
+            // Each account that is `limited` leaves `open` without an answer. The id 1 is free again.
+            let mut lists = 0;
+            for _ in 0..if next == "limited" { 2 } else { 1 } {
+                host.send(&list("\"open\""));
+                host.send(&list("1"));
+                host.read_until("the quota error", |line| id_of(line) == 1);
+                lists += 2;
+            }
+            if next == "limited" {
+                host.send(&prompt("2"));
+                host.read_until("the prompt's answer", |line| id_of(line) == 2);
+            }
+            let (lines, status) = host.finish();
+
+            assert_eq!(status.code(), Some(code), "{lines:#?}");
+            assert_eq!(replies(&lines), expected, "{next} {lines:#?}");
+            let ran = |account: &str| {
+                let stdin = sandbox.fake_note(&format!("{account}.stdin"));
+                stdin.matches("session/list").count()
+            };
+            assert_eq!(ran("acctA") + ran("acctB") + ran("acctC"), lists);
+            assert_eq!(owner(&sandbox, CONVERSATION).as_deref(), Some(last));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_earlier_acp_session_changes_its_account_only_once_the_new_one_works_on_its_prompt() {
+    const LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
+    // `closing` takes the setup and stops with a part of the prompt, which fits in no pipe.
+    for (next, earlier, reply) in [("ok", "acctB", "ok"), ("closing", "acctA", "lost")] {
+        let sandbox = sandbox("agy-acp-earlier");
+        sandbox.set_behavior("acctA", "limited");
+        sandbox.set_behavior("acctB", next);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(["agy", "acp"]);
+        let mut host = Host::start(command);
+        for (id, session) in [("1", CONVERSATION), ("\"open\"", LATER)] {
+            host.send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"session/load","params":{{"sessionId":"{session}","cwd":"/w","mcpServers":[]}}}}"#
+            ));
+        }
+        let text = "x".repeat(1 << 20);
+        host.send(&prompt("2").replace("[]", &format!(r#"[{{"type":"text","text":"{text}"}}]"#)));
+        host.read_until("the prompt's answer", |line| id_of(line) == 2);
+        let (lines, _) = host.finish();
+
+        let expected = [
+            (1.into(), "ok"),
+            ("open".into(), "ok"),
+            (serde_json::json!(2), reply),
+        ];
+        assert_eq!(replies(&lines), expected);
+        assert_eq!(owner(&sandbox, CONVERSATION).as_deref(), Some(earlier));
+        assert_eq!(owner(&sandbox, LATER).as_deref(), Some("acctB"));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_prompt_a_limit_already_answered_is_not_sent_again_on_a_later_switch() {

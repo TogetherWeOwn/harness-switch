@@ -22,7 +22,7 @@
 //! every byte it writes to stdout in `<name>.out`.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
-//! `conversations list`, print mode and `acp`, where it can load one session only, and writes
+//! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
 //! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`.
 //! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
 //! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
@@ -45,8 +45,10 @@ const CODEX_EXEC_FAILED: &str = include_str!("../fixtures/codex_exec_turn_failed
 const AGY_USAGE: &str = include_str!("../fixtures/antigravity_usage.json");
 const AGY_RESULT_LIMIT: &str = include_str!("../fixtures/antigravity_result_limit.json");
 const AGY_RESULT_DISABLED: &str = include_str!("../fixtures/antigravity_result_disabled.json");
+const AGY_LIMIT: &str = "You have exhausted your quota on this model.";
 const AGY_FLAG: &str = "--app_data_dir=";
 const AGY_CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
+const AGY_LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
 
 fn emit(line: &str) {
     let mut out = io::stdout().lock();
@@ -459,8 +461,9 @@ fn agy_conversations(home: &Path) -> i32 {
 
 /// `agy acp`: answers every request. A prompt streams one update, then ends the turn, or with `limited` or `disabled`
 /// fails with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
-/// error, such as quota). `limited` never answers the id `open`. Only `session/new` answers with a session id, as in the
-/// ACP schema.
+/// error, such as quota). `limited` never answers the id `open` and fails `session/list` with the quota error too.
+/// `closing` answers the id `open`, shows an update of the first session and exits. Only `session/new` answers with a
+/// session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         append(&dir.join(format!("{name}.stdin")), &line);
@@ -472,10 +475,28 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
         let reply = |result: serde_json::Value| {
             emit(&serde_json::json!({"jsonrpc": "2.0", "result": result, "id": id}).to_string());
         };
+        let update = |session: &serde_json::Value, text: &str| {
+            emit(
+                &serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": session,
+                    "update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": format!("{text} from {name}")}}}})
+                .to_string(),
+            );
+        };
+        let fail = |message: &str| {
+            emit(
+                &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+                    "code": -32603, "message": message}})
+                .to_string(),
+            );
+        };
         match request["method"].as_str() {
             Some("session/new") => reply(serde_json::json!({"sessionId": AGY_CONVERSATION})),
             Some("session/load" | "session/resume")
-                if request["params"]["sessionId"] != AGY_CONVERSATION
+                if ![AGY_CONVERSATION, AGY_LATER]
+                    .iter()
+                    .any(|known| request["params"]["sessionId"] == *known)
                     || behavior_of(name, dir) == "refusing" =>
             {
                 emit(
@@ -484,28 +505,19 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                     .to_string(),
                 );
             }
+            Some("session/list") if behavior_of(name, dir) == "limited" => fail(AGY_LIMIT),
             Some("session/prompt") => {
                 let error = match behavior_of(name, dir).as_str() {
-                    "limited" => Some("You have exhausted your quota on this model."),
+                    "limited" => Some(AGY_LIMIT),
                     "disabled" => Some(
                         "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service.",
                     ),
                     _ => None,
                 };
                 let text = if error.is_some() { "partial" } else { "ok" };
-                emit(
-                    &serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {
-                        "sessionId": request["params"]["sessionId"],
-                        "update": {"sessionUpdate": "agent_message_chunk",
-                                   "content": {"type": "text", "text": format!("{text} from {name}")}}}})
-                    .to_string(),
-                );
+                update(&request["params"]["sessionId"], text);
                 if let Some(message) = error {
-                    emit(
-                        &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
-                        "code": -32603, "message": message}})
-                        .to_string(),
-                    );
+                    fail(message);
                 } else {
                     reply(serde_json::json!({"stopReason": "end_turn"}));
                 }
@@ -517,6 +529,10 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
             ),
             Some(_) if !id.is_null() => reply(serde_json::json!({})),
             _ => {}
+        }
+        if id == "open" && behavior_of(name, dir) == "closing" {
+            update(&AGY_CONVERSATION.into(), "old news");
+            return 1;
         }
     }
     0
