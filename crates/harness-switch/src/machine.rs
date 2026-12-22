@@ -57,7 +57,9 @@ impl Machine {
                     self.phase = Phase::Holding { held: vec![line] };
                     Step::Hold
                 }
-                Signal::LimitReached { .. } | Signal::Disabled { .. } => Step::Switch {
+                Signal::LimitReached { .. }
+                | Signal::ModelLimitReached { .. }
+                | Signal::Disabled { .. } => Step::Switch {
                     held: vec![line],
                     cause: signal,
                 },
@@ -70,7 +72,9 @@ impl Machine {
                         self.phase = Phase::Holding { held };
                         Step::Hold
                     }
-                    Signal::LimitReached { .. } | Signal::Disabled { .. } => Step::Switch {
+                    Signal::LimitReached { .. }
+                    | Signal::ModelLimitReached { .. }
+                    | Signal::Disabled { .. } => Step::Switch {
                         held,
                         cause: signal,
                     },

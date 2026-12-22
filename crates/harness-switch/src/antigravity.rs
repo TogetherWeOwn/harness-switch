@@ -47,10 +47,14 @@ pub static ADAPTER: Adapter = Adapter {
         moves,
         session_id_arg,
         continues,
+        forks: |_| false,
         resume_args,
         continue_line,
         replay,
         reopen,
+        opened_session,
+        // Its windows are not per model, so the model never changes the ranking.
+        chosen_model: |_| None,
     }),
     usage_args: Some(&["usage", "--json"]),
 };
@@ -458,6 +462,18 @@ fn replay(line: &[u8]) -> Replay {
         _ => return Replay::No,
     };
     Replay::Keep { slot, request_id }
+}
+
+/// `session/load` and `session/resume` name the session they open. Only the answer to `session/new` does.
+fn opened_session(line: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(line).ok()?;
+    if !matches!(
+        value["method"].as_str(),
+        Some("session/load" | "session/resume")
+    ) {
+        return None;
+    }
+    value["params"]["sessionId"].as_str().map(str::to_owned)
 }
 
 /// The session's opening request becomes `session/resume` of that session: the new account picks it up from the

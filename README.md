@@ -128,7 +128,7 @@ A short throttle or an overloaded error never moves a session: only a spent usag
    - `fill-first`: config order.
 5. config order.
 
-When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only the `--model` it runs counts it; another model's full bucket does not rule an account out. When every open account is blocked or full, the start uses the one that frees up first, so the CLI shows its own limit message, with that same time. An account frees up when its block ends and each full window that limits the model has reset, whichever comes last. A disabled, cordoned or ended account is never that fallback: when no account takes new sessions, nothing starts and harness-switch says so on stderr, naming why for each one. A session already bound to a cordoned or ended account still resumes there.
+When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only a session on that model counts it: the model your tool last set, else its `--model`. Another model's full bucket does not rule an account out, and when Claude Code reports that only such a bucket ran out, the account stays open to other models. When every open account is blocked or full, the start uses the one that frees up first, so the CLI shows its own limit message, with that same time. An account frees up when its block ends and each full window that limits the model has reset, whichever comes last. A disabled, cordoned or ended account is never that fallback: when no account takes new sessions, nothing starts and harness-switch says so on stderr, naming why for each one. A session already bound to a cordoned or ended account still resumes there.
 
 ```toml
 [claude]
@@ -186,9 +186,9 @@ Codex prints the same facts in two places harness-switch reads: `codex app-serve
 
 Switching needs `--input-format stream-json` and `--output-format stream-json`, the mode T3 Code and the Agent SDK use. When the CLI reports that the account hit its usage limit:
 
-1. harness-switch holds the limit messages back from your tool and stops the CLI.
-2. It starts the CLI on the best account this turn has not run on, ranked as for a new session, with `--resume <session id>`, and binds the session to it. A later turn starts over, so an account whose limit has lifted can take it again. Within one turn each account is tried once, so a limit that persists never cycles. The session id comes from the CLI's own lines, or from the limit line when the limit comes first. Without a valid one, the session stays and harness-switch says so on stderr.
-3. It replays your tool's setup messages (`initialize` and later model or permission changes), drops the duplicate replies, and sends the message `continue`.
+1. harness-switch holds the limit messages back from your tool and stops the CLI, once the next one is ready to start. An account it cannot start the CLI on is skipped, and with none left the session stays where it is.
+2. It starts the CLI on the best account this turn has not run on, ranked as for a new session, with `--resume <session id>`, and binds the session to it. A later turn starts over, so an account whose limit has lifted can take it again. Within one turn each account is tried once, so a limit that persists never cycles. The session id comes from the CLI's own lines, or from the limit line when the limit comes first. Without a valid one, the session stays and harness-switch says so on stderr. A `--resume-session-at` from the first start is dropped, so the session goes on from its end.
+3. It replays your tool's setup messages (`initialize`, the MCP servers it set, and later model, permission and settings changes), drops the replies your tool already has, sends the message `continue`, and then passes on what your tool sent meanwhile.
 4. The answer streams to your tool as if nothing happened, in the same session.
 
 Claude Code also switches when it reports a 403 saying the subscription payment is past due. Other 403s pass through. The account is skipped for an hour while another account is available. After payment, the account can be picked again once that hour expires. Only a normal Claude Code session checks whether access is back. If payment is still overdue, the hour starts again.

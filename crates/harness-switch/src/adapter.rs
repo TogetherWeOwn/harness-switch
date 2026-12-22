@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::rewrite::LazyView;
-use crate::usage::UsageUpdate;
+use crate::usage::{UsageUpdate, Window};
 use crate::{antigravity, claude, codex};
 
 /// What one stdout line of a supervised CLI means to the switcher.
@@ -19,6 +19,12 @@ pub enum Signal {
     LimitReached {
         resets_at: Option<i64>,
         /// The session the limit stopped, when the limit line names it.
+        session: Option<String>,
+    },
+    /// One model's own weekly window ran out. The account keeps serving the other models.
+    ModelLimitReached {
+        name: String,
+        window: Window,
         session: Option<String>,
     },
     Disabled {
@@ -38,7 +44,7 @@ pub enum Signal {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Replay {
     /// Setup the new child needs too. Only the latest line per `slot` is kept, in first-seen order, and the new
-    /// child's answer is not shown to the host, which already has one.
+    /// child's answer is shown to the host only when it has none yet.
     Keep {
         slot: String,
         request_id: String,
@@ -57,11 +63,17 @@ pub struct Switching {
     pub session_id_arg: fn(&[OsString]) -> Option<String>,
     /// Whether a start continues an earlier conversation, with or without naming its session id.
     pub continues: fn(&[OsString]) -> bool,
+    /// Whether a start runs on a copy of the session it names, so only the CLI's own lines name the one that runs.
+    pub forks: fn(&[OsString]) -> bool,
     pub resume_args: fn(&[OsString], &str) -> Vec<OsString>,
     pub continue_line: fn(&str) -> Vec<u8>,
     pub replay: fn(&[u8]) -> Replay,
     /// A kept line as the new child gets it, given the session it moves.
     pub reopen: fn(&[u8], &str) -> Vec<u8>,
+    /// The session a kept line opens, when it names one.
+    pub opened_session: fn(&[u8]) -> Option<String>,
+    /// The model a kept line switches the session to.
+    pub chosen_model: fn(&[u8]) -> Option<String>,
 }
 
 /// How a CLI is pointed at an account home.

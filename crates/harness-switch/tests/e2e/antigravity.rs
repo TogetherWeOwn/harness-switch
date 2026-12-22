@@ -544,6 +544,33 @@ fn an_acp_turn_that_runs_out_or_is_disabled_carries_on_on_the_next_account_in_th
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_loaded_acp_session_moves_and_a_later_turn_can_go_back() {
+    let sandbox = sandbox("agy-acp-loaded");
+    sandbox.set_behavior("acctA", "limited");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["agy", "acp"]);
+    let mut host = Host::start(command);
+    host.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"session/load","params":{{"sessionId":"{CONVERSATION}","cwd":"/w","mcpServers":[]}}}}"#
+    ));
+    let mut turn = |id: u32, expected: &str| {
+        host.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"session/prompt","params":{{"sessionId":"{CONVERSATION}","prompt":[]}}}}"#
+        ));
+        host.read_until("the prompt's answer", |line| id_of(line) == id);
+        let seen = &host.seen;
+        assert!(seen.iter().any(|line| line.contains(expected)), "{seen:#?}");
+    };
+    turn(2, "ok from acctB");
+
+    sandbox.seed("acctA", &[], Some(1));
+    sandbox.set_behavior("acctA", "ok");
+    sandbox.set_behavior("acctB", "limited");
+    turn(3, "ok from acctA");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_prompt_a_limit_already_answered_is_not_sent_again_on_a_later_switch() {
     let sandbox = sandbox("agy-acp-answered");
     sandbox.set_behavior("acctA", "limited");

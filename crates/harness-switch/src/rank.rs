@@ -75,7 +75,8 @@ pub fn is_weekly(name: &str) -> bool {
     name.starts_with("seven_day") || name == "secondary"
 }
 
-fn family(name: &str) -> Option<&str> {
+/// The model family a window limits on its own, as `opus` for `seven_day_opus`.
+pub fn family(name: &str) -> Option<&str> {
     name.strip_prefix("seven_day_")
         .filter(|family| MODEL_FAMILIES.contains(family))
 }

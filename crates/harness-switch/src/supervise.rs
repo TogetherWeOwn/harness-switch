@@ -1,11 +1,11 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use crate::adapter::{Adapter, Replay, Signal, Switching};
+use crate::adapter::{Adapter, Replay, Signal, Switching, model_arg};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch;
@@ -24,6 +24,7 @@ struct ReplayEntry {
     slot: String,
     request_id: String,
     line: Vec<u8>,
+    answered: bool,
 }
 
 #[derive(Default)]
@@ -38,18 +39,31 @@ impl ReplayLog {
             Some(entry) => {
                 entry.request_id = request_id;
                 entry.line = line;
+                entry.answered = false;
             }
             None => self.entries.push(ReplayEntry {
                 slot,
                 request_id,
                 line,
+                answered: false,
             }),
         }
+    }
+
+    /// Notes that the host got the answer to `id`. Returns whether that ended a turn.
+    fn answer(&mut self, id: &str) -> bool {
+        for entry in &mut self.entries {
+            entry.answered |= entry.request_id == id;
+        }
+        let waiting = self.pending.len();
+        self.pending.retain(|(pending, _)| pending != id);
+        self.pending.len() < waiting
     }
 }
 
 /// What the host-stdin thread and the switch share. One lock covers the child's stdin and the replay log,
 /// so a host line is either recorded and written to the old child before a switch, or written to the new child after it.
+/// A switch holds the lock from its first step, so a line the host sends meanwhile waits for the new child.
 struct Link {
     stdin: Option<ChildStdin>,
     replay: ReplayLog,
@@ -71,15 +85,8 @@ struct Spawned {
     stdout: ChildStdout,
 }
 
-fn spawn(
-    adapter: &Adapter,
-    setup: &CliSetup,
-    account: &Account,
-    args: &[OsString],
-) -> io::Result<Spawned> {
-    let mut child = adapter
-        .command(&setup.binary, &account.home, args)
-        .map_err(io::Error::other)?
+fn spawn(mut command: Command) -> io::Result<Spawned> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -122,7 +129,7 @@ fn pump_stdin(replay_of: fn(&[u8]) -> Replay, shared: &Shared) {
             Replay::No => {}
         }
         if let Some(stdin) = link.stdin.as_mut() {
-            // A failed write means the child is gone or being replaced; a switch replays what matters.
+            // A failed write means the child is gone; a switch replays what matters.
             let _ = stdin.write_all(&line).and_then(|()| stdin.flush());
         }
     }
@@ -142,7 +149,6 @@ struct Supervisor<'a> {
     setup: &'a CliSetup,
     store: &'a Store,
     sessions: &'a Sessions,
-    model: Option<String>,
     args: Vec<OsString>,
     shared: Arc<Shared>,
     child: Child,
@@ -164,7 +170,10 @@ pub fn run(
     args: Vec<OsString>,
     first: &Account,
 ) -> i32 {
-    let spawned = match spawn(adapter, setup, first, &args) {
+    let command = adapter
+        .command(&setup.binary, &first.home, &args)
+        .map_err(io::Error::other);
+    let spawned = match command.and_then(spawn) {
         Ok(spawned) => spawned,
         Err(error) => {
             eprintln!(
@@ -192,8 +201,7 @@ pub fn run(
         setup,
         store,
         sessions,
-        model: crate::adapter::model_arg(&args),
-        session: (switching.session_id_arg)(&args),
+        session: (switching.session_id_arg)(&args).filter(|_| !(switching.forks)(&args)),
         args,
         shared,
         child: spawned.child,
@@ -204,7 +212,7 @@ pub fn run(
     supervisor.pump_stdout(BufReader::new(spawned.stdout))
 }
 
-impl Supervisor<'_> {
+impl<'a> Supervisor<'a> {
     fn pump_stdout(&mut self, mut reader: BufReader<ChildStdout>) -> i32 {
         let mut out = io::stdout().lock();
         let mut line = Vec::new();
@@ -242,11 +250,8 @@ impl Supervisor<'_> {
             let delivered = match self.machine.step(signal, std::mem::take(&mut line)) {
                 Step::Forward(lines) => {
                     unresumed = None;
-                    if let Some(id) = answered {
-                        lock(&self.shared.link)
-                            .replay
-                            .pending
-                            .retain(|(pending, _)| *pending != id);
+                    if answered.is_some_and(|id| lock(&self.shared.link).replay.answer(&id)) {
+                        self.start_over();
                     }
                     self.emit(&mut out, &lines)
                 }
@@ -261,7 +266,11 @@ impl Supervisor<'_> {
                     }
                     None => {
                         unresumed = None;
-                        lock(&self.shared.link).replay.pending.clear();
+                        // The limit is the answer to an open turn, so the host's next turn is a new one.
+                        let open = std::mem::take(&mut lock(&self.shared.link).replay.pending);
+                        if !open.is_empty() {
+                            self.start_over();
+                        }
                         self.emit(&mut out, &held)
                     }
                 },
@@ -295,10 +304,24 @@ impl Supervisor<'_> {
         self.child.wait().map_or(1, proc::exit_code)
     }
 
+    /// The model the host last chose, else the one the start asked for.
+    fn model(&self) -> Option<String> {
+        lock(&self.shared.link)
+            .replay
+            .entries
+            .iter()
+            .find_map(|entry| (self.switching.chosen_model)(&entry.line))
+            .or_else(|| model_arg(&self.args))
+    }
+
+    fn start_over(&mut self) {
+        self.tried = vec![self.account.clone()];
+    }
+
     fn emit(&self, out: &mut impl Write, lines: &[Vec<u8>]) -> io::Result<()> {
         let view = || {
             self.store
-                .view(self.setup, &self.account, self.model.as_deref())
+                .view(self.setup, &self.account, self.model().as_deref())
         };
         for line in lines {
             let rewritten = (self.adapter.rewrite)(line, &view);
@@ -329,6 +352,10 @@ impl Supervisor<'_> {
                 session: Some(session),
                 ..
             }
+            | Signal::ModelLimitReached {
+                session: Some(session),
+                ..
+            }
             | Signal::Disabled {
                 session: Some(session),
             } => {
@@ -346,7 +373,7 @@ impl Supervisor<'_> {
                 self.bind();
             }
             Signal::TurnEnd => {
-                self.tried = vec![self.account.clone()];
+                self.start_over();
                 self.bind();
             }
             Signal::Response { .. } => self.bind(),
@@ -373,7 +400,15 @@ impl Supervisor<'_> {
         if let Some(current) = self.setup.accounts.iter().find(|a| a.id == self.account) {
             observe::record(self.store, current, cause);
         }
-        let Some(session) = self.session.clone() else {
+        let model = self.model();
+        let shared = Arc::clone(&self.shared);
+        let mut link = lock(&shared.link);
+        let opened = link
+            .replay
+            .entries
+            .iter()
+            .find_map(|entry| (self.switching.opened_session)(&entry.line));
+        let Some(session) = opened.or_else(|| self.session.clone()) else {
             self.store.log(
                 now,
                 &format!("switch-skipped account={} reason=no-session", self.account),
@@ -385,11 +420,32 @@ impl Supervisor<'_> {
             );
             return None;
         };
-        let Some(next_id) = self.reserve(now) else {
+        let resumed = (self.switching.resume_args)(&self.args, &session);
+        // The next CLI is ready to start before the old one stops, so an account it cannot start on costs nothing.
+        let ready = loop {
+            let Some(next) = self.reserve(now, model.as_deref()) else {
+                break None;
+            };
+            self.tried.push(next.id.clone());
+            match self
+                .adapter
+                .command(&self.setup.binary, &next.home, &resumed)
+            {
+                Ok(command) => break Some((next.id.clone(), command)),
+                Err(error) => {
+                    self.store.log(
+                        now,
+                        &format!("switch-skipped account={} reason=cannot-start", next.id),
+                    );
+                    eprintln!("harness-switch: cannot move to {}: {error}", next.id);
+                }
+            }
+        };
+        let Some((next_id, command)) = ready else {
             self.store.log(now, "no-account-left");
             let free_at = self
                 .store
-                .view(self.setup, &self.account, self.model.as_deref())
+                .view(self.setup, &self.account, model.as_deref())
                 .pool
                 .all_out_until
                 .map_or_else(String::new, |at| {
@@ -401,11 +457,6 @@ impl Supervisor<'_> {
             );
             return None;
         };
-        let next = self
-            .setup
-            .accounts
-            .iter()
-            .find(|account| account.id == next_id)?;
         self.store.log(
             now,
             &format!(
@@ -414,12 +465,10 @@ impl Supervisor<'_> {
                 self.setup.rules.strategy.name()
             ),
         );
-        self.tried.push(next_id.clone());
-        let resumed = (self.switching.resume_args)(&self.args, &session);
         // The old CLI stops first: both share the session's files, and it may still be writing them.
         self.shared.pid.store(0, Ordering::SeqCst);
         proc::terminate(&mut self.child);
-        let spawned = match spawn(self.adapter, self.setup, next, &resumed) {
+        let spawned = match spawn(command) {
             Ok(spawned) => spawned,
             Err(error) => {
                 eprintln!(
@@ -430,12 +479,13 @@ impl Supervisor<'_> {
             }
         };
 
-        let mut link = lock(&self.shared.link);
         let mut replayed = Vec::new();
         let mut stdin = spawned.stdin;
         for entry in &link.replay.entries {
             let _ = stdin.write_all(&(self.switching.reopen)(&entry.line, &session));
-            replayed.push(entry.request_id.clone());
+            if entry.answered {
+                replayed.push(entry.request_id.clone());
+            }
         }
         let _ = stdin.write_all(&(self.switching.continue_line)(&session));
         for (_, line) in &link.replay.pending {
@@ -449,6 +499,7 @@ impl Supervisor<'_> {
         self.shared.pid.store(spawned.child.id(), Ordering::SeqCst);
         self.child = spawned.child;
         self.account = next_id;
+        self.session = Some(session);
         self.bind();
         Some(Switched {
             reader: BufReader::new(spawned.stdout),
@@ -458,22 +509,18 @@ impl Supervisor<'_> {
 
     /// The best account this turn has not tried, with its start recorded under the pick lock, so switches and launches
     /// that pick at once see each other.
-    fn reserve(&self, now: i64) -> Option<AccountId> {
+    fn reserve(&self, now: i64, model: Option<&str>) -> Option<&'a Account> {
         let picking = self.sessions.pick(now, self.setup.sticky_seconds);
         let usages = self.store.load_all(&self.setup.accounts);
         let cands = launch::candidates(self.setup, &usages, &picking.census);
-        let next = rank::pick(
-            &cands,
-            &self.setup.rules,
-            self.model.as_deref(),
-            now,
-            &self.tried,
-        )
-        .cloned()?;
-        if let Err(error) = picking.started(&next, now) {
+        let next = rank::pick(&cands, &self.setup.rules, model, now, &self.tried)?;
+        if let Err(error) = picking.started(next, now) {
             eprintln!("harness-switch: cannot record the session start: {error}");
         }
-        Some(next)
+        self.setup
+            .accounts
+            .iter()
+            .find(|account| &account.id == next)
     }
 }
 

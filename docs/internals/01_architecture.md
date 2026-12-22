@@ -26,7 +26,7 @@ The wrapper opens no sockets at all and links no HTTP client. The usage API, `cr
 
 An adapter with `switching: None` (Codex) is observed, never switched: its JSON-lines stdout is copied line for line while usage and limit lines are recorded, and its stdin and stderr are the CLI's own. A CLI gets `Some(Switching)` only after resuming a session on another account is proven for it. For Codex it is not, so a limit marks the account blocked and the next launch picks another.
 
-A CLI driven over stdin (Claude's stream-json, `agy acp`) moves by bringing a new child to the old one's state. `Replay::Keep` host requests (initialize, model, mode, and for ACP the session's opening request, which `reopen` turns into `session/resume`) are sent again with their answers hidden, because the host already has them. `Replay::Pending` requests (an ACP prompt) are sent again as they were, so the host's open request gets its answer from the new account.
+A CLI driven over stdin (Claude's stream-json, `agy acp`) moves by bringing a new child to the old one's state. `Replay::Keep` host requests (initialize, model, mode, settings, MCP servers, and for ACP the session's opening request, which `reopen` turns into `session/resume`) are sent again, and an answer the host already has is hidden. `Replay::Pending` requests (an ACP prompt) are sent again as they were, so the host's open request gets its answer from the new account. The switch holds the lock on the child's stdin from its first step, so a line the host sends meanwhile reaches the new child, after the replay.
 
 ## The host sees the pool, in the CLI's own bytes
 

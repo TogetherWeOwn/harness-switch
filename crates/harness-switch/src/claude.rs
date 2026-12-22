@@ -11,6 +11,7 @@ use serde_json::value::RawValue;
 use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching};
 use crate::clock::{self, MONTHS};
 use crate::proc;
+use crate::rank;
 use crate::rewrite::{
     LazyView, Line, View, entries, field, items, number_field, string, string_field,
 };
@@ -44,10 +45,13 @@ pub static ADAPTER: Adapter = Adapter {
         moves: |_| true,
         session_id_arg,
         continues,
+        forks: |args| args.iter().any(|arg| arg == "--fork-session"),
         resume_args,
         continue_line,
         replay,
         reopen: |line, _| line.to_vec(),
+        opened_session: |_| None,
+        chosen_model,
     }),
     usage_args: None,
 };
@@ -218,6 +222,9 @@ fn supervise(args: &[OsString]) -> bool {
     is_stream_json("--output-format") && is_stream_json("--input-format")
 }
 
+/// Where the host's start cut the conversation. A move carries on from its end instead.
+const RESUME_POINT_FLAGS: [&str; 2] = ["--resume-session-at", "--resume-drops-turn"];
+
 /// Splits the session-selecting flags out of `args`. `--resume` also takes search text, so only a UUID counts as a session id.
 fn strip_session_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
     let mut rest = Vec::with_capacity(args.len());
@@ -235,6 +242,9 @@ fn strip_session_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
         };
         match text {
             "--continue" | "-c" | "--fork-session" => {}
+            flag if RESUME_POINT_FLAGS.contains(&flag) => {
+                iter.next();
+            }
             "--session-id" | "--resume" | "-r" => {
                 let value = iter.next_if(|next| !next.to_str().is_some_and(|n| n.starts_with('-')));
                 if let Some(value) = value.and_then(|v| v.to_str()) {
@@ -246,6 +256,9 @@ fn strip_session_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
                 .or_else(|| text.strip_prefix("--resume="))
             {
                 Some(value) => remember(value),
+                None if text
+                    .split_once('=')
+                    .is_some_and(|(flag, _)| RESUME_POINT_FLAGS.contains(&flag)) => {}
                 None => rest.push(arg.clone()),
             },
         }
@@ -296,13 +309,6 @@ fn continue_line(session_id: &str) -> Vec<u8> {
     line
 }
 
-const REPLAY_SUBTYPES: [&str; 4] = [
-    "initialize",
-    "set_model",
-    "set_permission_mode",
-    "set_max_thinking_tokens",
-];
-
 #[derive(Deserialize)]
 struct ControlRequestLine {
     r#type: String,
@@ -313,28 +319,42 @@ struct ControlRequestLine {
 #[derive(Deserialize)]
 struct ControlRequestBody {
     subtype: String,
+    model: Option<String>,
+}
+
+fn control_request(line: &[u8]) -> Option<(String, ControlRequestBody)> {
+    if !contains(line, b"control_request") {
+        return None;
+    }
+    let parsed: ControlRequestLine = serde_json::from_slice(line).ok()?;
+    if parsed.r#type != "control_request" {
+        return None;
+    }
+    parsed.request_id.zip(parsed.request)
 }
 
 fn replay(line: &[u8]) -> Replay {
-    if !contains(line, b"control_request") {
-        return Replay::No;
-    }
-    let Ok(parsed) = serde_json::from_slice::<ControlRequestLine>(line) else {
+    let Some((request_id, body)) = control_request(line) else {
         return Replay::No;
     };
-    let (Some(request_id), Some(body)) = (parsed.request_id, parsed.request) else {
-        return Replay::No;
+    let slot = match body.subtype.as_str() {
+        "initialize"
+        | "set_model"
+        | "set_permission_mode"
+        | "set_max_thinking_tokens"
+        | "mcp_set_servers" => body.subtype,
+        // Each one merges into what the earlier ones set, so the new CLI needs them all.
+        "apply_flag_settings" => format!("{}:{request_id}", body.subtype),
+        _ => return Replay::No,
     };
-    let slot = REPLAY_SUBTYPES
-        .iter()
-        .find(|&&subtype| subtype == body.subtype);
-    match (parsed.r#type.as_str(), slot) {
-        ("control_request", Some(&slot)) => Replay::Keep {
-            slot: slot.to_owned(),
-            request_id,
-        },
-        _ => Replay::No,
-    }
+    Replay::Keep { slot, request_id }
+}
+
+/// No name, `null` and `default` go back to the session's own default model.
+fn chosen_model(line: &[u8]) -> Option<String> {
+    let (_, body) = control_request(line)?;
+    body.model
+        .filter(|model| body.subtype == "set_model" && model != "default")
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -426,6 +446,26 @@ impl RateLimitInfo {
                 .max()
         })
     }
+
+    /// The model's own window, when nothing else of the account ran out.
+    fn model_window(&self) -> Option<(String, Window)> {
+        let name = self.rate_limit_type.as_ref()?;
+        let account_too = self
+            .unified_windows
+            .iter()
+            .any(|(name, info)| is_rejected(&info.status) && rank::family(name).is_none());
+        if rank::family(name).is_none() || account_too {
+            return None;
+        }
+        let resets_at = self.blocked_until()?;
+        Some((
+            name.clone(),
+            Window {
+                used: 1.0,
+                resets_at,
+            },
+        ))
+    }
 }
 
 const PARSE_MARKERS: [&[u8]; 4] = [
@@ -487,12 +527,20 @@ fn classify(line: &[u8]) -> Signal {
             .rate_limit_info
             .map_or(Signal::Pass, |info| classify_rate_limit(&info)),
         "assistant" if parsed.api_error.as_deref() == Some("usage_limit_reached") => {
-            Signal::LimitReached {
-                resets_at: parsed
-                    .api_error_params
-                    .and_then(|params| params.rate_limit_info)
-                    .and_then(|info| info.blocked_until()),
-                session: session_of(parsed.session_id.as_deref()),
+            let info = parsed
+                .api_error_params
+                .and_then(|params| params.rate_limit_info);
+            let session = session_of(parsed.session_id.as_deref());
+            match info.as_ref().and_then(RateLimitInfo::model_window) {
+                Some((name, window)) => Signal::ModelLimitReached {
+                    name,
+                    window,
+                    session,
+                },
+                None => Signal::LimitReached {
+                    resets_at: info.and_then(|info| info.blocked_until()),
+                    session,
+                },
             }
         }
         "system" if parsed.subtype.as_deref() == Some("init") => {
@@ -507,11 +555,17 @@ fn classify(line: &[u8]) -> Signal {
 }
 
 fn classify_rate_limit(info: &RateLimitInfo) -> Signal {
-    let windows = info.windows();
+    let mut windows = info.windows();
     if is_rejected(&info.status) {
+        let model_window = info.model_window();
+        let blocked_until = match model_window {
+            Some(_) => None,
+            None => info.blocked_until(),
+        };
+        windows.extend(model_window);
         return Signal::Rejected(UsageUpdate {
             windows,
-            blocked_until: info.blocked_until(),
+            blocked_until,
         });
     }
     if windows.is_empty() {
@@ -528,7 +582,10 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     if !limit_result
         && !matches!(
             classify(bytes),
-            Signal::Usage(_) | Signal::Rejected(_) | Signal::LimitReached { .. }
+            Signal::Usage(_)
+                | Signal::Rejected(_)
+                | Signal::LimitReached { .. }
+                | Signal::ModelLimitReached { .. }
         )
     {
         return None;
@@ -553,12 +610,14 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
             }
         }
         Some("result") if field(root, "is_error").map(RawValue::get) == Some("true") => {
-            retime(
-                &mut line,
-                field(root, "result")?,
-                view.own.blocked_until,
-                &view,
-            );
+            let model_reset = || {
+                let own = view.own.windows.iter();
+                own.filter(|(name, window)| window.used >= 1.0 && rank::family(name).is_some())
+                    .map(|(_, window)| window.resets_at)
+                    .max()
+            };
+            let shown = view.own.blocked_until.or_else(model_reset);
+            retime(&mut line, field(root, "result")?, shown, &view);
         }
         _ => {}
     }
@@ -747,6 +806,26 @@ mod tests {
     }
 
     #[test]
+    fn a_model_limit_that_comes_with_an_account_limit_blocks_the_account() {
+        let model_only = ASSISTANT_LIMIT.replace("seven_day", "seven_day_opus");
+        assert!(matches!(
+            classify(model_only.as_bytes()),
+            Signal::ModelLimitReached { name, .. } if name == "seven_day_opus"
+        ));
+        let both = model_only.replace(
+            r#""unifiedWindows":{"#,
+            r#""unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":1796968800,"status":"rejected"},"#,
+        );
+        assert!(matches!(
+            classify(both.as_bytes()),
+            Signal::LimitReached {
+                resets_at: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn a_result_line_ends_the_turn() {
         assert_eq!(classify(RESULT_LIMIT.as_bytes()), Signal::TurnEnd);
     }
@@ -812,6 +891,13 @@ mod tests {
                 request_id: "r2".to_owned()
             }
         );
+        let settings = |id: &str| {
+            replay(format!(r#"{{"type":"control_request","request_id":"{id}","request":{{"subtype":"apply_flag_settings","settings":{{}}}}}}"#).as_bytes())
+        };
+        assert_ne!(settings("r4"), Replay::No);
+        assert_ne!(settings("r4"), settings("r5"), "each one adds to the last");
+        let servers = br#"{"type":"control_request","request_id":"r6","request":{"subtype":"mcp_set_servers","servers":{}}}"#;
+        assert_ne!(replay(servers), Replay::No);
         let interrupt =
             br#"{"type":"control_request","request_id":"r3","request":{"subtype":"interrupt"}}"#;
         assert_eq!(replay(interrupt), Replay::No);
@@ -849,6 +935,9 @@ mod tests {
             "--resume",
             SESSION,
             &format!("--resume={SESSION}"),
+            "--resume-session-at",
+            SESSION,
+            &format!("--resume-drops-turn={SESSION}"),
         ]);
         let resumed = resume_args(&original, "new-session");
         assert_eq!(

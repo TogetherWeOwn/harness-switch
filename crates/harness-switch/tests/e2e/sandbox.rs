@@ -181,6 +181,7 @@ impl Sandbox {
             .env_remove("ANTHROPIC_AUTH_TOKEN")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("FAKE_CLAUDE_VERSION")
+            .env_remove("FAKE_VERSION_GATE")
             .env_remove("CODEX_HOME")
             .env_remove("FAKE_EXIT")
             .env_remove("FAKE_LOGIN_EXIT")

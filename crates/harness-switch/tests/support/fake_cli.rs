@@ -7,7 +7,8 @@
 //! from its environment or, as Claude Code applies it, from `settings.json` in its config folder. Like Claude Code, a
 //! stream-json turn appends its user line to
 //! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
-//! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `exit3` or `die`;
+//! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `early` (limited before
+//! the line that names the session), `exit3` or `die`. While `limited` it answers no control request but `initialize`;
 //! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation. As
 //! Antigravity, `disabled` ends a print-mode turn with the 403 of an account its provider disabled.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
@@ -17,6 +18,7 @@
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
 //! `conversations list`, print mode and `acp`, and writes
 //! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`.
+//! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
 //! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
 
 use std::env;
@@ -177,7 +179,8 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
     }
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         append(&dir.join(format!("{name}.stdin")), &line);
-        if line.contains(r#""subtype":"initialize""#) {
+        let request = line.contains(r#""type":"control_request""#);
+        if request && (behavior != "limited" || line.contains(r#""subtype":"initialize""#)) {
             let request_id = serde_json::from_str::<serde_json::Value>(&line)
                 .ok()
                 .and_then(|value| value["request_id"].as_str().map(str::to_owned))
@@ -194,6 +197,11 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 let projects = config.join("projects");
                 let _ = fs::create_dir_all(&projects);
                 append(&projects.join(format!("{session}.jsonl")), &line);
+            }
+            if behavior == "early" {
+                emit(ASSISTANT_LIMIT);
+                emit(RESULT_LIMIT);
+                continue;
             }
             emit(&format!(
                 r#"{{"type":"system","subtype":"init","session_id":"{session}","model":"fake"}}"#
@@ -380,9 +388,8 @@ fn agy_conversations(home: &Path) -> i32 {
 
 /// `agy acp`: answers every request. A prompt streams one update, then ends the turn, or with `limited` or `disabled`
 /// fails with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
-/// error, such as quota).
+/// error, such as quota). Only `session/new` answers with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
-    let behavior = behavior_of(name, dir);
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
@@ -392,11 +399,8 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
         };
         match request["method"].as_str() {
             Some("session/new") => reply(serde_json::json!({"sessionId": AGY_CONVERSATION})),
-            Some("session/resume") => {
-                reply(serde_json::json!({"sessionId": request["params"]["sessionId"]}));
-            }
             Some("session/prompt") => {
-                let error = match behavior.as_str() {
+                let error = match behavior_of(name, dir).as_str() {
                     "limited" => Some("You have exhausted your quota on this model."),
                     "disabled" => Some(
                         "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service.",
@@ -509,6 +513,12 @@ fn main() {
     let is_codex = codex_home.is_some();
     let first = args.first().map(String::as_str);
     if !is_codex && first == Some("--version") {
+        if let Some(gate) = env::var_os("FAKE_VERSION_GATE").map(PathBuf::from) {
+            let _ = fs::write(gate.with_extension("asked"), "");
+            while !gate.with_extension("open").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         let version = env::var("FAKE_CLAUDE_VERSION").unwrap_or_else(|_| "2.1.332".to_owned());
         println!("{version} (Claude Code)");
         std::process::exit(0);

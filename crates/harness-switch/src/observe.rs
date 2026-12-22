@@ -24,6 +24,12 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
             (update, reported)
         }
         Signal::LimitReached { resets_at, .. } => (UsageUpdate::default(), resets_at),
+        Signal::ModelLimitReached { name, window, .. } => {
+            return Some(UsageUpdate {
+                windows: [(name, window)].into(),
+                blocked_until: None,
+            });
+        }
         _ => return None,
     };
     let mut windows = current.windows.clone();
