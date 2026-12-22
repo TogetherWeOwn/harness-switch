@@ -27,7 +27,7 @@ const BILLING_RETRY_SECONDS: i64 = 3600;
 /// How long a new CLI may take for its next answer to the replayed setup. The Agent SDK waits as long for each.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
-/// How many bytes the wrapper reads ahead while a new CLI takes its setup, to find the host's answers it waits for.
+/// How many bytes the wrapper reads ahead while a new CLI takes its setup, to find the host's lines it waits for.
 const READ_AHEAD: usize = 32 << 20;
 
 struct ReplayEntry {
@@ -225,8 +225,9 @@ struct Link {
     sent: usize,
     /// The host's further lines: one at most, unless the current CLI has yet to answer its setup.
     waiting: VecDeque<HostLine>,
-    /// The host's answers to the current CLI, which do not wait for the setup because the setup may wait for them.
-    answers: VecDeque<HostLine>,
+    /// The host's answers to the current CLI, and its cancellations of requests in the setup. They do not wait for the
+    /// setup, because the setup may wait for them.
+    at_once: VecDeque<HostLine>,
     /// How many bytes came from the host since the current CLI got its setup.
     ahead: usize,
     host_closed: bool,
@@ -301,7 +302,7 @@ impl Link {
         let setting_up = self.after_setup.is_some();
         self.replaying.is_empty()
             && self.next.is_none()
-            && self.answers.is_empty()
+            && self.at_once.is_empty()
             && (setting_up || self.waiting.is_empty() && !self.host_closed)
     }
 
@@ -316,8 +317,13 @@ impl Link {
     fn take(&mut self, line: HostLine) {
         if self.after_setup.is_some() {
             self.ahead += line.bytes.len();
-            if line.replay == Replay::Answer {
-                self.answers.push_back(line);
+            let at_once = match &line.replay {
+                Replay::Answer => true,
+                Replay::Cancel { request_id } => self.replay.open(request_id).is_some(),
+                _ => false,
+            };
+            if at_once {
+                self.at_once.push_back(line);
                 return;
             }
         }
@@ -328,7 +334,7 @@ impl Link {
     fn pop(&mut self) -> Option<HostLine> {
         self.replaying
             .pop_front()
-            .or_else(|| self.answers.pop_front())
+            .or_else(|| self.at_once.pop_front())
             .or_else(|| match self.after_setup {
                 Some(_) => None,
                 None => self.waiting.pop_front(),
@@ -391,7 +397,7 @@ impl Link {
             }
             self.waiting.push_front(line);
         }
-        self.answers.clear();
+        self.at_once.clear();
         self.replaying.clear();
         self.sent = 0;
     }
@@ -518,7 +524,7 @@ pub fn run(
             next: None,
             sent: 0,
             waiting: VecDeque::new(),
-            answers: VecDeque::new(),
+            at_once: VecDeque::new(),
             ahead: 0,
             host_closed: false,
             ids: Ids::default(),
