@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::VecDeque;
 
 use crate::adapter::Signal;
 
@@ -9,8 +9,17 @@ enum Phase {
 
 /// A request a new CLI gets again from its replay.
 #[derive(Debug)]
-pub enum Replayed {
-    /// The old CLI accepted it, except for these MCP servers. The host has that answer, so the new CLI has to agree.
+pub struct Replayed {
+    pub request_id: String,
+    /// The session it opens, when that is known before the answer.
+    pub session: Option<String>,
+    pub before: Before,
+}
+
+/// What came of a replayed request on the old CLI.
+#[derive(Debug)]
+pub enum Before {
+    /// It was accepted, except for these MCP servers. The host has that answer, so the new CLI has to agree.
     Accepted { left_out: Vec<String> },
     /// The host still waits for the answer.
     Open,
@@ -37,8 +46,9 @@ pub enum Step {
 /// Decides, line by line, what the host gets to see of the child's stdout.
 pub struct Machine {
     phase: Phase,
-    /// The replayed requests the new CLI has yet to answer.
-    setup: HashMap<String, Replayed>,
+    /// The replayed requests the new CLI has yet to answer. Two share an id when the host used it again after the first
+    /// answer, and a CLI answers them in order.
+    setup: VecDeque<Replayed>,
 }
 
 impl Default for Machine {
@@ -51,17 +61,22 @@ impl Machine {
     pub fn new() -> Self {
         Self {
             phase: Phase::Forwarding,
-            setup: HashMap::new(),
+            setup: VecDeque::new(),
         }
     }
 
-    pub fn replayed(&mut self, setup: HashMap<String, Replayed>) {
+    pub fn replayed(&mut self, setup: VecDeque<Replayed>) {
         self.setup = setup;
     }
 
     /// Whether the new CLI has yet to answer some of the replayed setup.
     pub fn setting_up(&self) -> bool {
         !self.setup.is_empty()
+    }
+
+    /// The replayed request the new CLI's next answer to `id` belongs to.
+    pub fn asked(&self, id: &str) -> Option<&Replayed> {
+        self.setup.iter().find(|asked| asked.request_id == id)
     }
 
     pub fn step(&mut self, signal: Signal, line: Vec<u8>) -> Step {
@@ -71,18 +86,21 @@ impl Machine {
                 refused,
                 left_out,
                 ..
-            } => match self.setup.remove(id) {
-                Some(Replayed::Open) => return Step::Answered(line),
-                Some(Replayed::Accepted { left_out: before }) => {
-                    let lost = left_out.iter().any(|server| !before.contains(server));
-                    return if *refused || lost {
-                        Step::Refused
-                    } else {
-                        Step::Accepted
-                    };
+            } => {
+                let at = self.setup.iter().position(|asked| asked.request_id == *id);
+                match at.and_then(|at| self.setup.remove(at)).map(|r| r.before) {
+                    Some(Before::Open) => return Step::Answered(line),
+                    Some(Before::Accepted { left_out: before }) => {
+                        let lost = left_out.iter().any(|server| !before.contains(server));
+                        return if *refused || lost {
+                            Step::Refused
+                        } else {
+                            Step::Accepted
+                        };
+                    }
+                    None => {}
                 }
-                None => {}
-            },
+            }
             // No turn runs yet, so this one tells of a start that failed.
             Signal::TurnEnd if self.setting_up() => return Step::Refused,
             _ => {}
@@ -146,6 +164,7 @@ mod tests {
         Signal::LimitReached {
             resets_at: Some(7),
             session: None,
+            request_id: None,
         }
     }
 
@@ -237,7 +256,12 @@ mod tests {
     fn setting_up() -> Machine {
         let mut machine = Machine::new();
         let left_out = vec!["old".to_owned()];
-        machine.replayed([("mcp".to_owned(), Replayed::Accepted { left_out })].into());
+        let request = Replayed {
+            request_id: "mcp".to_owned(),
+            session: None,
+            before: Before::Accepted { left_out },
+        };
+        machine.replayed([request].into());
         machine
     }
 

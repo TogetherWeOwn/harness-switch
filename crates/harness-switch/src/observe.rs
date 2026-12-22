@@ -167,6 +167,7 @@ mod tests {
             Signal::LimitReached {
                 resets_at: Some(NOW + 50),
                 session: None,
+                request_id: None,
             },
             &Usage::default(),
             NOW,
@@ -184,6 +185,7 @@ mod tests {
             Signal::LimitReached {
                 resets_at: None,
                 session: None,
+                request_id: None,
             },
             &seen,
             NOW,
@@ -209,6 +211,7 @@ mod tests {
             Signal::LimitReached {
                 resets_at: None,
                 session: None,
+                request_id: None,
             },
             &Usage::default(),
             NOW,

@@ -20,6 +20,8 @@ pub enum Signal {
         resets_at: Option<i64>,
         /// The session the limit stopped, when the limit line names it.
         session: Option<String>,
+        /// The host request it answers, when the limit line is such an answer.
+        request_id: Option<String>,
     },
     /// One model's own weekly window ran out. The account keeps serving the other models.
     ModelLimitReached {
@@ -29,6 +31,7 @@ pub enum Signal {
     },
     Disabled {
         session: Option<String>,
+        request_id: Option<String>,
     },
     SessionId(String),
     /// The answer to a host request.
@@ -45,6 +48,19 @@ pub enum Signal {
     TurnEnd,
 }
 
+impl Signal {
+    /// The id of the host request the line answers.
+    pub fn answers(&self) -> Option<&str> {
+        match self {
+            Self::Response { id, .. } => Some(id),
+            Self::LimitReached { request_id, .. } | Self::Disabled { request_id, .. } => {
+                request_id.as_deref()
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Whether a stdin line must be replayed to a new child after a switch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Replay {
@@ -53,6 +69,8 @@ pub enum Replay {
     /// has none yet.
     Keep {
         slot: String,
+        /// It adds to the earlier ones in its slot instead, so the new child needs them all.
+        merges: bool,
         request_id: String,
         /// The session it opens, when it names one.
         session: Option<String>,
@@ -60,10 +78,28 @@ pub enum Replay {
     /// A request the host still waits on. Sent again as it is until its answer reaches the host.
     Pending {
         request_id: String,
+        /// The session it runs in.
+        session: Option<String>,
+    },
+    /// Any other request. No later child gets it, but it can have the id of an earlier request.
+    Once {
+        request_id: String,
     },
     /// The host's answer to a request of the CLI's own. A CLI may need it before it answers its setup.
     Answer,
     No,
+}
+
+impl Replay {
+    /// The id the CLI's answer will have.
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::Keep { request_id, .. }
+            | Self::Pending { request_id, .. }
+            | Self::Once { request_id } => Some(request_id),
+            Self::Answer | Self::No => None,
+        }
+    }
 }
 
 /// What a CLI needs to provide for harness-switch to move a running session to another account.

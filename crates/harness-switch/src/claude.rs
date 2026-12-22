@@ -341,18 +341,18 @@ fn replay(line: &[u8]) -> Replay {
                 .is_ok_and(|parsed| parsed.r#type == "control_response");
         return if answer { Replay::Answer } else { Replay::No };
     };
-    let slot = match body.subtype.as_str() {
+    let merges = match body.subtype.as_str() {
         "initialize"
         | "set_model"
         | "set_permission_mode"
         | "set_max_thinking_tokens"
-        | "mcp_set_servers" => body.subtype,
-        // Each one merges into what the earlier ones set, so the new CLI needs them all.
-        "apply_flag_settings" => format!("{}:{request_id}", body.subtype),
-        _ => return Replay::No,
+        | "mcp_set_servers" => false,
+        "apply_flag_settings" => true,
+        _ => return Replay::Once { request_id },
     };
     Replay::Keep {
-        slot,
+        slot: body.subtype,
+        merges,
         request_id,
         session: None,
     }
@@ -582,6 +582,7 @@ fn classify(line: &[u8]) -> Signal {
                 None => Signal::LimitReached {
                     resets_at: info.and_then(|info| info.blocked_until()),
                     session,
+                    request_id: None,
                 },
             }
         }
@@ -846,6 +847,7 @@ mod tests {
         let limit = |session: Option<&str>| Signal::LimitReached {
             resets_at: Some(1_796_968_800),
             session: session.map(str::to_owned),
+            request_id: None,
         };
         assert_eq!(classify(ASSISTANT_LIMIT.as_bytes()), limit(Some(SESSION)));
         let invalid = ASSISTANT_LIMIT.replace(SESSION, "../not-a-session");
@@ -968,6 +970,7 @@ mod tests {
             replay(INITIALIZE_REQUEST.as_bytes()),
             Replay::Keep {
                 slot: "initialize".to_owned(),
+                merges: false,
                 request_id: "zm3zhbwdpx".to_owned(),
                 session: None,
             }
@@ -977,29 +980,26 @@ mod tests {
             replay(set_model),
             Replay::Keep {
                 slot: "set_model".to_owned(),
+                merges: false,
                 request_id: "r2".to_owned(),
                 session: None,
             }
         );
-        let settings_slot = |id: &str| {
-            let line = format!(
-                r#"{{"type":"control_request","request_id":"{id}","request":{{"subtype":"apply_flag_settings","settings":{{}}}}}}"#
-            );
-            match replay(line.as_bytes()) {
-                Replay::Keep { slot, .. } => slot,
-                other => panic!("{other:?}"),
-            }
-        };
-        assert_ne!(
-            settings_slot("r4"),
-            settings_slot("r5"),
-            "each one adds to the last"
-        );
+        let settings = br#"{"type":"control_request","request_id":"r4","request":{"subtype":"apply_flag_settings","settings":{}}}"#;
+        assert!(matches!(
+            replay(settings),
+            Replay::Keep { merges: true, .. }
+        ));
         let servers = br#"{"type":"control_request","request_id":"r6","request":{"subtype":"mcp_set_servers","servers":{}}}"#;
         assert_ne!(replay(servers), Replay::No);
         let interrupt =
             br#"{"type":"control_request","request_id":"r3","request":{"subtype":"interrupt"}}"#;
-        assert_eq!(replay(interrupt), Replay::No);
+        assert_eq!(
+            replay(interrupt),
+            Replay::Once {
+                request_id: "r3".to_owned()
+            }
+        );
         let user = br#"{"type":"user","message":{"role":"user","content":"control_request, control_response"}}"#;
         assert_eq!(replay(user), Replay::No);
         assert_eq!(replay(INITIALIZE_RESPONSE.as_bytes()), Replay::Answer);

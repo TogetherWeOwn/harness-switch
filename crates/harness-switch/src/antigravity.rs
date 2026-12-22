@@ -309,18 +309,23 @@ fn classify_acp(line: &[u8]) -> Signal {
     else {
         return Signal::Pass;
     };
+    let id = id.to_string();
     let error = value.get("error").map(Value::to_string).unwrap_or_default();
     if error.contains(LIMIT_MESSAGE) {
         return Signal::LimitReached {
             resets_at: None,
             session: None,
+            request_id: Some(id),
         };
     }
     if error.contains(DISABLED_MESSAGE) {
-        return Signal::Disabled { session: None };
+        return Signal::Disabled {
+            session: None,
+            request_id: Some(id),
+        };
     }
     Signal::Response {
-        id: id.to_string(),
+        id,
         session: value["result"]["sessionId"].as_str().map(str::to_owned),
         refused: value.get("error").is_some(),
         left_out: Vec::new(),
@@ -364,11 +369,13 @@ fn classify(line: &[u8]) -> Signal {
         return Signal::LimitReached {
             resets_at: None,
             session: conversation(result),
+            request_id: None,
         };
     }
     if failed_with(DISABLED_MESSAGE) {
         return Signal::Disabled {
             session: conversation(result),
+            request_id: None,
         };
     }
     conversation(result)
@@ -450,23 +457,27 @@ fn replay(line: &[u8]) -> Replay {
         return Replay::Answer;
     };
     let request_id = id.to_string();
+    let names = value["params"]["sessionId"].as_str().map(str::to_owned);
     let slot = match method {
-        "session/prompt" => return Replay::Pending { request_id },
+        "session/prompt" => {
+            return Replay::Pending {
+                request_id,
+                session: names,
+            };
+        }
         "initialize" | "authenticate" | "session/set_mode" | "session/set_model" => {
             method.to_owned()
         }
         "session/new" | "session/load" | "session/resume" => "session".to_owned(),
         "session/set_config_option" => format!("{method}:{}", value["params"]["configId"]),
-        _ => return Replay::No,
+        _ => return Replay::Once { request_id },
     };
     // `session/load` and `session/resume` name the session they open, and their answers do not. With `session/new` it
     // is the other way round.
-    let session = value["params"]["sessionId"]
-        .as_str()
-        .filter(|_| slot == "session")
-        .map(str::to_owned);
+    let session = names.filter(|_| slot == "session");
     Replay::Keep {
         slot,
+        merges: false,
         request_id,
         session,
     }
@@ -664,6 +675,7 @@ mod tests {
         let limit = || Signal::LimitReached {
             resets_at: None,
             session: Some(CONVERSATION.to_owned()),
+            request_id: None,
         };
         assert_eq!(classify(RESULT_LIMIT.as_bytes()), limit());
         let bare =
@@ -690,11 +702,18 @@ mod tests {
         assert_eq!(
             classify(disabled.as_bytes()),
             Signal::Disabled {
-                session: Some(CONVERSATION.to_owned())
+                session: Some(CONVERSATION.to_owned()),
+                request_id: None,
             }
         );
         let acp = br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service."}}"#;
-        assert_eq!(classify(acp), Signal::Disabled { session: None });
+        assert_eq!(
+            classify(acp),
+            Signal::Disabled {
+                session: None,
+                request_id: Some("3".to_owned()),
+            }
+        );
 
         let other = disabled.replace(DISABLED_MESSAGE, "The caller does not have permission");
         assert_eq!(
@@ -794,6 +813,7 @@ mod tests {
         let line = |text: &str| text.as_bytes().to_vec();
         let keep = |slot: &str, id: &str| Replay::Keep {
             slot: slot.to_owned(),
+            merges: false,
             request_id: id.to_owned(),
             session: None,
         };
@@ -815,6 +835,7 @@ mod tests {
             )),
             Replay::Keep {
                 slot: "session".to_owned(),
+                merges: false,
                 request_id: "2".to_owned(),
                 session: Some("s".to_owned()),
             }
@@ -827,10 +848,19 @@ mod tests {
         );
         assert_eq!(
             replay(&line(
-                r#"{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{}}"#
+                r#"{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"s"}}"#
             )),
             Replay::Pending {
-                request_id: "5".to_owned()
+                request_id: "5".to_owned(),
+                session: Some("s".to_owned()),
+            }
+        );
+        assert_eq!(
+            replay(&line(
+                r#"{"jsonrpc":"2.0","id":6,"method":"session/list","params":{}}"#
+            )),
+            Replay::Once {
+                request_id: "6".to_owned()
             }
         );
         assert_eq!(
@@ -886,7 +916,8 @@ mod tests {
             ),
             Signal::LimitReached {
                 resets_at: None,
-                session: None
+                session: None,
+                request_id: Some("3".to_owned()),
             }
         );
         assert_eq!(

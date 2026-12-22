@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind::{Interrupted, WouldBlock};
 use std::io::{self, BufRead, BufReader, Write};
@@ -12,7 +12,7 @@ use crate::adapter::{Adapter, Replay, Signal, Switching, model_arg};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch;
-use crate::machine::{Machine, Replayed, Step};
+use crate::machine::{Before, Machine, Replayed, Step};
 use crate::observe;
 use crate::proc::{self, Input};
 use crate::rank;
@@ -31,6 +31,7 @@ const READ_AHEAD: usize = 32 << 20;
 
 struct ReplayEntry {
     slot: String,
+    merges: bool,
     request_id: String,
     line: Vec<u8>,
     /// The session it opens, once the request or its answer names one.
@@ -40,33 +41,82 @@ struct ReplayEntry {
     left_out: Vec<String>,
 }
 
+/// A prompt the host still waits on.
+struct Prompt {
+    request_id: String,
+    session: Option<String>,
+    line: Vec<u8>,
+}
+
 #[derive(Default)]
 struct ReplayLog {
     entries: Vec<ReplayEntry>,
-    pending: Vec<(String, Vec<u8>)>,
+    pending: Vec<Prompt>,
+    /// How many answers the current CLI still owes to each id it got from this log. The host has them all at 0, until it
+    /// uses the id for a new request.
+    owed: HashMap<String, usize>,
 }
 
 impl ReplayLog {
     /// Returns whether a later CLI gets `line` again.
     fn note(&mut self, line: &HostLine) -> bool {
+        if let Some(id) = line.replay.request_id() {
+            self.owed.remove(id);
+        }
         let bytes = with_newline(&line.bytes);
         match line.replay.clone() {
             Replay::Keep {
                 slot,
+                merges,
                 request_id,
                 session,
             } => self.entries.push(ReplayEntry {
                 slot,
+                merges,
                 request_id,
                 line: bytes,
                 session,
                 answered: false,
                 left_out: Vec::new(),
             }),
-            Replay::Pending { request_id } => self.pending.push((request_id, bytes)),
-            Replay::Answer | Replay::No => return false,
+            Replay::Pending {
+                request_id,
+                session,
+            } => self.pending.push(Prompt {
+                request_id,
+                session,
+                line: bytes,
+            }),
+            Replay::Once { .. } | Replay::Answer | Replay::No => return false,
         }
         true
+    }
+
+    /// A new CLI gets the setup in this log.
+    fn resend_setup(&mut self) {
+        self.owed.clear();
+        for entry in &self.entries {
+            *self.owed.entry(entry.request_id.clone()).or_default() += 1;
+        }
+    }
+
+    /// It gets the prompts too.
+    fn resend_prompts(&mut self) {
+        for prompt in &self.pending {
+            *self.owed.entry(prompt.request_id.clone()).or_default() += 1;
+        }
+    }
+
+    /// Counts an answer of the current CLI. Returns whether it only repeats an earlier one.
+    fn repeats(&mut self, id: &str) -> bool {
+        match self.owed.get_mut(id) {
+            Some(0) => true,
+            Some(owed) => {
+                *owed -= 1;
+                false
+            }
+            None => false,
+        }
     }
 
     /// The session the request `id` opens.
@@ -93,7 +143,8 @@ impl ReplayLog {
             entry.answered = true;
             entry.session = session.or(entry.session);
             entry.left_out = left_out;
-            let replaces = |old: &ReplayEntry| old.answered && old.slot == entry.slot;
+            let replaces =
+                |old: &ReplayEntry| old.answered && !old.merges && old.slot == entry.slot;
             if !refused && !later.iter().any(replaces) {
                 self.entries.retain(|earlier| !replaces(earlier));
                 self.entries.push(entry);
@@ -101,7 +152,7 @@ impl ReplayLog {
             self.entries.append(&mut later);
         }
         let waiting = self.pending.len();
-        self.pending.retain(|(pending, _)| pending != id);
+        self.pending.retain(|prompt| prompt.request_id != id);
         self.pending.len() < waiting
     }
 }
@@ -339,7 +390,7 @@ fn next_line(reader: &mut BufReader<ChildStdout>) -> Vec<u8> {
 
 struct Switched {
     reader: BufReader<ChildStdout>,
-    replayed: HashMap<String, Replayed>,
+    replayed: VecDeque<Replayed>,
 }
 
 struct Supervisor<'a> {
@@ -355,8 +406,8 @@ struct Supervisor<'a> {
     /// Accounts this turn already ran on. A new turn starts over, so an account whose limit lifted can take it.
     tried: Vec<AccountId>,
     session: Option<String>,
-    /// Whether the current CLI showed that it has the session.
-    opened: bool,
+    /// The sessions the current CLI showed that it has.
+    opened: HashSet<String>,
     /// The model the last switch picked its account for.
     picked_for: Option<String>,
     machine: Machine,
@@ -420,7 +471,7 @@ pub fn run(
         child: spawned.child,
         account: first.id.clone(),
         tried: vec![first.id.clone()],
-        opened: false,
+        opened: HashSet::new(),
         picked_for: None,
         machine: Machine::new(),
     };
@@ -462,12 +513,18 @@ impl<'a> Supervisor<'a> {
                     Signal::LimitReached {
                         resets_at: Some(clock::now() + BILLING_RETRY_SECONDS),
                         session,
+                        request_id: None,
                     }
                 }
                 signal => signal,
             };
             if matches!(signal, Signal::TurnEnd | Signal::SessionId(_)) {
                 billing_reported = false;
+            }
+            if let Some(id) = signal.answers()
+                && lock(&self.shared.link).replay.repeats(id)
+            {
+                continue;
             }
             self.record(&signal);
             let setting_up = self.machine.setting_up();
@@ -572,26 +629,35 @@ impl<'a> Supervisor<'a> {
     }
 
     /// Lets a new CLI run the turn once it has answered its whole setup, or says why no turn may run there. The host has
-    /// heard of a refused open request, but it can leave the CLI without the session, or on another model than the one
-    /// its account was picked for.
+    /// heard of a refused open request, but it can leave the CLI without the session of a waiting prompt, or on another
+    /// model than the one its account was picked for.
     fn start_turn(&self) -> Result<(), &'static str> {
         let mut link = lock(&self.shared.link);
         if self.machine.setting_up() || link.after_setup.is_none() {
             return Ok(());
         }
-        if !link.replay.pending.is_empty() && !self.opened {
-            return Err("did not open the session");
+        let mut sessions = HashSet::new();
+        for prompt in &link.replay.pending {
+            let opened = |session: &&String| self.opened.contains(*session);
+            let Some(session) = prompt.session.as_ref().filter(opened) else {
+                return Err("did not open the session of a prompt");
+            };
+            sessions.insert(session.clone());
         }
         let model = self.model(&link.replay);
         if model != self.picked_for && !self.has_room(model.as_deref()) {
             return Err("refused the model it was picked for");
         }
+        link.replay.resend_prompts();
         let turn = link.after_setup.take();
         link.replaying.extend(turn.unwrap_or_default());
         link.ahead = 0;
         drop(link);
         self.shared.changed.notify_all();
         self.bind();
+        for session in &sessions {
+            self.bind_to(session);
+        }
         Ok(())
     }
 
@@ -658,9 +724,21 @@ impl<'a> Supervisor<'a> {
                 session,
                 refused: false,
                 ..
-            } => session
-                .clone()
-                .or_else(|| lock(&self.shared.link).replay.session_of(id)),
+            } => {
+                let asked = self.machine.asked(id);
+                let opens = session.clone().or_else(|| match asked {
+                    Some(replayed) => replayed.session.clone(),
+                    None => lock(&self.shared.link).replay.session_of(id),
+                });
+                if asked.is_some_and(|replayed| matches!(replayed.before, Before::Accepted { .. }))
+                {
+                    // The host opened this one before the move, so it is not the latest.
+                    self.opened.extend(opens);
+                    None
+                } else {
+                    opens
+                }
+            }
             // A limit can come before the line that names the session. Its own session id fills that gap, but never
             // replaces the session the start or the CLI already named.
             Signal::LimitReached {
@@ -673,6 +751,7 @@ impl<'a> Supervisor<'a> {
             }
             | Signal::Disabled {
                 session: Some(session),
+                ..
             } => match &self.session {
                 Some(known) if known != session => {
                     self.store.log(
@@ -693,20 +772,25 @@ impl<'a> Supervisor<'a> {
             Signal::Response { .. } => None,
             _ => return,
         };
-        if shown.is_some() {
-            self.session = shown;
-            self.opened = true;
+        if let Some(session) = shown {
+            self.opened.insert(session.clone());
+            self.session = Some(session);
         }
         self.bind();
     }
 
     /// Records the account as the session's own, once its CLI has the session and the setup.
     fn bind(&self) {
-        if self.opened
-            && !self.machine.setting_up()
+        if !self.machine.setting_up()
             && let Some(session) = &self.session
-            && let Err(error) = self.sessions.bind(session, &self.account, clock::now())
+            && self.opened.contains(session)
         {
+            self.bind_to(session);
+        }
+    }
+
+    fn bind_to(&self, session: &str) {
+        if let Err(error) = self.sessions.bind(session, &self.account, clock::now()) {
             eprintln!("harness-switch: cannot record the session: {error}");
         }
     }
@@ -804,21 +888,26 @@ impl<'a> Supervisor<'a> {
             }
         };
 
-        let mut replayed = HashMap::new();
+        link.replay.resend_setup();
+        let mut replayed = VecDeque::new();
         let mut setup = VecDeque::new();
         for entry in &link.replay.entries {
-            let (line, request) = if entry.answered {
+            let (line, before) = if entry.answered {
                 let left_out = entry.left_out.clone();
                 let line = (self.switching.reopen)(&entry.line, &session);
-                (line, Replayed::Accepted { left_out })
+                (line, Before::Accepted { left_out })
             } else {
-                (entry.line.clone(), Replayed::Open)
+                (entry.line.clone(), Before::Open)
             };
             setup.push_back(line);
-            replayed.insert(entry.request_id.clone(), request);
+            replayed.push_back(Replayed {
+                request_id: entry.request_id.clone(),
+                session: entry.session.clone(),
+                before,
+            });
         }
         let mut turn = vec![(self.switching.continue_line)(&session)];
-        turn.extend(link.replay.pending.iter().map(|(_, line)| line.clone()));
+        turn.extend(link.replay.pending.iter().map(|prompt| prompt.line.clone()));
         turn.retain(|line| !line.is_empty());
         link.replaying = setup;
         link.after_setup = Some(turn);
@@ -830,7 +919,7 @@ impl<'a> Supervisor<'a> {
         self.child = spawned.child;
         self.account = next_id;
         self.session = Some(session);
-        self.opened = false;
+        self.opened.clear();
         self.picked_for = model;
         Some(Switched {
             reader: BufReader::new(spawned.stdout),
@@ -875,6 +964,7 @@ mod tests {
                 bytes: Vec::new(),
                 replay: Replay::Keep {
                     slot: slot.into(),
+                    merges: false,
                     request_id: id.into(),
                     session: None,
                 },

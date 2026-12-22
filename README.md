@@ -210,7 +210,7 @@ Your tool talks to harness-switch as it would to the CLI: the same commands, fla
 ## Known limits
 
 - The reply that hits the limit is cut off. The next account continues from the saved session after the message `continue`, so the model sees the cut and picks up from there.
-- In `agy acp`, the turn that hit the limit runs again on the next account: the session resumes there and gets the same prompt, so the reply starts over after the part your tool already showed. Only the latest session of one `agy acp` process moves.
+- In `agy acp`, the turn that hit the limit runs again on the next account: the session resumes there and gets the same prompt, so the reply starts over after the part your tool already showed. Only the latest session of one `agy acp` process moves. If a waiting turn belongs to a session the next account did not open, nothing runs there and your tool gets the usage limit.
 - Any other mode (the interactive terminal UI, `-p` with text output, `agy` with `--input-format stream-json`) picks the account at start only and cannot switch mid-session.
 - T3 Code reads some Antigravity files straight from its own profile folder (subagent transcripts, the model a turn ran on). Through harness-switch those files are in the shared account folders, so T3 Code shows none of them, and it shows no Antigravity usage for that instance; `harness-switch status antigravity` and the usage API do.
 - Codex never switches mid-session. When an account hits its limit the turn ends with Codex's own limit message, and the next launch uses another account. Only the account-wide limit blocks an account; a limit on a single model does not.

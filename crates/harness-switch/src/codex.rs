@@ -245,6 +245,7 @@ fn app_server_error(error: &Value) -> Signal {
         Signal::LimitReached {
             resets_at: None,
             session: None,
+            request_id: None,
         }
     } else {
         Signal::Pass
@@ -257,6 +258,7 @@ fn exec_error(message: Option<&str>) -> Signal {
         Signal::LimitReached {
             resets_at: None,
             session: None,
+            request_id: None,
         }
     } else {
         Signal::Pass
@@ -504,6 +506,7 @@ mod tests {
             Signal::LimitReached {
                 resets_at: None,
                 session: None,
+                request_id: None,
             }
         );
     }
@@ -525,6 +528,7 @@ mod tests {
         let limit = Signal::LimitReached {
             resets_at: None,
             session: None,
+            request_id: None,
         };
         assert_eq!(classify(EXEC_ERROR.as_bytes()), limit);
         assert_eq!(classify(EXEC_FAILED.as_bytes()), limit);
