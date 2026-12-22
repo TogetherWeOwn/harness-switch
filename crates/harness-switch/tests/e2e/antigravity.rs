@@ -766,11 +766,44 @@ fn an_ordinary_acp_request_gets_one_reply_and_runs_once_wherever_the_session_goe
 #[test]
 fn an_earlier_acp_session_changes_its_account_only_once_the_new_one_works_on_its_prompt() {
     const LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
-    // `closing` takes the setup and stops with a part of the prompt, which fits in no pipe.
-    for (next, earlier, reply) in [("ok", "acctB", "ok"), ("closing", "acctA", "lost")] {
+    let message = |session: &str, text: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session}","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}"}}}}}}}}"#
+        )
+    };
+    let working = message(CONVERSATION, "hi");
+    let asking = format!(
+        r#"{{"jsonrpc":"2.0","id":"cli","method":"session/request_permission","params":{{"sessionId":"{CONVERSATION}","toolCall":{{"toolCallId":"t"}},"options":[]}}}}"#
+    );
+    let commands = format!(
+        r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{CONVERSATION}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[]}}}}}}"#
+    );
+    let listing = format!(
+        r#"{{"jsonrpc":"2.0","id":"cli","result":{{"sessions":[{{"sessionId":"{CONVERSATION}"}}]}}}}"#
+    );
+    // The new account answers the prompt, or shows this one line of it and stops. `closing` stops with a part of the
+    // prompt, which fits in no pipe.
+    for (case, next, shown, earlier) in [
+        ("an answer", "ok", None, "acctB"),
+        ("a message", "ok", Some(&working), "acctB"),
+        ("a question", "ok", Some(&asking), "acctB"),
+        ("a part", "closing", Some(&working), "acctA"),
+        (
+            "a quote",
+            "ok",
+            Some(&message(LATER, CONVERSATION)),
+            "acctA",
+        ),
+        ("no id", "ok", Some(&message("", CONVERSATION)), "acctA"),
+        ("commands", "ok", Some(&commands), "acctA"),
+        ("a list", "ok", Some(&listing), "acctA"),
+    ] {
         let sandbox = sandbox("agy-acp-earlier");
         sandbox.set_behavior("acctA", "limited");
         sandbox.set_behavior("acctB", next);
+        if let Some(line) = shown {
+            sandbox.set_script("acctB", std::slice::from_ref(line));
+        }
         let mut command = sandbox.wrapper(&[]);
         command.args(["agy", "acp"]);
         let mut host = Host::start(command);
@@ -779,20 +812,48 @@ fn an_earlier_acp_session_changes_its_account_only_once_the_new_one_works_on_its
                 r#"{{"jsonrpc":"2.0","id":{id},"method":"session/load","params":{{"sessionId":"{session}","cwd":"/w","mcpServers":[]}}}}"#
             ));
         }
-        let text = "x".repeat(1 << 20);
-        host.send(&prompt("2").replace("[]", &format!(r#"[{{"type":"text","text":"{text}"}}]"#)));
+        let long = "x".repeat(1 << 20);
+        host.send(&prompt("2").replace("[]", &format!(r#"[{{"type":"text","text":"{long}"}}]"#)));
         host.read_until("the prompt's answer", |line| id_of(line) == 2);
         let (lines, _) = host.finish();
 
+        let mut answers = replies(&lines);
+        answers.retain(|(id, _)| id != "cli");
+        let reply = if shown.is_some() { "lost" } else { "ok" };
         let expected = [
             (1.into(), "ok"),
             ("open".into(), "ok"),
             (serde_json::json!(2), reply),
         ];
-        assert_eq!(replies(&lines), expected);
-        assert_eq!(owner(&sandbox, CONVERSATION).as_deref(), Some(earlier));
-        assert_eq!(owner(&sandbox, LATER).as_deref(), Some("acctB"));
+        assert_eq!(answers, expected, "{case}");
+        // Both accounts have usage again, so a new start goes where its session belongs.
+        sandbox.set_behavior("acctA", "ok");
+        sandbox.seed("acctA", &[], Some(1));
+        for (session, account) in [(CONVERSATION, earlier), (LATER, "acctB")] {
+            assert_eq!(owner(&sandbox, session).as_deref(), Some(account), "{case}");
+            let start = ["agy", "-p", "hi", "--output-format", "json"];
+            let again = run(
+                &sandbox,
+                &[&start[..], &["--conversation", session]].concat(),
+            );
+            let ran = format!("ok from {account}");
+            assert!(text(&again.stdout).contains(&ran), "{case}: {again:?}");
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_acp_prompt_with_an_empty_session_id_does_not_stop_the_wrapper() {
+    let sandbox = sandbox("agy-acp-empty-id");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["agy", "acp"]);
+    let mut host = Host::start(command);
+    host.send(&prompt("1").replace(CONVERSATION, ""));
+    host.send(&prompt("2"));
+    let (lines, status) = host.finish();
+    assert_eq!(replies(&lines), [(1.into(), "ok"), (2.into(), "ok")]);
+    assert!(status.success(), "{status}");
 }
 
 #[cfg(target_os = "linux")]

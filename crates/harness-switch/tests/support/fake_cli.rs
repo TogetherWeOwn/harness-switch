@@ -17,7 +17,8 @@
 //! `initialize` and takes the next line as the answer. Every behavior refuses a control request or ACP method named
 //! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
-//! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
+//! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
+//! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out`.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
@@ -462,8 +463,8 @@ fn agy_conversations(home: &Path) -> i32 {
 /// `agy acp`: answers every request. A prompt streams one update, then ends the turn, or with `limited` or `disabled`
 /// fails with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
 /// error, such as quota). `limited` never answers the id `open` and fails `session/list` with the quota error too.
-/// `closing` answers the id `open`, shows an update of the first session and exits. Only `session/new` answers with a
-/// session id, as in the ACP schema.
+/// With a script it shows those lines for a prompt and stops without an answer; `closing` does so once it has answered
+/// the id `open`. Only `session/new` answers with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         append(&dir.join(format!("{name}.stdin")), &line);
@@ -471,6 +472,15 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
         let id = request["id"].clone();
         if id == "open" && behavior_of(name, dir) == "limited" {
             continue;
+        }
+        let stop = || {
+            emit(&script_of(name, dir)?);
+            Some(1)
+        };
+        if request["method"] == "session/prompt"
+            && let Some(code) = stop()
+        {
+            return code;
         }
         let reply = |result: serde_json::Value| {
             emit(&serde_json::json!({"jsonrpc": "2.0", "result": result, "id": id}).to_string());
@@ -530,9 +540,11 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
             Some(_) if !id.is_null() => reply(serde_json::json!({})),
             _ => {}
         }
-        if id == "open" && behavior_of(name, dir) == "closing" {
-            update(&AGY_CONVERSATION.into(), "old news");
-            return 1;
+        if id == "open"
+            && behavior_of(name, dir) == "closing"
+            && let Some(code) = stop()
+        {
+            return code;
         }
     }
     0
