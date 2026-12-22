@@ -252,6 +252,34 @@ fn a_host_line_sent_during_a_switch_reaches_the_new_account() {
 }
 
 #[test]
+fn a_host_line_the_old_cli_has_only_the_start_of_goes_to_the_new_account_once() {
+    let sandbox = Sandbox::new("partway");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "partway");
+    let mut host = start(&sandbox);
+    // More than a pipe holds, so the old CLI cannot have got the end of it.
+    let large = user_message(&"late ".repeat(60_000));
+    let mode = serde_json::json!({"subtype": "set_permission_mode", "mode": "plan"});
+    let after = control_request("after", &mode);
+    host.send_all_and_close(vec![large.clone(), after.clone()]);
+    host.read_until_type("result");
+    host.read_until_type("result");
+    let (lines, status) = host.wait();
+
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(count_type(&lines, "result"), 2);
+    let answers = lines.iter().filter(|line| line.contains(r#""after""#));
+    assert_eq!(answers.count(), 1, "{lines:#?}");
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    let sent: Vec<_> = b_stdin.lines().skip(2).collect();
+    assert!(
+        sent == [large, after],
+        "acctB got lines of {:?} bytes",
+        sent.iter().map(|line| line.len()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn a_switch_and_the_host_can_each_send_more_than_the_pipes_hold() {
     let sandbox = Sandbox::new("long-replay");
     // The id is 1,000 digits long and comes back in the answer, so 300 requests overfill the pipes both ways.
@@ -304,9 +332,10 @@ fn requests_open_at_a_switch_are_answered_by_the_new_account() {
     command.args(sandbox.stream_args());
     let mut host = Host::start(command);
     host.send(&line_of(INITIALIZE));
-    for mode in ["plan", "acceptEdits"] {
-        let request = serde_json::json!({"subtype": "set_permission_mode", "mode": mode});
-        host.send(&control_request(mode, &request));
+    // The old account answers only the second one.
+    for id in ["open-1", "answered", "open-2"] {
+        let mode = serde_json::json!({"subtype": "set_permission_mode", "mode": "plan"});
+        host.send(&control_request(id, &mode));
     }
     host.send(&user_message("Reply with just: ok"));
     host.read_until_type("result");
@@ -318,8 +347,24 @@ fn requests_open_at_a_switch_are_answered_by_the_new_account() {
         .collect();
     assert_eq!(
         answered,
-        ["zm3zhbwdpx", "plan", "acceptEdits"],
+        ["zm3zhbwdpx", "answered", "open-1", "open-2"],
         "{lines:#?}"
+    );
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    let replayed: Vec<_> = b_stdin
+        .lines()
+        .map(|line| parsed(line)["request_id"].clone())
+        .collect();
+    assert_eq!(
+        replayed,
+        [
+            "zm3zhbwdpx".into(),
+            "open-1".into(),
+            "answered".into(),
+            "open-2".into(),
+            Value::Null
+        ],
+        "{b_stdin}"
     );
 }
 

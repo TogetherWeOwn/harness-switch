@@ -8,7 +8,8 @@
 //! stream-json turn appends its user line to
 //! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `early` (limited before
-//! the line that names the session), `exit3` or `die`. While `limited` it answers no control request but `initialize`;
+//! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
+//! more), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
 //! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation. As
 //! Antigravity, `disabled` ends a print-mode turn with the 403 of an account its provider disabled.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
@@ -24,7 +25,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 const REJECTED: &str = include_str!("../fixtures/rate_limit_rejected.json");
@@ -177,10 +178,11 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         eprintln!("No conversation found with session ID: {session}");
         return 1;
     }
-    for line in io::stdin().lock().lines().map_while(Result::ok) {
+    let mut input = io::stdin().lock();
+    while let Some(Ok(line)) = input.by_ref().lines().next() {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = line.contains(r#""type":"control_request""#);
-        if request && (behavior != "limited" || line.contains(r#""subtype":"initialize""#)) {
+        if request && (behavior != "limited" || !line.contains(r#""request_id":"open"#)) {
             let request_id = serde_json::from_str::<serde_json::Value>(&line)
                 .ok()
                 .and_then(|value| value["request_id"].as_str().map(str::to_owned))
@@ -210,11 +212,19 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 script.lines().for_each(emit);
                 continue;
             }
+            if behavior == "partway" {
+                let _ = input.fill_buf();
+            }
             match behavior.as_str() {
-                "limited" => {
+                "limited" | "partway" => {
                     emit(REJECTED);
                     emit(ASSISTANT_LIMIT);
                     emit(RESULT_LIMIT);
+                    if behavior == "partway" {
+                        loop {
+                            std::thread::park();
+                        }
+                    }
                 }
                 "exit3" => {
                     finish_ok(name, &session);
