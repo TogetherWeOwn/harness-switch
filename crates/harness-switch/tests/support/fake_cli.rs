@@ -466,10 +466,14 @@ fn agy_conversations(home: &Path) -> i32 {
 /// error too. With a script it shows those lines for a prompt and stops without an answer; `closing` does so once it has
 /// answered the id `open`, and `leaving` once the next line is there too, which it never looks at. `repeating` shows
 /// them for a prompt, and again once the next line is there, which it never looks at either. `stuck` answers nothing.
-/// `asking` answers `authenticate` once the host has filled in a form about it, or fails it once the host cancels it.
+/// `asking` answers `authenticate` once the host has filled in a form about it, or fails it once the host cancels
+/// either.
+/// `consulting <id>` asks for a permission under that id in every prompt, ends the prompt with the host's choice, and
+/// cancels both once the host cancels the prompt. It fails `session/list` with the quota error.
 /// Only `session/new` answers with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
     let mut input = io::stdin().lock();
+    let mut prompt = serde_json::Value::Null;
     while let Some(Ok(line)) = input.by_ref().lines().next() {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
@@ -514,6 +518,41 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                 .to_string(),
             );
         };
+        let behavior = behavior_of(name, dir);
+        if let Some(question) = behavior.strip_prefix("consulting ") {
+            let question = serde_json::from_str::<serde_json::Value>(question).unwrap_or_default();
+            match request["method"].as_str() {
+                Some("session/prompt") => {
+                    prompt = id.clone();
+                    emit(&format!(
+                        r#"{{"jsonrpc":"2.0","method":"session/request_permission","params":{{"sessionId":"{AGY_CONVERSATION}"}},"id":{question}}}"#
+                    ));
+                    continue;
+                }
+                Some("$/cancel_request") if request["params"]["requestId"] == prompt => {
+                    emit(&format!(
+                        r#"{{"jsonrpc":"2.0","method":"$/cancel_request","params":{{"requestId":{question}}}}}"#
+                    ));
+                    emit(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{prompt},"error":{{"code":-32800,"message":"Request cancelled"}}}}"#
+                    ));
+                    continue;
+                }
+                None if id == question => {
+                    let choice = &request["result"]["outcome"]["optionId"];
+                    let result = serde_json::json!({"stopReason": "end_turn", "_meta": choice});
+                    emit(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{prompt},"result":{result}}}"#
+                    ));
+                    continue;
+                }
+                Some("session/list") => {
+                    fail(AGY_LIMIT);
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match request["method"].as_str() {
             Some("session/new") => reply(serde_json::json!({"sessionId": AGY_CONVERSATION})),
             Some("session/load" | "session/resume")
@@ -536,10 +575,12 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                 ));
                 let mut line = String::new();
                 let _ = input.read_line(&mut line);
+                append(&dir.join(format!("{name}.stdin")), line.trim_end());
                 let next = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
                 if next["id"] == 43 && next["result"]["action"] == "accept" {
                     reply(serde_json::json!({}));
-                } else if next["method"] == "$/cancel_request" && next["params"]["requestId"] == id
+                } else if next["result"]["action"] == "cancel"
+                    || next["method"] == "$/cancel_request" && next["params"]["requestId"] == id
                 {
                     fail("Request cancelled");
                 }

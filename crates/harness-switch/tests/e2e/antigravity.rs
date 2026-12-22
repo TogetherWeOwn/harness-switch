@@ -1000,38 +1000,143 @@ fn asking_after_a_limit() -> Sandbox {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn the_next_account_can_ask_about_an_acp_request_that_the_old_one_had_answered() {
-    let methods = [
-        "initialize",
-        "session/load",
-        "authenticate",
-        "session/prompt",
-    ];
-    let requests = methods.map(|method| ("1", method));
-    let lines = check_form(&asking_after_a_limit(), &requests, "1", ACCEPT);
-    assert_eq!(
-        replies(&lines),
-        [1, 1, 1, 43, 1].map(|id| (id.into(), "ok"))
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn the_host_can_cancel_an_acp_request_that_the_next_account_asks_about() {
+fn the_next_account_can_ask_about_an_acp_request_that_is_still_open() {
     let requests = [
         ("1", "session/load"),
         ("\"open\"", "authenticate"),
         ("2", "session/prompt"),
     ];
-    let end = cancel("\"open\"");
-    let lines = check_form(&asking_after_a_limit(), &requests, "\"open\"", &end);
-    let expected = [
-        (1.into(), "ok"),
-        (43.into(), "ok"),
-        ("open".into(), "refused"),
-        (2.into(), "ok"),
-    ];
-    assert_eq!(replies(&lines), expected);
+    for (end, reply) in [(ACCEPT, "ok"), (&cancel("\"open\""), "refused")] {
+        let lines = check_form(&asking_after_a_limit(), &requests, "\"open\"", end);
+        let expected = [
+            (1.into(), "ok"),
+            (43.into(), "ok"),
+            ("open".into(), reply),
+            (2.into(), "ok"),
+        ];
+        assert_eq!(replies(&lines), expected);
+    }
+}
+
+/// The host waits for no such request, and may have used its id for the prompt.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_form_about_an_acp_request_that_has_its_answer_never_reaches_the_host() {
+    for ids in [
+        ["6", "7", "8", "9"],
+        ["6", "7", "8", "8"],
+        ["1", "1", "1", "2"],
+        ["1", "1", "1", "1"],
+        ["\"r\"", "\"r\"", "\"r\"", "\"r\""],
+    ] {
+        let sandbox = asking_after_a_limit();
+        let mut command = sandbox.wrapper(&[]);
+        command.args(["agy", "acp"]);
+        let mut host = Host::start(command);
+        let methods = [
+            "initialize",
+            "session/load",
+            "authenticate",
+            "session/prompt",
+        ];
+        for (id, method) in ids.into_iter().zip(methods) {
+            host.send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"sessionId":"{CONVERSATION}"}}}}"#
+            ));
+        }
+        let (lines, status) = host.finish();
+
+        let id = |at: usize| serde_json::from_str::<serde_json::Value>(ids[at]).expect("json");
+        let expected = [
+            (id(0), "ok"),
+            (id(1), "ok"),
+            (id(2), "ok"),
+            (id(3), "quota"),
+        ];
+        assert_eq!(replies(&lines), expected);
+        assert_eq!(status.code(), Some(1));
+        let b_stdin = sandbox.fake_note("acctB.stdin");
+        let dismissal = r#"{"jsonrpc":"2.0","id":43,"result":{"action":"cancel"}}"#;
+        assert!(b_stdin.contains(dismissal), "{b_stdin}");
+        assert!(!b_stdin.contains("session/prompt"), "{b_stdin}");
+    }
+}
+
+/// `acctA` asks the host in a prompt under the id `old` and hits its limit. `acctB` gets the prompt and asks under `new`.
+/// Returns the host with both questions open, and their ids there.
+#[cfg(target_os = "linux")]
+fn two_questions(sandbox: &Sandbox, old: &str, new: &str) -> (Host, [String; 2]) {
+    sandbox.set_behavior("acctA", &format!("consulting {old}"));
+    sandbox.set_behavior("acctB", &format!("consulting {new}"));
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["agy", "acp"]);
+    let mut host = Host::start(command);
+    host.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"session/load","params":{{"sessionId":"{CONVERSATION}"}}}}"#
+    ));
+    host.send(&prompt("2"));
+    let question = |host: &mut Host| {
+        host.read_until("a question", |line| line.contains("request_permission"));
+        id_of(host.seen.last().expect("question")).to_string()
+    };
+    let first = question(&mut host);
+    host.send(r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}"#);
+    let second = question(&mut host);
+    (host, [first, second])
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_answer_to_a_question_of_the_old_account_never_reaches_the_next_one() {
+    let answer = |id: &str, choice: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"outcome":{{"outcome":"selected","optionId":"{choice}"}}}}}}"#
+        )
+    };
+    for (old, new) in [
+        ("43", "44"),
+        ("43", "43"),
+        ("\"q\"", "\"q\""),
+        ("\"q\"", "\"s\""),
+    ] {
+        for old_first in [true, false] {
+            let sandbox = sandbox("agy-acp-late-answer");
+            let (mut host, [first, second]) = two_questions(&sandbox, old, new);
+            let mut answers = [answer(&first, "allow"), answer(&second, "reject")];
+            if !old_first {
+                answers.reverse();
+            }
+            for answer in &answers {
+                host.send(answer);
+            }
+            let (lines, status) = host.finish();
+
+            assert!(status.success(), "{lines:#?}");
+            let ends: Vec<_> = lines.iter().filter(|line| id_of(line) == 2).collect();
+            assert_eq!(ends.len(), 1, "{lines:#?}");
+            assert!(ends[0].contains("reject"), "{lines:#?}");
+            let b_stdin = sandbox.fake_note("acctB.stdin");
+            let got: Vec<_> = b_stdin
+                .lines()
+                .filter(|line| line.contains("outcome"))
+                .collect();
+            assert_eq!(got, [answer(new, "reject")]);
+            assert_ne!(first, second);
+            assert!(lines.contains(&cancel(&first)), "{lines:#?}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancelled_acp_question_has_the_id_the_host_knows() {
+    let sandbox = sandbox("agy-acp-cancelled-question");
+    let (mut host, [_, second]) = two_questions(&sandbox, "43", "43");
+    host.send(&cancel("2"));
+    let (lines, _) = host.finish();
+    assert!(lines.contains(&cancel(&second)), "{lines:#?}");
+    let end = lines.iter().find(|line| id_of(line) == 2);
+    assert!(end.is_some_and(|line| line.contains("Request cancelled")));
 }
 
 #[cfg(target_os = "linux")]
