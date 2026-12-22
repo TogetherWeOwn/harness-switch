@@ -69,6 +69,17 @@ fn limit_on_the_first_account_moves_the_session_to_the_second() {
         "{b_args:?}"
     );
     assert!(b_args.windows(2).any(|pair| pair == ["--model", "opus"]));
+    let census =
+        Sessions::new(&sandbox.state, "claude").census(harness_switch::clock::now(), 3_600);
+    let starts: Vec<_> = census
+        .iter()
+        .map(|(id, count)| (id.as_str(), count.recent_starts))
+        .collect();
+    assert_eq!(
+        starts,
+        [("acctA", 1), ("acctB", 1)],
+        "the next pick counts both starts"
+    );
 
     let b_stdin = sandbox.fake_note("acctB.stdin");
     let b_lines: Vec<_> = b_stdin.lines().collect();

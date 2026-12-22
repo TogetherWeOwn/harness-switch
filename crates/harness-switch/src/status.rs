@@ -115,10 +115,7 @@ pub fn report(
     let primes = sessions.primes(now);
     let cands = launch::candidates(setup, &usages, &census);
     let order = rank::order(&cands, &setup.rules, None, now);
-    let primes_here = adapter.switching.is_some() && adapter.usage_args.is_none();
-    let prime = primes_here
-        .then(|| launch::prime_candidate(setup, &cands, &primes, None, now))
-        .flatten();
+    let prime = launch::prime_candidate(setup, &cands, &primes, None, now);
     let next = match prime {
         Some(index) => Some((index, NextReason::Prime)),
         None => order.first().map(|&index| (index, NextReason::Rank)),
@@ -159,7 +156,7 @@ pub fn report(
         sticky_seconds: setup.sticky_seconds,
         new_session_max_used_percent: percent(setup.rules.new_session_max_used),
         storm_starts_per_minute: setup.rules.storm_starts_per_minute,
-        prime_idle_windows: primes_here && setup.rules.prime_idle_windows,
+        prime_idle_windows: setup.rules.prime_idle_windows,
         next: next.map(|(index, reason)| Next {
             account: setup.accounts[index].id.to_string(),
             reason,

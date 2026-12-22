@@ -614,13 +614,7 @@ mod tests {
             );
             let (index, at) = soonest_free(&cands, model, NOW).expect(why);
             assert_eq!((cands[index].id.as_str(), at), expected, "{why}");
-            let accounts: Vec<_> = pool
-                .ids
-                .iter()
-                .cloned()
-                .zip(pool.usages.iter().cloned())
-                .collect();
-            let shown = crate::usage::pool(&accounts, model, NOW).all_out_until;
+            let shown = crate::usage::pool(&cands, model, NOW).all_out_until;
             assert_eq!(
                 shown,
                 Some(at),
@@ -633,6 +627,11 @@ mod tests {
         assert_eq!(
             soonest_free(&cands, None, NOW).map(|(index, _)| index),
             Some(1)
+        );
+        assert_eq!(
+            crate::usage::pool(&cands, None, NOW).all_out_until,
+            Some(NOW + 3_100),
+            "the limit message leaves the cordoned account out too"
         );
         cands[1].ends_at = Some(NOW);
         assert_eq!(

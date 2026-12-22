@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::rank::{self, Candidate};
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AccountId(String);
 
@@ -93,7 +95,8 @@ pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now:
         .unwrap_or(now + UNKNOWN_RESET_WAIT)
 }
 
-/// Every account of one CLI that work can still go to, taken together.
+/// Every account of one CLI that new work can go to, taken together. A disabled, cordoned or ended account neither adds
+/// usage nor keeps the pool from being out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pool {
     /// Per window: the mean use over the accounts that report it, and its soonest reset still ahead.
@@ -102,13 +105,14 @@ pub struct Pool {
     pub all_out_until: Option<i64>,
 }
 
-pub fn pool(accounts: &[(AccountId, Usage)], model: Option<&str>, now: i64) -> Pool {
-    let accounts: Vec<_> = accounts
+pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
+    let open: Vec<_> = cands
         .iter()
-        .filter(|(_, usage)| !usage.disabled())
+        .filter(|cand| rank::takes_new_sessions(cand, now))
+        .map(|cand| cand.usage)
         .collect();
     let mut seen = BTreeMap::<&str, Vec<Window>>::new();
-    for (_, usage) in &accounts {
+    for usage in &open {
         for (name, window) in &usage.windows {
             seen.entry(name).or_default().push(*window);
         }
@@ -129,9 +133,9 @@ pub fn pool(accounts: &[(AccountId, Usage)], model: Option<&str>, now: i64) -> P
             Some((name.to_owned(), Window { used, resets_at }))
         })
         .collect();
-    let all_out_until = accounts
+    let all_out_until = open
         .iter()
-        .map(|(_, usage)| crate::rank::free_at(usage, model, now))
+        .map(|usage| rank::free_at(usage, model, now))
         .collect::<Option<Vec<_>>>()
         .and_then(|until| until.into_iter().min());
     Pool {
@@ -203,39 +207,41 @@ mod tests {
         assert_eq!(expired.blocked_until, None);
     }
 
-    fn accounts(entries: &[(&str, Usage)]) -> Vec<(AccountId, Usage)> {
-        entries
+    fn pooled(usages: &[Usage]) -> Pool {
+        let id = id("any");
+        let cands: Vec<_> = usages
             .iter()
-            .map(|(name, usage)| (id(name), usage.clone()))
-            .collect()
+            .map(|usage| Candidate {
+                id: &id,
+                usage,
+                priority: 0,
+                ends_at: None,
+                cordon: false,
+                recent_starts: 0,
+            })
+            .collect();
+        pool(&cands, None, NOW)
     }
 
     #[test]
     fn pool_averages_each_window_over_the_accounts_that_report_it() {
-        let all = accounts(&[
-            (
-                "a",
-                usage_with(
-                    &[
-                        ("five_hour", window(0.8, NOW + 300)),
-                        ("seven_day", window(0.6, NOW + 9_000)),
-                    ],
-                    None,
-                ),
+        let pooled = pooled(&[
+            usage_with(
+                &[
+                    ("five_hour", window(0.8, NOW + 300)),
+                    ("seven_day", window(0.6, NOW + 9_000)),
+                ],
+                None,
             ),
-            (
-                "b",
-                usage_with(
-                    &[
-                        ("five_hour", window(0.0, NOW + 100)),
-                        ("seven_day", window(0.9, NOW - 5)),
-                    ],
-                    None,
-                ),
+            usage_with(
+                &[
+                    ("five_hour", window(0.0, NOW + 100)),
+                    ("seven_day", window(0.9, NOW - 5)),
+                ],
+                None,
             ),
-            ("unknown", Usage::default()),
+            Usage::default(),
         ]);
-        let pooled = pool(&all, None, NOW);
         assert_eq!(pooled.windows["five_hour"], window(0.4, NOW + 300));
         assert_eq!(pooled.windows["seven_day"], window(0.3, NOW + 9_000));
         assert_eq!(pooled.all_out_until, None);
@@ -244,11 +250,11 @@ mod tests {
     #[test]
     fn pool_is_out_only_when_every_account_is_blocked_and_then_shows_the_soonest_unblock() {
         let blocked = |until| usage_with(&[], Some(until));
-        let all_out = accounts(&[("a", blocked(NOW + 900)), ("b", blocked(NOW + 100))]);
-        assert_eq!(pool(&all_out, None, NOW).all_out_until, Some(NOW + 100));
-        let one_free = accounts(&[("a", blocked(NOW + 900)), ("b", blocked(NOW - 1))]);
-        assert_eq!(pool(&one_free, None, NOW).all_out_until, None);
-        assert_eq!(pool(&[], None, NOW), Pool::default());
+        let all_out = pooled(&[blocked(NOW + 900), blocked(NOW + 100)]);
+        assert_eq!(all_out.all_out_until, Some(NOW + 100));
+        let one_free = pooled(&[blocked(NOW + 900), blocked(NOW - 1)]);
+        assert_eq!(one_free.all_out_until, None);
+        assert_eq!(pooled(&[]), Pool::default());
     }
 
     #[test]

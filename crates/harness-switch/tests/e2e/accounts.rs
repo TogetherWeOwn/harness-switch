@@ -222,7 +222,8 @@ fn disable_and_enable_move_an_account_out_of_rotation_and_back_for_every_cli() {
             stdout.lines().next().unwrap_or_default().to_owned()
         };
 
-        toggle("disable", "acctA");
+        let none_left = format!("no {cli} account takes new sessions now");
+        assert!(!toggle("disable", "acctA").contains(&none_left), "{cli}");
         assert!(
             toggle("disable", "acctA").contains("already disabled"),
             "{cli}"
@@ -279,6 +280,13 @@ fn disable_and_enable_move_an_account_out_of_rotation_and_back_for_every_cli() {
         assert!(sandbox.home_of("acctA").join("sign-in").is_file(), "{cli}");
         let unknown = run(&sandbox, &["account", "disable", cli, "nope"]);
         assert_eq!(unknown.status.code(), Some(1), "{cli}");
+
+        toggle("enable", "acctB");
+        sandbox.write_raw_config(&format!("{config}accounts.acctB.cordon = true\n"));
+        assert!(
+            toggle("disable", "acctA").contains(&none_left),
+            "{cli}: the only other account is cordoned"
+        );
     }
 }
 

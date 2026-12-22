@@ -7,7 +7,7 @@ use crate::adapter::{self, Adapter};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::rank::{self, Candidate, Closed};
-use crate::sessions::{Census, Primes, Sessions};
+use crate::sessions::{Census, Picking, Primes, Sessions};
 use crate::store::Store;
 use crate::usage::{AccountId, Usage};
 use crate::{accounts, observe, refresh, supervise};
@@ -76,26 +76,16 @@ enum Priming {
 }
 
 fn priming(adapter: &Adapter, args: &[OsString]) -> Priming {
-    let reads_usage_and_binds_the_session =
-        adapter.switching.is_some() && adapter.usage_args.is_none() && (adapter.supervise)(args);
+    let supervised = adapter.switching.is_some() && (adapter.supervise)(args);
     let continues = adapter
         .switching
         .as_ref()
         .is_some_and(|switching| (switching.continues)(args));
-    match (reads_usage_and_binds_the_session, continues) {
+    match (supervised, continues) {
         (false, _) => Priming::Off,
         (true, true) => Priming::ColdOnly,
         (true, false) => Priming::On,
     }
-}
-
-/// Holds the pick lock of `sessions`' CLI, so the pick and its start marker are one step for every wrapper. Without
-/// the lock the pick still happens, as before the lock existed.
-pub fn hold_picks(sessions: &Sessions) -> Option<std::fs::File> {
-    sessions
-        .hold_picks()
-        .inspect_err(|error| eprintln!("harness-switch: cannot lock the account pick: {error}"))
-        .ok()
 }
 
 fn choose<'a>(
@@ -107,10 +97,9 @@ fn choose<'a>(
     priming: Priming,
     now: i64,
 ) -> Option<&'a Account> {
-    let _picking = hold_picks(sessions);
+    let picking = sessions.pick(now, setup.sticky_seconds);
     let usages = store.load_all(&setup.accounts);
-    let census = sessions.census(now, setup.sticky_seconds);
-    let cands = candidates(setup, &usages, &census);
+    let cands = candidates(setup, &usages, &picking.census);
     let best = rank::pick(&cands, &setup.rules, model, now, &[]).cloned();
     let label = session.unwrap_or("-");
 
@@ -142,7 +131,7 @@ fn choose<'a>(
                         facts(setup, &usages, &account.id, model, now),
                     ),
                 );
-                record(sessions, session, &account.id, now);
+                record(&picking, sessions, session, &account.id, now);
                 return Some(account);
             }
         },
@@ -168,7 +157,7 @@ fn choose<'a>(
                             facts(setup, &usages, &account.id, model, now),
                         ),
                     );
-                    record(sessions, session, &account.id, now);
+                    record(&picking, sessions, session, &account.id, now);
                     return Some(account);
                 }
                 Ok(false) => {}
@@ -198,12 +187,18 @@ fn choose<'a>(
             facts(setup, &usages, &account.id, model, now),
         ),
     );
-    record(sessions, session, &account.id, now);
+    record(&picking, sessions, session, &account.id, now);
     Some(account)
 }
 
-fn record(sessions: &Sessions, session: Option<&str>, account: &AccountId, now: i64) {
-    if let Err(error) = sessions.started(account, now) {
+fn record(
+    picking: &Picking<'_>,
+    sessions: &Sessions,
+    session: Option<&str>,
+    account: &AccountId,
+    now: i64,
+) {
+    if let Err(error) = picking.started(account, now) {
         eprintln!("harness-switch: cannot record the session start: {error}");
     }
     if let Some(session) = session
