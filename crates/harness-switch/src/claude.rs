@@ -51,6 +51,8 @@ pub static ADAPTER: Adapter = Adapter {
         replay,
         reopen: |line, _| line.to_vec(),
         chosen_model,
+        // One process runs one session, so no line is about an earlier one.
+        turn_of: |_| None,
         unanswered,
     }),
     usage_args: None,

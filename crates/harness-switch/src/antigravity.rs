@@ -54,6 +54,7 @@ pub static ADAPTER: Adapter = Adapter {
         reopen,
         // Its windows are not per model, so the model never changes the ranking.
         chosen_model: |_, model| model,
+        turn_of,
         unanswered,
     }),
     usage_args: Some(&["usage", "--json"]),
@@ -293,11 +294,22 @@ const SESSION_PREFIXES: [&[u8]; 3] = [
     br#"{"conversation_id""#,
 ];
 
+/// What an update of a session can only report while a turn runs. The other kinds describe the session itself, so an
+/// agent can send them as soon as it has opened one.
+const TURN_UPDATES: [&str; 5] = [
+    "agent_message_chunk",
+    "agent_thought_chunk",
+    "tool_call",
+    "tool_call_update",
+    "plan",
+];
+
+fn session_of(id: &Value) -> Option<String> {
+    id.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+}
+
 fn conversation(value: &Value) -> Option<String> {
-    value["conversation_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
+    session_of(&value["conversation_id"])
 }
 
 fn classify_acp(line: &[u8]) -> Signal {
@@ -327,7 +339,7 @@ fn classify_acp(line: &[u8]) -> Signal {
     }
     Signal::Response {
         id,
-        session: value["result"]["sessionId"].as_str().map(str::to_owned),
+        session: session_of(&value["result"]["sessionId"]),
         refused: value.get("error").is_some(),
         left_out: Vec::new(),
     }
@@ -458,7 +470,7 @@ fn replay(line: &[u8]) -> Replay {
         return Replay::Answer;
     };
     let request_id = id.to_string();
-    let names = value["params"]["sessionId"].as_str().map(str::to_owned);
+    let names = session_of(&value["params"]["sessionId"]);
     let slot = match method {
         "session/prompt" => {
             return Replay::Pending {
@@ -504,6 +516,19 @@ fn reopen(line: &[u8], session: &str) -> Vec<u8> {
     let mut reopened = value.to_string().into_bytes();
     reopened.push(b'\n');
     reopened
+}
+
+fn turn_of(line: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<Value>(line).ok()?;
+    let params = &value["params"];
+    let in_turn = match value["method"].as_str()? {
+        "session/request_permission" => true,
+        "session/update" => params["update"]["sessionUpdate"]
+            .as_str()
+            .is_none_or(|kind| TURN_UPDATES.contains(&kind)),
+        _ => false,
+    };
+    session_of(&params["sessionId"]).filter(|_| in_turn)
 }
 
 fn unanswered(id: &str) -> Vec<u8> {

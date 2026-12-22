@@ -120,6 +120,9 @@ pub struct Switching {
     /// The session's model after a kept line, given the one before it. `None` is the CLI's own default, which depends on
     /// the account, so it could be any model.
     pub chosen_model: fn(&[u8], Option<String>) -> Option<String>,
+    /// The session whose turn a stdout line belongs to, when only a running turn can send that line. An id in its text or
+    /// in what it reports proves nothing.
+    pub turn_of: fn(&[u8]) -> Option<String>,
     /// The error the host gets for the request with this id when no child is left to answer it.
     pub unanswered: fn(&str) -> Vec<u8>,
 }

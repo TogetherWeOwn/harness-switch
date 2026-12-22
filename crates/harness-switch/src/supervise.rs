@@ -225,8 +225,8 @@ struct Link {
     /// How many bytes came from the host since the current CLI got its setup.
     ahead: usize,
     host_closed: bool,
-    /// The sessions of the prompts the current CLI has in full, until a line of its own names them.
-    prompted: Vec<String>,
+    /// The sessions of the prompts the current CLI has in full, until it shows a part of their turn.
+    prompted: HashSet<String>,
     replay: ReplayLog,
 }
 
@@ -359,17 +359,21 @@ impl Link {
         Ok(())
     }
 
-    /// The sessions `line` of the current CLI shows at work: it answers a prompt for one, or names one that has a prompt.
-    fn at_work(&mut self, line: &[u8], answers: Option<&str>) -> Vec<String> {
-        let named = |session: &mut String| {
-            let id = session.as_bytes();
-            line.windows(id.len()).any(|part| part == id)
-        };
-        let mut sessions: Vec<_> = self.prompted.extract_if(.., named).collect();
+    /// The session whose prompt the current CLI works on, when this line of its proves it: the line answers that prompt
+    /// or shows a part of its turn.
+    fn at_work(
+        &mut self,
+        answers: Option<&str>,
+        turn_of: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
         let mut prompts = self.replay.pending.iter();
-        let answered = prompts.find(|prompt| Some(prompt.request_id.as_str()) == answers);
-        sessions.extend(answered.and_then(|prompt| prompt.session.clone()));
-        sessions
+        if let Some(prompt) = prompts.find(|prompt| Some(prompt.request_id.as_str()) == answers) {
+            return prompt.session.clone();
+        }
+        if self.prompted.is_empty() {
+            return None;
+        }
+        self.prompted.take(&turn_of()?)
     }
 
     /// The ids of the requests the host still waits on, with those no CLI has in full.
@@ -521,7 +525,7 @@ pub fn run(
             answers: VecDeque::new(),
             ahead: 0,
             host_closed: false,
-            prompted: Vec::new(),
+            prompted: HashSet::new(),
             replay: ReplayLog::default(),
         }),
         changed: Condvar::new(),
@@ -601,14 +605,12 @@ impl<'a> Supervisor<'a> {
             if signal.answers().is_some_and(|id| link.replay.repeats(id)) {
                 continue;
             }
-            let at_work = link.at_work(&line, signal.answers().filter(|_| !setting_up));
+            let answers = signal.answers().filter(|_| !setting_up);
+            let at_work = link.at_work(answers, || (self.switching.turn_of)(&line));
             drop(link);
             self.record(&signal);
-            for session in at_work
-                .iter()
-                .filter(|session| self.opened.contains(*session))
-            {
-                self.bind_to(session);
+            if let Some(session) = at_work.filter(|session| self.opened.contains(session)) {
+                self.bind_to(&session);
             }
             let delivered = match self.machine.step(signal.clone(), line) {
                 Step::Forward(lines) => {
