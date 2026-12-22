@@ -193,7 +193,9 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 "subtype": "success", "request_id": value["request_id"], "response": {}
             });
             match (behavior.as_str(), subtype) {
-                ("refusing", "set_permission_mode") => {
+                ("refusing", kind)
+                    if kind == "set_permission_mode" || value["request_id"] == "open" =>
+                {
                     response["subtype"] = "error".into();
                     response["error"] = "refused".into();
                 }
@@ -203,6 +205,7 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                         "errors": {"docs": "Blocked by enterprise policy (allowedMcpServers/deniedMcpServers)"}
                     });
                 }
+                ("stuck", "initialize") => stop_at_limit(name, &mut input),
                 ("asking", "initialize") => {
                     emit(
                         r#"{"type":"control_request","request_id":"cli","request":{"subtype":"mcp_message","server_name":"host","message":{}}}"#,
@@ -238,27 +241,13 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 script.lines().for_each(emit);
                 continue;
             }
-            if behavior == "partway" {
-                let _ = input.fill_buf();
-                let _ = env::current_exe().and_then(|exe| {
-                    Command::new(exe)
-                        .env("FAKE_LEFT_BY", name)
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                });
-            }
             match behavior.as_str() {
-                "limited" | "partway" => {
+                "limited" => {
                     emit(REJECTED);
                     emit(ASSISTANT_LIMIT);
                     emit(RESULT_LIMIT);
-                    if behavior == "partway" {
-                        loop {
-                            std::thread::park();
-                        }
-                    }
                 }
+                "partway" => stop_at_limit(name, &mut input),
                 "exit3" => {
                     finish_ok(name, &session);
                     return 3;
@@ -272,6 +261,24 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// Hits the limit with only the start of its further input read, and leaves a process behind that holds the rest.
+fn stop_at_limit(name: &str, input: &mut impl BufRead) -> ! {
+    let _ = input.fill_buf();
+    let _ = env::current_exe().and_then(|exe| {
+        Command::new(exe)
+            .env("FAKE_LEFT_BY", name)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    });
+    emit(REJECTED);
+    emit(ASSISTANT_LIMIT);
+    emit(RESULT_LIMIT);
+    loop {
+        std::thread::park();
+    }
 }
 
 fn left_behind(note: &Path, drain: &Path) {
@@ -445,12 +452,16 @@ fn agy_conversations(home: &Path) -> i32 {
 
 /// `agy acp`: answers every request. A prompt streams one update, then ends the turn, or with `limited` or `disabled`
 /// fails with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
-/// error, such as quota). Only `session/new` answers with a session id, as in the ACP schema.
+/// error, such as quota). `limited` never answers the id `open`. Only `session/new` answers with a session id, as in the
+/// ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
         let id = request["id"].clone();
+        if id == "open" && behavior_of(name, dir) == "limited" {
+            continue;
+        }
         let reply = |result: serde_json::Value| {
             emit(&serde_json::json!({"jsonrpc": "2.0", "result": result, "id": id}).to_string());
         };

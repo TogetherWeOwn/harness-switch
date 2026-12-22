@@ -312,17 +312,55 @@ fn a_host_line_the_old_cli_has_only_the_start_of_goes_to_the_new_account_once() 
     }
 }
 
+/// The id is 1,000 digits long and comes back in the answer, so 300 requests overfill the pipes both ways.
+fn long_settings(ids: std::ops::Range<usize>) -> Vec<String> {
+    let high =
+        serde_json::json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "high"}});
+    ids.map(|id| control_request(&format!("{id:01000}"), &high))
+        .collect()
+}
+
+#[test]
+fn a_replay_cut_off_by_a_second_switch_ends_no_line_in_the_old_pipe() {
+    let sandbox = Sandbox::new("cut-replay");
+    sandbox.write_config(&["acctA", "acctB", "acctC"]);
+    sandbox.set_behavior("acctA", "limited");
+    sandbox.set_behavior("acctB", "stuck");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    let mut setup = vec![line_of(INITIALIZE)];
+    setup.extend(long_settings(0..300));
+    for request in &setup {
+        host.send(request);
+        host.read_until_type("control_response");
+    }
+    host.send(&user_message("Reply with just: ok"));
+    // A process that acctB left behind still holds its stdin, and nothing waits for it.
+    host.read_until_type("result");
+    assert_eq!(result_text(&host.seen), "ok from acctC");
+    let c_stdin = sandbox.fake_note("acctC.stdin");
+    let lines: Vec<_> = c_stdin.lines().collect();
+    assert_eq!(lines[..setup.len()], setup);
+    assert_eq!(lines.len(), setup.len() + 1);
+
+    std::fs::write(sandbox.fake_dir.join("drain"), "").expect("let the process read");
+    let left = sandbox.fake_dir.join("acctB.left");
+    assert!(comes_true(|| left.exists()), "the old stdin is still open");
+    // What was in the pipe at the switch stays there. Nothing that came later ends a line.
+    let in_pipe = 65536;
+    let last_end = sandbox.fake_note("acctB.left").rfind('\n');
+    assert!(last_end < Some(in_pipe), "{last_end:?}");
+    let (lines, status) = host.finish();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(count_type(&lines, "control_response"), setup.len());
+}
+
 #[test]
 fn a_switch_and_the_host_can_each_send_more_than_the_pipes_hold() {
     let sandbox = Sandbox::new("long-replay");
-    // The id is 1,000 digits long and comes back in the answer, so 300 requests overfill the pipes both ways.
-    let settings = |ids: std::ops::Range<usize>| -> Vec<_> {
-        let high = serde_json::json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "high"}});
-        ids.map(|id| control_request(&format!("{id:01000}"), &high))
-            .collect()
-    };
-    let (mut host, open) = held_switch(&sandbox, &settings(0..300));
-    let mut late = settings(300..600);
+    let (mut host, open) = held_switch(&sandbox, &long_settings(0..300));
+    let mut late = long_settings(300..600);
     late.push(user_message("late"));
     host.send_all_and_close(late);
     std::fs::write(open, "").expect("let the switch go on");
@@ -498,6 +536,51 @@ fn no_turn_runs_on_an_account_that_refuses_a_setting_the_old_one_took() {
         let b_stdin = sandbox.fake_note("acctB.stdin");
         assert!(!b_stdin.contains(r#""type":"user""#), "{b_stdin}");
         assert_eq!(owner(&sandbox), "acctA");
+    }
+}
+
+#[test]
+fn a_turn_runs_only_on_a_model_the_new_account_has_room_for() {
+    let model = |id: &str, model: Option<&str>| {
+        control_request(
+            id,
+            &serde_json::json!({"subtype": "set_model", "model": model}),
+        )
+    };
+    for before in [Some("opus"), None] {
+        for refuses in [false, true] {
+            let sandbox = Sandbox::new("open-model");
+            sandbox.write_config(&["acctA", "acctB", "acctC"]);
+            sandbox.set_behavior("acctA", "limited");
+            sandbox.set_behavior("acctB", if refuses { "refusing" } else { "ok" });
+            let used = |used| ("seven_day", used, FAR);
+            sandbox.seed("acctB", &[used(0.1), ("seven_day_opus", 1.0, FAR)], None);
+            sandbox.seed("acctC", &[used(0.6)], None);
+            let mut command = sandbox.wrapper(&[]);
+            command.args(sandbox.stream_args());
+            let mut host = Host::start(command);
+            host.send(&line_of(INITIALIZE));
+            host.send(&model("before", before));
+            // The old account never answers this one, so the new one decides which model the session is on.
+            host.send(&model("open", Some("sonnet")));
+            host.send(&user_message("Reply with just: ok"));
+            host.read_until("the limit or a result", |line| {
+                line == line_of(ASSISTANT_LIMIT) || type_of(line) == "result"
+            });
+            let (lines, status) = host.finish();
+            assert_eq!(count_type(&lines, "control_response"), 3, "{lines:#?}");
+            let b_stdin = sandbox.fake_note("acctB.stdin");
+            let turns = b_stdin.lines().filter(|line| type_of(line) == "user");
+            if refuses {
+                assert_eq!(lines.last(), Some(&line_of(ASSISTANT_LIMIT)));
+                assert_eq!((turns.count(), status.code()), (0, Some(1)));
+                assert_eq!(owner(&sandbox), "acctA");
+            } else {
+                assert_eq!(result_text(&lines), "ok from acctB");
+                assert_eq!((turns.count(), status.code()), (1, Some(0)));
+                assert_eq!(owner(&sandbox), "acctB");
+            }
+        }
     }
 }
 
