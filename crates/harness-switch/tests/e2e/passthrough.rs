@@ -639,6 +639,35 @@ fn only_an_old_private_copy_no_run_holds_is_swept() {
     assert!(starting.exists(), "a starting run's copy was removed");
 }
 
+/// The shell limits how big a file can get, so the copy fails half-way as it does on a full disk.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_cannot_be_written_whole_is_removed() {
+    let (sandbox, callers) = routed_caller("settings-half-written");
+    let file = sandbox.root.join("bot-settings.json");
+    let settings = serde_json::json!({"env": {"PLACEHOLDER": "x".repeat(100_000)}});
+    std::fs::write(&file, settings.to_string()).expect("file");
+    let shell = [
+        "/bin/sh",
+        "-c",
+        r#"trap "" XFSZ; ulimit -f 8; exec "$0" "$@""#,
+    ];
+    let output = sandbox
+        .wrapper(&shell.map(Into::into))
+        .env("CLAUDE_CONFIG_DIR", &callers)
+        .stderr(std::process::Stdio::piped())
+        .arg("claude")
+        .arg("--settings")
+        .arg(&file)
+        .args(["-p", "hi"])
+        .output()
+        .expect("run wrapper");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(errors.contains("cannot write the merged"), "{errors}");
+    let mut left = std::fs::read_dir(sandbox.state.join("private")).expect("private");
+    assert!(left.next().is_none(), "a part of the copy is left");
+}
+
 /// The shell execs the wrapper under its own PID, so the leftover can carry the name the wrapper's copy will get.
 #[cfg(unix)]
 #[test]

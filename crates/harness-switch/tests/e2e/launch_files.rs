@@ -47,9 +47,10 @@ impl Files {
             fs::write(&path, contents.to_string()).expect("launch file");
             path
         };
+        // A path can start as inline JSON does.
         Self {
-            settings: write("host-settings.json", settings()),
-            tools: write("host-tools.json", server("docs")),
+            settings: write("{host}-settings.json", settings()),
+            tools: write("{host}-tools.json", server("docs")),
             more_tools: write("host-more-tools.json", server("search")),
         }
     }
@@ -273,6 +274,11 @@ fn a_settings_file_reaches_the_next_account_as_it_was_at_the_start() {
         &expected,
         &[],
     );
+    check(
+        |_| vec!["--settings={host}-settings.json".into()],
+        &expected,
+        &[],
+    );
     // The last one counts.
     check(
         |files| {
@@ -315,7 +321,7 @@ fn an_mcp_config_file_reaches_the_next_account_as_it_was_at_the_start() {
     check(
         |files| {
             vec![
-                "--mcp-config=host-tools.json".into(),
+                "--mcp-config={host}-tools.json".into(),
                 "--mcp-config".into(),
                 text(&files.more_tools),
             ]

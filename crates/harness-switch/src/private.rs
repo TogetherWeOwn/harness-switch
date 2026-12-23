@@ -28,8 +28,11 @@ pub fn write(contents: &[u8]) -> io::Result<PathBuf> {
     let path = dir.join(format!("{}-{}.json", std::process::id(), written.len()));
     let _ = fs::remove_file(&path);
     let mut file = create_private_file(&path)?;
-    file.write_all(contents)?;
-    file.lock_shared()?;
+    if let Err(error) = file.write_all(contents).and_then(|()| file.lock_shared()) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
     written.push((path.clone(), file));
     Ok(path)
 }

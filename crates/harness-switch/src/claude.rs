@@ -334,11 +334,13 @@ fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
 }
 
 /// Claude Code reads these files once, as it starts. `--mcp-config` takes every argument up to the next flag. A value can be
-/// JSON instead of a path.
+/// a JSON object instead of a path, and a path can start like one.
 fn launch_files(args: &[OsString]) -> Vec<LaunchFile> {
     let read = |at, flag, value: &OsStr| {
-        let inline = value.as_encoded_bytes().trim_ascii_start();
-        (!inline.starts_with(b"{"))
+        let inline: Result<serde_json::Map<String, serde_json::Value>, _> =
+            serde_json::from_slice(value.as_encoded_bytes());
+        inline
+            .is_err()
             .then(|| LaunchFile::read(at, flag, value))
             .flatten()
     };

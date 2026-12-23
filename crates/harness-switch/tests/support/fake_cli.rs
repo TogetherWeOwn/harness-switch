@@ -410,11 +410,10 @@ fn usage_answer(name: &str, dir: &Path, subtype: &str) -> Option<String> {
 /// next flag. Each value is JSON or a file.
 fn load(name: &str, dir: &Path) -> Result<Vec<String>, String> {
     let read = |value: &str| {
-        let text = if value.starts_with('{') {
-            value.to_owned()
-        } else {
-            fs::read_to_string(value).map_err(|error| error.to_string())?
-        };
+        if let Ok(inline @ serde_json::Value::Object(_)) = serde_json::from_str(value) {
+            return Ok(inline);
+        }
+        let text = fs::read_to_string(value).map_err(|error| error.to_string())?;
         serde_json::from_str::<serde_json::Value>(&text).map_err(|error| error.to_string())
     };
     let args: Vec<String> = env::args_os()
