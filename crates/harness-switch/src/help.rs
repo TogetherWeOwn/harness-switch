@@ -299,7 +299,8 @@ Config file (TOML; every key is optional):
                                window is this full (0 to 1; 1 = off)
   storm_starts_per_minute = 4  an account that took this many starts in a
                                minute goes behind the others of its priority
-                               for new ones (0 = off)
+                               for new ones (0 = off); an app's status check,
+                               which sends no prompt, is no start
   prime_idle_windows = true    send a new session to an account whose
                                5-hour window is idle, so it starts counting
                                (Claude Code stream-json sessions only)

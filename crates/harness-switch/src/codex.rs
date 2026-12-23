@@ -34,7 +34,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, HomeVia, Signal};
+use crate::adapter::{Adapter, HomeVia, IsPrompt, Signal};
 use crate::clock::{self, MONTHS};
 use crate::rank;
 use crate::rewrite::{LazyView, Line, View, field, number_field, string, string_field};
@@ -55,6 +55,7 @@ pub static ADAPTER: Adapter = Adapter {
     account_free,
     supervise,
     session_id_arg,
+    prompts,
     classify,
     rewrite,
     switching: None,
@@ -301,8 +302,9 @@ fn config_file(file: &Path) -> Result<toml::Table, String> {
     })
 }
 
-/// Options that take a separate value, from `codex --help` and `codex exec --help`.
-const VALUE_FLAGS: [&str; 27] = [
+/// Options that take a separate value, from `codex --help`, `codex exec --help` and, but for a socket's `--ws-*`,
+/// `codex app-server --help`.
+const VALUE_FLAGS: [&str; 32] = [
     "-c",
     "--config",
     "--enable",
@@ -330,6 +332,11 @@ const VALUE_FLAGS: [&str; 27] = [
     "--color",
     "-o",
     "--output-last-message",
+    "--log-dir",
+    "--startup-client-info",
+    "--cloud-skills-snapshot",
+    "--code-mode-host",
+    "--listen",
 ];
 
 /// The first argument that is no option, such as a subcommand, and what follows it.
@@ -371,6 +378,27 @@ fn session_id_arg(args: &[OsString]) -> Option<String> {
     }
     let (session, _) = positional(resumed)?;
     is_session_id(session).then(|| session.to_owned())
+}
+
+/// The plain app server reads a request per line from stdin. With another `--listen` they come over a socket, and what a
+/// subcommand such as `proxy` passes on need not be lines.
+fn prompts(args: &[OsString]) -> Option<IsPrompt> {
+    let ("app-server", rest) = positional(args)? else {
+        return None;
+    };
+    let mut urls = rest.iter().enumerate().filter_map(|(at, arg)| {
+        match arg.to_str()?.strip_prefix("--listen")? {
+            "" => Some(rest.get(at + 1)?.to_str()?),
+            url => url.strip_prefix('='),
+        }
+    });
+    let plain = urls.all(|url| url == "stdio://") && positional(rest).is_none();
+    plain.then_some(starts_turn)
+}
+
+fn starts_turn(line: &[u8]) -> bool {
+    let method = Line::new(line).and_then(|line| string_field(line.root, "method"));
+    matches!(method.as_deref(), Some("turn/start" | "review/start"))
 }
 
 /// The metered bucket that gates ordinary use. Snapshots of other buckets (a single model's cap) say nothing about the account.
