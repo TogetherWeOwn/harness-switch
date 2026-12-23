@@ -31,9 +31,10 @@
 //! `agy acp`).
 //! A start that runs a session obeys these before it says a thing: `failing` complains on stderr and exits 3, as a CLI that
 //! is signed out; `silent` exits 0; `busy` writes `<name>.pid` and waits for another behavior; `suspended` stops itself, as
-//! on Ctrl-Z, and goes on as `ok`; `typing` says which lines it reads, as an interactive CLI, until `quit <code>`. Of these
-//! `stop-self`, `stop-group` and `stop-group-hard` stop it as CLIs do that read Ctrl-Z as a key, and after `hold` the
-//! Ctrl-Z of the terminal does not stop it. Its arguments are in `<name>.ran` then, which no later check of the sign-in replaces.
+//! on Ctrl-Z, and goes on as `ok`; `typing` writes `<name>.pid` and says which lines it reads, as an interactive CLI,
+//! until `quit <code>`. Of these `stop-self`, `stop-group` and `stop-group-hard` stop it as CLIs do that read Ctrl-Z as a
+//! key, and after `hold` the Ctrl-Z of the terminal does not stop it. Its arguments are in `<name>.ran` then, which no
+//! later check of the sign-in replaces.
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
 //! a new `exec --json` has named its session and does not end.
@@ -669,9 +670,13 @@ fn count_sigint() -> Option<i32> {
 
 /// The exit code of a start that ends before it says a thing.
 #[cfg(unix)]
-fn typing(name: &str) -> i32 {
+fn typing(name: &str, dir: &Path) -> i32 {
     use nix::sys::signal::{SigSet, Signal, kill, raise};
     let group = nix::unistd::Pid::from_raw(0);
+    let _ = fs::write(
+        dir.join(format!("{name}.pid")),
+        std::process::id().to_string(),
+    );
     emit(&format!("{name} reads"));
     for line in io::stdin().lines().map_while(Result::ok) {
         let _ = match line.trim() {
@@ -700,7 +705,7 @@ fn before_it_speaks(name: &str, dir: &Path, args: &[String]) -> Option<i32> {
         }
         "silent" => return Some(0),
         #[cfg(unix)]
-        "typing" => return Some(typing(name)),
+        "typing" => return Some(typing(name, dir)),
         #[cfg(unix)]
         "suspended" => {
             let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP);

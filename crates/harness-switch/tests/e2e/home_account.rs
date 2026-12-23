@@ -963,6 +963,18 @@ fn a_cli_that_ctrl_z_does_not_stop_keeps_the_terminal() {
     let chat = a_is_out(&CLAUDE_INTERACTIVE, "home-hold");
     let mut shell = Shell::open(&chat);
     shell.resumes(&chat, "");
+    // This CLI is there at once, which can be before the wrapper holds what the terminal stops a group with. While it starts
+    // the CLI, it holds every signal.
+    wait_until("the wrapper holds only those", || {
+        let field = |pid: &str, name: &str| {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+            Some(line.trim().to_owned())
+        };
+        let wrapper = field(&chat.sandbox.fake_note("acctB.pid"), "PPid:");
+        let held = wrapper.and_then(|wrapper| field(&wrapper, "SigBlk:"));
+        held.is_some_and(|mask| mask == "0000000000380000")
+    });
     shell.types("hold\n");
     shell.waits_for("acctB got hold", 1);
     for round in 1..=5 {
