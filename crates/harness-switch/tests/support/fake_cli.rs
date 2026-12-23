@@ -20,7 +20,9 @@
 //! limit once SIGTERM comes. Every behavior refuses a control request or ACP method named
 //! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
-//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`.
+//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`. The file `usage-cache` in
+//! the config folder comes before it: as Claude Code does, the stand-in answers with the usage cached there, whichever
+//! account cached it.
 //! What a CLI prints when it cannot sign in was captured from Claude Code 2.1.356, codex 0.179.0 and agy 1.6.3 with
 //! empty or placeholder sign-ins: `signed-out` has none, `revoked` has one its provider took back, `unauthorized` gets a
 //! 401 that can pass, and `offline` has no network. As Codex, `keyless` is signed in, but its session is on another
@@ -395,9 +397,23 @@ fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
     0
 }
 
-fn usage_answer(name: &str, dir: &Path, subtype: &str) -> Option<String> {
-    let line = fs::read_to_string(dir.join(format!("{name}.usage"))).ok();
-    line.filter(|_| subtype == "get_usage")
+fn claude_config() -> Option<PathBuf> {
+    env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".claude")))
+}
+
+fn usage_answer(name: &str, dir: &Path, request: &serde_json::Value) -> Option<String> {
+    if request["request"]["subtype"] != "get_usage" {
+        return None;
+    }
+    let cached = claude_config().map(|config| config.join("usage-cache"));
+    let line = cached
+        .and_then(|cache| fs::read_to_string(cache).ok())
+        .or_else(|| fs::read_to_string(dir.join(format!("{name}.usage"))).ok())?;
+    let id = format!(r#""request_id":{}"#, request["request_id"]);
+    Some(line.replace(r#""request_id":"u1""#, &id))
 }
 
 fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
@@ -446,7 +462,7 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 }
                 _ => {}
             }
-            let answer = usage_answer(name, dir, subtype).unwrap_or_else(|| {
+            let answer = usage_answer(name, dir, &value).unwrap_or_else(|| {
                 serde_json::json!({"type": "control_response", "response": response}).to_string()
             });
             for _ in 0..copies {
@@ -454,11 +470,7 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
             }
         } else if line.contains(r#""type":"user""#) {
             copies = 1;
-            if let Some(config) = env::var_os("CLAUDE_CONFIG_DIR")
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| env::home_dir().map(|home| home.join(".claude")))
-            {
+            if let Some(config) = claude_config() {
                 let projects = config.join("projects");
                 let _ = fs::create_dir_all(&projects);
                 append(&projects.join(format!("{session}.jsonl")), &line);
@@ -488,9 +500,8 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     let next = serde_json::from_str::<serde_json::Value>(&next).unwrap_or_default();
                     let receipt = serde_json::json!({"type": "control_response", "response": {
                         "subtype": "success", "request_id": next["request_id"], "response": {}}});
-                    let subtype = next["request"]["subtype"].as_str().unwrap_or_default();
                     let receipt =
-                        usage_answer(name, dir, subtype).unwrap_or_else(|| receipt.to_string());
+                        usage_answer(name, dir, &next).unwrap_or_else(|| receipt.to_string());
                     let mut lines = vec![REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT];
                     lines.insert(if behavior == "confirming" { 0 } else { 3 }, &receipt);
                     for line in lines {
@@ -576,10 +587,7 @@ fn routed() -> bool {
         "apiKeyHelper",
     ];
     let read = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
-    let config = env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|home| home.join(".claude")))
+    let config = claude_config()
         .and_then(|config| fs::read_to_string(config.join("settings.json")).ok())
         .map(read)
         .unwrap_or_default();

@@ -62,8 +62,6 @@ pub enum Signal {
         ends_turn: bool,
         /// The MCP servers the CLI would not take, though it took the request.
         left_out: Vec<String>,
-        /// The usage of the CLI's account, when the host asked for that.
-        usage: Option<UsageUpdate>,
     },
     /// A question: a request of the CLI's own, which the host answers.
     Asks {

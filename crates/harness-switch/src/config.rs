@@ -352,6 +352,10 @@ fn check_unique(adapter: &Adapter, accounts: &[Account]) -> Result<(), ConfigErr
     Ok(())
 }
 
+pub fn same_folder(one: &Path, other: &Path) -> bool {
+    same_folder_key(one) == same_folder_key(other)
+}
+
 fn same_folder_key(home: &Path) -> PathBuf {
     fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())
 }
