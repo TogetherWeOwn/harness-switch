@@ -745,15 +745,11 @@ fn an_added_codex_account_that_looks_like_the_callers_own_is_still_kept_from_the
             command.env("CODEX_HOME", sandbox.home_of(account));
         }
         let output = command.args(["codex", "exec", "hi"]).output().expect("run");
-        assert_eq!(output.status.code(), Some(0), "{account}");
+        assert_eq!(output.status.code(), Some(0));
         assert_eq!(
             sandbox.fake_note(&format!("{account}.args")).lines().last(),
             Some("hi")
         );
-        assert_eq!(
-            sandbox.fake_note(&format!("{account}.routes")),
-            "",
-            "{account}"
-        );
+        assert_eq!(sandbox.fake_note(&format!("{account}.routes")), "");
     }
 }
