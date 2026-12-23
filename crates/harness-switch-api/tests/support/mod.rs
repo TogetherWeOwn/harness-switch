@@ -60,7 +60,7 @@ impl World {
             ("five_hour", 0.42, 1_796_693_400),
             ("seven_day", 0.53, 1_797_035_400),
         ]
-        .map(|(name, used, resets_at)| (name.to_owned(), Window { used, resets_at }));
+        .map(|(name, used, resets_at)| (name.to_owned(), Window::new(used, resets_at)));
         store
             .update(
                 &AccountId::new("alice@example.com"),

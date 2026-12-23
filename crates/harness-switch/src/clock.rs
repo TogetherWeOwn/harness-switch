@@ -81,9 +81,11 @@ pub fn render_in_zone_showing<T: PartialEq>(
     renders.all(|other| other == first).then_some(first)
 }
 
-/// Unix seconds of a UTC timestamp such as `2026-12-16T13:31:04Z`, with optional fractional seconds.
+/// Unix seconds of a UTC timestamp such as `2026-12-16T13:31:04Z` or `2026-12-16T13:31:04+00:00`, with optional
+/// fractional seconds.
 pub fn parse_rfc3339_utc(text: &str) -> Option<i64> {
-    let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
+    let utc = text.strip_suffix('Z').or(text.strip_suffix("+00:00"))?;
+    let (date, time) = utc.split_once('T')?;
     let mut date = date.splitn(3, '-').map(str::parse::<i64>);
     let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
     let time = time.split('.').next()?;
@@ -162,6 +164,10 @@ mod tests {
         );
         assert_eq!(
             parse_rfc3339_utc("2026-12-08T05:00:00.250Z"),
+            Some(1_796_706_000)
+        );
+        assert_eq!(
+            parse_rfc3339_utc("2026-12-08T05:00:00+00:00"),
             Some(1_796_706_000)
         );
         assert_eq!(parse_rfc3339_utc("2026-12-08T05:00:00+01:00"), None);
