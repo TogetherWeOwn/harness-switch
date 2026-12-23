@@ -235,6 +235,87 @@ fn one_start_tests_an_unpaid_account_and_the_wait_grows_while_it_fails() {
     assert!(until <= harness_switch::clock::now() + 3600 && until >= before + 3600);
 }
 
+/// `acctA` has waited as an unpaid account and is the first pick again. Storm control sends no start away from it.
+fn after_the_wait(name: &str) -> Sandbox {
+    let sandbox = Sandbox::new(name);
+    sandbox.write_config(&["acctA", "acctB"]);
+    let config = std::fs::read_to_string(&sandbox.config).expect("config");
+    let options =
+        "strategy = 'fill-first'\nprime_idle_windows = false\nstorm_starts_per_minute = 0\n";
+    sandbox.write_raw_config(&format!("{config}{options}"));
+    sandbox.set_script("acctA", &unpaid(PLAN_ENDED));
+    assert_eq!(result_text(&billing_turn(&sandbox)), "ok from acctB");
+    end_wait(&sandbox);
+    sandbox
+}
+
+/// Starts Claude Code as an app does to read usage, models or commands. A prompt can still follow.
+fn open(sandbox: &Sandbox) -> Host {
+    let mut command = sandbox.wrapper(&[]);
+    let args = sandbox.stream_args().into_iter();
+    command.args(args.filter(|arg| !arg.starts_with("--session-id")));
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.read_until_type("control_response");
+    host
+}
+
+fn ask(mut host: Host) -> Vec<String> {
+    host.send(&user_message("hi"));
+    host.read_until_type("result");
+    host.finish().0
+}
+
+#[test]
+fn a_status_check_leaves_the_test_of_an_unpaid_account_to_the_next_chat() {
+    let sandbox = after_the_wait("billing-status-check");
+    let paid = r#"{"type":"result","is_error":false,"result":"paid"}"#;
+    sandbox.set_script("acctA", &[paid.to_owned()]);
+    for _ in 0..2 {
+        let check = open(&sandbox);
+        assert_eq!(result_text(&ask(open(&sandbox))), "ok from acctB");
+        check.finish();
+    }
+    assert_eq!(result_text(&ask(open(&sandbox))), "paid");
+    assert_eq!(result_text(&ask(open(&sandbox))), "ok from acctB");
+}
+
+#[test]
+fn of_the_starts_at_one_moment_one_tests_an_unpaid_account_and_moves_once() {
+    let sandbox = after_the_wait("billing-burst");
+    let earlier = sandbox.decision_log().len();
+    let gate = std::sync::Barrier::new(4);
+    let turns: Vec<_> = std::thread::scope(|scope| {
+        let chats: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    gate.wait();
+                    let host = open(&sandbox);
+                    // Every one has picked before any has a prompt.
+                    gate.wait();
+                    ask(host)
+                })
+            })
+            .collect();
+        let chats = chats.into_iter();
+        chats.map(|chat| chat.join().expect("a chat")).collect()
+    });
+    for lines in turns {
+        assert_eq!(result_text(&lines), "ok from acctB");
+        assert_eq!(count_type(&lines, "result"), 1, "{lines:#?}");
+    }
+    let log = sandbox.decision_log().split_off(earlier);
+    for once in [
+        " pick account=acctA ",
+        " unpaid account=acctA ",
+        " switch from=acctA to=acctB ",
+    ] {
+        assert_eq!(log.matches(once).count(), 1, "{once}: {log}");
+    }
+    let until = sandbox.usage_of("acctA").blocked_until.expect("a wait");
+    assert!(until > harness_switch::clock::now() + 7_100, "{until}");
+}
+
 /// A 403 for a conversation from another organization has another code. That account can serve other conversations.
 #[test]
 fn only_an_unpaid_error_result_switches_accounts() {
