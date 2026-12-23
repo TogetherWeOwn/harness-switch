@@ -320,7 +320,14 @@ mod imp {
                 (Ok(WaitStatus::Signaled(_, signal, _)), _) => {
                     return ExitStatus::from_raw(signal as i32);
                 }
-                (Ok(WaitStatus::Stopped(_, signal)), _) => cli = Cli::Stopped(signal),
+                (Ok(WaitStatus::Stopped(_, signal)), _) => {
+                    cli = Cli::Stopped(signal);
+                    // Nobody can hold a SIGSTOP. One for the group is about to stop us too, and if it did so between the next
+                    // look and our own stop, we would stop once more after the shell let us go on.
+                    if !STOPS.contains(&signal) {
+                        std::thread::sleep(POLL);
+                    }
+                }
                 // Our parent sees only us, so a CLI that stopped alone would leave the terminal without a shell.
                 (Ok(WaitStatus::StillAlive), Cli::Stopped(signal)) => {
                     stop_by(*signal);
