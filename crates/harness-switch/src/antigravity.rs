@@ -52,6 +52,7 @@ pub static ADAPTER: Adapter = Adapter {
         // Only `agy acp` moves, and the host's own requests open its session there.
         resume_args: |args, _| args.to_vec(),
         // In print mode the prompt is an argument.
+        driven: is_acp,
         continue_line: None,
         replay,
         new_id,

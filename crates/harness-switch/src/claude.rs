@@ -47,6 +47,8 @@ pub static ADAPTER: Adapter = Adapter {
         continues,
         forks: |args| args.iter().any(|arg| arg == "--fork-session"),
         resume_args,
+        // `supervise` takes only starts with `--input-format stream-json`.
+        driven: |_| true,
         continue_line: Some(continue_line),
         replay,
         new_id: |_, number| format!("harness-switch-{number}"),

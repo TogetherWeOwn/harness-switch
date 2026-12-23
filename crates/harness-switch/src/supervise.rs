@@ -601,7 +601,7 @@ fn with_newline(line: &[u8]) -> Vec<u8> {
     owned
 }
 
-fn pump_stdin(switching: &Switching, shared: &Shared) {
+fn pump_stdin(switching: &Switching, driven: bool, shared: &Shared) {
     let mut input = io::stdin().lock();
     loop {
         drop(shared.wait_while(|link| link.full()));
@@ -610,7 +610,16 @@ fn pump_stdin(switching: &Switching, shared: &Shared) {
             break;
         }
         let mut link = lock(&shared.link);
-        if let Some(line) = link.for_cli(switching, line) {
+        let line = if driven {
+            link.for_cli(switching, line)
+        } else {
+            Some(HostLine {
+                bytes: line,
+                replay: Replay::No,
+                recorded: false,
+            })
+        };
+        if let Some(line) = line {
             link.take(line);
         }
         drop(link);
@@ -732,7 +741,8 @@ pub fn run(
     });
     let signalled = proc::forward_signals(Arc::clone(&shared.pid));
     let pump_shared = Arc::clone(&shared);
-    thread::spawn(move || pump_stdin(switching, &pump_shared));
+    let driven = (switching.driven)(&args);
+    thread::spawn(move || pump_stdin(switching, driven, &pump_shared));
     let feed_shared = Arc::clone(&shared);
     thread::spawn(move || feed(&feed_shared));
 
@@ -1280,14 +1290,12 @@ impl<'a> Supervisor<'a> {
         let at_work = link.at_work();
         self.leaving = at_work;
         link.stayed |= at_work || uncertain;
-        // The prompt of a print run is in its arguments, which the next CLI would run again.
-        let print_run = self.switching.continue_line.is_none() && link.replay.entries.is_empty();
         let why = if self.signalled.load(Ordering::SeqCst) {
             Some("stopped")
         } else if link.interrupted() && !setting_up {
             Some("cancelled")
         } else {
-            (at_work || print_run).then_some("may-have-run")
+            (at_work || !(self.switching.driven)(&self.args)).then_some("may-have-run")
         };
         let opened = |answered: bool| {
             let mut entries = link.replay.entries.iter();

@@ -186,8 +186,10 @@ pub struct Switching {
     /// Whether a start runs on a copy of the session it names, so only the CLI's own lines name the one that runs.
     pub forks: fn(&[OsString]) -> bool,
     pub resume_args: fn(&[OsString], &str) -> Vec<OsString>,
-    /// The message that carries on a turn whose limit names no request. `None` when only the old child had that turn, in its
-    /// arguments, so it ends there.
+    /// Whether the host drives this start with requests on stdin. If not, its work is in its arguments, which the next child
+    /// would run again, and stdin is data.
+    pub driven: fn(&[OsString]) -> bool,
+    /// The message that carries on a turn whose limit names no request. `None` when nothing does, so it ends there.
     pub continue_line: Option<fn(&str) -> Vec<u8>>,
     pub replay: fn(&[u8]) -> Replay,
     /// Makes an id from a number, of the same kind as the id it replaces.
