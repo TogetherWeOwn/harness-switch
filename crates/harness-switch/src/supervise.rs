@@ -33,6 +33,9 @@ const ANSWER_WAIT: Duration = Duration::from_secs(60);
 /// unless a process it left behind holds it open.
 const LAST_ANSWERS_WAIT: Duration = Duration::from_secs(1);
 
+/// How long the wrapper waits to hear whether a CLI it stopped got the last byte of a line. A busy machine can take longer.
+const REPORT_WAIT: Duration = Duration::from_secs(1);
+
 /// What stderr says of the work a limit ended when no other account carries it on.
 const UNCERTAIN: &str =
     "Work that was open may have run, so check its outcome before you repeat it.";
@@ -555,29 +558,47 @@ impl Link {
         self.interrupts = interrupts;
     }
 
+    /// Whether the current CLI has all of the line on its way to it, or `None` while nobody can tell.
+    fn landed(&self, wait: Duration) -> Option<bool> {
+        match (&self.next, &self.input) {
+            (Some(next), Some(input)) if self.sent + 1 == next.bytes.len() => input.landed(wait),
+            _ => Some(false),
+        }
+    }
+
     /// Whether the host stopped the turn that runs, so that the current CLI ends it. The CLI can answer an interrupt before
     /// or after the end of its turn, and only both together free the next turn.
     fn interrupted(&self) -> bool {
         self.interrupts.iter().any(|interrupt| {
             let id = &interrupt.request_id;
-            self.arrived(id) && (!interrupt.turn_ended || self.replay.other(id).is_some())
+            let next = self.next.as_ref();
+            let on_its_way = next.is_some_and(|next| next.replay.request_id() == Some(id));
+            let may_have = on_its_way && self.landed(Duration::ZERO) != Some(false);
+            (may_have || self.arrived(id))
+                && (!interrupt.turn_ended || self.replay.other(id).is_some())
         })
     }
 
     /// Ends the input of a CLI that has stopped, though a process it left behind may still hold the other end. The next
-    /// CLI gets the host's line whole, unless the replay has it, the old CLI had all of it, or it answers the old CLI.
-    fn end_input(&mut self) {
+    /// CLI gets the host's line whole, unless the replay has it, the old CLI had all of it, or it answers the old CLI. Nor
+    /// does it get a line that the old CLI may have had, because that can have run. Returns that line.
+    fn end_input(&mut self) -> Option<HostLine> {
         self.moved = true;
-        let input = self.input.take();
-        let kept = self.next.take().filter(|next| {
-            let only_last_missing = self.sent + 1 == next.bytes.len();
-            let landed = || only_last_missing && input.is_some_and(|input| input.landed());
+        let goes_on = |next: &HostLine| {
             let id = next.replay.request_id();
             let once = id.is_some_and(|id| !self.replay.goes_again(id));
             let answer = matches!(next.replay, Replay::Answer { .. });
-            (once || !next.recorded) && !answer && !landed()
-        });
-        if let Some(mut line) = kept {
+            (once || !next.recorded) && !answer
+        };
+        let landed = match &self.next {
+            Some(next) if goes_on(next) => self.landed(REPORT_WAIT),
+            _ => Some(true),
+        };
+        self.input = None;
+        let mut next = self.next.take();
+        if landed == Some(false)
+            && let Some(mut line) = next.take()
+        {
             if std::mem::take(&mut line.recorded)
                 && let Some(id) = line.replay.request_id()
             {
@@ -590,6 +611,7 @@ impl Link {
         self.at_once.clear();
         self.replaying.clear();
         self.sent = 0;
+        next.filter(|_| landed.is_none())
     }
 }
 
@@ -675,7 +697,7 @@ struct Moving {
     limits: Vec<Vec<u8>>,
     /// The session of the prompt that the limit ended.
     prompted: Option<String>,
-    /// The limit ended work that may have run.
+    /// The old CLI may have run work that no other one gets.
     uncertain: bool,
 }
 
@@ -1390,7 +1412,18 @@ impl<'a> Supervisor<'a> {
         // The old CLI stops first: both share the session's files, and it may still be writing them.
         self.shared.pid.store(0, Ordering::SeqCst);
         proc::terminate(&mut self.child);
-        link.end_input();
+        let in_doubt = link.end_input();
+        if let Some(line) = &in_doubt {
+            let entry = format!("delivery-unknown account={}", self.account);
+            self.store.log(clock::now(), &entry);
+            // The host gets an answer to a request, which says so.
+            if line.replay.request_id().is_none() {
+                eprintln!(
+                    "harness-switch: the CLI stopped, and it is not known whether it had the last line from the host, so no \
+                     other account gets that line. {UNCERTAIN}"
+                );
+            }
+        }
         let withdrawn = link.questions.close_all();
         let withdrawn = withdrawn.iter().map(|id| (self.switching.withdrawn)(id));
         let withdrawn = withdrawn.collect();
@@ -1455,7 +1488,7 @@ impl<'a> Supervisor<'a> {
                     Vec::new()
                 },
                 prompted,
-                uncertain,
+                uncertain: uncertain || in_doubt.is_some(),
             },
         })
     }
@@ -1494,6 +1527,40 @@ mod tests {
         link.end_input();
         let kept: Vec<_> = link.waiting.iter().map(|line| &line.replay).collect();
         assert_eq!(kept, [&Replay::No]);
+    }
+
+    #[test]
+    fn a_line_whose_last_byte_could_not_be_written_goes_to_the_next_cli() {
+        let (shell, run) = if cfg!(windows) {
+            ("cmd", "/c")
+        } else {
+            ("sh", "-c")
+        };
+        for gone in [false, true] {
+            let mut command = Command::new(shell);
+            if gone {
+                command.args([run, "exit"]);
+            }
+            let cli = command.stdin(Stdio::piped()).stdout(Stdio::null());
+            let mut cli = cli.spawn().expect("start a shell");
+            let input = cli.stdin.take().expect("its stdin");
+            if gone {
+                cli.wait().expect("it ends");
+            }
+            let input = Arc::new(Input::new(input).expect("an input"));
+            let mut link = Link::new(Some(Arc::clone(&input)));
+            link.waiting.push_back(HostLine {
+                bytes: b"\n".to_vec(),
+                replay: Replay::Turn,
+                recorded: false,
+            });
+            let _ = link.write(&input);
+            input.landed(Duration::from_secs(60));
+            assert!(link.end_input().is_none());
+            assert_eq!(link.waiting.len(), usize::from(gone));
+            let _ = cli.kill();
+            let _ = cli.wait();
+        }
     }
 
     #[test]

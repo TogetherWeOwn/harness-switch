@@ -136,9 +136,9 @@ mod imp {
             Ok(())
         }
 
-        /// Whether a write that had not ended when the child stopped still got through. There is none here.
-        pub fn landed(&self) -> bool {
-            false
+        /// Whether the write under way got through, or `None` while nobody can tell. There is none here.
+        pub fn landed(&self, _wait: Duration) -> Option<bool> {
+            Some(false)
         }
     }
 
@@ -203,8 +203,6 @@ mod imp {
     use std::time::Duration;
 
     const POLL: Duration = Duration::from_millis(20);
-    /// Far longer than a write that got through takes to report it.
-    const REPORT: Duration = Duration::from_secs(1);
     /// What a child's stdin pipe holds.
     const PIPE: usize = 64 * 1024;
 
@@ -311,15 +309,17 @@ mod imp {
             }
         }
 
-        /// Whether a write that had not ended when the child stopped still got through.
-        pub fn landed(&self) -> bool {
+        /// Whether the write under way got through, or `None` while nobody can tell. The child can have the bytes long
+        /// before their write reports that, so a report that is not there after `wait` proves nothing.
+        pub fn landed(&self, wait: Duration) -> Option<bool> {
             let mut writes = self.writes();
-            let report = writes.report.take();
-            let writing = writes.under_way && writes.unread < PIPE;
-            writing
-                && report
-                    .or_else(|| writes.reports.recv_timeout(REPORT).ok())
-                    .is_some_and(|report| report.is_ok())
+            if !writes.under_way || writes.unread >= PIPE {
+                return Some(false);
+            }
+            if writes.report.is_none() {
+                writes.report = writes.reports.recv_timeout(wait).ok();
+            }
+            writes.report.as_ref().map(io::Result::is_ok)
         }
     }
 
