@@ -248,9 +248,17 @@ mod imp {
         command: &mut Command,
         started: impl FnOnce(),
     ) -> io::Result<ExitStatus> {
-        // Before the CLI runs, or a Ctrl-C right after its start would end us and leave the CLI at the terminal.
-        let signals = watch(&[&FORWARDED[..], &[Signal::SIGUSR1, Signal::SIGUSR2]].concat());
+        let watched = [&FORWARDED[..], &[Signal::SIGUSR1, Signal::SIGUSR2]].concat();
+        // A handler ends in the CLI as the default action, which would end what `nohup` keeps alive. So a signal that our
+        // caller ignores gets its handler only once the CLI has the same from us.
+        let ignored = ignored(&watched);
+        let (late, early): (Vec<_>, Vec<_>) = watched
+            .into_iter()
+            .partition(|signal| ignored.contains(signal));
+        // The others get it before the CLI runs, or a Ctrl-C right after its start would end us and leave it at the terminal.
+        let mut signals = watch(early);
         let child = command.spawn()?;
+        signals.extend(watch(late));
         // After that, because a child starts with the signals held that its parent holds.
         hold_stops();
         started();
@@ -261,6 +269,38 @@ mod imp {
             move |signal| !(from_keys(signal) && in_foreground()),
         );
         Ok(wait(&child))
+    }
+
+    /// Which of these signals our caller had ignored when it started us. Linux tells in `/proc`. Elsewhere only a call that is
+    /// unsafe does.
+    fn ignored(signals: &[Signal]) -> Vec<Signal> {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let mask = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigIgn:"))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+        let Some(mask) = mask else {
+            return ignored_by_a_shell(signals);
+        };
+        let is_ignored = |signal: &Signal| mask >> (*signal as i32 - 1) & 1 == 1;
+        signals.iter().copied().filter(is_ignored).collect()
+    }
+
+    /// A shell starts with the same signals ignored as we did, and cannot trap those.
+    fn ignored_by_a_shell(signals: &[Signal]) -> Vec<Signal> {
+        let numbers = signals.iter().map(|signal| *signal as i32);
+        let script: String = numbers
+            .map(|number| format!("trap 'echo {number}' {number}; kill -{number} $$\n"))
+            .collect();
+        let output = Command::new("/bin/sh").args(["-c", &script]).output();
+        let Some(output) = output.ok().filter(|output| output.status.success()) else {
+            return Vec::new();
+        };
+        let trapped = String::from_utf8_lossy(&output.stdout);
+        let trapped: Vec<&str> = trapped.lines().collect();
+        let is_ignored =
+            |signal: &Signal| !trapped.contains(&(*signal as i32).to_string().as_str());
+        signals.iter().copied().filter(is_ignored).collect()
     }
 
     fn wait(child: &Child) -> ExitStatus {
@@ -314,15 +354,15 @@ mod imp {
         for signal in FORWARDED {
             let _ = signal_hook::flag::register(signal as i32, Arc::clone(&came));
         }
-        forward(pid, watch(&FORWARDED), |_| true);
+        forward(pid, watch(FORWARDED), |_| true);
         came
     }
 
     /// From here on these signals only set their flags.
-    fn watch(signals: &[Signal]) -> Vec<(Signal, Arc<AtomicBool>)> {
+    fn watch(signals: impl IntoIterator<Item = Signal>) -> Vec<(Signal, Arc<AtomicBool>)> {
         signals
-            .iter()
-            .filter_map(|&signal| {
+            .into_iter()
+            .filter_map(|signal| {
                 let flag = Arc::new(AtomicBool::new(false));
                 signal_hook::flag::register(signal as i32, Arc::clone(&flag)).ok()?;
                 Some((signal, flag))
@@ -350,6 +390,34 @@ mod imp {
                 std::thread::sleep(POLL);
             }
         });
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_shell_finds_the_signals_that_our_caller_ignores() {
+            const IGNORING: &str = "HARNESS_SWITCH_TEST_IGNORING";
+            let signals = [&FORWARDED[..], &[Signal::SIGUSR1, Signal::SIGUSR2]].concat();
+            if std::env::var_os(IGNORING).is_some() {
+                let found = ignored_by_a_shell(&signals);
+                assert_eq!(found, ignored(&signals));
+                assert!(found.contains(&Signal::SIGHUP) && found.contains(&Signal::SIGUSR2));
+                assert!(!found.contains(&Signal::SIGTERM));
+                return;
+            }
+            // Only another program can start us with signals ignored.
+            let test = std::thread::current().name().expect("name").to_owned();
+            let output = Command::new("/bin/sh")
+                .args(["-c", "trap '' HUP USR2; exec \"$0\" --exact \"$1\""])
+                .arg(std::env::current_exe().expect("test program"))
+                .arg(test)
+                .env(IGNORING, "1")
+                .output()
+                .expect("run this test again");
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(said.contains("1 passed"), "{said}");
+        }
     }
 }
 

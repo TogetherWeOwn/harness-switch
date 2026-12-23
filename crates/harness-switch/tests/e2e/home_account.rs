@@ -1,6 +1,6 @@
 //! An existing chat returns to the account it last ran on, and leaves only when that account cannot serve it.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -695,6 +695,77 @@ fn a_plain_start_away_from_home_gets_the_signals_and_ends_by_them() {
     }
 }
 
+/// `nohup`, and a script for what it runs in the background, start a program with signals ignored that would end it. An `exec`
+/// keeps that, a handler does not.
+#[cfg(unix)]
+#[test]
+fn a_plain_start_away_from_home_ignores_the_signals_that_its_caller_ignores() {
+    use nix::sys::signal::{Signal, kill, killpg};
+    use nix::unistd::Pid;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let start = |chat: &Chat, ignored: &str| {
+        let script = format!("trap '' {ignored}; exec \"$0\" \"$@\"");
+        let caller = ["/bin/sh", "-c", script.as_str()].map(Into::into);
+        let mut command = chat.sandbox.wrapper(&caller);
+        command.args(chat.resume.args).arg(SESSION);
+        command.process_group(0).stdout(Stdio::piped());
+        let run = command.spawn().expect("run");
+        let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
+        (run, wrapper)
+    };
+    for resume in plain_resumes() {
+        let name = resume.name;
+        let chat = a_is_out(resume, "home-ignored");
+        chat.sandbox.set_behavior("acctB", "busy");
+        let (run, wrapper) = start(&chat, "HUP INT QUIT TERM USR1 USR2");
+        wait_until(name, || chat.busy_on_b().is_some());
+        for signal in [
+            Signal::SIGHUP,
+            Signal::SIGINT,
+            Signal::SIGQUIT,
+            Signal::SIGTERM,
+            Signal::SIGUSR1,
+            Signal::SIGUSR2,
+        ] {
+            killpg(wrapper, signal).expect("signal the group");
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        chat.sandbox.set_behavior("acctB", "ok");
+        let output = run.wait_with_output().expect("output");
+        assert!(output.status.success(), "{name} {}", output.status);
+        assert_eq!(output.stdout, b"acct=acctB\nraw\x00\xff\n", "{name}");
+        assert_eq!(chat.home(), "acctB", "{name}");
+
+        // One that the caller does not ignore still ends it.
+        let chat = a_is_out(resume, "home-ignored-one");
+        chat.sandbox.set_behavior("acctB", "busy");
+        let (mut run, wrapper) = start(&chat, "HUP");
+        wait_until(name, || chat.busy_on_b().is_some());
+        kill(wrapper, Signal::SIGHUP).expect("signal the wrapper");
+        kill(wrapper, Signal::SIGTERM).expect("signal the wrapper");
+        let status = run.wait().expect("wait");
+        assert_eq!(status.signal(), Some(Signal::SIGTERM as i32), "{name}");
+        assert_eq!(chat.home(), "acctA", "{name}");
+    }
+
+    // A CLI may handle what its caller ignored, as Claude Code does with SIGINT. So the wrapper still passes that on.
+    let chat = a_is_out(&CODEX_EXEC, "home-ignored-handled");
+    let script = "trap '' INT; FAKE_COUNT_SIGINT=1 exec \"$0\" \"$@\"";
+    let mut command = chat
+        .sandbox
+        .wrapper(&["/bin/sh", "-c", script].map(Into::into));
+    command.args(chat.resume.args).arg(SESSION);
+    command.process_group(0).stdout(Stdio::piped());
+    let mut run = command.spawn().expect("run");
+    let mut lines = BufReader::new(run.stdout.take().expect("stdout")).lines();
+    let mut next = || lines.next().and_then(Result::ok).unwrap_or_default();
+    assert_eq!(next(), "ready");
+    let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
+    kill(wrapper, Signal::SIGINT).expect("signal the wrapper");
+    assert_eq!(next(), "sigint=1");
+    assert!(run.wait().expect("wait").success());
+}
+
 /// The stop of a CLI is old news once somebody has let the group go on. A wrapper that stops for it then leaves the shell and
 /// the running CLI both reading the terminal.
 #[cfg(unix)]
@@ -836,6 +907,46 @@ fn one_fg_brings_a_stopped_cli_back_however_it_was_stopped() {
             shell.types(&format!("quit {ends}\necho end-$?\n"));
             shell.waits_for(&format!("end-{ends}"), 1);
             assert_eq!(chat.home(), home, "{} {stop:?}", resume.name);
+        }
+    }
+}
+
+/// Somebody starts a long run with `nohup`, closes the terminal and reads the answer later.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_nohup_run_away_from_home_outlives_its_terminal() {
+    for resume in [&CODEX_EXEC, &CLAUDE_PRINT, &ANTIGRAVITY_TEXT] {
+        for tail in ["", " &"] {
+            let case = format!("{}{tail}", resume.name);
+            let chat = a_is_out(resume, "home-nohup");
+            chat.sandbox.set_behavior("acctB", "busy");
+            let answer = chat.sandbox.root.join("answer");
+            let wrapper = crate::sandbox::wrapper_exe();
+            let args = [resume.args, &[SESSION]].concat().join(" ");
+            let mut shell = Shell::open(&chat);
+            shell.types("echo $$ > \"$FAKE_DIR/shell.pid\"\n");
+            shell.types(&format!(
+                "/usr/bin/nohup '{}' {args} > '{}' 2>&1{tail}\n",
+                wrapper.display(),
+                answer.display()
+            ));
+            wait_until(&case, || chat.busy_on_b().is_some());
+            let pid = chat.sandbox.fake_note("shell.pid");
+            let shell_runs = PathBuf::from(format!("/proc/{}", pid.trim()));
+            assert!(shell_runs.exists(), "{case}");
+            drop(shell);
+            wait_until(&case, || !shell_runs.exists());
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(chat.home(), "acctA", "{case}");
+
+            chat.sandbox.set_behavior("acctB", "ok");
+            let read = || std::fs::read(&answer).expect("answer");
+            let bytes = b"acct=acctB\nraw\x00\xff\n";
+            wait_until(&case, || {
+                read().windows(bytes.len()).any(|part| part == bytes)
+            });
+            wait_until(&case, || chat.home() == "acctB");
+            assert_eq!(chat.resumes_on(), "acctB", "{case}");
         }
     }
 }
