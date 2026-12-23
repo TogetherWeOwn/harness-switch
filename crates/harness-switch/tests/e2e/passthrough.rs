@@ -88,6 +88,24 @@ fn a_session_stays_on_its_account_and_new_ones_drain_the_soonest_reset() {
 }
 
 #[test]
+fn a_new_session_that_only_a_print_runs_output_names_stays_on_its_account() {
+    let sandbox = Sandbox::new("sticky-print");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let lines = [
+        format!(r#"{{"type":"system","subtype":"init","session_id":"{S1}"}}"#),
+        r#"{"type":"result","subtype":"success","result":"ok"}"#.to_owned(),
+    ];
+    sandbox.set_script("acctA", &lines);
+    let mut print = sandbox.wrapper(&[]);
+    print.args(["claude", "-p", "hi", "--output-format", "stream-json"]);
+    assert!(print.output().expect("run wrapper").status.success());
+
+    seed(&sandbox, "acctA", &[("five_hour", 0.97, 3600)], None);
+    assert_eq!(account_for(&sandbox, &["--resume", S2]), "acctB");
+    assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctA");
+}
+
+#[test]
 fn most_headroom_and_sticky_off_are_config_options() {
     let sandbox = Sandbox::new("pick-start");
     sandbox.write_config(&["acctA", "acctB"]);

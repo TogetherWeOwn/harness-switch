@@ -6,7 +6,8 @@
 //! `<name>.stdin` (every stdin line) and `login.txt`. Plain output says `route=inherited` when a route or key reaches it
 //! from its environment or, as Claude Code applies it, from `settings.json` in its config folder. Like Claude Code, a
 //! stream-json turn appends its user line to
-//! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
+//! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. Without `--input-format stream-json` it runs one
+//! turn and reads no stdin. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `early` (limited before
 //! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
 //! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
@@ -200,7 +201,12 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         return 1;
     }
     let mut copies = if behavior == "repeating" { 2 } else { 1 };
-    let mut input = io::stdin().lock();
+    let driven = flag_value(args, "--input-format").as_deref() == Some("stream-json");
+    let mut input: Box<dyn BufRead> = if driven {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(&b"{\"type\":\"user\"}\n"[..])
+    };
     while let Some(Ok(line)) = input.by_ref().lines().next() {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = line.contains(r#""type":"control_request""#);
