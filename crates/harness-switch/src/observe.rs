@@ -153,7 +153,16 @@ fn relay(mut cli: ChildStdin, is_prompt: IsPrompt, start: &Weak<Mutex<Start>>) {
             return;
         }
     }
-    let _ = io::copy(&mut host, &mut cli);
+    // `io::copy` would splice here on Linux. A splice from a socket keeps the pipe locked while it waits for the host, so
+    // the CLI could not read the prompt that is already in it.
+    loop {
+        let count = match host.fill_buf() {
+            Ok(bytes) if !bytes.is_empty() && cli.write_all(bytes).is_ok() => bytes.len(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            _ => return,
+        };
+        host.consume(count);
+    }
 }
 
 /// Starts the CLI on the picked account and returns the exit code to use.
