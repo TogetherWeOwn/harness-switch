@@ -25,6 +25,7 @@ pub(crate) mod rank;
 pub(crate) mod refresh;
 pub(crate) mod rewrite;
 pub mod sessions;
+pub(crate) mod setup_log;
 pub(crate) mod status;
 pub mod store;
 pub(crate) mod supervise;

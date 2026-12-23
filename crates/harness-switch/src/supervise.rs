@@ -20,6 +20,7 @@ use crate::observe;
 use crate::proc::{self, Input};
 use crate::rank;
 use crate::sessions::{self, Sessions};
+use crate::setup_log::{SetupLog, SetupRequest};
 use crate::store::Store;
 use crate::usage::{AccountId, UsageUpdate};
 
@@ -45,20 +46,9 @@ const ALL_ANSWERED: &str = "Every request has its answer.";
 /// How many bytes the wrapper reads ahead while a new CLI takes its setup, to find the host's lines it waits for.
 const READ_AHEAD: usize = 32 << 20;
 
-struct ReplayEntry {
-    slot: String,
-    merges: bool,
-    request_id: String,
-    line: Vec<u8>,
-    opens: Opens,
-    answered: bool,
-    /// The MCP servers its answer left out.
-    left_out: Vec<String>,
-}
-
 #[derive(Default)]
 struct ReplayLog {
-    entries: Vec<ReplayEntry>,
+    entries: SetupLog,
     /// The prompts and other requests that the current CLI has yet to answer. No later CLI gets them.
     others: Vec<Replay>,
     /// The ids of all requests that the current CLI has in full and has yet to answer, also of those whose answer the host
@@ -75,7 +65,7 @@ impl ReplayLog {
                 merges,
                 request_id,
                 opens,
-            } => self.entries.push(ReplayEntry {
+            } => self.entries.push(SetupRequest {
                 slot,
                 merges,
                 request_id,
@@ -95,13 +85,6 @@ impl ReplayLog {
         self.others.retain(|other| other.request_id() != Some(id));
         self.entries
             .retain(|entry| entry.answered || entry.request_id != id);
-    }
-
-    /// The setup request an answer to `id` belongs to, unless it has one.
-    fn open(&self, id: &str) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|entry| !entry.answered && entry.request_id == id)
     }
 
     /// Whether the next CLI gets the request `id` again. Setup does, because it changes only the CLI's own process, except for a
@@ -135,8 +118,8 @@ impl ReplayLog {
 
     /// What the open request `id` opens. An answer nobody waits for opens nothing.
     fn opens(&self, id: &str) -> &Opens {
-        match (self.open(id), self.other(id)) {
-            (Some(at), _) => &self.entries[at].opens,
+        match (self.entries.open(id), self.other(id)) {
+            (Some(entry), _) => &entry.opens,
             (None, Some(Replay::Once { opens, .. })) => opens,
             _ => &Opens::Nothing,
         }
@@ -161,20 +144,19 @@ impl ReplayLog {
         session: Option<String>,
         left_out: Vec<String>,
     ) -> bool {
-        if let Some(at) = self.open(id) {
-            let mut later = self.entries.split_off(at);
-            let mut entry = later.remove(0);
-            entry.answered = true;
-            let session = entry.opens.session(session);
-            entry.opens = session.map_or(Opens::Nothing, Opens::Session);
-            entry.left_out = left_out;
-            let replaces =
-                |old: &ReplayEntry| old.answered && !old.merges && old.slot == entry.slot;
-            if !refused && !later.iter().any(replaces) {
-                self.entries.retain(|earlier| !replaces(earlier));
-                self.entries.push(entry);
+        if let Some(slot) = self.entries.open(id).map(|entry| entry.slot.clone()) {
+            if refused {
+                self.entries.refuse(id);
+                return false;
             }
-            self.entries.append(&mut later);
+            self.entries.accept(id, session, left_out);
+            let accepted =
+                |entry: &SetupRequest| entry.answered && !entry.merges && entry.slot == slot;
+            let mut left = self.entries.iter().filter(|entry| accepted(entry)).count();
+            self.entries.retain(|entry| {
+                left -= usize::from(accepted(entry));
+                !accepted(entry) || left == 0
+            });
             return false;
         }
         let mut others = self.others.iter();
@@ -412,7 +394,7 @@ impl Link {
             self.ahead += line.bytes.len();
             let at_once = match &line.replay {
                 Replay::Answer { .. } => true,
-                Replay::Cancel(Cancels::Request(id)) => self.replay.open(id).is_some(),
+                Replay::Cancel(Cancels::Request(id)) => self.replay.entries.open(id).is_some(),
                 _ => false,
             };
             if at_once {
@@ -1445,7 +1427,7 @@ impl<'a> Supervisor<'a> {
         link.replay.owed.clear();
         let mut replayed = VecDeque::new();
         let mut setup = VecDeque::new();
-        for entry in &link.replay.entries {
+        for entry in link.replay.entries.iter() {
             let (line, before) = if entry.answered {
                 let left_out = entry.left_out.clone();
                 let line = (self.switching.reopen)(&entry.line, &session);
@@ -1599,46 +1581,52 @@ mod tests {
 
     #[test]
     fn replay_log_keeps_accepted_and_open_requests_in_the_order_the_host_sent_them() {
-        let mut log = ReplayLog::default();
-        for (slot, id) in [
-            ("model", "open first"),
-            ("initialize", "init"),
-            ("model", "replaced"),
-            ("settings", "settings"),
-            ("model", "accepted"),
-            ("model", "refused"),
-            ("model", "open last"),
+        for answers in [
+            ["init", "replaced", "settings", "accepted"],
+            ["init", "accepted", "settings", "replaced"],
         ] {
-            log.note(&HostLine {
-                bytes: Vec::new(),
-                replay: Replay::Keep {
-                    slot: slot.into(),
-                    merges: false,
-                    request_id: id.into(),
-                    opens: Opens::Nothing,
-                },
-                recorded: false,
-            });
+            let mut log = ReplayLog::default();
+            for (slot, id) in [
+                ("model", "open first"),
+                ("initialize", "init"),
+                ("model", "replaced"),
+                ("settings", "settings"),
+                ("model", "accepted"),
+                ("model", "refused"),
+                ("model", "open last"),
+            ] {
+                log.note(&HostLine {
+                    bytes: Vec::new(),
+                    replay: Replay::Keep {
+                        slot: slot.into(),
+                        merges: false,
+                        request_id: id.into(),
+                        opens: Opens::Nothing,
+                    },
+                    recorded: false,
+                });
+            }
+            for id in answers {
+                log.answer(id, false, None, Vec::new());
+            }
+            log.answer("refused", true, None, Vec::new());
+            let kept: Vec<_> = log
+                .entries
+                .iter()
+                .map(|entry| (entry.request_id.as_str(), entry.answered))
+                .collect();
+            assert_eq!(
+                kept,
+                [
+                    ("open first", false),
+                    ("init", true),
+                    ("settings", true),
+                    ("accepted", true),
+                    ("open last", false)
+                ],
+                "{answers:?}"
+            );
         }
-        for id in ["init", "accepted", "settings", "replaced"] {
-            log.answer(id, false, None, Vec::new());
-        }
-        log.answer("refused", true, None, Vec::new());
-        let kept: Vec<_> = log
-            .entries
-            .iter()
-            .map(|entry| (entry.request_id.as_str(), entry.answered))
-            .collect();
-        assert_eq!(
-            kept,
-            [
-                ("open first", false),
-                ("init", true),
-                ("settings", true),
-                ("accepted", true),
-                ("open last", false)
-            ]
-        );
     }
 
     #[test]
