@@ -26,5 +26,3 @@ description: Verify a change to the wrapper by running it against scratch accoun
 
 5. Check the result. The output starts with `acct=<picked account>`. `<scratch>/fake/<account>.args` holds the arguments the CLI received. `<scratch>/state/claude.log` names the account by its label, with no path or token. `harness-switch status claude`, run with the same environment, ranks both accounts.
 6. Delete the scratch directory.
-
-Report the command, the placeholder setup, and the output.
