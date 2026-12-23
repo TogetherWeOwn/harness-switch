@@ -25,7 +25,7 @@
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
-//! every byte it writes to stdout in `<name>.out`. While `busy`, `exec --json` has named its session and does not end.
+//! every byte it writes to stdout in `<name>.out`. `exec --json` honors `working` too. While `busy`, `exec --json` has named its session and does not end.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
 //! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
@@ -170,6 +170,9 @@ fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
     let started = std::time::Instant::now();
     while behavior_of(name, dir) == "busy" && started.elapsed().as_secs() < 30 {
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if behavior_of(name, dir) == "working" {
+        work(name, dir);
     }
     put(name, dir, b"warning \xff not json\n");
     if behavior_of(name, dir) == "limited" {
