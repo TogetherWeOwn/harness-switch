@@ -6,10 +6,13 @@
 //! file name never holds anything else. Files are replaced by rename, like the usage files. A launch reads only the file of
 //! its own session, so it takes no longer with thousands of them.
 //!
-//! Every launch and switch also drops a start marker in `<state>/<cli>-sessions/starts/`, holding just the account
-//! id, so storm control sees a burst of starts before any of them has a session id.
+//! A launch or switch drops a start marker in `<state>/<cli>-sessions/starts/`, holding just the account id, once its CLI
+//! gets a prompt. A priming pick then claims its minute in `<state>/<cli>-sessions/primes/<minute>.prime`, holding the
+//! account id too.
 //!
-//! A priming pick claims its minute in `<state>/<cli>-sessions/primes/<minute>.prime`, holding the account id.
+//! Until that prompt the start is pending: a marker in `<state>/<cli>-sessions/pending/` holds the account id and, for a
+//! priming pick, a second line `prime`. So storm control sees a burst of starts before any of them has a prompt. The
+//! wrapper keeps the marker share-locked and removes it when the CLI ends. The lock tells the marker of a killed wrapper.
 //!
 //! Every pick holds `<state>/<cli>-sessions/.pick.lock` from reading the starts to writing its own, so wrappers that
 //! start at once each see the others' picks.
@@ -37,6 +40,9 @@ const REMEMBERED: i64 = 30 * 86_400;
 /// How often a launch looks through all bindings for old ones.
 const SWEEP_SPACING: i64 = 86_400;
 
+/// How long a start without a prompt counts. Of 3,501 Claude Code starts that got one, 3,496 had it within this time.
+pub const PENDING_WINDOW: i64 = 15;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub account: AccountId,
@@ -46,6 +52,7 @@ pub struct Binding {
     pub seen_at: i64,
 }
 
+#[derive(Clone)]
 pub struct Sessions {
     dir: PathBuf,
 }
@@ -58,6 +65,26 @@ pub struct Picking<'a> {
     sessions: &'a Sessions,
     /// `None` when the lock could not be taken: the pick still happens.
     _lock: Option<fs::File>,
+}
+
+/// The start of one CLI process. It is pending until [`Start::prompted`]. Dropped before that, it never was.
+pub struct Start {
+    sessions: Sessions,
+    /// What the names of its markers have in common.
+    id: String,
+    account: AccountId,
+    at: i64,
+    primes: bool,
+    prompted: bool,
+    /// The pending marker, locked. `None` when it could not be written, and once the start counts for good.
+    marker: Option<(PathBuf, fs::File)>,
+}
+
+struct Pending {
+    id: String,
+    account: AccountId,
+    at: i64,
+    primes: bool,
 }
 
 /// Claude and Codex session ids are UUIDs. Anything else is never used as a file name.
@@ -142,21 +169,29 @@ impl Sessions {
         Ok(file)
     }
 
+    /// Per account: sessions started in the last [`STORM_WINDOW`], with those that have yet to get a prompt.
     pub fn recent_starts(&self, now: i64) -> BTreeMap<AccountId, u32> {
         let mut counts = BTreeMap::new();
+        for account in self.counting_starts(now).into_values() {
+            *counts.entry(account).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// The account of each start that counts now, by the start's id. A start that gets its prompt meanwhile has a marker of
+    /// each kind for a moment, and the new one can still be empty. So the pending ones are read first and win.
+    fn counting_starts(&self, now: i64) -> BTreeMap<String, AccountId> {
+        let pending = self.pending(now).into_iter();
+        let mut starts: BTreeMap<_, _> = pending.map(|it| (it.id, it.account)).collect();
         let Ok(entries) = fs::read_dir(self.dir.join("starts")) else {
-            return counts;
+            return starts;
         };
         for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
-            let at = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.split('-').next())
-                .and_then(|at| at.parse::<i64>().ok());
-            match at {
-                Some(at) if now - at < STORM_WINDOW => {
+            match marked(&path) {
+                Some((at, id)) if now - at < STORM_WINDOW => {
                     if let Ok(account) = fs::read_to_string(&path) {
-                        *counts.entry(AccountId::new(account.trim())).or_insert(0) += 1;
+                        let account = AccountId::new(account.trim());
+                        starts.entry(id).or_insert(account);
                     }
                 }
                 _ => {
@@ -164,10 +199,67 @@ impl Sessions {
                 }
             }
         }
-        counts
+        starts
     }
 
-    pub fn claim_prime(&self, account: &AccountId, now: i64) -> io::Result<bool> {
+    /// The starts that have yet to get a prompt and still count. Removes the markers that wrappers left behind.
+    fn pending(&self, now: i64) -> Vec<Pending> {
+        let Ok(entries) = fs::read_dir(self.dir.join("pending")) else {
+            return Vec::new();
+        };
+        let paths = entries.filter_map(Result::ok).map(|entry| entry.path());
+        paths
+            .filter_map(|path| {
+                let (at, id) = marked(&path)?;
+                let recent = now - at < PENDING_WINDOW;
+                let left_behind = fs::File::open(&path).ok()?.try_lock().is_ok();
+                // A recent one can be so new that its wrapper has yet to lock it.
+                if left_behind && !recent {
+                    let _ = fs::remove_file(&path);
+                }
+                if left_behind || !recent {
+                    return None;
+                }
+                let text = fs::read_to_string(&path).ok()?;
+                let mut lines = text.lines();
+                Some(Pending {
+                    id,
+                    account: AccountId::new(lines.next()?),
+                    at,
+                    primes: lines.next() == Some("prime"),
+                })
+            })
+            .collect()
+    }
+
+    fn mark_pending(
+        &self,
+        id: &str,
+        account: &AccountId,
+        primes: bool,
+        now: i64,
+    ) -> io::Result<(PathBuf, fs::File)> {
+        let dir = self.dir.join("pending");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{now}-{id}"));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let prime = if primes { "\nprime" } else { "" };
+        file.write_all(format!("{account}{prime}").as_bytes())?;
+        file.lock_shared()?;
+        Ok((path, file))
+    }
+
+    /// Records one session start on `account`, for storm control.
+    fn started(&self, id: &str, account: &AccountId, now: i64) -> io::Result<()> {
+        let dir = self.dir.join("starts");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(format!("{now}-{id}")), account.as_str())
+    }
+
+    fn claim_prime(&self, account: &AccountId, now: i64) -> io::Result<bool> {
         let dir = self.dir.join("primes");
         fs::create_dir_all(&dir)?;
         let claim = fs::OpenOptions::new()
@@ -186,10 +278,17 @@ impl Sessions {
             accounts: BTreeMap::new(),
             slot_free: true,
         };
+        let minute = now.div_euclid(PRIME_SPACING);
+        for pending in self.pending(now).into_iter().filter(|it| it.primes) {
+            let slot = pending.at.div_euclid(PRIME_SPACING);
+            primes.slot_free &= slot != minute;
+            primes
+                .accounts
+                .insert(pending.account, slot * PRIME_SPACING);
+        }
         let Ok(entries) = fs::read_dir(self.dir.join("primes")) else {
             return primes;
         };
-        let minute = now.div_euclid(PRIME_SPACING);
         for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
             let slot = path
                 .file_stem()
@@ -283,18 +382,73 @@ impl Sessions {
     }
 }
 
+/// When a marker was made and its start's id.
+fn marked(marker: &Path) -> Option<(i64, String)> {
+    let (at, id) = marker.file_name()?.to_str()?.split_once('-')?;
+    Some((at.parse().ok()?, id.to_owned()))
+}
+
 impl Picking<'_> {
-    /// Records one session start on `account`, for storm control.
-    pub fn started(&self, account: &AccountId, now: i64) -> io::Result<()> {
-        let dir = self.sessions.dir.join("starts");
-        fs::create_dir_all(&dir)?;
+    /// Records a start on `account`, which `primes` it or not. It is pending so far.
+    pub fn start(&self, account: &AccountId, primes: bool, now: i64) -> Start {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.subsec_nanos());
-        fs::write(
-            dir.join(format!("{now}-{}-{nanos}.start", std::process::id())),
-            account.as_str(),
-        )
+        let id = format!("{}-{nanos}.start", std::process::id());
+        let marker = self.sessions.mark_pending(&id, account, primes, now);
+        Start {
+            sessions: self.sessions.clone(),
+            id,
+            account: account.clone(),
+            at: now,
+            primes,
+            prompted: false,
+            marker: marker.inspect_err(not_recorded).ok(),
+        }
+    }
+}
+
+fn not_recorded(error: &io::Error) {
+    eprintln!("harness-switch: cannot record the session start: {error}");
+}
+
+impl Start {
+    /// The CLI got a prompt. The first one makes the start count from now on, and keeps its prime.
+    pub fn prompted(&mut self, now: i64) {
+        if std::mem::replace(&mut self.prompted, true) {
+            return;
+        }
+        if let Err(error) = self.sessions.started(&self.id, &self.account, now) {
+            not_recorded(&error);
+        }
+        if self.primes
+            && let Err(error) = self.sessions.claim_prime(&self.account, self.at)
+        {
+            eprintln!("harness-switch: cannot record the priming pick: {error}");
+        }
+        self.unmark();
+    }
+
+    pub fn pending(&self) -> bool {
+        !self.prompted
+    }
+
+    /// The account it was to prime, while it has no prompt.
+    pub fn unused_prime(&self) -> Option<&AccountId> {
+        (self.primes && self.pending()).then_some(&self.account)
+    }
+
+    fn unmark(&mut self) {
+        if let Some((path, file)) = self.marker.take() {
+            drop(file);
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for Start {
+    fn drop(&mut self) {
+        self.unmark();
     }
 }
 
@@ -351,7 +505,10 @@ mod tests {
         let sessions = scratch("counts");
         let a = AccountId::new("a");
         sessions.bind(S1, &a, 1_000).expect("bind");
-        let start = |now| sessions.pick(now).started(&a, now).expect("start");
+        let start = |now| {
+            let mut start = sessions.pick(now).start(&a, false, now);
+            start.prompted(now);
+        };
         start(1_000);
         sessions.bind(S2, &a, 1_050).expect("bind");
         start(1_050);
@@ -395,5 +552,55 @@ mod tests {
         let later = sessions.primes(6_000 + PRIME_COOLDOWN);
         assert_eq!(later.accounts, [(b, 6_060)].into(), "a's claim expired");
         assert!(later.slot_free);
+    }
+
+    #[test]
+    fn a_start_counts_for_a_short_while_without_a_prompt_and_anew_from_its_first_one() {
+        let sessions = scratch("pending");
+        let a = AccountId::new("a");
+        let counted = |now| {
+            let starts = sessions.recent_starts(now);
+            starts.get(&a).copied().unwrap_or(0)
+        };
+        let mut start = sessions.pick(6_000).start(&a, true, 6_000);
+        assert_eq!(counted(6_014), 1);
+        assert_eq!(sessions.primes(6_014).accounts, [(a.clone(), 6_000)].into());
+        assert!(!sessions.primes(6_014).slot_free);
+        assert_eq!(counted(6_015), 0);
+        assert_eq!(sessions.primes(6_015).accounts, [].into());
+        start.prompted(6_100);
+        start.prompted(6_150);
+        assert_eq!(counted(6_159), 1);
+        assert_eq!(counted(6_160), 0, "only the first prompt counts");
+        drop(start);
+        assert_eq!(sessions.primes(6_160).accounts, [(a, 6_000)].into());
+    }
+
+    #[test]
+    fn a_start_counts_once_for_its_account_while_its_prompt_is_being_recorded() {
+        let sessions = scratch("recording");
+        let a = AccountId::new("a");
+        let start = sessions.pick(6_000).start(&a, false, 6_000);
+        let counted = || sessions.recent_starts(6_001)[&a];
+        for written in ["", "a"] {
+            sessions
+                .started(&start.id, &AccountId::new(written), 6_001)
+                .expect("the marker, before and after it has its text");
+            assert_eq!(counted(), 1, "{written:?}");
+        }
+    }
+
+    #[test]
+    fn the_marker_a_killed_wrapper_left_counts_nothing_and_is_removed() {
+        let sessions = scratch("left-behind");
+        let a = AccountId::new("a");
+        let mut start = sessions.pick(6_000).start(&a, true, 6_000);
+        let (path, file) = start.marker.take().expect("a marker");
+        drop(file);
+        assert_eq!(sessions.recent_starts(6_001).get(&a), None);
+        assert_eq!(sessions.primes(6_001).accounts, [].into());
+        assert!(path.exists(), "its wrapper may be about to lock it");
+        sessions.recent_starts(6_015);
+        assert!(!path.exists());
     }
 }

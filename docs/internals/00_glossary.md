@@ -12,6 +12,8 @@
 - **Active session**: one seen within `sticky_seconds`. `status` counts these per account. The count decides no pick.
 - **Short window**: a usage window of a day or less, in practice the five-hour one. A new session avoids an account whose short window is nearly full.
 - **Weekly window**: a usage window longer than a day: seven days, or the 30 days of a free Codex plan. Codex names its windows by their place, so `rank::kind` tells them apart by the length Codex reports.
+- **Status check**: a start that an app makes only to read usage, models or commands. It sends no prompt.
+- **Pending start**: a start whose CLI has yet to get its first prompt. It counts for storm control and priming only briefly, and never happened if the CLI ends without a prompt.
 - **Deadline**: when an account's unspent weekly usage is lost: its weekly reset, or its `ends_at` when that comes first. The `drain-soonest` strategy starts new sessions on the earliest deadline.
 - **Cordon**: an account option that keeps new sessions off an account while sessions already bound to it stay.
 - **Disabled account**: an account the user took out of rotation with `account disable`, until `account enable`. Unlike a cordon, sessions bound to it resume elsewhere; sessions already running there keep going. It lives in the account's state file, apart from its usage and any limit, so enabling lifts neither.
