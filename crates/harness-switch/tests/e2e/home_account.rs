@@ -761,8 +761,14 @@ fn a_plain_start_away_from_home_ignores_the_signals_that_its_caller_ignores() {
     let mut next = || lines.next().and_then(Result::ok).unwrap_or_default();
     assert_eq!(next(), "ready");
     let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
-    kill(wrapper, Signal::SIGINT).expect("signal the wrapper");
-    assert_eq!(next(), "sigint=1");
+    // This CLI is ready at once, which can be before the wrapper is.
+    for _ in 0..8 {
+        kill(wrapper, Signal::SIGINT).expect("signal the wrapper");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let counted = next();
+    let count = counted.strip_prefix("sigint=").map(str::parse::<u8>);
+    assert!(matches!(count, Some(Ok(1..))), "{counted}");
     assert!(run.wait().expect("wait").success());
 }
 
