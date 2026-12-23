@@ -11,7 +11,7 @@ use crate::rank::{self, Candidate, Closed};
 use crate::sessions::{Census, Picking, Primes, Sessions};
 use crate::store::Store;
 use crate::usage::{AccountId, Usage};
-use crate::{accounts, claude, observe, refresh, supervise};
+use crate::{accounts, observe, refresh, supervise};
 
 /// The ranking's view of every account: its usage, options and recent starts.
 pub fn candidates<'a>(
@@ -284,20 +284,9 @@ pub fn launch(
     if let Some(session) = &session {
         sessions.bind_or_warn(session, &account.id);
     }
-    if supervised && adapter.name != claude::ADAPTER.name {
-        return observe::run(adapter, setup, store, sessions, &args, account, None);
-    }
-    // Without a stand-in, a killed run would leave Claude Code at work. Then its output goes unread instead.
+    // Without a stand-in, a killed run would leave the CLI at work. Then its output goes unread instead.
     if supervised && let Ok(stand_in) = StandIn::start() {
-        return observe::run(
-            adapter,
-            setup,
-            store,
-            sessions,
-            &args,
-            account,
-            Some(stand_in),
-        );
+        return observe::run(adapter, setup, store, sessions, &args, account, stand_in);
     }
     passthrough(adapter, setup, account, &args)
 }

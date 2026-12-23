@@ -6,14 +6,11 @@
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 
 use crate::adapter::{Adapter, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
-use crate::proc;
+use crate::proc::{self, StandIn};
 use crate::sessions::Sessions;
 use crate::store::Store;
 use crate::usage::{self, Usage, UsageUpdate};
@@ -73,8 +70,7 @@ fn disable(store: &Store, account: &Account, now: i64) {
     );
 }
 
-/// Starts the CLI on `account` and returns the exit code to use. With `stand_in`, the caller can treat this process as
-/// the CLI's own.
+/// Starts the CLI on `account` and returns the exit code to use. The caller can treat this process as the CLI's own.
 pub fn run(
     adapter: &Adapter,
     setup: &CliSetup,
@@ -82,7 +78,7 @@ pub fn run(
     sessions: &Sessions,
     args: &[OsString],
     account: &Account,
-    stand_in: Option<proc::StandIn>,
+    stand_in: StandIn,
 ) -> i32 {
     let mut command = match adapter.command(&setup.binary, &account.home, args) {
         Ok(command) => command,
@@ -91,11 +87,7 @@ pub fn run(
             return 1;
         }
     };
-    let started = match &stand_in {
-        Some(stand_in) => stand_in.spawn(&mut command),
-        None => command.stdout(Stdio::piped()).spawn(),
-    };
-    let mut child = match started {
+    let mut child = match stand_in.spawn(&mut command) {
         Ok(child) => child,
         Err(error) => {
             eprintln!(
@@ -109,17 +101,12 @@ pub fn run(
         proc::terminate(&mut child);
         return 1;
     };
-    if stand_in.is_none() {
-        proc::forward_signals(Arc::new(AtomicU32::new(child.id())));
-    }
-
     let model = crate::adapter::model_arg(args);
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
     let mut session = None;
-    let mut host_reads = true;
-    while host_reads {
+    loop {
         line.clear();
         if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
@@ -133,26 +120,18 @@ pub fn run(
         let rewritten =
             (adapter.rewrite)(&line, &|| store.view(setup, &account.id, model.as_deref()));
         let shown = rewritten.as_deref().unwrap_or(&line);
-        host_reads = out.write_all(shown).and_then(|()| out.flush()).is_ok();
+        if out.write_all(shown).and_then(|()| out.flush()).is_err() {
+            break;
+        }
     }
-    let status = if host_reads || stand_in.is_some() {
-        // A CLI that still writes finds its stdout closed, as it would without this process between.
-        drop(reader);
-        child.wait().ok()
-    } else {
-        proc::terminate(&mut child);
-        None
-    };
+    // A CLI that still writes finds its stdout closed, as it would without this process between.
+    drop(reader);
+    let status = child.wait();
     if let Some(session) = session {
         sessions.bind_or_warn(&session, &account.id);
     }
-    match (status, stand_in) {
-        (Some(status), Some(stand_in)) => {
-            crate::private::remove_all();
-            stand_in.end_as(status)
-        }
-        (status, _) => status.map_or(1, proc::exit_code),
-    }
+    crate::private::remove_all();
+    status.map_or(1, |status| stand_in.end_as(status))
 }
 
 #[cfg(test)]
