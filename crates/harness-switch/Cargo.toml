@@ -30,7 +30,7 @@ toml = { version = "1", default-features = false, features = ["parse", "serde"] 
 # signal-hook's default features build its iterator on a UnixStream socketpair, which the no-sockets rule forbids
 [target.'cfg(unix)'.dependencies]
 signal-hook = { version = "0.4", default-features = false }
-nix = { version = "0.32", default-features = false, features = ["fs", "poll", "process", "signal", "term"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "poll", "process", "pthread", "signal"] }
 
 [target.'cfg(windows)'.dependencies]
 junction = "2"

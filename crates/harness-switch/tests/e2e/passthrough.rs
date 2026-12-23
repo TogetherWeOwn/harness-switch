@@ -571,30 +571,48 @@ fn a_settings_value_that_is_not_utf8_is_refused_on_an_added_account() {
     }
 }
 
-/// The terminal sends Ctrl-C to the whole foreground group, so a waiting wrapper must not pass on a second one.
+/// The terminal sends Ctrl-C to the whole foreground group, so a waiting wrapper must not pass on a second one. A script
+/// that stops the wrapper alone means the CLI.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_waiting_wrapper_does_not_pass_ctrl_c_on_to_the_cli() {
-    use std::io::{BufRead, BufReader, Write};
+fn a_waiting_wrapper_passes_on_no_ctrl_c_but_what_only_it_got() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::{Pid, getpgid};
+    use std::io::Write;
+    use std::time::{Duration, Instant};
     let (sandbox, callers) = routed_caller("settings-ctrl-c");
+    sandbox.set_behavior("acctA", "counting");
     let file = sandbox.root.join("bot-settings.json");
     std::fs::write(&file, "{}").expect("file");
     let file = file.to_str().expect("path");
     let mut child = sandbox
         .wrapper_at_a_terminal(&["claude", "--settings", file, "-p", "hi"])
         .env("CLAUDE_CONFIG_DIR", &callers)
-        .env("FAKE_COUNT_SIGINT", "1")
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
         .spawn()
         .expect("run wrapper");
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
-    let mut next = || lines.next().and_then(Result::ok).unwrap_or_default();
-    assert_eq!(next().trim_end(), "ready");
+    let interrupts = |expected: usize| {
+        let started = Instant::now();
+        while sandbox.signals_of("acctA").get(1) != Some(&expected) {
+            assert!(started.elapsed() < Duration::from_secs(20), "{expected}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    interrupts(0);
     let mut keys = child.stdin.take().expect("keys");
     keys.write_all(b"\x03").expect("ctrl-c");
-    let counted = next();
-    assert_eq!(counted.trim_start_matches("^C").trim_end(), "sigint=1");
+    interrupts(1);
+    std::thread::sleep(Duration::from_millis(150));
+    interrupts(1);
+    // The wrapper leads the terminal's foreground group.
+    let cli: i32 = sandbox.fake_note("acctA.pid").parse().expect("pid");
+    let wrapper = getpgid(Some(Pid::from_raw(cli))).expect("group");
+    kill(wrapper, Signal::SIGINT).expect("signal the wrapper");
+    interrupts(2);
+    std::thread::sleep(Duration::from_millis(150));
+    interrupts(2);
+    sandbox.set_behavior("acctA", "ok");
     assert_eq!(child.wait().expect("wait").code(), Some(0));
     let left = std::fs::read_dir(sandbox.state.join("private")).map_or(0, |dir| dir.count());
     assert_eq!(left, 0);

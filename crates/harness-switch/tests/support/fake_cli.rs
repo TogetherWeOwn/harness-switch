@@ -33,8 +33,9 @@
 //! is signed out; `silent` exits 0; `busy` writes `<name>.pid` and waits for another behavior; `suspended` stops itself, as
 //! on Ctrl-Z, and goes on as `ok`; `typing` writes `<name>.pid` and says which lines it reads, as an interactive CLI,
 //! until `quit <code>`. Of these `stop-self`, `stop-group` and `stop-group-hard` stop it as CLIs do that read Ctrl-Z as a
-//! key, and after `hold` the Ctrl-Z of the terminal does not stop it. Its arguments are in `<name>.ran` then, which no
-//! later check of the sign-in replaces.
+//! key, and after `hold` the Ctrl-Z of the terminal does not stop it. `counting` writes `<name>.pid` and, until it has
+//! another behavior, to `<name>.counts` how often its handlers of SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1 and SIGUSR2 ran.
+//! Its arguments are in `<name>.ran` then, which no later check of the sign-in replaces.
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
 //! a new `exec --json` has named its session and does not end.
@@ -651,21 +652,45 @@ fn wait_for_sigterm() {
     }
 }
 
+/// Counts the calls of its signal handlers. A flag that it looks at from time to time would show two of them as one.
 #[cfg(unix)]
-fn count_sigint() -> Option<i32> {
+fn counting(name: &str, dir: &Path) {
+    use nix::sys::signal::Signal;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    env::var_os("FAKE_COUNT_SIGINT")?;
-    let got = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&got)).ok()?;
-    emit("ready");
-    let mut count = 0;
-    for _ in 0..200 {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let signals = [
+        Signal::SIGHUP,
+        Signal::SIGINT,
+        Signal::SIGQUIT,
+        Signal::SIGTERM,
+        Signal::SIGUSR1,
+        Signal::SIGUSR2,
+    ];
+    let counts = signals.map(|signal| {
+        let count = Arc::new(AtomicUsize::new(0));
+        let (calls, call) = io::pipe().expect("pipe");
+        signal_hook::low_level::pipe::register(signal as i32, call).expect("handler");
+        let counted = Arc::clone(&count);
+        std::thread::spawn(move || {
+            for _ in io::BufReader::new(calls).bytes() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        count
+    });
+    let _ = fs::write(
+        dir.join(format!("{name}.pid")),
+        std::process::id().to_string(),
+    );
+    while behavior_of(name, dir) == "counting" {
+        let now = counts
+            .each_ref()
+            .map(|count| count.load(Ordering::SeqCst).to_string());
+        let whole = dir.join(format!("{name}.counting"));
+        let _ = fs::write(&whole, now.join(" "));
+        let _ = fs::rename(&whole, dir.join(format!("{name}.counts")));
         std::thread::sleep(std::time::Duration::from_millis(5));
-        count += u8::from(got.swap(false, Ordering::SeqCst));
     }
-    emit(&format!("sigint={count}"));
-    Some(0)
 }
 
 /// The exit code of a start that ends before it says a thing.
@@ -714,20 +739,22 @@ fn before_it_speaks(name: &str, dir: &Path, args: &[String]) -> Option<i32> {
             let pid = std::process::id().to_string();
             let _ = fs::write(dir.join(format!("{name}.pid")), pid);
             let started = std::time::Instant::now();
-            while behavior_of(name, dir) == "busy" && started.elapsed().as_secs() < 30 {
+            while behavior_of(name, dir) == "busy" {
+                if started.elapsed().as_secs() >= 30 {
+                    return None;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            return before_it_speaks(name, dir, args);
         }
+        #[cfg(unix)]
+        "counting" => counting(name, dir),
         _ => {}
     }
     None
 }
 
 fn plain(name: &str) -> i32 {
-    #[cfg(unix)]
-    if let Some(code) = count_sigint() {
-        return code;
-    }
     let mut out = io::stdout().lock();
     let _ = out.write_all(format!("acct={name}\n").as_bytes());
     if routed() {
@@ -776,6 +803,12 @@ fn folded(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// agy reads its log flag before the subcommand only.
+fn logs(args: &[String]) -> bool {
+    let first = args.first();
+    first.is_some_and(|arg| arg == "--log-file=/dev/stderr")
 }
 
 fn agy_home(raw: &[String]) -> (PathBuf, Vec<String>) {
@@ -1047,10 +1080,7 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
         format!("DBUS_SESSION_BUS_ADDRESS={bus}{route}"),
     );
     let behavior = behavior_of(name, dir);
-    // agy reads its log flag before the subcommand only.
-    let logs = args
-        .first()
-        .is_some_and(|arg| arg == "--log-file=/dev/stderr");
+    let logs = logs(args);
     let args = &args[usize::from(logs)..];
     if args.first().is_some_and(|arg| arg == "usage") {
         append(&dir.join(format!("{name}.checks")), "usage");
@@ -1150,8 +1180,9 @@ fn main() {
         if !dir.as_os_str().is_empty() {
             let _ = fs::write(dir.join(format!("{name}.args")), args.join("\n"));
         }
+        let command = &rest[usize::from(logs(&rest))..];
         let other = [None, Some("conversations"), Some("usage")];
-        let ended = (!other.contains(&rest.first().map(String::as_str)))
+        let ended = (!other.contains(&command.first().map(String::as_str)))
             .then(|| before_it_speaks(&name, &dir, &args));
         let ended = ended.flatten();
         std::process::exit(ended.unwrap_or_else(|| agy(&name, &dir, &home, &rest)));

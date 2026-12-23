@@ -1,6 +1,6 @@
 //! An existing chat returns to the account it last ran on, and leaves only when that account cannot serve it.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -622,7 +622,9 @@ fn a_start_that_ends_later_does_not_undo_the_move_of_another_one() {
             assert_eq!(chat.home(), "acctC", "{case}");
 
             chat.sandbox.set_behavior("acctB", ends);
-            slow.wait_with_output().expect("output");
+            let ended = slow.wait_with_output().expect("output").status;
+            let code = if ends == "ok" { 0 } else { 3 };
+            assert_eq!(ended.code(), Some(code), "{case}");
             assert_eq!(chat.home(), "acctC", "{case}");
         }
     }
@@ -750,26 +752,159 @@ fn a_plain_start_away_from_home_ignores_the_signals_that_its_caller_ignores() {
 
     // A CLI may handle what its caller ignored, as Claude Code does with SIGINT. So the wrapper still passes that on.
     let chat = a_is_out(&CODEX_EXEC, "home-ignored-handled");
-    let script = "trap '' INT; FAKE_COUNT_SIGINT=1 exec \"$0\" \"$@\"";
-    let mut command = chat
-        .sandbox
-        .wrapper(&["/bin/sh", "-c", script].map(Into::into));
-    command.args(chat.resume.args).arg(SESSION);
-    command.process_group(0).stdout(Stdio::piped());
-    let mut run = command.spawn().expect("run");
-    let mut lines = BufReader::new(run.stdout.take().expect("stdout")).lines();
-    let mut next = || lines.next().and_then(Result::ok).unwrap_or_default();
-    assert_eq!(next(), "ready");
-    let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
+    chat.sandbox.set_behavior("acctB", "counting");
+    let (mut run, wrapper) = start(&chat, "INT");
+    let interrupts = || chat.sandbox.signals_of("acctB").get(1).copied();
+    wait_until("the CLI", || interrupts().is_some());
     // This CLI is ready at once, which can be before the wrapper is.
-    for _ in 0..8 {
+    wait_until("the first one", || {
         kill(wrapper, Signal::SIGINT).expect("signal the wrapper");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let counted = next();
-    let count = counted.strip_prefix("sigint=").map(str::parse::<u8>);
-    assert!(matches!(count, Some(Ok(1..))), "{counted}");
+        std::thread::sleep(Duration::from_millis(100));
+        interrupts() >= Some(1)
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    let before = interrupts().expect("count");
+    kill(wrapper, Signal::SIGINT).expect("signal the wrapper");
+    wait_until("one more", || interrupts() == Some(before + 1));
+    killpg(wrapper, Signal::SIGINT).expect("signal the group");
+    wait_until("one more", || interrupts() == Some(before + 2));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(interrupts(), Some(before + 2));
+    chat.sandbox.set_behavior("acctB", "ok");
     assert!(run.wait().expect("wait").success());
+}
+
+/// A script knows only the process that it started, and a terminal or `kill 0` signals the whole group. In the wrapper's place
+/// the CLI would get each signal once, either way.
+#[cfg(unix)]
+fn gets_each_signal_once(chat: &Chat, wrapper: nix::unistd::Pid, case: &str) {
+    use nix::sys::signal::{Signal, kill, killpg};
+    let signals = [
+        Signal::SIGHUP,
+        Signal::SIGINT,
+        Signal::SIGQUIT,
+        Signal::SIGTERM,
+        Signal::SIGUSR1,
+        Signal::SIGUSR2,
+    ];
+    let before = chat.sandbox.signals_of("acctB");
+    let mut expected = before.clone();
+    for whom in ["wrapper", "group", "wrapper"] {
+        for (index, signal) in signals.into_iter().enumerate() {
+            let sent = if whom == "group" {
+                killpg(wrapper, signal)
+            } else {
+                kill(wrapper, signal)
+            };
+            sent.expect("signal");
+            expected[index] += 1;
+            wait_until(&format!("{case} {signal} for the {whom}"), || {
+                chat.sandbox.signals_of("acctB") == expected
+            });
+        }
+        // A second one would be there by then.
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(chat.sandbox.signals_of("acctB"), expected, "{case} {whom}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_plain_start_away_from_home_gets_each_signal_once_and_leaves_no_process() {
+    use nix::errno::Errno;
+    use nix::sys::signal::{Signal, kill, killpg};
+    use nix::unistd::Pid;
+    use std::os::unix::process::CommandExt;
+    for resume in plain_resumes() {
+        let name = resume.name;
+        for killed in [false, true] {
+            let chat = a_is_out(resume, "home-each-once");
+            chat.sandbox.set_behavior("acctB", "counting");
+            let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
+            wait_until(name, || chat.sandbox.signals_of("acctB").len() == 6);
+            let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
+            if killed {
+                kill(wrapper, Signal::SIGKILL).expect("kill the wrapper");
+                run.wait().expect("wait");
+                chat.sandbox.set_behavior("acctB", "ok");
+            } else {
+                gets_each_signal_once(&chat, wrapper, name);
+                chat.sandbox.set_behavior("acctB", "ok");
+                assert!(run.wait().expect("wait").success(), "{name}");
+                assert_eq!(chat.home(), "acctB", "{name}");
+                assert_eq!(killpg(wrapper, None), Err(Errno::ESRCH), "{name}");
+            }
+            wait_until(name, || killpg(wrapper, None) == Err(Errno::ESRCH));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_plain_start_at_a_terminal_gets_each_key_and_each_signal_once() {
+    use nix::unistd::{Pid, getpgid};
+    for resume in plain_resumes() {
+        let name = resume.name;
+        let chat = a_is_out(resume, "home-each-key-once");
+        chat.sandbox.set_behavior("acctB", "counting");
+        let args = [resume.args, &[SESSION]].concat();
+        let mut terminal = chat
+            .sandbox
+            .wrapper_at_a_terminal(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("run");
+        let counts = || chat.sandbox.signals_of("acctB");
+        wait_until(name, || counts().len() == 6);
+        let mut keys = terminal.stdin.take().expect("keys");
+        for (key, expected) in [(b"\x03", [0, 1, 0, 0, 0, 0]), (b"\x1c", [0, 1, 1, 0, 0, 0])] {
+            keys.write_all(key).expect("key");
+            wait_until(&format!("{name} {key:?}"), || counts() == expected);
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(counts(), expected, "{name} {key:?}");
+        }
+        // The wrapper leads the terminal's foreground group.
+        let cli = chat.busy_on_b().map(Pid::from_raw);
+        gets_each_signal_once(&chat, getpgid(cli).expect("group"), name);
+        chat.sandbox.set_behavior("acctB", "ok");
+        assert!(terminal.wait().expect("wait").success(), "{name}");
+        assert_eq!(chat.home(), "acctB", "{name}");
+    }
+}
+
+/// `kill -TSTP` on the start stopped the CLI when that was in the wrapper's place. SIGCONT is for the one it went to too.
+#[cfg(unix)]
+#[test]
+fn a_stop_for_the_wrapper_alone_stops_the_cli_too() {
+    use nix::sys::signal::{Signal, kill, killpg};
+    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+    use nix::unistd::Pid;
+    use std::os::unix::process::CommandExt;
+    for resume in plain_resumes() {
+        let chat = a_is_out(resume, "home-stop-alone");
+        chat.sandbox.set_behavior("acctB", "busy");
+        let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
+        wait_until(resume.name, || chat.busy_on_b().is_some());
+        // A stop that comes before the wrapper is ready stops it without the CLI.
+        std::thread::sleep(Duration::from_millis(100));
+        let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
+        let news = || waitpid(wrapper, Some(WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG));
+        for round in 0..8 {
+            let case = format!("{} {round}", resume.name);
+            let send = if round % 3 == 1 { killpg } else { kill };
+            send(wrapper, Signal::SIGTSTP).expect("stop");
+            let stopped = WaitStatus::Stopped(wrapper, Signal::SIGTSTP);
+            // It stops only once the CLI has.
+            wait_until(&case, || news() == Ok(stopped));
+            send(wrapper, Signal::SIGCONT).expect("go on");
+            std::thread::sleep(Duration::from_millis(80));
+            assert_eq!(news(), Ok(WaitStatus::StillAlive), "{case}");
+        }
+        chat.sandbox.set_behavior("acctB", "ok");
+        assert!(run.wait().expect("wait").success(), "{}", resume.name);
+        assert_eq!(chat.home(), "acctB", "{}", resume.name);
+    }
 }
 
 /// The stop of a CLI is old news once somebody has let the group go on. A wrapper that stops for it then leaves the shell and
@@ -817,6 +952,7 @@ fn a_cli_that_ends_right_after_a_stop_does_not_stop_its_wrapper() {
     use nix::sys::signal::{Signal, kill};
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
     use nix::unistd::Pid;
+    let mut trials = 0;
     for step in 0..40 {
         let chat = a_is_out(&CLAUDE_INTERACTIVE, "home-ends-late");
         chat.sandbox.set_behavior("acctB", "busy");
@@ -842,7 +978,9 @@ fn a_cli_that_ends_right_after_a_stop_does_not_stop_its_wrapper() {
         let _ = run.wait();
         let ended = WaitStatus::Signaled(wrapper, Signal::SIGKILL, false);
         assert!(seen == ended || !in_time, "{step}: {seen:?}");
+        trials += u8::from(in_time);
     }
+    assert!(trials > 0, "this machine is too slow to tell");
 }
 
 /// A shell at a terminal, and what its screen shows.

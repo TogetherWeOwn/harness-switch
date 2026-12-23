@@ -140,6 +140,13 @@ impl Sandbox {
         fs::read_to_string(self.fake_dir.join(file)).unwrap_or_default()
     }
 
+    /// How often a CLI that is `counting` got each signal so far, in the order of the names there.
+    #[cfg(unix)]
+    pub fn signals_of(&self, account: &str) -> Vec<usize> {
+        let counts = self.fake_note(&format!("{account}.counts"));
+        counts.split(' ').map_while(|n| n.parse().ok()).collect()
+    }
+
     pub fn store(&self) -> Store {
         Store::new(&self.state, self.cli)
     }
@@ -170,7 +177,11 @@ impl Sandbox {
     pub fn wrapper_at_a_terminal(&self, args: &[&str]) -> Command {
         let mut command = Command::new("/usr/bin/script");
         self.configure(&mut command);
-        let line = format!("exec '{}' {}", wrapper_exe().display(), args.join(" "));
+        let quoted = |word: &str| format!("'{}'", word.replace('\'', r"'\''"));
+        let wrapper = wrapper_exe();
+        let mut words = vec!["exec".to_owned(), quoted(wrapper.to_str().expect("path"))];
+        words.extend(args.iter().map(|arg| quoted(arg)));
+        let line = words.join(" ");
         command
             .env("SHELL", "/bin/sh")
             .args(["-qec", &line, "/dev/null"]);

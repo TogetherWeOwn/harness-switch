@@ -9,7 +9,7 @@ use crate::sessions::Sessions;
 use crate::status::{AccountReport, Report};
 use crate::store::Store;
 use crate::usage::AccountId;
-use crate::{accounts, clock, help, launch, refresh, status};
+use crate::{accounts, clock, help, launch, proc, refresh, status};
 
 fn fail(message: impl std::fmt::Display, code: i32) -> i32 {
     eprintln!("harness-switch: {message}");
@@ -210,6 +210,9 @@ fn restore(cli: &str, name: &str) -> Result<i32, i32> {
 }
 
 pub fn run(argv: &[OsString]) -> i32 {
+    if argv == [proc::WITNESS] {
+        return proc::witness();
+    }
     match cli::parse(argv) {
         Ok(command) => dispatch(command).unwrap_or_else(|code| code),
         Err(message) => fail(message, 2),

@@ -118,14 +118,22 @@ pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
     imp::forward_signals(pid)
 }
 
-/// Runs a child that has our stdio, as if it had taken our place: it gets the signals that come to us, and we stop when it does
-/// and only while it is stopped. Ctrl-C reaches the whole foreground group of a terminal, so there the child has that one
-/// already. Calls `started` once the child runs.
+/// Runs a child that has our stdio, as if it had taken our place: it gets each signal that comes to us once, and we stop when it
+/// does and only while it is stopped. What goes to our whole process group, as Ctrl-C does, the child has already. Calls
+/// `started` once the child runs. No program can catch a SIGKILL or SIGSTOP, so one for us alone stays with us.
 pub fn run_in_foreground(
     command: &mut Command,
     started: impl FnOnce(),
 ) -> std::io::Result<ExitStatus> {
     imp::run_in_foreground(command, started)
+}
+
+/// The only argument, name included, of a process that [`run_in_foreground`] starts of this program.
+pub const WITNESS: &str = "signal-witness";
+
+/// What this program does as that process.
+pub fn witness() -> i32 {
+    imp::witness()
 }
 
 /// Ends this process by the signal that ended the child. Returns when none did.
@@ -135,30 +143,35 @@ pub fn end_like(status: ExitStatus) {
 
 #[cfg(unix)]
 mod imp {
-    use std::fs::File;
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::os::fd::AsFd;
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::{Child, ChildStdin, Command, ExitStatus};
-    use std::sync::Arc;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::path::PathBuf;
+    use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
     use nix::errno::Errno;
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    use nix::sys::signal::{SigSet, Signal, kill, raise};
+    use nix::sys::pthread::{pthread_kill, pthread_self};
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal, kill};
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-    use nix::unistd::{Pid, getpgrp, tcgetpgrp};
+    use nix::unistd::Pid;
 
     const GRACE: Duration = Duration::from_secs(3);
     const POLL: Duration = Duration::from_millis(20);
+    /// In milliseconds. A witness that takes longer is stuck.
+    const ANSWER: u16 = 1_000;
     const FORWARDED: [Signal; 4] = [
         Signal::SIGINT,
         Signal::SIGTERM,
         Signal::SIGHUP,
         Signal::SIGQUIT,
     ];
+    /// What a CLI in our place would get besides.
+    const OTHERS: [Signal; 2] = [Signal::SIGUSR1, Signal::SIGUSR2];
     /// What a terminal stops a group with: on Ctrl-Z, and when a background group reads or writes there.
     const STOPS: [Signal; 3] = [Signal::SIGTSTP, Signal::SIGTTIN, Signal::SIGTTOU];
 
@@ -168,6 +181,9 @@ mod imp {
             .or_else(|| status.signal().map(|signal| 128 + signal))
             .unwrap_or(1)
     }
+
+    /// Whether each of these signals has come.
+    type Came = Vec<(Signal, Arc<AtomicBool>)>;
 
     fn send(pid: u32, signal: Signal) {
         if let Ok(raw) = i32::try_from(pid) {
@@ -188,13 +204,18 @@ mod imp {
         let _ = child.wait();
     }
 
+    /// The flag belongs to this end of the pipe only, so the other one still waits as before.
+    fn never_waits(pipe: impl AsFd) -> io::Result<()> {
+        let flags = OFlag::from_bits_retain(fcntl(&pipe, FcntlArg::F_GETFL)?);
+        fcntl(&pipe, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+        Ok(())
+    }
+
     pub struct Input(ChildStdin);
 
     impl Input {
         pub fn new(stdin: ChildStdin) -> io::Result<Self> {
-            // The flag belongs to this end of the pipe only, so the child still reads as before.
-            let flags = OFlag::from_bits_retain(fcntl(&stdin, FcntlArg::F_GETFL)?);
-            fcntl(&stdin, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+            never_waits(&stdin)?;
             Ok(Self(stdin))
         }
 
@@ -235,9 +256,31 @@ mod imp {
         let _ = SigSet::from_iter(STOPS).thread_block();
     }
 
-    /// Stops us by the signal that stopped the CLI, so the shell says the same as without us.
+    /// Notes the stops that we hold, as a handler does for other signals.
+    fn watch_stops() -> Came {
+        let stops = Came::from(STOPS.map(|signal| (signal, Arc::default())));
+        let noted = stops.clone();
+        std::thread::spawn(move || {
+            loop {
+                match SigSet::from_iter(STOPS).wait() {
+                    Ok(stop) => note(&noted, stop),
+                    Err(_) => std::thread::sleep(POLL),
+                }
+            }
+        });
+        stops
+    }
+
+    fn note(signals: &Came, came: Signal) {
+        for (_, flag) in signals.iter().filter(|(signal, _)| *signal == came) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Stops us by the signal that stopped the CLI, so the shell says the same as without us. It is for this thread, or the one
+    /// of `watch_stops` could take it.
     fn stop_by(signal: Signal) {
-        let _ = raise(signal);
+        let _ = pthread_kill(pthread_self(), signal);
         if STOPS.contains(&signal) {
             let _ = SigSet::from(signal).thread_unblock();
             hold_stops();
@@ -248,7 +291,9 @@ mod imp {
         command: &mut Command,
         started: impl FnOnce(),
     ) -> io::Result<ExitStatus> {
-        let watched = [&FORWARDED[..], &[Signal::SIGUSR1, Signal::SIGUSR2]].concat();
+        // First, so it notes whatever we get to pass on.
+        let witness = Witness::start();
+        let watched = [&FORWARDED[..], &OTHERS].concat();
         // A handler ends in the CLI as the default action, which would end what `nohup` keeps alive. So a signal that our
         // caller ignores gets its handler only once the CLI has the same from us.
         let ignored = ignored(&watched);
@@ -261,14 +306,159 @@ mod imp {
         signals.extend(watch(late));
         // After that, because a child starts with the signals held that its parent holds.
         hold_stops();
+        signals.extend(watch_stops());
         started();
-        let from_keys = |signal| matches!(signal, Signal::SIGINT | Signal::SIGQUIT);
-        forward(
-            Arc::new(AtomicU32::new(child.id())),
-            signals,
-            move |signal| !(from_keys(signal) && in_foreground()),
-        );
-        Ok(wait(&child))
+        let signals = Arc::new(signals);
+        pass_on_ours(child.id(), Arc::clone(&signals), Arc::clone(&witness.notes));
+        Ok(wait(&child, || witness.goes_on(&signals)))
+    }
+
+    /// A process of this program in our process group that only counts signals. One for the whole group, as a key at the
+    /// terminal or `kill 0` sends it, comes to the witness and to the CLI. One for us alone comes to neither, and the system
+    /// does not tell us which of the two it was. It ends with us.
+    struct Witness {
+        process: Option<Child>,
+        notes: Arc<Mutex<Option<Notes>>>,
+    }
+
+    impl Witness {
+        fn start() -> Self {
+            let mut process = Self::spawn().ok();
+            let notes = process.as_mut().and_then(|process| {
+                Some(Notes {
+                    questions: process.stdin.take()?,
+                    answers: process.stdout.take()?,
+                })
+            });
+            Self {
+                process,
+                notes: Arc::new(Mutex::new(notes)),
+            }
+        }
+
+        fn spawn() -> io::Result<Child> {
+            let mut program = PathBuf::from("/proc/self/exe");
+            if !program.exists() {
+                program = std::env::current_exe()?;
+            }
+            let mut command = Command::new(program);
+            command.arg0(super::WITNESS).stderr(Stdio::null());
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            // It starts with all signals held, so they wait until it can count them.
+            let ours = SigSet::all().thread_swap_mask(SigmaskHow::SIG_SETMASK)?;
+            let process = command.spawn();
+            ours.thread_set_mask()?;
+            process
+        }
+
+        /// Somebody has let us go on after a stop. That undoes each stop so far, also one that has yet to come to us.
+        fn goes_on(&self, signals: &Came) {
+            if let Some(process) = &self.process {
+                send(process.id(), Signal::SIGCONT);
+            }
+            let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+            for (signal, came) in signals.iter().filter(|(signal, _)| STOPS.contains(signal)) {
+                let noted = notes.as_mut().and_then(|notes| notes.count(*signal));
+                if !came.swap(false, Ordering::SeqCst) && noted > Some(0) {
+                    std::thread::sleep(POLL);
+                    came.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            if let Some(process) = &mut self.process {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+        }
+    }
+
+    /// Answers each signal number on stdin with how often that signal came since it was last asked for.
+    pub fn witness() -> i32 {
+        let signals = FORWARDED.into_iter().chain(OTHERS).chain(STOPS);
+        let mut counted: Vec<_> = signals
+            .filter_map(|signal| {
+                let (calls, call) = io::pipe().ok()?;
+                never_waits(&calls).ok()?;
+                signal_hook::low_level::pipe::register(signal as i32, call).ok()?;
+                Some((signal, calls))
+            })
+            .collect();
+        let _ = SigSet::empty().thread_set_mask();
+        for question in io::stdin().lock().bytes().map_while(Result::ok) {
+            let mut signals = counted.iter_mut();
+            let asked = signals.find(|(signal, _)| *signal as i32 == i32::from(question));
+            let calls = asked.map_or(0, |(_, calls)| calls.read(&mut [0; 255]).unwrap_or(0));
+            let answer = [u8::try_from(calls).unwrap_or(u8::MAX)];
+            let mut answers = io::stdout();
+            if answers.write_all(&answer).is_err() || answers.flush().is_err() {
+                break;
+            }
+        }
+        0
+    }
+
+    struct Notes {
+        questions: ChildStdin,
+        answers: ChildStdout,
+    }
+
+    impl Notes {
+        /// How often the witness got this signal since the last question about it. `None` when it does not say.
+        fn count(&mut self, signal: Signal) -> Option<u32> {
+            self.questions.write_all(&[signal as u8]).ok()?;
+            let mut answer = [PollFd::new(self.answers.as_fd(), PollFlags::POLLIN)];
+            loop {
+                match poll(&mut answer, PollTimeout::from(ANSWER)) {
+                    Ok(1..) => break,
+                    Err(Errno::EINTR) => {}
+                    _ => return None,
+                }
+            }
+            let mut count = [0];
+            self.answers.read_exact(&mut count).ok()?;
+            Some(count[0].into())
+        }
+    }
+
+    /// Sends the CLI each signal that came to us and not to it.
+    fn pass_on_ours(cli: u32, signals: Arc<Came>, notes: Arc<Mutex<Option<Notes>>>) {
+        std::thread::spawn(move || {
+            loop {
+                for (signal, came) in signals.iter() {
+                    if came.load(Ordering::SeqCst) && was_for_us(*signal, came, &notes) {
+                        send(cli, *signal);
+                    }
+                }
+                std::thread::sleep(POLL);
+            }
+        });
+    }
+
+    /// Whether this signal came to us more often than to the whole group.
+    fn was_for_us(signal: Signal, came: &AtomicBool, notes: &Mutex<Option<Notes>>) -> bool {
+        let (mut ours, mut groups) = (0, 0);
+        while ours <= groups {
+            // The system signals the processes of a group one by one. So one can have come to us and not to the witness yet, or
+            // the other way round.
+            std::thread::sleep(POLL);
+            let mut notes = notes.lock().unwrap_or_else(PoisonError::into_inner);
+            if !came.swap(false, Ordering::SeqCst) {
+                return false;
+            }
+            ours += 1;
+            let Some(count) = notes.as_mut().and_then(|notes| notes.count(signal)) else {
+                *notes = None;
+                // Most of these come from a terminal, and a CLI can take a second one for another request.
+                let keys = [Signal::SIGINT, Signal::SIGQUIT];
+                return !keys.contains(&signal) && !STOPS.contains(&signal);
+            };
+            groups += count;
+        }
+        true
     }
 
     /// Which of these signals our caller had ignored when it started us. Linux tells in `/proc`. Elsewhere only a call that is
@@ -303,7 +493,8 @@ mod imp {
         signals.iter().copied().filter(is_ignored).collect()
     }
 
-    fn wait(child: &Child) -> ExitStatus {
+    /// Calls `went_on` each time somebody has let us go on after a stop.
+    fn wait(child: &Child, went_on: impl Fn()) -> ExitStatus {
         let pid = i32::try_from(child.id()).map_or(Pid::this(), Pid::from_raw);
         let news = WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED;
         let mut cli = Cli::Runs;
@@ -331,6 +522,7 @@ mod imp {
                 // Our parent sees only us, so a CLI that stopped alone would leave the terminal without a shell.
                 (Ok(WaitStatus::StillAlive), Cli::Stopped(signal)) if still_stopped(child) => {
                     stop_by(*signal);
+                    went_on();
                     cli = Cli::WeGoOn;
                 }
                 // A shell continues the group. Whoever continued only us means the CLI.
@@ -354,11 +546,6 @@ mod imp {
         state.is_none_or(|state| state.trim_start().starts_with(['T', 't']))
     }
 
-    /// Whether what is typed at our terminal goes to our process group.
-    fn in_foreground() -> bool {
-        File::open("/dev/tty").is_ok_and(|terminal| tcgetpgrp(terminal) == Ok(getpgrp()))
-    }
-
     pub fn end_like(status: ExitStatus) {
         if let Some(signal) = status.signal() {
             let _ = signal_hook::low_level::emulate_default_handler(signal);
@@ -370,12 +557,12 @@ mod imp {
         for signal in FORWARDED {
             let _ = signal_hook::flag::register(signal as i32, Arc::clone(&came));
         }
-        forward(pid, watch(FORWARDED), |_| true);
+        forward(pid, watch(FORWARDED));
         came
     }
 
     /// From here on these signals only set their flags.
-    fn watch(signals: impl IntoIterator<Item = Signal>) -> Vec<(Signal, Arc<AtomicBool>)> {
+    fn watch(signals: impl IntoIterator<Item = Signal>) -> Came {
         signals
             .into_iter()
             .filter_map(|signal| {
@@ -386,11 +573,7 @@ mod imp {
             .collect()
     }
 
-    fn forward(
-        pid: Arc<AtomicU32>,
-        pending: Vec<(Signal, Arc<AtomicBool>)>,
-        passes_on: impl Fn(Signal) -> bool + Send + 'static,
-    ) {
+    fn forward(pid: Arc<AtomicU32>, pending: Came) {
         // This thread does the forwarding. A signal that arrives while
         // no child is running stays pending until the next child exists.
         std::thread::spawn(move || {
@@ -398,7 +581,7 @@ mod imp {
                 let target = pid.load(Ordering::SeqCst);
                 if target != 0 {
                     for (signal, flag) in &pending {
-                        if flag.swap(false, Ordering::SeqCst) && passes_on(*signal) {
+                        if flag.swap(false, Ordering::SeqCst) {
                             send(target, *signal);
                         }
                     }
@@ -414,7 +597,7 @@ mod imp {
         #[test]
         fn a_shell_finds_the_signals_that_our_caller_ignores() {
             const IGNORING: &str = "HARNESS_SWITCH_TEST_IGNORING";
-            let signals = [&FORWARDED[..], &[Signal::SIGUSR1, Signal::SIGUSR2]].concat();
+            let signals = [&FORWARDED[..], &OTHERS].concat();
             if std::env::var_os(IGNORING).is_some() {
                 let found = ignored_by_a_shell(&signals);
                 assert_eq!(found, ignored(&signals));
@@ -594,6 +777,11 @@ mod imp {
         let mut child = command.spawn()?;
         started();
         Ok(child.wait().unwrap_or_else(|_| ExitStatus::from_raw(1)))
+    }
+
+    /// Windows has no signals to note.
+    pub fn witness() -> i32 {
+        0
     }
 
     pub fn end_like(_status: ExitStatus) {}
