@@ -14,10 +14,12 @@ Usage: harness-switch status [<cli>] [--json]
             removed field raises `version`)
 
 The table lists, per account: its rank for a new session (- when it takes
-none: blocked, provider-disabled, full, disabled, cordoned or ended), headroom
-on its tightest window (or blocked, disabled or provider-disabled), deadline
-(weekly reset or ends_at), sessions bound to it, options (disabled, priority,
-cordoned, ends), and the short window's state (running, idle or unknown).
+none: blocked, provider-disabled, signed out, full, disabled, cordoned or
+ended), headroom on its tightest window (or blocked, signed out, disabled or
+provider-disabled), deadline (weekly reset or ends_at), sessions bound to it,
+options (disabled, priority, cordoned, ends), and the short window's state
+(running, idle or unknown). Below it is the command that signs in each account
+whose sign-in is gone. Starts use the other accounts until then.
 `disabled` is your `account disable`; `provider-disabled` is the provider's.
 Usage is known only for accounts that ran through harness-switch with
 machine-readable output (Claude Code stream-json; Codex `exec --json` or
@@ -66,7 +68,8 @@ the ones every account shares, so a session can resume on any account;
 Claude Code keeps sessions in your own config. For Codex it also links your
 ~/.codex config (config.toml, AGENTS.md, hooks, rules, skills, plugins) into
 the home, and every start on the account adds any link it lacks. Run it again
-to sign the account in again. harness-switch never reads what the login writes.
+to sign the account in again, as when `status` shows it as signed out.
+harness-switch never reads what the login writes.
 
 Antigravity: `agy` starts with no arguments. Pick Google OAuth, sign in with
 that account, then leave with /exit. harness-switch then runs `agy usage
@@ -82,8 +85,9 @@ Examples:
 
 const ACCOUNT_LIST: &str = "\
 List the accounts and their home folders, one per line: <name> <home>,
-then `disabled` for an account `account disable` took out of rotation and
-`provider-disabled` for one its provider disabled (comma-separated if both).
+then, comma-separated, `disabled` for an account `account disable` took out of
+rotation, `provider-disabled` for one its provider disabled and `signed-out`
+for one whose sign-in is gone.
 
 Usage: harness-switch account list [<cli>]
 

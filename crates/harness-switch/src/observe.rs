@@ -16,10 +16,10 @@ use crate::adapter::{Adapter, IsPrompt, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch::Picked;
-use crate::proc;
 use crate::sessions::{Sessions, Start};
 use crate::store::Store;
 use crate::usage::{self, Usage, UsageUpdate};
+use crate::{claude, proc, refresh};
 
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
     let (mut update, reported) = match signal {
@@ -54,9 +54,12 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
 
 pub fn record(store: &Store, account: &Account, signal: Signal) {
     let now = clock::now();
-    if let Signal::Disabled { .. } = signal {
-        disable(store, account, now);
-        return;
+    match signal {
+        Signal::Disabled { .. } => return disable(store, account, now),
+        Signal::SignedOut { .. } => return sign_out(store, account, now),
+        Signal::Unauthenticated => return doubt(store, account, now),
+        Signal::BillingSuspended { .. } => return unpaid(store, account, now),
+        _ => {}
     }
     let full = match &signal {
         Signal::FullUsage {
@@ -82,6 +85,16 @@ pub fn record(store: &Store, account: &Account, signal: Signal) {
     }
 }
 
+fn unpaid(store: &Store, account: &Account, now: i64) {
+    match store.unpaid(&account.id, now) {
+        Ok(until) => store.log(
+            now,
+            &format!("unpaid account={} blocked-until={until}", account.id),
+        ),
+        Err(error) => eprintln!("harness-switch: cannot record the unpaid account: {error}"),
+    }
+}
+
 fn disable(store: &Store, account: &Account, now: i64) {
     store.log(now, &format!("disabled account={}", account.id));
     if let Err(error) = store.disable(&account.id, now) {
@@ -93,6 +106,30 @@ fn disable(store: &Store, account: &Account, now: i64) {
         name = account.id,
         cli = store.cli(),
     );
+}
+
+fn sign_out(store: &Store, account: &Account, now: i64) {
+    match store.sign_out(&account.id, now) {
+        Ok(true) => {
+            store.log(now, &format!("signed-out account={}", account.id));
+            // The host can keep this text, and an account's folder can have a person's name. Only the log names it.
+            eprintln!(
+                "harness-switch: an account is signed out, so starts use the others until it is signed in again; \
+                 `harness-switch status {}` names it",
+                store.cli()
+            );
+        }
+        Ok(false) => {}
+        Err(error) => eprintln!("harness-switch: cannot record the signed-out account: {error}"),
+    }
+}
+
+/// For a session that failed for want of a sign-in or of a network, which its CLI does not tell apart. The next start's
+/// check does.
+pub fn doubt(store: &Store, account: &Account, now: i64) {
+    if let Err(error) = store.doubt(&account.id, now) {
+        eprintln!("harness-switch: cannot record the failed sign-in: {error}");
+    }
 }
 
 /// Copies the host's lines to the CLI up to the first prompt, and the bytes after it.
@@ -175,12 +212,14 @@ pub fn run(
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
     let mut session = None;
+    let mut silent = true;
     let mut host_reads = true;
     while host_reads {
         line.clear();
         if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
         }
+        silent = false;
         let signal = (adapter.classify)(&line);
         if let Signal::SessionId(named) = &signal {
             sessions.bind_or_warn(named, &account.id);
@@ -200,15 +239,23 @@ pub fn run(
         proc::terminate(&mut child);
         None
     };
+    // Its pid can now become another process's, and the check below can take a while.
+    let stood_in = stand_in.map(proc::StandIn::release).is_some();
+    let code = status.map_or(1, proc::exit_code);
+    // `codex exec` without a sign-in says so on stderr only, which is the host's. Claude Code says it on stdout.
+    let signed_out = || store.load(&account.id).signed_out_at.is_some();
+    if silent && code == 1 && adapter.name != claude::ADAPTER.name && !signed_out() {
+        refresh::account_now(adapter, setup, store, account);
+    }
     if let Some(session) = session {
         sessions.bind_or_warn(&session, &account.id);
     }
-    match (status, stand_in) {
-        (Some(status), Some(stand_in)) => {
+    match status {
+        Some(status) if stood_in => {
             crate::private::remove_all();
-            stand_in.end_as(status)
+            proc::end_as(status)
         }
-        (status, _) => status.map_or(1, proc::exit_code),
+        _ => code,
     }
 }
 

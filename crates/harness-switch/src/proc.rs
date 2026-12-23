@@ -1,9 +1,10 @@
 //! The parts of child-process handling that differ between Unix and Windows.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 /// Exit code to report for a child that ended: its own code, or 128 plus the signal that killed it.
@@ -20,31 +21,95 @@ pub fn terminate(child: &mut Child) {
 /// child; `wait_for_room` waits a moment. Dropping it closes the child's stdin.
 pub use imp::Input;
 
-/// Runs `command` with no stdin and no stderr and returns its stdout, or `None` when it cannot start, fails to
-/// finish within `wait` (it is stopped then), or leaves its stdout open after it exits.
+#[derive(Default)]
+pub struct Output {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Runs `command` with no stdin and returns its stdout, or `None` when it cannot start, fails to finish within `wait` (it is
+/// stopped then), or leaves its stdout open after it exits.
 pub fn stdout_within(command: &mut Command, wait: Duration) -> Option<Vec<u8>> {
+    ask(command, "", wait, |_| true).map(|output| output.stdout)
+}
+
+/// As [`stdout_within`], with stderr too, for a command that gets `stdin`. That one can end when its stdin closes, before it
+/// has answered, so its stdin stays open until the output is `answered`. It is stopped then.
+pub fn ask(
+    command: &mut Command,
+    stdin: &str,
+    wait: Duration,
+    answered: impl Fn(&Output) -> bool,
+) -> Option<Output> {
+    const POLL: Duration = Duration::from_millis(20);
+    const DRAIN: Duration = Duration::from_secs(2);
+    let asks = !stdin.is_empty();
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if asks { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        let _ = tx.send(bytes);
-    });
-    let deadline = Instant::now() + wait;
-    while matches!(child.try_wait(), Ok(None)) {
-        if Instant::now() >= deadline {
-            terminate(&mut child);
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let mut input = child.stdin.take();
+    if let Some(input) = &mut input {
+        // A child that ended already has said why.
+        let _ = input.write_all(stdin.as_bytes());
     }
-    rx.recv_timeout(Duration::from_secs(2)).ok()
+    let (tx, pieces) = mpsc::channel();
+    read_into(child.stdout.take()?, tx.clone(), Piece::Stdout);
+    read_into(child.stderr.take()?, tx, Piece::Stderr);
+    let mut output = Output::default();
+    let mut stdout_open = true;
+    let mut exited = false;
+    let mut deadline = Instant::now() + wait;
+    loop {
+        match pieces.recv_timeout(POLL) {
+            Ok(Piece::Stdout(bytes)) if bytes.is_empty() => stdout_open = false,
+            Ok(Piece::Stdout(bytes)) => output.stdout.extend(bytes),
+            Ok(Piece::Stderr(bytes)) => output.stderr.extend(bytes),
+            Err(RecvTimeoutError::Timeout) => {}
+            // Both are closed.
+            Err(RecvTimeoutError::Disconnected) if exited => return Some(output),
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
+        }
+        if asks && answered(&output) {
+            drop(input);
+            terminate(&mut child);
+            return Some(output);
+        }
+        if !exited && !matches!(child.try_wait(), Ok(None)) {
+            exited = true;
+            deadline = Instant::now() + DRAIN;
+        }
+        if Instant::now() >= deadline {
+            if !exited {
+                terminate(&mut child);
+            }
+            return (exited && !stdout_open).then_some(output);
+        }
+    }
+}
+
+enum Piece {
+    /// Empty at its end.
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+}
+
+fn read_into(
+    mut pipe: impl Read + Send + 'static,
+    pieces: Sender<Piece>,
+    piece: fn(Vec<u8>) -> Piece,
+) {
+    std::thread::spawn(move || {
+        let mut buffer = [0; 8192];
+        loop {
+            let read = pipe.read(&mut buffer).unwrap_or(0);
+            if pieces.send(piece(buffer[..read].to_vec())).is_err() || read == 0 {
+                return;
+            }
+        }
+    });
 }
 
 /// Forwards termination signals to the process whose id is in `pid` (0 means none yet). The flag is true once one came.
@@ -56,6 +121,11 @@ pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
 /// Stands in for a CLI that the caller takes this process for: what ends one of the two ends the other the same way.
 /// `start` comes before the CLI, so a failure leaves the choice to run it some other way.
 pub use imp::StandIn;
+
+/// Ends this process by the signal that ended the CLI, or returns the exit code to use.
+pub fn end_as(cli: ExitStatus) -> i32 {
+    imp::end_as(cli)
+}
 
 /// The first argument of a start that is to become a CLI. Only `StandIn` starts one.
 #[cfg(unix)]
@@ -213,15 +283,18 @@ mod imp {
             Ok(command)
         }
 
-        /// Ends this process by the signal that ended the CLI, or returns the exit code to use.
-        pub fn end_as(mut self, cli: ExitStatus) -> i32 {
+        /// The CLI has ended, so there is nothing left to kill.
+        pub fn release(mut self) {
             let _ = self.line.write_all(b"ended\n");
             let _ = self.watcher.wait();
-            if let Some(signal) = cli.signal() {
-                let _ = signal_hook::low_level::emulate_default_handler(signal);
-            }
-            exit_code(cli)
         }
+    }
+
+    pub fn end_as(cli: ExitStatus) -> i32 {
+        if let Some(signal) = cli.signal() {
+            let _ = signal_hook::low_level::emulate_default_handler(signal);
+        }
+        exit_code(cli)
     }
 
     /// Tells the watcher at the other end of the inherited descriptor `line` this process's pid, then becomes the CLI.
@@ -439,9 +512,11 @@ mod imp {
             Ok(cli)
         }
 
-        pub fn end_as(self, cli: ExitStatus) -> i32 {
-            exit_code(cli)
-        }
+        pub fn release(self) {}
+    }
+
+    pub fn end_as(cli: ExitStatus) -> i32 {
+        exit_code(cli)
     }
 
     /// Ctrl-C and Ctrl-Break reach every process on the console; the handler keeps this one alive for the child.
