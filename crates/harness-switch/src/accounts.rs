@@ -8,6 +8,7 @@ use crate::config::{Account, CliSetup, DEFAULT_ACCOUNT};
 use crate::paths::Paths;
 use crate::proc;
 use crate::store::Store;
+use crate::usage::AccountId;
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -113,11 +114,7 @@ fn only_bundled_skills(dir: &Path) -> bool {
 /// Before a start on an added account, links the caller's config entries it lacks. A home made by an older
 /// harness-switch is repaired here, with no new sign-in. A failure leaves the start as it was and says so.
 pub fn prepare(adapter: &Adapter, account: &Account) {
-    if adapter.caller_config.is_empty() || account.id.as_str() == DEFAULT_ACCOUNT {
-        return;
-    }
-    let caller = (adapter.builtin_home)().and_then(|home| fs::canonicalize(home).ok());
-    if caller.is_some() && fs::canonicalize(&account.home).ok() == caller {
+    if adapter.caller_config.is_empty() || !account.is_added(adapter) {
         return;
     }
     if let Err(error) = link_caller_config(adapter, &account.home) {
@@ -145,7 +142,7 @@ pub fn add(adapter: &Adapter, paths: &Paths, binary: &Path, name: &str) -> Resul
     eprintln!("harness-switch: account {name} at {}", home.display());
     let login: Vec<OsString> = adapter.login_args.iter().map(OsString::from).collect();
     let status = adapter
-        .command(binary, &home, &login)?
+        .command(binary, &Account::new(AccountId::new(name), home), &login)?
         .status()
         .map_err(|e| format!("cannot start {}: {e}", binary.display()))?;
     Ok(proc::exit_code(status))

@@ -3,8 +3,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::adapter::{self, Adapter};
 use crate::clock;
-use crate::config::{Account, CliSetup};
+use crate::config::{self, Account, CliSetup};
 use crate::launch;
 use crate::rewrite::View;
 use crate::usage::{self, AccountId, Unpaid, Usage, UsageUpdate};
@@ -64,6 +65,12 @@ impl Store {
         View {
             pool: usage::pool(&cands, model, now),
             own: self.load(own),
+            alone: match &setup.accounts[..] {
+                [only] => adapter::lookup(&self.cli)
+                    .and_then(Adapter::default_home)
+                    .is_some_and(|home| config::same_folder(&home, &only.home)),
+                _ => false,
+            },
             model: model.map(str::to_owned),
             now,
         }
@@ -154,20 +161,9 @@ impl Store {
     pub fn sign_in(&self, id: &AccountId, now: i64) -> io::Result<()> {
         self.change_signed_in(id, now, |usage| Usage {
             signed_out_at: None,
+            doubted_at: None,
             updated_at: 0,
             ..usage
-        })
-    }
-
-    /// As [`Self::update`], for an answer about usage. An unpaid account may give one too, so it stays unpaid.
-    pub fn update_answered(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
-        self.change_signed_in(id, now, |usage| match usage.unpaid {
-            None => usage::apply(usage, update, now),
-            unpaid => Usage {
-                blocked_until: usage.blocked_until,
-                unpaid,
-                ..usage::apply(usage, update, now)
-            },
         })
     }
 
@@ -450,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_about_usage_leaves_an_unpaid_account_unpaid_and_a_turn_does_not() {
+    fn an_unpaid_account_waits_until_a_turn_reports_usage() {
         let dir = std::env::temp_dir().join(format!("hs-store-unpaid-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (store, a) = (Store::new(&dir, "claude"), AccountId::new("a"));
@@ -460,10 +456,7 @@ mod tests {
         };
         let until = store.unpaid(&a, 100).expect("unpaid");
         assert_eq!(store.unpaid(&a, 160).expect("same wait"), until);
-        store.update_answered(&a, reading(), 170).expect("answer");
-        let usage = store.load(&a);
-        assert_eq!((usage.windows.len(), usage.blocked_until), (1, Some(until)));
-        assert!(usage.unpaid.is_some());
+        assert!(store.load(&a).unpaid.is_some());
 
         store.test_unpaid(&a, until - 1).expect("during the wait");
         assert_eq!(store.load(&a).blocked_until, Some(until));

@@ -761,7 +761,7 @@ pub fn run(
         home,
     } = first;
     let command = adapter
-        .command(&setup.binary, &first.home, &args)
+        .command(&setup.binary, first, &args)
         .map_err(io::Error::other);
     let spawned = match command.and_then(spawn) {
         Ok(spawned) => spawned,
@@ -917,7 +917,6 @@ impl<'a> Supervisor<'a> {
             // What the host gets now.
             let mut lines = Vec::new();
             let mut switched = None;
-            let before = self.account.clone();
             match self.machine.step(signal.clone(), line) {
                 Step::Forward(shown) => {
                     if !setting_up {
@@ -972,7 +971,7 @@ impl<'a> Supervisor<'a> {
                 let mut replies = switched.withdrawn;
                 replies.append(&mut lines);
                 let mut lost = switched.lost;
-                replies.extend(self.last_answers(&before, Some(reader), &mut lost));
+                replies.extend(self.last_answers(Some(reader), &mut lost));
                 replies.extend(lost.into_iter().map(|lost| lost.answer));
                 lines = replies;
                 // Nothing ran on an account that was still setting up, so what goes on ended with the limit before this one.
@@ -1033,7 +1032,7 @@ impl<'a> Supervisor<'a> {
             lost.extend(ids.iter().map(|id| link.lose(self.switching, id)));
         }
         drop(link);
-        let mut replies = self.last_answers(&self.account, rest, &mut lost);
+        let mut replies = self.last_answers(rest, &mut lost);
         if let Some(moving) = moving
             && (failed || !lost.is_empty() || !released.is_empty())
         {
@@ -1075,10 +1074,9 @@ impl<'a> Supervisor<'a> {
         self.child.wait().map_or(1, proc::exit_code)
     }
 
-    /// The answers to `lost` requests in what a stopped CLI on `account` had written. Takes those requests out.
+    /// The answers to `lost` requests in what a stopped CLI had written. Takes those requests out.
     fn last_answers(
         &self,
-        account: &AccountId,
         mut rest: Option<BufReader<ChildStdout>>,
         lost: &mut Vec<Lost>,
     ) -> Vec<Vec<u8>> {
@@ -1098,7 +1096,6 @@ impl<'a> Supervisor<'a> {
                 ends_it && signal.answers() == Some(lost.request_id.as_str())
             });
             if let Some(at) = answered {
-                self.record_answered_usage(account, &signal);
                 lost.remove(at);
                 answers.push(with_newline(&line));
             }
@@ -1216,7 +1213,6 @@ impl<'a> Supervisor<'a> {
     }
 
     fn record(&mut self, signal: &Signal) {
-        self.record_answered_usage(&self.account, signal);
         let shown = match signal {
             Signal::Usage(update) => {
                 self.update_usage(&self.account, update.clone());
@@ -1334,20 +1330,6 @@ impl<'a> Supervisor<'a> {
         !self.served.contains(session) && home.is_none_or(|home| home.is_not(&self.account))
     }
 
-    fn record_answered_usage(&self, account: &AccountId, signal: &Signal) {
-        if let Signal::Response {
-            usage: Some(update),
-            ..
-        } = signal
-            && !update.windows.is_empty()
-            && let Err(error) = self
-                .store
-                .update_answered(account, update.clone(), clock::now())
-        {
-            eprintln!("harness-switch: cannot record usage: {error}");
-        }
-    }
-
     fn update_usage(&self, account: &AccountId, update: UsageUpdate) {
         if let Err(error) = self.store.update(account, update, clock::now()) {
             eprintln!("harness-switch: cannot record usage: {error}");
@@ -1450,10 +1432,10 @@ impl<'a> Supervisor<'a> {
                 break None;
             };
             self.tried.push(next.account.id.clone());
-            match self
+            let command = self
                 .adapter
-                .command(&self.setup.binary, &next.account.home, &resumed)
-            {
+                .command(&self.setup.binary, next.account, &resumed);
+            match command {
                 Ok(command) => break Some((next, command)),
                 Err(error) => {
                     self.store.log(

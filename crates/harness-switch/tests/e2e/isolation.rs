@@ -162,7 +162,7 @@ fn neither_the_wrapper_nor_the_cli_it_starts_opens_any_socket() {
 }
 
 #[test]
-fn no_path_inside_an_account_home_is_ever_touched() {
+fn no_path_inside_an_account_home_is_ever_touched_except_codexs_config() {
     if !strace_works() {
         return;
     }
@@ -178,9 +178,12 @@ fn no_path_inside_an_account_home_is_ever_touched() {
         for account in ["acctA", "acctB"] {
             let home = sandbox.home_of(account).display().to_string();
             let resolves_the_folder = |l: &str| l.contains(&format!("readlink(\"{home}\""));
+            // Codex's config can send the account's sign-in to another address, so the wrapper has to read it.
+            let is_codexs_config =
+                |l: &str| cli == "codex" && l.contains(&format!("\"{home}/config.toml\""));
             let touched: Vec<_> = calls
                 .lines()
-                .filter(|l| l.contains(&home) && !resolves_the_folder(l))
+                .filter(|l| l.contains(&home) && !resolves_the_folder(l) && !is_codexs_config(l))
                 .collect();
             assert!(
                 touched.is_empty(),

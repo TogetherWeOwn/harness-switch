@@ -131,6 +131,11 @@ impl Usage {
     pub fn disabled(&self) -> bool {
         self.disabled_at.is_some() || self.disabled_by_user
     }
+
+    /// A session failed without saying whether the sign-in is gone, and no reading or check has come in since.
+    pub fn in_doubt(&self) -> bool {
+        self.doubted_at.is_some() && self.updated_at == 0
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -139,8 +144,26 @@ pub struct UsageUpdate {
     pub blocked_until: Option<i64>,
 }
 
+/// The reset of the recorded week when `update` proves that the week was another account's, as from before another sign-in.
+/// A week keeps its reset while it runs, so one account cannot report two.
+fn wrong_week(
+    recorded: &BTreeMap<String, Window>,
+    update: &BTreeMap<String, Window>,
+    now: i64,
+) -> Option<i64> {
+    let old = recorded.get("seven_day")?.resets_at;
+    let new = update.get("seven_day")?.resets_at;
+    (old > now && (old - new).abs() > SAME_RESET).then_some(old)
+}
+
 pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     let mut windows = usage.windows;
+    // An event need not name a model's week, so one it leaves out stays. One that ends with a wrong week is as wrong.
+    if let Some(week) = wrong_week(&windows, &update.windows, now) {
+        windows.retain(|name, old| {
+            rank::family(name).is_none() || (old.resets_at - week).abs() > SAME_RESET
+        });
+    }
     // Codex may report a window under another name than before, as when a plan loses its 5-hour window.
     windows.retain(|name, old| {
         let kind = rank::kind(name, old.minutes);
@@ -304,6 +327,48 @@ mod tests {
         assert_eq!(after.windows["five_hour"], window(0.3, NOW + 20));
         assert_eq!(after.windows["seven_day"], window(0.5, NOW + 10));
         assert_eq!(after.updated_at, NOW);
+    }
+
+    #[test]
+    fn a_week_with_another_reset_takes_only_the_model_weeks_that_end_with_the_old_one_along() {
+        const DAY: i64 = 86_400;
+        let recorded = || {
+            usage_with(
+                &[
+                    ("five_hour", window(0.9, NOW + 3_600)),
+                    ("seven_day", window(0.99, NOW + 2 * DAY)),
+                    ("seven_day_fable", window(0.12, NOW + 2 * DAY)),
+                    ("seven_day_opus", window(1.0, NOW + 5 * DAY)),
+                ],
+                None,
+            )
+        };
+        let kept = |name: &str, resets_at: i64, now: i64| {
+            let update = UsageUpdate {
+                windows: [(name.to_owned(), window(0.17, resets_at))].into(),
+                blocked_until: None,
+            };
+            let windows = apply(recorded(), update, now).windows;
+            let models = windows.into_iter().filter(|(_, old)| old.used != 0.17);
+            models.map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept("seven_day", NOW + 5 * DAY, NOW),
+            ["five_hour", "seven_day_opus"],
+            "a week that still runs cannot get another reset"
+        );
+        let models = ["five_hour", "seven_day_fable", "seven_day_opus"];
+        assert_eq!(kept("seven_day", NOW + 2 * DAY, NOW), models, "same week");
+        assert_eq!(
+            kept("seven_day", NOW + 9 * DAY, NOW + 2 * DAY),
+            models,
+            "the next week"
+        );
+        assert_eq!(
+            kept("five_hour", NOW + 7_200, NOW),
+            ["seven_day", "seven_day_fable", "seven_day_opus"],
+            "a reading that does not name the week"
+        );
     }
 
     #[test]

@@ -418,7 +418,6 @@ fn classify_acp(line: &[u8]) -> Signal {
         ends_turn: stopped.is_some(),
         cancelled: stopped.as_deref() == Some("cancelled"),
         left_out: Vec::new(),
-        usage: None,
     }
 }
 
@@ -906,7 +905,6 @@ mod tests {
                 ends_turn: false,
                 cancelled: false,
                 left_out: Vec::new(),
-                usage: None,
             }
         );
         let said = RESULT_PROSE.replace(
@@ -1188,7 +1186,6 @@ mod tests {
             ends_turn,
             cancelled: false,
             left_out: Vec::new(),
-            usage: None,
         };
         assert_eq!(
             classify(
@@ -1292,6 +1289,7 @@ mod tests {
                 all_out_until: None,
             },
             own: Default::default(),
+            alone: false,
             model: None,
             now: 0,
         };

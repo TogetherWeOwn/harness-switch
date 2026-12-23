@@ -199,7 +199,7 @@ pub fn main_page(adapters: &[&Adapter], paths: Option<&Paths>) -> String {
                 program => format!("{}, {program}", a.name),
             };
             let home = match a.home {
-                HomeVia::Env(variable) => format!("home from {variable}"),
+                HomeVia::Env(variable, _) => format!("home from {variable}"),
                 HomeVia::Custom(_) => "account sign-in per start; your settings stay".to_owned(),
             };
             format!("  {name:<20}{home}\n")
@@ -219,7 +219,7 @@ pub fn main_page(adapters: &[&Adapter], paths: Option<&Paths>) -> String {
     let homes = adapters
         .iter()
         .filter_map(|adapter| match adapter.home {
-            HomeVia::Env(variable) => Some(variable),
+            HomeVia::Env(variable, _) => Some(variable),
             HomeVia::Custom(_) => None,
         })
         .collect::<Vec<_>>()
@@ -338,7 +338,10 @@ Environment:
   DBUS_SESSION_BUS_ADDRESS
       set to `disabled:` for an added Antigravity account, so `agy` keeps
       that account's sign-in in its own folder
-  Each start drops variables that would route the CLI elsewhere.
+  Each start drops variables that would route the CLI elsewhere. An added
+  Codex account also ignores such settings in your Codex config, and does
+  not start with one it cannot turn off (chatgpt_base_url) or that the
+  machine's Codex policy sets (/etc/codex/requirements.toml).
 
 State and logs (in the state folder):
   <cli>.log                one line per pick, stay and switch, with reason
@@ -469,7 +472,7 @@ mod tests {
         for adapter in ADAPTERS {
             assert!(help.contains(adapter.name), "{}", adapter.name);
             assert!(help.contains(&format!("harness-switch-{}", adapter.program)));
-            if let HomeVia::Env(variable) = adapter.home {
+            if let HomeVia::Env(variable, _) = adapter.home {
                 assert!(help.contains(variable), "{variable}");
             }
         }

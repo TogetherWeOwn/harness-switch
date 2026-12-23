@@ -125,7 +125,8 @@ fn sign_out(store: &Store, account: &Account, now: i64) {
     }
 }
 
-/// For a session that failed for want of a sign-in or of a network, which its CLI does not tell apart. The next start's
+/// For a session that failed for want of a sign-in, of a network or of another provider's key, which its CLI does not tell
+/// apart. The next start's
 /// check does.
 pub fn doubt(store: &Store, account: &Account, now: i64) {
     if let Err(error) = store.doubt(&account.id, now) {
@@ -153,7 +154,16 @@ fn relay(mut cli: ChildStdin, is_prompt: IsPrompt, start: &Weak<Mutex<Start>>) {
             return;
         }
     }
-    let _ = io::copy(&mut host, &mut cli);
+    // `io::copy` would splice here on Linux. A splice from a socket keeps the pipe locked while it waits for the host, so
+    // the CLI could not read the prompt that is already in it.
+    loop {
+        let count = match host.fill_buf() {
+            Ok(bytes) if !bytes.is_empty() && cli.write_all(bytes).is_ok() => bytes.len(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            _ => return,
+        };
+        host.consume(count);
+    }
 }
 
 /// Starts the CLI on the picked account and returns the exit code to use.
@@ -170,7 +180,7 @@ pub fn run(
         start,
         mut home,
     } = picked;
-    let mut command = match adapter.command(&setup.binary, &account.home, args) {
+    let mut command = match adapter.command(&setup.binary, account, args) {
         Ok(command) => command,
         Err(error) => {
             eprintln!("harness-switch: {error}");

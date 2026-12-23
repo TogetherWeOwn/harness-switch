@@ -140,6 +140,35 @@ fn a_resumed_codex_session_leaves_the_account_that_is_signed_out() {
     assert!(output.contains("ok from acctB"), "{output}");
 }
 
+/// A session saved on another provider goes on there without the account's sign-in. When that provider turns it down for want
+/// of a key, Codex says the same as for an account without a sign-in.
+#[test]
+fn a_codex_session_on_another_provider_takes_no_account_out() {
+    let thread = "01a2a402-0000-7000-8000-000000000001";
+    for args in [
+        &["codex", "exec", "resume", thread, "--json", "more"][..],
+        &["codex", "app-server"],
+    ] {
+        let sandbox = sandbox("codex");
+        let codex = sandbox.home.join(".codex");
+        fs::create_dir_all(&codex).expect("the caller's folder");
+        fs::write(
+            codex.join("config.toml"),
+            "model_provider = \"px\"\n[model_providers.px]\nname = \"P\"\nbase_url = \"http://127.0.0.1:9/v1\"\nrequires_openai_auth = true\n",
+        )
+        .expect("config");
+        sandbox.set_behavior("acctA", "keyless");
+        for _ in 0..3 {
+            let output = start(&sandbox, args);
+            assert!(output.contains("Missing bearer"), "{args:?}: {output}");
+        }
+        let account = status_of(&sandbox, "acctA");
+        assert_eq!(account["signed_out_since"], Value::Null, "{args:?}");
+        assert_eq!(account["rank"], 1, "{args:?}");
+        assert_eq!(checks(&sandbox, "acctA"), 1, "{args:?}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_signed_out_antigravity_account_is_left_out_and_status_says_so() {
