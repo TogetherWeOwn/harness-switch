@@ -78,7 +78,7 @@ Run the CLI through the wrapper: `harness-switch claude <args>`, or call it thro
 
 To give a tool such as T3 Code or an Agent SDK app one Claude entry, point the entry's Claude binary path at `harness-switch-claude` and leave its home folder unset. `harness-switch status claude` shows each account's last known usage and which account the next start will use.
 
-`harness-switch-claude update`, `upgrade`, `--version` and `-v` skip the account pick. So do `--version` and `-V` for Codex. They run the CLI exactly as you started it, with your own `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. So a tool's version check and its update button act on the real install, and never count as a session start.
+`harness-switch-claude update`, `upgrade`, `--version` and `-v` skip the account pick. So do `update`, `--version` and `-V` for Codex. They run the CLI exactly as you started it, with your own `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. So a tool's version check and its update button act on the real install, and never count as a session start.
 
 T3 Code decides from the binary path how to check and update Claude Code. Only a path that contains `/.local/share/claude/` or `/claude/versions/` counts as the native install, which it compares with the native release and updates with `<binary path> update`. Any other path is compared with the npm package, so a native install behind `harness-switch-claude` shows a false "update available" badge, and its update button would install the npm package. When your `binary` is the native install, give T3 Code a link in a folder whose path contains `/claude/versions/`:
 

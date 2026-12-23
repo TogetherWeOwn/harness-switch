@@ -74,7 +74,7 @@ const CALLER_CONFIG: &[&str] = &[
 fn account_free(args: &[OsString]) -> bool {
     matches!(
         args.first().and_then(|arg| arg.to_str()),
-        Some("--version" | "-V")
+        Some("update" | "--version" | "-V")
     )
 }
 
