@@ -23,7 +23,10 @@ use std::time::Duration;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, Cancels, HomeVia, IsPrompt, Opens, Replay, Signal, Switching};
+use crate::adapter::{
+    Adapter, Cancels, Check, HomeVia, IsPrompt, Opens, Replay, SignIn, Signal, Switching,
+};
+use crate::proc::Output;
 use crate::rewrite::{LazyView, Line, entries, field, items, string, string_field};
 use crate::usage::{UsageUpdate, Window};
 use crate::{clock, proc};
@@ -68,8 +71,29 @@ pub static ADAPTER: Adapter = Adapter {
         unanswered,
         cancelled,
     }),
-    usage_args: Some(&["usage", "--json"]),
+    check: Check {
+        args: USAGE_ARGS,
+        stdin: "",
+        reports_usage: true,
+        sign_in,
+    },
 };
+
+/// The log goes to stderr, because only there does `agy` say why it has no sign-in.
+#[cfg(not(windows))]
+const USAGE_ARGS: &[&str] = &["--log-file=/dev/stderr", "usage", "--json"];
+#[cfg(windows)]
+const USAGE_ARGS: &[&str] = &["usage", "--json"];
+
+/// `agy` 1.6.3 asks for a sign-in in the same words when it has none, when Google revoked it, when Google's token service
+/// fails and when there is no network. Its log tells them apart: it names a refusal, and says nothing of a token it has not.
+fn sign_in(output: &Output) -> Option<SignIn> {
+    let said = |text: &str| contains(&output.stderr, text.as_bytes());
+    let gone = !cfg!(windows)
+        && said("Please sign in to view account usage")
+        && (said(r#"saved token invalid: oauth2: "invalid_grant""#) || !said("keyringAuth:"));
+    Some(if gone { SignIn::Gone } else { SignIn::Unknown })
+}
 
 fn gemini_root() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".gemini"))
@@ -305,8 +329,12 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 const LIMIT_MESSAGE: &str = "You have exhausted your quota on this model.";
 const DISABLED_MESSAGE: &str =
     "This service has been disabled in this account for violation of Terms of Service";
-const PARSE_MARKERS: [&[u8]; 3] = [
+/// `agy acp` and print mode say this with a sign-in too, while there is no network.
+const UNAUTHENTICATED: &str = "Authentication required";
+const UNAUTHENTICATED_PRINT: &str = "authentication failed or timed out";
+const PARSE_MARKERS: [&[u8]; 4] = [
     b"remaining_fraction",
+    UNAUTHENTICATED_PRINT.as_bytes(),
     LIMIT_MESSAGE.as_bytes(),
     DISABLED_MESSAGE.as_bytes(),
 ];
@@ -380,6 +408,7 @@ fn classify_acp(line: &[u8]) -> Signal {
         id,
         session: session_in(result),
         refused: error.is_some(),
+        unauthenticated: error.is_some_and(|error| error.contains(UNAUTHENTICATED)),
         ends_turn: result.is_some_and(|result| string_field(result, "stopReason").is_some()),
         left_out: Vec::new(),
         usage: None,
@@ -431,6 +460,9 @@ fn classify(line: &[u8]) -> Signal {
             session: conversation(result),
             request_id: None,
         };
+    }
+    if failed_with(UNAUTHENTICATED_PRINT) {
+        return Signal::Unauthenticated;
     }
     conversation(result)
         .or_else(|| conversation(&value))
@@ -846,6 +878,7 @@ mod tests {
                 id: "3".to_owned(),
                 session: None,
                 refused: true,
+                unauthenticated: false,
                 ends_turn: false,
                 left_out: Vec::new(),
                 usage: None,
@@ -1102,6 +1135,7 @@ mod tests {
             id: id.to_owned(),
             session: session.map(str::to_owned),
             refused,
+            unauthenticated: false,
             ends_turn,
             left_out: Vec::new(),
             usage: None,
@@ -1208,5 +1242,46 @@ mod tests {
         );
         assert_eq!(String::from_utf8(rewritten).expect("utf-8"), expected);
         assert_eq!(rewrite(RESULT_LIMIT.as_bytes(), &pool), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn only_the_log_tells_a_signed_out_account_from_one_that_is_offline() {
+        const LOADED: &str = "I1223 17:55:32.308800     353 keyring.go:60] keyringAuth: loaded token, expiry=2020-01-01 00:00:00 +0000 UTC expired=true\n";
+        const ASKS: &str = "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n";
+        let refused = |why: &str| {
+            format!(
+                "{LOADED}I1223 17:55:32.998481     326 keyring.go:73] keyringAuth: saved token invalid: oauth2: {why}\n{ASKS}"
+            )
+        };
+        let offline = format!(
+            "{LOADED}W1223 17:55:32.309247     353 keyring.go:71] keyringAuth: token validation failed due to network error (token may still be valid): Post: connection refused\n{ASKS}"
+        );
+        for (stderr, expected) in [
+            (ASKS.to_owned(), SignIn::Gone),
+            (
+                refused(r#""invalid_grant" "Token has been expired or revoked.""#),
+                SignIn::Gone,
+            ),
+            (refused(r#""backend""#), SignIn::Unknown),
+            (offline, SignIn::Unknown),
+            (
+                format!(
+                    "W1223 18:07:45.864839     342 keyring.go:56] keyringAuth: failed to get oauth params: unknown auth method: \n{ASKS}"
+                ),
+                SignIn::Unknown,
+            ),
+            (
+                "Error: Request had invalid authentication credentials.\n".to_owned(),
+                SignIn::Unknown,
+            ),
+            (String::new(), SignIn::Unknown),
+        ] {
+            let output = Output {
+                stderr: stderr.clone().into_bytes(),
+                ..Output::default()
+            };
+            assert_eq!(sign_in(&output), Some(expected), "{stderr}");
+        }
     }
 }

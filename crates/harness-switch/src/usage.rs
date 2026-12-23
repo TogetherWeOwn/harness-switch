@@ -6,7 +6,10 @@
 //! has `"minutes"`; [`Usage::with_codex_lengths`] adds it to Codex records from before it was kept. An account its
 //! provider disabled also has `"disabled_at":<when it was seen>`, which only `harness-switch account restore` clears. An
 //! account the user took out of rotation has `"disabled_by_user":true`, which only `harness-switch account enable`
-//! clears. No reading or reset clears either. An account whose plan has ended or whose payment is past due has
+//! clears. No reading or reset clears either. An account whose sign-in is gone has `"signed_out_at":<when it was seen>`,
+//! which a reading, a check that finds it signed in and `harness-switch account add` clear. `"doubted_at"` is when a
+//! session last failed without saying whether the sign-in is gone. It only limits how often that leads to a check.
+//! An account whose plan has ended or whose payment is past due has
 //! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports usage or a limit.
 
 use std::collections::BTreeMap;
@@ -64,6 +67,9 @@ pub struct Usage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub signed_out_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doubted_at: Option<i64>,
     pub unpaid: Option<Unpaid>,
     /// 0 when no reading or check has come in since the account was last signed in.
     pub updated_at: i64,
@@ -152,6 +158,8 @@ pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     Usage {
         windows,
         blocked_until,
+        // Only a CLI that is signed in reports usage or a limit.
+        signed_out_at: None,
         // Claude Code reports usage in a turn, and a limit, only for an account that is paid for.
         unpaid: None,
         updated_at: now,
@@ -180,6 +188,8 @@ pub fn replace(usage: Usage, full: UsageUpdate, confirmed_usable: bool, now: i64
     Usage {
         blocked_until: full.blocked_until.or(block),
         windows: full.windows,
+        // As in [`apply`].
+        signed_out_at: None,
         updated_at: now,
         ..usage
     }
@@ -201,8 +211,8 @@ pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now:
         .unwrap_or(now + UNKNOWN_RESET_WAIT)
 }
 
-/// Every account of one CLI that new work can go to, taken together. A disabled, cordoned or ended account neither adds
-/// usage nor keeps the pool from being out.
+/// Every account of one CLI that new work can go to, taken together. A disabled, signed-out, cordoned or ended account
+/// neither adds usage nor keeps the pool from being out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pool {
     /// Per [`rank::kind`] of window: the mean use over the accounts that report it, and its soonest reset still ahead.
@@ -214,7 +224,7 @@ pub struct Pool {
 pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
     let open: Vec<_> = cands
         .iter()
-        .filter(|cand| rank::takes_new_sessions(cand, now))
+        .filter(|cand| rank::takes_new_sessions(cand, now) && cand.usage.signed_out_at.is_none())
         .map(|cand| cand.usage)
         .collect();
     let mut seen = BTreeMap::<&str, Vec<Window>>::new();

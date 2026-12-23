@@ -6,7 +6,7 @@ It never reads your sign-in, never sends anything, and never logs a token. It on
 
 ## Does it make network connections?
 
-No. The wrapper opens no sockets and no connections. Only the official CLI talks to its vendor, including when harness-switch runs `agy usage --json` to learn an Antigravity account's quota.
+No. The wrapper opens no sockets and no connections. Only the official CLI talks to its vendor, including when harness-switch runs `agy usage --json` to learn an Antigravity account's quota, or asks a CLI whether a signed-out account is signed in again.
 
 ## Which CLIs does it support?
 
@@ -19,6 +19,10 @@ Run `harness-switch account add antigravity <name>`, sign in with that Google ac
 ## How do I stop using an account for a while?
 
 Run `harness-switch account disable <cli> <name>`, and `harness-switch account enable <cli> <name>` to bring it back. No new or resumed session uses it in between, sessions already running there keep going, and its sign-in and settings stay, so there is nothing to sign in again. See [Set up accounts](../../README.md#set-up-accounts).
+
+## What happens when an account is signed out?
+
+New sessions use your other accounts, and `harness-switch status` names the account and the command that signs it in, such as `harness-switch account add claude work`. After that sign-in it is used again, with nothing else to do. See [When an account needs a sign-in](../../README.md#when-an-account-needs-a-sign-in).
 
 ## What happens when an account hits its limit?
 
