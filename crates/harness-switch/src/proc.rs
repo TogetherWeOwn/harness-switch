@@ -286,7 +286,7 @@ mod imp {
     use std::io::{self, Write};
     use std::os::windows::io::AsHandle;
     use std::path::PathBuf;
-    use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+    use std::process::{Child, ChildStdin, Command, ExitStatus};
     use std::sync::atomic::{AtomicBool, AtomicU32};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
