@@ -45,15 +45,50 @@ const CLAUDE_STREAM: Resume = Resume {
 const ANTIGRAVITY_PRINT: Resume = Resume {
     name: "agy-print",
     cli: "antigravity",
-    args: &["agy", "-p", "hi", "--output-format", "json", "-r"],
+    args: &[
+        "agy",
+        "-p",
+        "hi",
+        "--output-format",
+        "json",
+        "--conversation",
+    ],
+    on_stdin: false,
+};
+
+const CODEX_EXEC_JSON: Resume = Resume {
+    name: "codex-exec-json",
+    cli: "codex",
+    args: &["codex", "exec", "--json", "resume"],
+    on_stdin: false,
+};
+
+const CODEX_EXEC: Resume = Resume {
+    name: "codex-exec",
+    cli: "codex",
+    args: &["codex", "exec", "resume"],
+    on_stdin: false,
+};
+
+const CODEX_INTERACTIVE: Resume = Resume {
+    name: "codex-interactive",
+    cli: "codex",
+    args: &["codex", "resume"],
     on_stdin: false,
 };
 
 /// Added Antigravity accounts work on Linux only.
 fn resumes() -> impl Iterator<Item = &'static Resume> {
-    [&CLAUDE_PRINT, &CLAUDE_STREAM, &ANTIGRAVITY_PRINT]
-        .into_iter()
-        .filter(|resume| resume.cli != "antigravity" || cfg!(target_os = "linux"))
+    [
+        &CLAUDE_PRINT,
+        &CLAUDE_STREAM,
+        &CODEX_EXEC_JSON,
+        &CODEX_EXEC,
+        &CODEX_INTERACTIVE,
+        &ANTIGRAVITY_PRINT,
+    ]
+    .into_iter()
+    .filter(|resume| resume.cli != "antigravity" || cfg!(target_os = "linux"))
 }
 
 struct Chat {
@@ -92,8 +127,18 @@ impl Chat {
             .expect("bind");
     }
 
+    fn home(&self) -> String {
+        let binding = self.sessions().get(SESSION).expect("a home");
+        binding.account.to_string()
+    }
+
     /// The account a start with `session` runs on.
     fn start(&self, session: &str) -> String {
+        let notes = ["acctA", "acctB"]
+            .map(|name| (name, self.sandbox.fake_dir.join(format!("{name}.args"))));
+        for (_, note) in &notes {
+            let _ = std::fs::remove_file(note);
+        }
         let mut wrapper = self
             .sandbox
             .wrapper(&[])
@@ -110,15 +155,10 @@ impl Chat {
         }
         drop(stdin);
         let output = wrapper.wait_with_output().expect("output");
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        ["acctA", "acctB"]
-            .into_iter()
-            .find(|name| {
-                stdout.contains(&format!("acct={name}"))
-                    || stdout.contains(&format!("ok from {name}"))
-            })
-            .unwrap_or_else(|| panic!("{}: no account ran: {output:?}", self.resume.name))
-            .to_owned()
+        let got = |note| std::fs::read_to_string(note).is_ok_and(|args| args.contains(session));
+        let ran: Vec<_> = notes.iter().filter(|(_, note)| got(note)).collect();
+        assert_eq!(ran.len(), 1, "{}: {ran:?} {output:?}", self.resume.name);
+        ran[0].0.to_owned()
     }
 
     fn resumes_on(&self) -> String {
@@ -190,12 +230,50 @@ fn an_account_that_cannot_serve_an_idle_chat_releases_it_and_the_next_one_become
             let log = chat.sandbox.decision_log();
             let moved = format!("pick account=acctB reason={reason} ");
             assert!(log.contains(&moved), "no `{moved}` in\n{log}");
+            assert_eq!(chat.home(), "acctB", "{} {why}", resume.name);
 
             // The old account opens again and is now the strategy's choice.
             std::fs::remove_file(store.file(&a)).expect("forget the limit");
             chat.uses("acctA", 0.0, DAY);
             chat.last_ran_on("acctB", 5 * HOUR);
             assert_eq!(chat.resumes_on(), "acctB", "{} {why}", resume.name);
+        }
+    }
+}
+
+#[test]
+fn a_resume_that_only_shows_a_limit_keeps_the_chats_home() {
+    for resume in resumes() {
+        for (first_to_open, options) in [
+            ("acctA", ""),
+            ("acctB", ""),
+            ("acctA", "accounts.acctA = { cordon = true }"),
+        ] {
+            let chat = Chat::on_a(resume, "home-all-full", 5 * HOUR, options);
+            let case = format!("{} {first_to_open} {options}", resume.name);
+            // `acctB` frees up first. Set before every start, as the stand-in's own limit message names another reset.
+            let all_full = || {
+                chat.uses("acctA", 1.0, 6 * DAY);
+                chat.uses("acctB", 1.0, HOUR);
+            };
+            for account in ["acctA", "acctB"] {
+                chat.sandbox.set_behavior(account, "limited");
+            }
+            for _ in 0..2 {
+                all_full();
+                assert_eq!(chat.resumes_on(), "acctA", "{case}");
+                assert_eq!(chat.home(), "acctA", "{case}");
+            }
+            all_full();
+            assert_eq!(chat.new_chat_starts_on(), "acctB", "{case}");
+            all_full();
+
+            let store = chat.sandbox.store();
+            let opened = store.file(&AccountId::new(first_to_open));
+            std::fs::remove_file(opened).expect("forget the limit");
+            chat.sandbox.set_behavior(first_to_open, "ok");
+            assert_eq!(chat.resumes_on(), first_to_open, "{case}");
+            assert_eq!(chat.home(), first_to_open, "{case}");
         }
     }
 }

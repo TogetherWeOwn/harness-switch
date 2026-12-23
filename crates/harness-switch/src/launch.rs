@@ -160,12 +160,22 @@ fn choose<'a>(
             }
         }
     }
-    // With no account free, the one that frees up first starts, so the CLI shows its own limit message.
+    // With no account free, a start only makes the CLI show its own limit message. That is no reason to move a session, so
+    // it starts at home. A new one starts on the account that frees up first.
     let (id, free_at) = match best {
         Some(id) => (id, String::new()),
         None => {
             store.log(now, "no-account-left");
-            let (index, at) = rank::soonest_free(&cands, model, now)?;
+            let home = binding
+                .filter(|_| reason == "account-spent")
+                .and_then(|home| cands.iter().position(|cand| cand.id == &home.account));
+            let (index, at) = match home {
+                Some(index) => (
+                    index,
+                    rank::free_at(cands[index].usage, model, now).unwrap_or(now),
+                ),
+                None => rank::soonest_free(&cands, model, now)?,
+            };
             (
                 cands[index].id.clone(),
                 format!(" free-at={}", clock::rfc3339(at)),
