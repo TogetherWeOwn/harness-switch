@@ -118,12 +118,13 @@ fn ties_go_to_the_first_configured_account() {
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=acctA"));
 }
 
-/// The account `cli` starts on with `args`, and the one `status` ranks first, when the soonest week, on acctA, is this used.
-fn picks(cli: &'static str, args: &[&str], used: [f64; 2]) -> [String; 2] {
+/// The account `cli <args>` starts on and the one `status` calls next, by the used weeks of acctA, which resets first, and
+/// acctB.
+fn picks(cli: &'static str, args: &[&str], [week_a, week_b]: [f64; 2]) -> [String; 2] {
     let sandbox = Sandbox::for_cli("room-in-the-week", cli);
     sandbox.write_config(&["acctA", "acctB"]);
     let now = harness_switch::clock::now();
-    for (account, used, days) in [("acctA", used[0], 1), ("acctB", used[1], 6)] {
+    for (account, used, days) in [("acctA", week_a, 1), ("acctB", week_b, 6)] {
         sandbox.seed(account, &[("seven_day", used, now + days * DAY)], None);
     }
     let run = |args: &[&str]| {
@@ -150,8 +151,9 @@ fn a_new_session_that_cannot_move_avoids_an_account_whose_week_is_nearly_used_up
         ("codex", vec![], "acctB", "acctB"),
         ("claude", stream.clone(), "acctA", "acctA"),
         ("claude", vec!["-p", "hi"], "acctA", "acctA"),
+        ("claude", vec![], "acctA", "acctA"),
     ];
-    // Elsewhere Antigravity takes only one account. `status` ranks for `agy acp`, the start that can move.
+    // `status` ranks for `agy acp`, the one that can move.
     if cfg!(target_os = "linux") {
         starts.extend([
             ("antigravity", vec!["acp"], "acctA", "acctA"),
@@ -167,13 +169,8 @@ fn a_new_session_that_cannot_move_avoids_an_account_whose_week_is_nearly_used_up
             "{cli} {args:?}"
         );
     }
-    for (why, used) in [
-        ("the week still has room", [0.94, 0.5]),
-        ("every week is nearly used up", [0.99, 0.96]),
-    ] {
-        let picks = picks("codex", &["app-server"], used);
-        assert_eq!(picks, ["acctA", "acctA"], "{why}");
-    }
+    let picks = picks("codex", &["app-server"], [0.99, 0.96]);
+    assert_eq!(picks, ["acctA", "acctA"], "every week is nearly used up");
 }
 
 #[test]

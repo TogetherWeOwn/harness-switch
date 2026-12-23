@@ -273,6 +273,14 @@ pub struct Adapter {
 }
 
 impl Adapter {
+    /// Whether a new session needs room in the week too, because it cannot move when that runs out. Claude Code's never do,
+    /// not even its `-p` text runs, which cannot move either.
+    pub fn needs_week_room(&self, args: &[OsString]) -> bool {
+        self.switching
+            .as_ref()
+            .is_none_or(|switching| !(switching.driven)(args))
+    }
+
     /// The caller's own home: the home variable when it is set, else the built-in one.
     pub fn default_home(&self) -> Option<PathBuf> {
         self.home_env

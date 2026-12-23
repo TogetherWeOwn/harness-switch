@@ -122,10 +122,10 @@ A short throttle or an overloaded error never moves a session: only a spent usag
 **A new session goes to the best account.** Accounts that are blocked, disabled, cordoned or past their `ends_at` are left out; the rest are ordered by:
 
 1. `priority`, lowest first;
-2. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. When every account is over it, this step is skipped;
+2. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. A running session that harness-switch cannot move to another account stops when any window runs out, so for it the weekly window must be under it too. That is every Codex session and every Antigravity one except `agy acp`, for which `harness-switch status` shows the ranks. Claude Code always goes by the short window alone. When every account is over it, this step is skipped;
 3. storm control: an account that took `storm_starts_per_minute` starts (new, resumed or switched sessions) in the last minute goes behind the others, so a burst of sessions moved off a spent account spreads out instead of landing on one fresh account at once. Starts at the same moment take turns to pick, so each one counts the others. [Only a start with a prompt counts](#what-counts-as-a-start) for longer than a moment;
 4. the `strategy`:
-   - `drain-soonest` (default): earliest deadline first. The deadline is the weekly reset, or `ends_at` when that comes first. Weekly usage that would expire unspent is spent first. Accounts with no weekly reading come after known ones.
+   - `drain-soonest` (default): earliest deadline first. The deadline is the weekly reset, or `ends_at` when that comes first. Weekly usage that would expire unspent is spent first. For a session that cannot move, that stops at `new_session_max_used` while another account is under it. Accounts with no weekly reading come after known ones.
    - `most-headroom`: the most usage left on the tightest window.
    - `fill-first`: config order.
 5. config order.
