@@ -161,6 +161,7 @@ impl Store {
     pub fn sign_in(&self, id: &AccountId, now: i64) -> io::Result<()> {
         self.change_signed_in(id, now, |usage| Usage {
             signed_out_at: None,
+            doubted_at: None,
             updated_at: 0,
             ..usage
         })

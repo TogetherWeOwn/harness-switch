@@ -756,7 +756,7 @@ pub fn run(
         start,
     } = first;
     let command = adapter
-        .command(&setup.binary, &first.home, &args)
+        .command(&setup.binary, first, &args)
         .map_err(io::Error::other);
     let spawned = match command.and_then(spawn) {
         Ok(spawned) => spawned,
@@ -1402,10 +1402,10 @@ impl<'a> Supervisor<'a> {
                 break None;
             };
             self.tried.push(next.account.id.clone());
-            match self
+            let command = self
                 .adapter
-                .command(&self.setup.binary, &next.account.home, &resumed)
-            {
+                .command(&self.setup.binary, next.account, &resumed);
+            match command {
                 Ok(command) => break Some((next, command)),
                 Err(error) => {
                     self.store.log(

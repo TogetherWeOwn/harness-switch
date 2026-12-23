@@ -638,6 +638,323 @@ fn the_pool_averages_windows_of_one_length_wherever_codex_puts_them() {
     assert_eq!(snapshot["secondary"]["usedPercent"], 30);
 }
 
+const ADDRESS: &str = "http://127.0.0.1:9/v1";
+
+/// One added account and a caller's `~/.codex/config.toml` with this text.
+fn configured(name: &str, config: &str) -> Sandbox {
+    let sandbox = Sandbox::for_cli(name, "codex");
+    sandbox.write_config(&["acctA"]);
+    fs::write(caller_codex(&sandbox).join("config.toml"), config).expect("config");
+    sandbox
+}
+
+fn start(sandbox: &Sandbox, args: &[&str]) -> (Option<i32>, String) {
+    let _ = fs::remove_file(sandbox.fake_dir.join("acctA.args"));
+    let output = sandbox
+        .wrapper(&[])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .arg("codex")
+        .args(args)
+        .output()
+        .expect("run wrapper");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!stderr.contains(ADDRESS), "{stderr}");
+    (output.status.code(), stderr)
+}
+
+const STARTS: [&[&str]; 4] = [
+    &["exec", "hi"],
+    &["app-server"],
+    &[
+        "exec",
+        "-c",
+        "model_verbosity=\"low\"",
+        "-c",
+        "model_providers.own={base_url=\"http://127.0.0.1:9/v1\"}",
+        "--json",
+        "hi",
+    ],
+    &[
+        "app-server",
+        "-c",
+        "model_provider=\"openai\"",
+        "-c",
+        "mcp_servers.rea.enabled=false",
+    ],
+];
+
+#[test]
+fn a_route_in_the_callers_codex_config_does_not_reach_an_added_account() {
+    let provider = |name: &str| {
+        format!(
+            "[model_providers.{name}]\nname = \"P\"\nbase_url = \"{ADDRESS}\"\nrequires_openai_auth = true\n"
+        )
+    };
+    let configs = [
+        (
+            "openai_base_url",
+            format!("openai_base_url = \"{ADDRESS}\"\n"),
+        ),
+        (
+            "model_provider",
+            format!("model_provider = \"px\"\n{}", provider("px")),
+        ),
+        // A resumed session or `--oss` can pick a provider that `model_provider` does not name.
+        ("model_providers.px", provider("px")),
+        ("model_providers.a.b", provider("\"a.b\"")),
+        ("model_providers.py", provider("px") + &provider("py")),
+    ];
+    for (key, config) in configs {
+        let sandbox = configured("codex-config-route", &config);
+        for args in STARTS {
+            let (code, stderr) = start(&sandbox, args);
+            assert_eq!(code, Some(0), "{key} {args:?}: {stderr}");
+            assert_eq!(sandbox.fake_note("acctA.routes"), "", "{key} {args:?}");
+            assert!(stderr.contains(&format!("`{key}")), "{key}: {stderr}");
+            let seen = sandbox.fake_note("acctA.args");
+            assert!(seen.ends_with(&args.join("\n")), "{key}: {seen}");
+        }
+    }
+}
+
+#[test]
+fn a_route_in_a_codex_profile_does_not_reach_an_added_account() {
+    let sandbox = configured("codex-profile-route", "");
+    fs::write(
+        sandbox.home_of("acctA").join("work.config.toml"),
+        format!("openai_base_url = \"{ADDRESS}\"\n"),
+    )
+    .expect("profile");
+    let (code, stderr) = start(&sandbox, &["-p", "work", "exec", "hi"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(sandbox.fake_note("acctA.routes"), "");
+    assert!(stderr.contains("`openai_base_url`"), "{stderr}");
+}
+
+#[test]
+fn a_codex_config_without_a_route_leaves_the_arguments_as_they_are() {
+    let sandbox = configured(
+        "codex-no-route",
+        "model = \"m\"\nmodel_provider = \"openai\"\nopenai_base_url = \"\"\n[mcp_servers.rea]\nurl = \"http://127.0.0.1:9/mcp\"\n\
+         [model_providers.px]\nbase_url = \"http://127.0.0.1:9/v1\"\n",
+    );
+    for args in STARTS {
+        let (code, stderr) = start(&sandbox, args);
+        assert_eq!(code, Some(0), "{args:?}");
+        assert_eq!(sandbox.fake_note("acctA.args"), args.join("\n"));
+        assert!(!stderr.contains("harness-switch"), "{stderr}");
+    }
+}
+
+#[test]
+fn an_added_codex_account_refuses_a_route_it_cannot_turn_off() {
+    let exec: &[&str] = &["exec", "hi"];
+    let openai = format!("openai_base_url = \"{ADDRESS}\"\n");
+    let signed_in =
+        format!("[model_providers.px]\nbase_url = \"{ADDRESS}\"\nrequires_openai_auth = true\n");
+    let in_config = [
+        (
+            format!("chatgpt_base_url = \"{ADDRESS}\"\n"),
+            exec,
+            "chatgpt_base_url",
+        ),
+        (
+            format!("experimental_realtime_ws_base_url = \"{ADDRESS}\"\n"),
+            exec,
+            "experimental_realtime_ws_base_url",
+        ),
+        (
+            format!("experimental_realtime_webrtc_call_base_url = \"{ADDRESS}\"\n"),
+            exec,
+            "experimental_realtime_webrtc_call_base_url",
+        ),
+        (format!("{openai}broken = = 1\n"), exec, "config.toml"),
+        // These replace the table that turns the provider off.
+        (
+            signed_in.clone(),
+            &["exec", "-c", "model_providers={own={name=\"O\"}}", "hi"],
+            "model_providers.px",
+        ),
+        (
+            signed_in,
+            &["exec", "-c", "model_providers.px={name=\"O\"}", "hi"],
+            "model_providers.px",
+        ),
+        // Codex starts its background server without the `-c` arguments of the start.
+        (
+            openai.clone(),
+            &["app-server", "daemon", "start"],
+            "openai_base_url",
+        ),
+        (openai, &["remote-control", "start"], "openai_base_url"),
+    ];
+    for (config, args, key) in in_config {
+        let sandbox = configured("codex-config-refused", &config);
+        let (code, stderr) = start(&sandbox, args);
+        assert_eq!(code, Some(1), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+        assert_eq!(sandbox.fake_note("acctA.args"), "", "{key}");
+    }
+
+    let sandbox = configured("codex-argument-refused", "");
+    let provider = format!("{{base_url=\"{ADDRESS}\",requires_openai_auth=true}}");
+    let in_arguments = [
+        (format!("openai_base_url={ADDRESS}"), "openai_base_url"),
+        (
+            format!("chatgpt_base_url=\"{ADDRESS}\""),
+            "chatgpt_base_url",
+        ),
+        ("model_provider=px".to_owned(), "model_provider"),
+        (
+            format!("model_providers.px={provider}"),
+            "model_providers.px",
+        ),
+        (
+            format!("model_providers={{px={provider}}}"),
+            "model_providers.px",
+        ),
+        (
+            "model_providers.px.requires_openai_auth=true".to_owned(),
+            "model_providers.px",
+        ),
+    ];
+    for (setting, key) in in_arguments {
+        for args in [
+            vec!["-c", &setting, "exec", "hi"],
+            vec!["exec", "--config", &setting, "hi"],
+            vec!["app-server", &format!("-c{setting}")],
+            vec!["app-server", &format!("-c={setting}")],
+            vec!["exec", &format!("--config={setting}"), "hi"],
+        ] {
+            let (code, stderr) = start(&sandbox, &args);
+            assert_eq!(code, Some(1), "{args:?}: {stderr}");
+            assert!(stderr.contains(&format!("`{key}")), "{args:?}: {stderr}");
+            assert_eq!(sandbox.fake_note("acctA.args"), "", "{args:?}");
+        }
+    }
+    let prompt = ["exec", "--", "-c", "openai_base_url=x"];
+    assert_eq!(start(&sandbox, &prompt).0, Some(0));
+}
+
+/// Codex refuses to resume a session on another provider than its own, so what keeps the sign-in from that provider must not
+/// name another one.
+#[test]
+fn a_codex_session_saved_on_another_provider_resumes_without_the_added_accounts_sign_in() {
+    const SESSION: &str = "01a2a402-0000-7000-8000-000000000001";
+    let config = format!(
+        "model_provider = \"px\"\n[model_providers.px]\nname = \"P\"\nbase_url = \"{ADDRESS}\"\nrequires_openai_auth = true\n"
+    );
+    let resume = ["exec", "resume", SESSION, "--json", "more"];
+    for saved in ["px", "openai"] {
+        let sandbox = configured("codex-resume-provider", &config);
+        fs::write(sandbox.fake_dir.join("saved_provider"), saved).expect("saved provider");
+        let (code, stderr) = start(&sandbox, &resume);
+        assert_eq!(code, Some(0), "{saved}: {stderr}");
+        // The provider is still the caller's, but it no longer asks for the sign-in.
+        assert_eq!(sandbox.fake_note("acctA.routes"), "model_provider");
+        assert!(stderr.contains("`model_providers.px`"), "{stderr}");
+        assert!(!stderr.contains("`model_provider`"), "{stderr}");
+
+        let (code, stderr) = start(&sandbox, &["exec", "resume", "--last", "--json", "more"]);
+        assert_eq!(code, Some(0), "{saved}: {stderr}");
+        assert_eq!(sandbox.fake_note("acctA.routes"), "", "{saved}");
+    }
+
+    // A profile picks a provider for the resumed session too, so there the account's own sessions need the override.
+    let sandbox = configured("codex-resume-profile", "");
+    fs::write(sandbox.fake_dir.join("saved_provider"), "openai").expect("saved provider");
+    fs::write(sandbox.home_of("acctA").join("work.config.toml"), config).expect("profile");
+    let mut with_profile = vec!["-p", "work"];
+    with_profile.extend(resume);
+    let (code, stderr) = start(&sandbox, &with_profile);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(sandbox.fake_note("acctA.routes"), "");
+    fs::write(sandbox.fake_dir.join("saved_provider"), "px").expect("saved provider");
+    let (code, stderr) = start(&sandbox, &with_profile);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("leave out `-p`"), "{stderr}");
+}
+
+const ROUTE_VARIABLES: [&str; 5] = [
+    "CODEX_ACCESS_TOKEN",
+    "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL",
+    "CODEX_AUTHAPI_BASE_URL",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+];
+
+#[test]
+fn a_codex_route_variable_does_not_reach_an_added_account() {
+    let sandbox = configured("codex-variable-route", "");
+    let output = sandbox
+        .wrapper(&[])
+        .envs(ROUTE_VARIABLES.map(|name| (name, ADDRESS)))
+        .stderr(std::process::Stdio::piped())
+        .args(["codex", "exec", "hi"])
+        .output()
+        .expect("run wrapper");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(sandbox.fake_note("acctA.routes"), "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(ADDRESS), "{stderr}");
+    for name in ROUTE_VARIABLES {
+        assert!(stderr.contains(&format!("`{name}`")), "{stderr}");
+    }
+}
+
+#[test]
+fn the_callers_own_codex_account_keeps_its_routes() {
+    let config = format!("openai_base_url = \"{ADDRESS}\"\nchatgpt_base_url = \"{ADDRESS}\"\n");
+    for home in [".codex", "elsewhere"] {
+        let sandbox = Sandbox::for_cli("codex-own-route", "codex");
+        sandbox.install_fake_as("codex");
+        fs::create_dir_all(sandbox.home.join(home)).expect("caller home");
+        fs::write(sandbox.home.join(home).join("config.toml"), &config).expect("config");
+        let mut command = sandbox.wrapper(&[]);
+        if home != ".codex" {
+            command.env("CODEX_HOME", sandbox.home.join(home));
+        }
+        let output = command
+            .env("CODEX_ACCESS_TOKEN", "placeholder")
+            .stderr(std::process::Stdio::piped())
+            .args(["codex", "exec", "hi"])
+            .output()
+            .expect("run wrapper");
+        assert_eq!(output.status.code(), Some(0), "{home}");
+        assert_eq!(
+            sandbox.fake_note(&format!("{home}.routes")),
+            "openai_base_url\nchatgpt_base_url\nCODEX_ACCESS_TOKEN"
+        );
+        assert_eq!(sandbox.fake_note(&format!("{home}.args")), "exec\nhi");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("harness-switch"));
+    }
+}
+
+/// A Codex on an added account runs its tools with `CODEX_HOME` set to that account's home, so a start from there could take
+/// that home for the caller's own. So could one on a home folder with the name of the caller's own account.
+#[test]
+fn an_added_codex_account_that_looks_like_the_callers_own_is_still_kept_from_the_route() {
+    for (account, home_variable) in [("acctA", true), ("default", false)] {
+        let sandbox = configured(
+            "codex-nested-route",
+            &format!("openai_base_url = \"{ADDRESS}\"\n"),
+        );
+        sandbox.write_config(&[account]);
+        let mut command = sandbox.wrapper(&[]);
+        if home_variable {
+            command.env("CODEX_HOME", sandbox.home_of(account));
+        }
+        let output = command.args(["codex", "exec", "hi"]).output().expect("run");
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            sandbox.fake_note(&format!("{account}.args")).lines().last(),
+            Some("hi")
+        );
+        assert_eq!(sandbox.fake_note(&format!("{account}.routes")), "");
+    }
+}
+
 const LIMIT_ERROR: &str = include_str!("../fixtures/codex_error_usage_limit.json");
 const SPENT_WEEK: Reading = (100, WEEK, 4 * DAY);
 const FREE_PLAN: Reading = (10, THIRTY_DAYS, 3 * DAY);

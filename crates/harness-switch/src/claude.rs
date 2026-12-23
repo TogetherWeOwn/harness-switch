@@ -866,6 +866,8 @@ fn reset_text(message: &str, shown: i64, until: i64, now: i64) -> Option<(String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Account, DEFAULT_ACCOUNT};
+    use crate::usage::AccountId;
 
     const WARNING: &str = include_str!("../tests/fixtures/rate_limit_warning.json");
     const BOTH_WINDOWS: &str = include_str!("../tests/fixtures/rate_limit_both_windows.json");
@@ -890,9 +892,10 @@ mod tests {
     #[test]
     fn the_callers_default_home_runs_untouched() {
         let home = ADAPTER.default_home().expect("a home directory");
+        let account = Account::new(AccountId::new(DEFAULT_ACCOUNT), home);
         let caller = args(&["-p", "hi"]);
         let command = ADAPTER
-            .command(Path::new("hs-no-such-cli"), &home, &caller)
+            .command(Path::new("hs-no-such-cli"), &account, &caller)
             .expect("default home");
         assert_eq!(command.get_args().collect::<Vec<_>>(), caller);
         assert!(command.get_envs().all(|(_, value)| value.is_none()));
