@@ -13,6 +13,7 @@ use crate::usage::{self, AccountId, Unpaid, Usage, UsageUpdate};
 ///
 /// Each account has its own file, so concurrent wrappers never write the same path for different accounts.
 /// Files are replaced by rename, so a reader never sees a half-written file.
+#[derive(Clone)]
 pub struct Store {
     cli: String,
     dir: PathBuf,
@@ -106,12 +107,10 @@ impl Store {
         Ok(until)
     }
 
-    /// Notes a start on the account. Once the wait of an unpaid one is over, that start tests it, and the others stay away
-    /// for [`usage::TEST_SECONDS`] unless it can tell sooner. Call it under the pick lock.
+    /// Notes a prompt for the account. Once the wait of an unpaid one is over, that prompt tests it, and other starts stay
+    /// away for [`usage::TEST_SECONDS`] unless it can tell sooner.
     pub fn test_unpaid(&self, id: &AccountId, now: i64) -> io::Result<()> {
-        let due = |usage: &Usage| {
-            usage.unpaid.is_some() && usage.blocked_until.is_none_or(|until| until <= now)
-        };
+        let due = |usage: &Usage| usage.unpaid.is_some_and(|unpaid| unpaid.until <= now);
         if !due(&self.load(id)) {
             return Ok(());
         }

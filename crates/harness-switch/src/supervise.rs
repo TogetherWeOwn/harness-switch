@@ -1539,7 +1539,7 @@ impl<'a> Supervisor<'a> {
     /// that pick at once see each other.
     fn reserve(&self, now: i64, model: Option<&str>) -> Option<Picked<'a>> {
         let picking = self.sessions.pick(now, self.setup.sticky_seconds);
-        let usages = self.store.load_all(&self.setup.accounts);
+        let usages = launch::usages(self.setup, self.store, &picking);
         let cands = launch::candidates(self.setup, &usages, &picking.census);
         let next = rank::pick(&cands, &self.setup.rules, model, now, &self.tried)?;
         let mut accounts = self.setup.accounts.iter();
