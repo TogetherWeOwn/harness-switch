@@ -1357,7 +1357,8 @@ impl<'a> Supervisor<'a> {
                         now,
                         &format!("switch-skipped account={} reason=cannot-start", next.id),
                     );
-                    eprintln!("harness-switch: cannot move to {}: {error}", next.id);
+                    // The host can keep this text too, so only the log names the account.
+                    eprintln!("harness-switch: cannot move to another account: {error}");
                 }
             }
         };
