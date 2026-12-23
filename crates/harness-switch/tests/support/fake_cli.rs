@@ -30,7 +30,7 @@
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
 //! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
-//! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`.
+//! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`, with a line `CLOUD_CODE_URL` when that is set.
 //! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
 //! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
 
@@ -830,9 +830,10 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
 /// model has written. All but `ok` read their input to the end first.
 fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
     let bus = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+    let route = env::var_os("CLOUD_CODE_URL").map_or("", |_| "\nCLOUD_CODE_URL");
     let _ = fs::write(
         dir.join(format!("{name}.env")),
-        format!("DBUS_SESSION_BUS_ADDRESS={bus}"),
+        format!("DBUS_SESSION_BUS_ADDRESS={bus}{route}"),
     );
     let behavior = behavior_of(name, dir);
     match args.first().map(String::as_str) {
