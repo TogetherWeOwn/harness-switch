@@ -45,7 +45,8 @@ pub enum Signal {
     SignedOut {
         session: Option<String>,
     },
-    /// The CLI cannot sign in, which can be for want of a network.
+    /// The CLI cannot sign in, which need not be the account's fault: it can be for want of a network, or of a key for another
+    /// provider.
     Unauthenticated,
     SessionId(String),
     /// The answer to a host request.
@@ -244,7 +245,7 @@ pub struct Check {
     /// What the CLI reads. It gets no more until it has answered, and an empty text means no stdin.
     pub stdin: &'static str,
     /// Whether its stdout reports usage, for a CLI whose sessions do not. Such a check runs on every account, any other only
-    /// on one that is signed out.
+    /// on one that is signed out or in doubt.
     pub reports_usage: bool,
     /// `None` until the output has the answer.
     pub sign_in: fn(&Output) -> Option<SignIn>,

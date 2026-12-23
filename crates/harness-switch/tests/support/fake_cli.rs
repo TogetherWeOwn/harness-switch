@@ -23,7 +23,8 @@
 //! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`.
 //! What a CLI prints when it cannot sign in was captured from Claude Code 2.1.356, codex 0.179.0 and agy 1.6.3 with
 //! empty or placeholder sign-ins: `signed-out` has none, `revoked` has one its provider took back, `unauthorized` gets a
-//! 401 that can pass, and `offline` has no network. `auth status`, Codex's `account/read` and `agy usage` say so too.
+//! 401 that can pass, and `offline` has no network. As Codex, `keyless` is signed in, but its session is on another
+//! provider that wants a key. `auth status`, Codex's `account/read` and `agy usage` say so too.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
@@ -301,7 +302,7 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
             ),
             Some("turn/start") => {
                 let failure = match behavior.as_str() {
-                    "signed-out" => Some((
+                    "signed-out" | "keyless" => Some((
                         CODEX_NO_CREDENTIAL,
                         serde_json::json!({"httpConnectionFailed": {"httpStatusCode": 401}}),
                     )),
@@ -350,6 +351,7 @@ fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
         }
         "revoked" => Some(CODEX_REVOKED),
         "offline" => Some(CODEX_OFFLINE),
+        "keyless" => Some(CODEX_NO_CREDENTIAL),
         _ => None,
     };
     let thread = flag_value(args, "resume").unwrap_or_else(|| CODEX_THREAD.to_owned());

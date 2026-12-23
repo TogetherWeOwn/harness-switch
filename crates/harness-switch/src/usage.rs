@@ -131,6 +131,11 @@ impl Usage {
     pub fn disabled(&self) -> bool {
         self.disabled_at.is_some() || self.disabled_by_user
     }
+
+    /// A session failed without saying whether the sign-in is gone, and no reading or check has come in since.
+    pub fn in_doubt(&self) -> bool {
+        self.doubted_at.is_some() && self.updated_at == 0
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

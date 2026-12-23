@@ -93,7 +93,11 @@ fn sign_in(output: &Output) -> Option<SignIn> {
         .find(|line| line["id"] == 2 && line["method"].is_null())?;
     let result = &answer["result"];
     Some(
-        if answer_signal(&answer) == (Signal::SignedOut { session: None }) {
+        // A check goes to Codex's own service, so there both mean the same.
+        if matches!(
+            answer_signal(&answer),
+            Signal::SignedOut { .. } | Signal::Unauthenticated
+        ) {
             SignIn::Gone
         } else if result["account"].is_object() || result["requiresOpenaiAuth"] == false {
             SignIn::Works
@@ -562,11 +566,19 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// How the message starts once a refresh was refused for good. The rest says that the refresh token has expired, was
 /// already used or was revoked. Any other failed refresh reads differently.
 const REVOKED: &str = "Your access token could not be refreshed because your refresh token ";
-/// Codex sends a request without a sign-in too, and gets this 401. One it gets with a sign-in can pass.
+/// Codex sends a request without a sign-in too, and gets this 401. One it gets with a sign-in can pass. A session on another
+/// provider goes without the account's sign-in (`turn_routes_off`), so that provider can say this of an account that is
+/// signed in.
 const NO_CREDENTIAL: &str = "401 Unauthorized: Missing bearer or basic authentication in header";
 
-fn is_signed_out(message: &str) -> bool {
-    message.starts_with(REVOKED) || message.contains(NO_CREDENTIAL)
+fn sign_in_failure(message: &str) -> Option<Signal> {
+    if message.starts_with(REVOKED) {
+        Some(Signal::SignedOut { session: None })
+    } else {
+        message
+            .contains(NO_CREDENTIAL)
+            .then_some(Signal::Unauthenticated)
+    }
 }
 
 const PARSE_MARKERS: [&[u8]; 7] = [
@@ -604,15 +616,13 @@ fn classify(line: &[u8]) -> Signal {
 /// An answer has no method and no type. Two requests matter here: `account/rateLimits/read` and `account/read`.
 fn answer_signal(answer: &Value) -> Signal {
     let result = &answer["result"];
-    let no_account = result["account"].is_null() && result["requiresOpenaiAuth"] == true;
-    if no_account
-        || answer["error"]["message"]
-            .as_str()
-            .is_some_and(is_signed_out)
-    {
+    if result["account"].is_null() && result["requiresOpenaiAuth"] == true {
         return Signal::SignedOut { session: None };
     }
-    full_reading(result)
+    let failure = answer["error"]["message"]
+        .as_str()
+        .and_then(sign_in_failure);
+    failure.unwrap_or_else(|| full_reading(result))
 }
 
 #[derive(Deserialize)]
@@ -692,8 +702,8 @@ fn full_reading(result: &Value) -> Signal {
 
 fn app_server_error(error: &Value) -> Signal {
     let message = error["message"].as_str().unwrap_or_default();
-    if is_signed_out(message) {
-        Signal::SignedOut { session: None }
+    if let Some(failure) = sign_in_failure(message) {
+        failure
     } else if error["codexErrorInfo"] == "usageLimitExceeded" && !is_per_model_limit(message) {
         Signal::LimitReached {
             resets_at: None,
@@ -707,8 +717,8 @@ fn app_server_error(error: &Value) -> Signal {
 
 /// `codex exec --json` gives no error code, so the CLI's own limit message is the only signal.
 fn exec_error(message: Option<&str>) -> Signal {
-    if message.is_some_and(is_signed_out) {
-        Signal::SignedOut { session: None }
+    if let Some(failure) = message.and_then(sign_in_failure) {
+        failure
     } else if message.is_some_and(|m| after_limit_prefix(m).is_some() && !is_per_model_limit(m)) {
         Signal::LimitReached {
             resets_at: None,
@@ -1367,11 +1377,12 @@ mod tests {
             "unexpected status 401 Unauthorized: Your authentication token has been invalidated.";
         let revoked = |why: &str| format!("{REVOKED}{why}. Please log out and sign in again.");
         let gone = Signal::SignedOut { session: None };
-        for message in [
-            NO_LOGIN,
-            &revoked("was revoked"),
-            &revoked("has expired"),
-            &revoked("was already used"),
+        for (message, expected) in [
+            // Another provider can say so too, so it takes a check to tell.
+            (NO_LOGIN, &Signal::Unauthenticated),
+            (&revoked("was revoked"), &gone),
+            (&revoked("has expired"), &gone),
+            (&revoked("was already used"), &gone),
         ] {
             for line in [
                 json!({"method": "error", "params": {"error": {"message": message}, "willRetry": false}}),
@@ -1379,7 +1390,7 @@ mod tests {
                 json!({"type": "turn.failed", "error": {"message": message}}),
                 json!({"id": 2, "error": {"code": -32603, "message": message}}),
             ] {
-                assert_eq!(classify(line.to_string().as_bytes()), gone, "{line}");
+                assert_eq!(classify(line.to_string().as_bytes()), *expected, "{line}");
                 let passing = line.to_string().replace(message, TEMPORARY);
                 assert_eq!(classify(passing.as_bytes()), Signal::Pass, "{passing}");
             }

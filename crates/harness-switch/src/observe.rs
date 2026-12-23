@@ -124,7 +124,8 @@ fn sign_out(store: &Store, account: &Account, now: i64) {
     }
 }
 
-/// For a session that failed for want of a sign-in or of a network, which its CLI does not tell apart. The next start's
+/// For a session that failed for want of a sign-in, of a network or of another provider's key, which its CLI does not tell
+/// apart. The next start's
 /// check does.
 pub fn doubt(store: &Store, account: &Account, now: i64) {
     if let Err(error) = store.doubt(&account.id, now) {
