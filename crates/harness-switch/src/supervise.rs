@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind::{Interrupted, WouldBlock};
 use std::io::{self, BufRead, BufReader, Write};
@@ -19,7 +19,7 @@ use crate::machine::{Before, Machine, Replayed, Step};
 use crate::observe;
 use crate::proc::{self, Input};
 use crate::rank;
-use crate::sessions::{self, Sessions, Start};
+use crate::sessions::{self, Home, Sessions, Start};
 use crate::store::Store;
 use crate::usage::{AccountId, UsageUpdate};
 
@@ -732,8 +732,12 @@ struct Supervisor<'a> {
     /// Accounts this turn already ran on. A new turn starts over, so an account whose limit lifted can take it.
     tried: Vec<AccountId>,
     session: Option<String>,
+    /// Where the sessions of this run live.
+    homes: HashMap<String, Home>,
     /// The sessions the current CLI showed that it has.
     opened: HashSet<String>,
+    /// Those the current account has served.
+    served: HashSet<String>,
     /// The model the last switch picked its account for.
     picked_for: Option<String>,
     machine: Machine,
@@ -757,6 +761,7 @@ pub fn run(
     let Picked {
         account: first,
         start,
+        home,
     } = first;
     let command = adapter
         .command(&setup.binary, &first.home, &args)
@@ -794,16 +799,21 @@ pub fn run(
         sessions,
         session: (adapter.session_id_arg)(&args).filter(|_| !(switching.forks)(&args)),
         args,
+        homes: HashMap::new(),
         shared,
         child: spawned.child,
         account: first.id.clone(),
         tried: vec![first.id.clone()],
         opened: HashSet::new(),
+        served: HashSet::new(),
         picked_for: None,
         machine: Machine::new(),
         leaving: false,
         signalled,
     };
+    if let Some((session, home)) = supervisor.session.clone().zip(home) {
+        supervisor.homes.insert(session, home);
+    }
     let code = supervisor.pump_stdout(BufReader::new(spawned.stdout));
     // The threads keep the link, so the start of a CLI that is gone has to end here.
     let start = lock(&supervisor.shared.link).start.take();
@@ -899,9 +909,17 @@ impl<'a> Supervisor<'a> {
                 link.end_turn();
             }
             drop(guard);
+            let serves = !setting_up && self.needs_proof() && (self.adapter.served)(&line);
             self.record(&signal);
+            if let Some(session) = self.session.clone().filter(|_| serves) {
+                self.served.insert(session);
+                self.bind();
+            }
             let answered = answered.filter(|session| !setting_up && self.opened.contains(session));
             if let Some(session) = answered {
+                if signal.ends_turn_well() {
+                    self.served.insert(session.clone());
+                }
                 self.bind_to(&session);
             }
             // What the host gets now.
@@ -1115,7 +1133,7 @@ impl<'a> Supervisor<'a> {
     /// Lets a new CLI run turns once it has answered its whole setup, or says why none may run there. The host has heard of a
     /// refused open request, but it can leave the CLI without the session the host last `prompted`, or on another model than
     /// the one its account was picked for. Returns the answers to what the host cancelled meanwhile.
-    fn start_turn(&self, prompted: Option<&String>) -> Result<Vec<Lost>, &'static str> {
+    fn start_turn(&mut self, prompted: Option<&String>) -> Result<Vec<Lost>, &'static str> {
         let mut guard = lock(&self.shared.link);
         let link = &mut *guard;
         if self.machine.setting_up() || link.after_setup.is_none() {
@@ -1281,17 +1299,29 @@ impl<'a> Supervisor<'a> {
     }
 
     /// Records the account as the session's own, once its CLI has the session and the setup.
-    fn bind(&self) {
+    fn bind(&mut self) {
         if !self.machine.setting_up()
-            && let Some(session) = &self.session
-            && self.opened.contains(session)
+            && let Some(session) = self.session.clone()
+            && self.opened.contains(&session)
         {
-            self.bind_to(session);
+            self.bind_to(&session);
         }
     }
 
-    fn bind_to(&self, session: &str) {
-        self.sessions.bind_or_warn(session, &self.account);
+    /// A session that lives on another account moves once this one has served it. That its CLI opened it proves nothing yet.
+    fn bind_to(&mut self, session: &str) {
+        let home = self.homes.entry(session.to_owned());
+        let home = home.or_insert_with(|| self.sessions.home(session));
+        home.ran_on(&self.account, self.served.contains(session));
+    }
+
+    /// Whether it is still open if the account serves the latest session, and that decides where the session lives.
+    fn needs_proof(&self) -> bool {
+        let Some(session) = &self.session else {
+            return true;
+        };
+        let home = self.homes.get(session);
+        !self.served.contains(session) && home.is_none_or(|home| home.is_not(&self.account))
     }
 
     fn record_answered_usage(&self, account: &AccountId, signal: &Signal) {
@@ -1517,6 +1547,7 @@ impl<'a> Supervisor<'a> {
         self.account = next_id;
         self.session = Some(session.clone());
         self.opened.clear();
+        self.served.clear();
         self.picked_for = model;
         Some(Switched {
             reader: BufReader::new(spawned.stdout),

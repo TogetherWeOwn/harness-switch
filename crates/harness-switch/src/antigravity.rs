@@ -46,6 +46,11 @@ pub static ADAPTER: Adapter = Adapter {
     session_id_arg,
     prompts,
     classify,
+    served,
+    one_shot: |args| {
+        let mut flags = args.iter().filter_map(|arg| flag_name(arg.to_str()?));
+        flags.any(|(name, _)| ["p", "print", "prompt"].contains(&name))
+    },
     rewrite,
     switching: Some(Switching {
         moves,
@@ -435,6 +440,21 @@ fn classify(line: &[u8]) -> Signal {
     conversation(result)
         .or_else(|| conversation(&value))
         .map_or(Signal::Pass, Signal::SessionId)
+}
+
+/// Only the result of a print run says so. In `agy acp` the answer to a prompt does, which the supervisor matches to its
+/// session.
+fn served(line: &[u8]) -> bool {
+    if !contains(line, br#""SUCCESS""#) {
+        return false;
+    }
+    let value = serde_json::from_slice::<Value>(line).unwrap_or_default();
+    let result = if value["event"] == "result" {
+        &value["result"]
+    } else {
+        &value
+    };
+    result["status"] == "SUCCESS" && conversation(result).is_some()
 }
 
 /// agy reads flags Go-style: one or two dashes, and a value after `=` or as the next argument.
@@ -863,6 +883,27 @@ mod tests {
             r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"content":{{"text":"{DISABLED_MESSAGE}"}}}}}}}}"#
         );
         assert_eq!(classify(streamed.as_bytes()), Signal::Pass);
+    }
+
+    #[test]
+    fn only_a_successful_result_shows_that_the_account_serves_the_conversation() {
+        let bare = format!(r#"{{"conversation_id":"{CONVERSATION}","status":"SUCCESS"}}"#);
+        for line in [RESULT_PROSE, &bare] {
+            assert!(served(line.as_bytes()), "{line}");
+        }
+        let init = format!(r#"{{"event":"init","conversation_id":"{CONVERSATION}"}}"#);
+        for line in [RESULT_LIMIT, RESULT_DISABLED, USAGE, &init, ""] {
+            assert!(!served(line.as_bytes()), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_a_print_run_is_one_shot() {
+        for flag in ["-p", "--print=hi", "-prompt"] {
+            assert!((ADAPTER.one_shot)(&args(&[flag])), "{flag}");
+        }
+        let interactive = args(&["--conversation", CONVERSATION]);
+        assert!(!(ADAPTER.one_shot)(&interactive));
     }
 
     #[test]

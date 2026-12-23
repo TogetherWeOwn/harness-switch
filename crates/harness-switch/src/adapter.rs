@@ -76,6 +76,18 @@ impl Signal {
         }
     }
 
+    /// Whether it says that a prompt's turn ended as it should.
+    pub fn ends_turn_well(&self) -> bool {
+        matches!(
+            self,
+            Self::Response {
+                refused: false,
+                ends_turn: true,
+                ..
+            }
+        )
+    }
+
     /// Whether the line can be the answer to a prompt. A refusal can answer any request.
     pub fn can_answer_prompt(&self) -> bool {
         !matches!(
@@ -263,6 +275,11 @@ pub struct Adapter {
     /// the start counts as one itself.
     pub prompts: fn(&[OsString]) -> Option<IsPrompt>,
     pub classify: fn(&[u8]) -> Signal,
+    /// Whether a stdout line of such a stream shows that the account serves the session's turn: the model answered. A CLI's
+    /// own words, such as a limit, a missing sign-in or the session's name, are no such line.
+    pub served: fn(&[u8]) -> bool,
+    /// Whether a start runs the prompt it is given and ends, so that its exit code says whether that worked.
+    pub one_shot: fn(&[OsString]) -> bool,
     /// Fills a stdout line's usage numbers and reset times with the pool's, keeping the CLI's own shape. `None` keeps
     /// the line as it is.
     pub rewrite: fn(&[u8], &LazyView) -> Option<Vec<u8>>,

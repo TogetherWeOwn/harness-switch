@@ -22,9 +22,12 @@
 //! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
+//! A start that runs a session obeys these before it says a thing: `failing` complains on stderr and exits 3, as a CLI that
+//! is signed out; `silent` exits 0; `busy` writes `<name>.pid` and waits for another behavior; `suspended` stops itself, as
+//! on Ctrl-Z, and goes on as `ok`.
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
-//! `exec --json` has named its session and does not end.
+//! a new `exec --json` has named its session and does not end.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
 //! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
@@ -455,9 +458,38 @@ fn count_sigint() -> Option<i32> {
     let got = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&got)).ok()?;
     emit("ready");
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    emit(&format!("sigint={}", u8::from(got.load(Ordering::SeqCst))));
+    let mut count = 0;
+    for _ in 0..200 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        count += u8::from(got.swap(false, Ordering::SeqCst));
+    }
+    emit(&format!("sigint={count}"));
     Some(0)
+}
+
+/// The exit code of a start that ends before it says a thing.
+fn before_it_speaks(name: &str, dir: &Path) -> Option<i32> {
+    match behavior_of(name, dir).as_str() {
+        "failing" => {
+            eprintln!("not signed in");
+            return Some(3);
+        }
+        "silent" => return Some(0),
+        #[cfg(unix)]
+        "suspended" => {
+            let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP);
+        }
+        "busy" => {
+            let pid = std::process::id().to_string();
+            let _ = fs::write(dir.join(format!("{name}.pid")), pid);
+            let started = std::time::Instant::now();
+            while behavior_of(name, dir) == "busy" && started.elapsed().as_secs() < 30 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 fn plain(name: &str) -> i32 {
@@ -842,7 +874,11 @@ fn main() {
         if !dir.as_os_str().is_empty() {
             let _ = fs::write(dir.join(format!("{name}.args")), args.join("\n"));
         }
-        std::process::exit(agy(&name, &dir, &home, &rest));
+        let other = [None, Some("conversations"), Some("usage")];
+        let ended = (!other.contains(&rest.first().map(String::as_str)))
+            .then(|| before_it_speaks(&name, &dir));
+        let ended = ended.flatten();
+        std::process::exit(ended.unwrap_or_else(|| agy(&name, &dir, &home, &rest)));
     }
     let codex_home = env::var_os("CODEX_HOME");
     let is_codex = codex_home.is_some();
@@ -888,6 +924,11 @@ fn main() {
         login(&dir, &home, &args)
     } else if is_codex && first == Some("app-server") {
         codex_app_server(&name, &dir)
+    } else if let Some(code) = (!is_codex || args.iter().any(|arg| arg == "resume"))
+        .then(|| before_it_speaks(&name, &dir))
+        .flatten()
+    {
+        code
     } else if is_codex && args.iter().any(|arg| arg == "--json") {
         codex_exec_json(&name, &dir, &args)
     } else if args.iter().any(|arg| arg.contains("stream-json")) {

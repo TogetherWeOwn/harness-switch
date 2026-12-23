@@ -45,6 +45,8 @@ pub static ADAPTER: Adapter = Adapter {
     session_id_arg,
     prompts,
     classify,
+    served,
+    one_shot: |args| args.iter().any(|arg| arg == "-p" || arg == "--print"),
     rewrite,
     switching: Some(Switching {
         moves: |_| true,
@@ -678,6 +680,23 @@ fn classify(line: &[u8]) -> Signal {
     }
 }
 
+/// Claude Code shows its own errors as assistant lines too, with `error` set and no real model.
+fn served(line: &[u8]) -> bool {
+    let is = |kind: &str| line.starts_with(format!(r#"{{"type":"{kind}""#).as_bytes());
+    if !is("assistant") && !is("result") {
+        return false;
+    }
+    let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return false;
+    };
+    if is("result") {
+        return event["is_error"] == false;
+    }
+    event["error"].is_null()
+        && event["is_api_error_message"] != true
+        && event["message"]["model"] != "<synthetic>"
+}
+
 fn classify_rate_limit(info: &RateLimitInfo) -> Signal {
     let mut windows = info.windows();
     if is_rejected(&info.status) {
@@ -953,6 +972,27 @@ mod tests {
     #[test]
     fn a_result_line_ends_the_turn() {
         assert_eq!(classify(RESULT_LIMIT.as_bytes()), Signal::TurnEnd);
+    }
+
+    #[test]
+    fn only_an_answer_of_the_model_shows_that_the_account_serves_the_session() {
+        let done = r#"{"type":"result","subtype":"success","is_error":false,"result":"hi"}"#;
+        for line in [ASSISTANT_TEXT, done] {
+            assert!(served(line.as_bytes()), "{line}");
+        }
+        let signed_out = r#"{"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Not logged in"}]},"error":"authentication_failed"}"#;
+        let limits = [WARNING, REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT];
+        let others = [SYSTEM_INIT, INITIALIZE_RESPONSE, signed_out, ""];
+        for line in limits.into_iter().chain(others) {
+            assert!(!served(line.as_bytes()), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_a_print_run_is_one_shot() {
+        assert!((ADAPTER.one_shot)(&args(&["--resume", SESSION, "-p"])));
+        assert!((ADAPTER.one_shot)(&args(&["--print", "hi"])));
+        assert!(!(ADAPTER.one_shot)(&args(&["--resume", SESSION, "hi"])));
     }
 
     #[test]

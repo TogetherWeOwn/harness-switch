@@ -165,6 +165,18 @@ impl Sandbox {
         command
     }
 
+    /// The wrapper as the foreground job of a terminal of its own, whose keys are the command's stdin.
+    #[cfg(target_os = "linux")]
+    pub fn wrapper_at_a_terminal(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("/usr/bin/script");
+        self.configure(&mut command);
+        let line = format!("exec '{}' {}", wrapper_exe().display(), args.join(" "));
+        command
+            .env("SHELL", "/bin/sh")
+            .args(["-qec", &line, "/dev/null"]);
+        command
+    }
+
     pub fn configure(&self, command: &mut Command) {
         command
             .env("HARNESS_SWITCH_CONFIG", &self.config)

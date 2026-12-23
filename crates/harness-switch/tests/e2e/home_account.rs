@@ -1,7 +1,9 @@
 //! An existing chat returns to the account it last ran on, and leaves only when that account cannot serve it.
 
 use std::io::Write;
-use std::process::Stdio;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use harness_switch::clock;
 use harness_switch::sessions::Sessions;
@@ -11,6 +13,8 @@ use crate::sandbox::{INITIALIZE, SESSION, Sandbox, user_message};
 
 const HOUR: i64 = 3_600;
 const DAY: i64 = 24 * HOUR;
+/// A session no start has named before.
+const NEW: &str = "1c9f7b63-4e8f-4b2a-9d35-7a2f0e8c6b41";
 
 /// One way a CLI resumes a chat whose id its start names.
 struct Resume {
@@ -24,6 +28,13 @@ const CLAUDE_PRINT: Resume = Resume {
     name: "claude-print",
     cli: "claude",
     args: &["claude", "-p", "hi", "--resume"],
+    on_stdin: false,
+};
+
+const CLAUDE_INTERACTIVE: Resume = Resume {
+    name: "claude-interactive",
+    cli: "claude",
+    args: &["claude", "--resume"],
     on_stdin: false,
 };
 
@@ -56,6 +67,43 @@ const ANTIGRAVITY_PRINT: Resume = Resume {
     on_stdin: false,
 };
 
+const ANTIGRAVITY_STREAM: Resume = Resume {
+    name: "agy-stream",
+    cli: "antigravity",
+    args: &[
+        "agy",
+        "-p",
+        "hi",
+        "--output-format",
+        "stream-json",
+        "--conversation",
+    ],
+    on_stdin: false,
+};
+
+/// The wrapper only observes this one.
+const ANTIGRAVITY_STREAM_BOTH: Resume = Resume {
+    name: "agy-stream-both",
+    cli: "antigravity",
+    args: &[
+        "agy",
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--conversation",
+    ],
+    on_stdin: false,
+};
+
+const ANTIGRAVITY_TEXT: Resume = Resume {
+    name: "agy-text",
+    cli: "antigravity",
+    args: &["agy", "-p", "hi", "--conversation"],
+    on_stdin: false,
+};
+
 const CODEX_EXEC_JSON: Resume = Resume {
     name: "codex-exec-json",
     cli: "codex",
@@ -81,14 +129,27 @@ const CODEX_INTERACTIVE: Resume = Resume {
 fn resumes() -> impl Iterator<Item = &'static Resume> {
     [
         &CLAUDE_PRINT,
+        &CLAUDE_INTERACTIVE,
         &CLAUDE_STREAM,
         &CODEX_EXEC_JSON,
         &CODEX_EXEC,
         &CODEX_INTERACTIVE,
+        &ANTIGRAVITY_TEXT,
         &ANTIGRAVITY_PRINT,
+        &ANTIGRAVITY_STREAM,
+        &ANTIGRAVITY_STREAM_BOTH,
     ]
     .into_iter()
     .filter(|resume| resume.cli != "antigravity" || cfg!(target_os = "linux"))
+}
+
+impl Resume {
+    /// Whether the wrapper reads what the CLI prints. If not, it has only the exit code to go by.
+    fn printed_as_json(&self) -> bool {
+        self.args
+            .iter()
+            .any(|arg| *arg == "--json" || arg.ends_with("json"))
+    }
 }
 
 struct Chat {
@@ -132,18 +193,18 @@ impl Chat {
         binding.account.to_string()
     }
 
-    /// The account a start with `session` runs on.
-    fn start(&self, session: &str) -> String {
-        let notes = ["acctA", "acctB"]
-            .map(|name| (name, self.sandbox.fake_dir.join(format!("{name}.args"))));
-        for (_, note) in &notes {
+    fn command(&self, session: &str) -> Command {
+        let mut command = self.sandbox.wrapper(&[]);
+        command.args(self.resume.args).arg(session);
+        command
+    }
+
+    fn begin(&self, session: &str) -> Child {
+        for (_, note) in self.notes() {
             let _ = std::fs::remove_file(note);
         }
         let mut wrapper = self
-            .sandbox
-            .wrapper(&[])
-            .args(self.resume.args)
-            .arg(session)
+            .command(session)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -151,14 +212,30 @@ impl Chat {
         let mut stdin = wrapper.stdin.take().expect("stdin");
         if self.resume.on_stdin {
             let lines = format!("{}\n{}\n", INITIALIZE.trim_end(), user_message("hi"));
-            stdin.write_all(lines.as_bytes()).expect("send a turn");
+            // A CLI that fails at once reads none of it.
+            let _ = stdin.write_all(lines.as_bytes());
         }
-        drop(stdin);
-        let output = wrapper.wait_with_output().expect("output");
+        wrapper
+    }
+
+    fn notes(&self) -> [(&'static str, PathBuf); 3] {
+        ["acctA", "acctB", "acctC"]
+            .map(|name| (name, self.sandbox.fake_dir.join(format!("{name}.args"))))
+    }
+
+    /// The account a start with `session` runs on.
+    fn start(&self, session: &str) -> String {
+        let output = self.begin(session).wait_with_output().expect("output");
         let got = |note| std::fs::read_to_string(note).is_ok_and(|args| args.contains(session));
+        let notes = self.notes();
         let ran: Vec<_> = notes.iter().filter(|(_, note)| got(note)).collect();
         assert_eq!(ran.len(), 1, "{}: {ran:?} {output:?}", self.resume.name);
         ran[0].0.to_owned()
+    }
+
+    /// The CLI that is `busy` on `acctB`.
+    fn busy_on_b(&self) -> Option<i32> {
+        self.sandbox.fake_note("acctB.pid").parse().ok()
     }
 
     fn resumes_on(&self) -> String {
@@ -166,7 +243,7 @@ impl Chat {
     }
 
     fn new_chat_starts_on(&self) -> String {
-        self.start("1c9f7b63-4e8f-4b2a-9d35-7a2f0e8c6b41")
+        self.start(NEW)
     }
 }
 
@@ -308,4 +385,247 @@ fn starts_keep_a_months_chats_and_delete_older_ones_while_status_counts_the_acti
         assert!(chat.sessions().get(kept).is_some(), "{kept}");
     }
     assert_eq!(active(), 1);
+}
+
+/// `acctA` is out, so the next resume starts on `acctB`.
+fn a_is_out(resume: &'static Resume, test: &str) -> Chat {
+    let chat = Chat::on_a(resume, test, 5 * HOUR, "");
+    chat.uses("acctA", 1.0, 6 * DAY);
+    chat
+}
+
+/// `acctA` has room again. A new chat would still start on `acctB`.
+fn a_reopens(chat: &Chat) {
+    let a = AccountId::new("acctA");
+    let store = chat.sandbox.store();
+    std::fs::remove_file(store.file(&a)).expect("forget the limit");
+    let _ = std::fs::remove_file(store.file(&AccountId::new("acctB")));
+    chat.uses("acctA", 0.5, 6 * DAY);
+    chat.uses("acctB", 0.1, 2 * DAY);
+    let mut binding = chat.sessions().get(SESSION).expect("a home");
+    binding.seen_at -= 5 * HOUR;
+    let idle = clock::now() - binding.seen_at;
+    chat.last_ran_on(binding.account.as_str(), idle);
+}
+
+#[test]
+fn a_start_that_fails_on_another_account_leaves_the_chat_at_home() {
+    for resume in resumes() {
+        let mut failures = vec!["failing"];
+        if resume.printed_as_json() {
+            failures.extend(["limited", "silent"]);
+        }
+        if resume.name == CLAUDE_STREAM.name {
+            failures.push("signed-out");
+        }
+        for failure in failures {
+            let case = format!("{} {failure}", resume.name);
+            let chat = a_is_out(resume, &format!("home-{failure}"));
+            chat.sandbox.set_behavior("acctB", failure);
+            if failure == "signed-out" {
+                chat.sandbox
+                    .set_script("acctB", &SIGNED_OUT.map(str::to_owned));
+            }
+            for _ in 0..2 {
+                let _ = std::fs::remove_file(chat.sandbox.store().file(&AccountId::new("acctB")));
+                assert_eq!(chat.resumes_on(), "acctB", "{case}");
+                assert_eq!(chat.home(), "acctA", "{case}");
+            }
+
+            a_reopens(&chat);
+            assert_eq!(chat.resumes_on(), "acctA", "{case}");
+            assert_eq!(chat.home(), "acctA", "{case}");
+        }
+    }
+}
+
+/// How Claude Code tells of a missing sign-in: an assistant line of its own and a result that is an error.
+const SIGNED_OUT: [&str; 2] = [
+    r#"{"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Not logged in · Please run /login"}]},"error":"authentication_failed","is_api_error_message":true}"#,
+    r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}"#,
+];
+
+#[test]
+fn a_cli_that_cannot_be_started_moves_no_chat_and_records_no_new_one() {
+    for resume in resumes() {
+        let chat = a_is_out(resume, "home-no-binary");
+        let config = std::fs::read_to_string(&chat.sandbox.config).expect("config");
+        let missing = config.replace("hs-fake-cli", "hs-no-such-cli");
+        assert_ne!(missing, config);
+        chat.sandbox.write_raw_config(&missing);
+        for session in [SESSION, NEW] {
+            let output = chat.begin(session).wait_with_output().expect("output");
+            assert!(!output.status.success(), "{}", resume.name);
+        }
+        assert_eq!(chat.home(), "acctA", "{}", resume.name);
+        assert_eq!(chat.sessions().get(NEW), None, "{}", resume.name);
+
+        chat.sandbox.write_raw_config(&config);
+        a_reopens(&chat);
+        assert_eq!(chat.resumes_on(), "acctA", "{}", resume.name);
+    }
+}
+
+#[test]
+fn a_start_that_ends_later_does_not_undo_the_move_of_another_one() {
+    for resume in resumes() {
+        for ends in ["ok", "failing"] {
+            let case = format!("{} {ends}", resume.name);
+            let chat = Chat::on_a(resume, &format!("home-race-{ends}"), 5 * HOUR, "");
+            chat.sandbox.write_config(&["acctA", "acctB", "acctC"]);
+            chat.uses("acctA", 1.0, 6 * DAY);
+            chat.uses("acctC", 0.1, 5 * DAY);
+            chat.sandbox.set_behavior("acctB", "busy");
+            let slow = chat.begin(SESSION);
+            wait_until(&case, || chat.busy_on_b().is_some());
+            assert_eq!(
+                chat.home(),
+                "acctA",
+                "{case}: nothing has worked on acctB yet"
+            );
+
+            chat.uses("acctB", 1.0, 2 * DAY);
+            assert_eq!(chat.resumes_on(), "acctC", "{case}");
+            assert_eq!(chat.home(), "acctC", "{case}");
+
+            chat.sandbox.set_behavior("acctB", ends);
+            slow.wait_with_output().expect("output");
+            assert_eq!(chat.home(), "acctC", "{case}");
+        }
+    }
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn plain_resumes() -> impl Iterator<Item = &'static Resume> {
+    resumes().filter(|resume| !resume.printed_as_json())
+}
+
+/// The wrapper stays for a start away from home, and gives up its place to the CLI for one at home. Nobody can tell.
+#[test]
+fn a_plain_start_away_from_home_keeps_the_bytes_and_the_exit_code() {
+    for resume in plain_resumes() {
+        for code in ["0", "7"] {
+            let run = |chat: &Chat| {
+                let mut command = chat.command(SESSION);
+                command.env("FAKE_EXIT", code).stderr(Stdio::piped());
+                command.output().expect("run wrapper")
+            };
+            let at_home = run(&Chat::on_a(resume, "home-bytes", HOUR, ""));
+            let chat = a_is_out(resume, "home-bytes-away");
+            let away = run(&chat);
+            let case = format!("{} {code}", resume.name);
+            assert_eq!(at_home.stdout, b"acct=acctA\nraw\x00\xff\n", "{case}");
+            assert_eq!(away.stdout, b"acct=acctB\nraw\x00\xff\n", "{case}");
+            assert_eq!(away.stderr, at_home.stderr, "{case}");
+            assert_eq!(away.status, at_home.status, "{case}");
+            assert_eq!(away.status.code(), code.parse().ok(), "{case}");
+            let home = if code == "0" { "acctB" } else { "acctA" };
+            assert_eq!(chat.home(), home, "{case}");
+        }
+    }
+}
+
+/// A host that knows only the wrapper's process signals that one, and reads how it ended.
+#[cfg(unix)]
+#[test]
+fn a_plain_start_away_from_home_gets_the_signals_and_ends_by_them() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let signals = [
+        Signal::SIGINT,
+        Signal::SIGTERM,
+        Signal::SIGHUP,
+        Signal::SIGUSR1,
+    ];
+    for resume in plain_resumes() {
+        for signal in signals {
+            let case = format!("{} {signal}", resume.name);
+            let chat = a_is_out(resume, "home-signals");
+            chat.sandbox.set_behavior("acctB", "busy");
+            // Even from a terminal, its Ctrl-C would not reach this group.
+            let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
+            wait_until(&case, || chat.busy_on_b().is_some());
+            let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
+            kill(wrapper, signal).expect("signal the wrapper");
+            let status = run.wait().expect("wait");
+            assert_eq!(status.signal(), Some(signal as i32), "{case} {status}");
+            assert_eq!(chat.home(), "acctA", "{case}");
+        }
+    }
+}
+
+/// Some CLIs stop only themselves on Ctrl-Z. The shell sees the wrapper, so that has to stop too, and go on again.
+#[cfg(unix)]
+#[test]
+fn a_cli_that_stops_itself_stops_the_wrapper_and_goes_on_with_it() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+    use nix::unistd::Pid;
+    for resume in plain_resumes() {
+        let chat = a_is_out(resume, "home-stop");
+        chat.sandbox.set_behavior("acctB", "suspended");
+        let mut command = chat.command(SESSION);
+        let mut run = command.stdout(Stdio::null()).spawn().expect("run");
+        let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
+        let seen = waitpid(wrapper, Some(WaitPidFlag::WUNTRACED)).expect("wait");
+        let stopped = WaitStatus::Stopped(wrapper, Signal::SIGSTOP);
+        assert_eq!(seen, stopped, "{}", resume.name);
+        assert_eq!(chat.home(), "acctA", "{}", resume.name);
+        kill(wrapper, Signal::SIGCONT).expect("go on");
+        assert!(run.wait().expect("wait").success(), "{}", resume.name);
+        assert_eq!(chat.home(), "acctB", "{}", resume.name);
+    }
+}
+
+/// Closing the terminal ends a good session by a signal, and it can last for hours before.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interactive_session_that_lasts_moves_the_chat_and_a_print_run_does_not() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    for resume in plain_resumes() {
+        let interactive = [CLAUDE_INTERACTIVE.name, CODEX_INTERACTIVE.name];
+        let interactive = interactive.contains(&resume.name);
+        for (at_a_terminal, settled, home) in [
+            (true, "50", if interactive { "acctB" } else { "acctA" }),
+            (true, "60000", "acctA"),
+            // Without one, the CLI has nobody to be interactive with.
+            (false, "50", "acctA"),
+        ] {
+            let case = format!("{} terminal={at_a_terminal} {settled}", resume.name);
+            let chat = a_is_out(resume, "home-lasts");
+            chat.sandbox.set_behavior("acctB", "busy");
+            let mut command = if at_a_terminal {
+                let args = [resume.args, &[SESSION]].concat();
+                chat.sandbox.wrapper_at_a_terminal(&args)
+            } else {
+                chat.command(SESSION)
+            };
+            let mut run = command
+                .env("HARNESS_SWITCH_TEST_SETTLED_MS", settled)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("run");
+            wait_until(&case, || chat.busy_on_b().is_some());
+            if home == "acctB" {
+                wait_until(&case, || chat.home() == home);
+            } else {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            assert_eq!(chat.home(), home, "{case}");
+            let cli = Pid::from_raw(chat.busy_on_b().expect("its pid"));
+            kill(cli, Signal::SIGHUP).expect("close the terminal");
+            assert!(!run.wait().expect("wait").success(), "{case}");
+            assert_eq!(chat.home(), home, "{case}");
+        }
+    }
 }

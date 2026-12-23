@@ -4,7 +4,8 @@
 //! One small JSON file per session in `<state>/<cli>-sessions/<session-id>.json`:
 //! `{"account":"a","bound_at":1796700000,"seen_at":1796700300}`. Only session ids that are UUIDs are stored, so a
 //! file name never holds anything else. Files are replaced by rename, like the usage files. A launch reads only the file of
-//! its own session, so it takes no longer with thousands of them.
+//! its own session, so it takes no longer with thousands of them. A run on another account than the one on file changes
+//! that only once the account has served the session ([`Home`]).
 //!
 //! A launch or switch drops a start marker in `<state>/<cli>-sessions/starts/`, holding just the account id, once its CLI
 //! gets a prompt. A priming pick then claims its minute in `<state>/<cli>-sessions/primes/<minute>.prime`, holding the
@@ -15,7 +16,7 @@
 //! wrapper keeps the marker share-locked and removes it when the CLI ends. The lock tells the marker of a killed wrapper.
 //!
 //! Every pick holds `<state>/<cli>-sessions/.pick.lock` from reading the starts to writing its own, so wrappers that
-//! start at once each see the others' picks.
+//! start at once each see the others' picks. A [`Home`] holds it from reading a session's file to writing it.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -87,6 +88,16 @@ struct Pending {
     primes: bool,
 }
 
+/// What one run may record of where its session lives. The account the session last ran on is its home, and a start on
+/// another one can fail: that must not take the session away from an account that can serve it later.
+#[derive(Clone)]
+pub struct Home {
+    sessions: Sessions,
+    session: String,
+    /// What the file said when the run began, or what the run has written since.
+    pub known: Option<Binding>,
+}
+
 /// Claude and Codex session ids are UUIDs. Anything else is never used as a file name.
 pub fn is_session_id(value: &str) -> bool {
     value.len() == 36
@@ -137,10 +148,12 @@ impl Sessions {
         )
     }
 
-    /// Binds `session` now. A binding that cannot be written costs at most a move to another account, so the CLI goes on.
-    pub fn bind_or_warn(&self, session: &str, account: &AccountId) {
-        if let Err(error) = self.bind(session, account, clock::now()) {
-            eprintln!("harness-switch: cannot record the session: {error}");
+    /// The home of `session`, for a run that starts now.
+    pub fn home(&self, session: &str) -> Home {
+        Home {
+            sessions: self.clone(),
+            session: session.to_owned(),
+            known: self.get(session),
         }
     }
 
@@ -382,6 +395,47 @@ impl Sessions {
     }
 }
 
+impl Home {
+    pub fn is_of(&self, session: &str) -> bool {
+        self.session == session
+    }
+
+    /// Whether a run on `account` is away from the session's home.
+    pub fn is_not(&self, account: &AccountId) -> bool {
+        let known = self.known.as_ref();
+        known.is_some_and(|known| &known.account != account)
+    }
+
+    /// The session runs on `account`, which has `served` it or not. That refreshes the home, makes `account` the home of a
+    /// session without one, and moves the session there once `account` has served it. A session that another run has moved
+    /// meanwhile stays where that one took it. A file that cannot be written costs at most a move to another account, so the
+    /// CLI goes on.
+    pub fn ran_on(&mut self, account: &AccountId, served: bool) {
+        if self.is_not(account) && !served {
+            return;
+        }
+        let _lock = self.sessions.lock_picks();
+        let on_file = self.sessions.get(&self.session).map(|now| now.account);
+        let known = self.known.as_ref().map(|known| &known.account);
+        if on_file.is_some() && on_file.as_ref() != Some(account) && on_file.as_ref() != known {
+            return;
+        }
+        match self.sessions.bind(&self.session, account, clock::now()) {
+            Ok(()) => self.known = self.sessions.get(&self.session),
+            Err(error) => eprintln!("harness-switch: cannot record the session: {error}"),
+        }
+    }
+
+    /// The first run of the session could not be started after all, so it has no home yet.
+    pub fn never_ran(&mut self) {
+        let _lock = self.sessions.lock_picks();
+        let known = self.known.take();
+        if known.is_some() && self.sessions.get(&self.session) == known {
+            let _ = self.sessions.file(&self.session).map(fs::remove_file);
+        }
+    }
+}
+
 /// When a marker was made and its start's id.
 fn marked(marker: &Path) -> Option<(i64, String)> {
     let (at, id) = marker.file_name()?.to_str()?.split_once('-')?;
@@ -488,6 +542,48 @@ mod tests {
         );
         sessions.bind(S1, &b, 40).expect("move");
         assert_eq!(sessions.get(S1).map(|binding| binding.bound_at), Some(40));
+    }
+
+    #[test]
+    fn a_run_away_from_home_moves_the_session_only_once_it_was_served() {
+        let sessions = scratch("away");
+        let (a, b) = (AccountId::new("a"), AccountId::new("b"));
+        let on_file = || sessions.get(S1).map(|binding| binding.account);
+        sessions.bind(S1, &a, 10).expect("bind");
+        let mut run = sessions.home(S1);
+        run.ran_on(&b, false);
+        assert_eq!((on_file().as_ref(), run.is_not(&b)), (Some(&a), true));
+        run.ran_on(&b, true);
+        assert_eq!((on_file().as_ref(), run.is_not(&b)), (Some(&b), false));
+    }
+
+    #[test]
+    fn a_run_leaves_the_session_where_another_run_took_it_meanwhile() {
+        let sessions = scratch("meanwhile");
+        let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
+        let on_file = || sessions.get(S1).map(|binding| binding.account);
+        sessions.bind(S1, &a, 10).expect("bind");
+        let (mut at_home, mut away) = (sessions.home(S1), sessions.home(S1));
+        sessions.home(S1).ran_on(&c, true);
+        away.ran_on(&b, true);
+        assert_eq!(on_file().as_ref(), Some(&c));
+        at_home.ran_on(&a, true);
+        assert_eq!(on_file().as_ref(), Some(&c));
+    }
+
+    #[test]
+    fn a_first_run_that_never_ran_takes_back_only_its_own_record() {
+        let sessions = scratch("never");
+        let (a, b) = (AccountId::new("a"), AccountId::new("b"));
+        let mut run = sessions.home(S1);
+        run.ran_on(&a, false);
+        assert!(sessions.get(S1).is_some());
+        run.never_ran();
+        assert_eq!(sessions.get(S1), None);
+        run.ran_on(&a, false);
+        sessions.bind(S1, &b, 50).expect("another run");
+        run.never_ran();
+        assert_eq!(sessions.get(S1).map(|binding| binding.account), Some(b));
     }
 
     #[test]

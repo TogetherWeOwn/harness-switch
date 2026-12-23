@@ -1,16 +1,23 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use crate::adapter::{self, Adapter, Switching};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::rank::{self, Candidate, Closed};
-use crate::sessions::{Picking, Primes, Sessions, Start};
+use crate::sessions::{Home, Picking, Primes, Sessions, Start};
 use crate::store::Store;
 use crate::usage::{AccountId, Usage};
-use crate::{accounts, observe, refresh, supervise};
+use crate::{accounts, observe, private, proc, refresh, supervise};
+
+/// How long an interactive run lasts before it counts as one that works, whatever its exit code says then. One that cannot
+/// go on, such as for a missing conversation, has ended by now, and closing the terminal ends a good one with an error.
+const SETTLED: Duration = Duration::from_secs(60);
 
 /// The ranking's view of every account: its usage, options and recent starts.
 pub fn candidates<'a>(
@@ -37,13 +44,19 @@ pub fn candidates<'a>(
 pub struct Picked<'a> {
     pub account: &'a Account,
     pub start: Start,
+    /// The home of the session the start names.
+    pub home: Option<Home>,
 }
 
 impl<'a> Picked<'a> {
     /// `primes` says whether the start is to begin the account's idle short window.
     pub fn new(picking: &Picking<'_>, account: &'a Account, primes: bool, now: i64) -> Self {
         let start = picking.start(&account.id, primes, now);
-        Self { account, start }
+        Self {
+            account,
+            start,
+            home: None,
+        }
     }
 }
 
@@ -117,8 +130,9 @@ fn choose<'a>(
     let best = rank::pick(&cands, &setup.rules, model, now, &[]).cloned();
     let label = session.unwrap_or("-");
 
-    let binding = session.and_then(|session| sessions.get(session));
-    let reason = match &binding {
+    let home = session.map(|session| sessions.home(session));
+    let binding = home.as_ref().and_then(|home| home.known.as_ref());
+    let reason = match binding {
         None => "new",
         Some(binding) => match setup.accounts.iter().position(|a| a.id == binding.account) {
             None => "account-gone",
@@ -145,7 +159,10 @@ fn choose<'a>(
                         facts(setup, &usages, &account.id, model, now),
                     ),
                 );
-                return Some(Picked::new(&picking, account, false, now));
+                return Some(Picked {
+                    home,
+                    ..Picked::new(&picking, account, false, now)
+                });
             }
         },
     };
@@ -163,7 +180,10 @@ fn choose<'a>(
                     facts(setup, &usages, &account.id, model, now),
                 ),
             );
-            return Some(Picked::new(&picking, account, true, now));
+            return Some(Picked {
+                home,
+                ..Picked::new(&picking, account, true, now)
+            });
         }
     }
     // With no account free, a start only makes the CLI show its own limit message. That is no reason to move a session, so
@@ -198,7 +218,10 @@ fn choose<'a>(
             facts(setup, &usages, &account.id, model, now),
         ),
     );
-    Some(Picked::new(&picking, account, false, now))
+    Some(Picked {
+        home,
+        ..Picked::new(&picking, account, false, now)
+    })
 }
 
 /// Where `binary` resolves the way a spawn finds it: as given when it names a folder, else the first match on `PATH`.
@@ -246,7 +269,8 @@ pub fn launch(
     }
     let session = (adapter.session_id_arg)(&args);
     if (adapter.account_free)(&args) {
-        return run_in_place(Command::new(&setup.binary).args(&args), setup);
+        let ran = run_in_place(Command::new(&setup.binary).args(&args));
+        return ran.unwrap_or_else(|error| cannot_start(setup, &error));
     }
     refresh::stale(adapter, setup, store);
     let model = adapter::model_arg(&args);
@@ -288,66 +312,101 @@ pub fn launch(
     if let Some(switching) = adapter.switching.as_ref().filter(moves) {
         return supervise::run(adapter, switching, setup, store, sessions, args, picked);
     }
-    // Nothing here reads whether the CLI has the session, so the start itself binds it.
-    if let Some(session) = &session {
-        sessions.bind_or_warn(session, &account.id);
-    }
     if supervised {
         return observe::run(adapter, setup, store, sessions, &args, picked);
     }
-    passthrough(adapter, setup, account, &args)
+    passthrough(adapter, setup, account, &args, picked.home)
 }
 
-fn passthrough(adapter: &Adapter, setup: &CliSetup, account: &Account, args: &[OsString]) -> i32 {
-    match adapter.command(&setup.binary, &account.home, args) {
-        Ok(mut command) if crate::private::held() => run_and_wait(&mut command, setup),
-        Ok(mut command) => run_in_place(&mut command, setup),
+/// Nothing here reads what the CLI prints. At home the start itself records the session. Away from home its end has to say
+/// whether the account served it, so the wrapper stays for that one start.
+fn passthrough(
+    adapter: &Adapter,
+    setup: &CliSetup,
+    account: &Account,
+    args: &[OsString],
+    home: Option<Home>,
+) -> i32 {
+    let mut command = match adapter.command(&setup.binary, &account.home, args) {
+        Ok(command) => command,
         Err(error) => {
             eprintln!("harness-switch: {error}");
-            1
-        }
-    }
-}
-
-fn run_and_wait(command: &mut Command, setup: &CliSetup) -> i32 {
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            eprintln!(
-                "harness-switch: cannot start {}: {error}",
-                setup.binary.display()
-            );
-            return 127;
+            return 1;
         }
     };
-    crate::proc::wait_in_foreground(&mut child)
+    let (away, mut at_home) = match home {
+        Some(home) if home.is_not(&account.id) => (Some(home), None),
+        home => (None, home),
+    };
+    let is_first = at_home.as_ref().is_some_and(|home| home.known.is_none());
+    if let Some(home) = &mut at_home {
+        home.ran_on(&account.id, false);
+    }
+    let ran = if away.is_some() || private::held() {
+        let settles = !(adapter.one_shot)(args) && io::stdout().is_terminal();
+        run_and_wait(&mut command, account, away, settles)
+    } else {
+        run_in_place(&mut command)
+    };
+    ran.unwrap_or_else(|error| {
+        if let Some(home) = at_home.as_mut().filter(|_| is_first) {
+            home.never_ran();
+        }
+        cannot_start(setup, &error)
+    })
+}
+
+fn cannot_start(setup: &CliSetup, error: &io::Error) -> i32 {
+    let binary = setup.binary.display();
+    eprintln!("harness-switch: cannot start {binary}: {error}");
+    127
+}
+
+/// Runs the CLI as a child and ends as it did. A session `away` from home moves to `account` when the CLI ends well or, if
+/// it `settles`, once it has lasted.
+fn run_and_wait(
+    command: &mut Command,
+    account: &Account,
+    mut away: Option<Home>,
+    settles: bool,
+) -> io::Result<i32> {
+    let mut child = command.spawn()?;
+    if let Some(mut home) = away.clone().filter(|_| settles) {
+        let account = account.id.clone();
+        thread::spawn(move || {
+            thread::sleep(settled());
+            home.ran_on(&account, true);
+        });
+    }
+    let status = proc::wait_in_foreground(&mut child);
+    if let Some(home) = away.as_mut().filter(|_| status.success()) {
+        home.ran_on(&account.id, true);
+    }
+    // The next line may not return.
+    private::remove_all();
+    proc::end_like(status);
+    Ok(proc::exit_code(status))
+}
+
+/// [`SETTLED`], or what a test of a debug build says.
+fn settled() -> Duration {
+    let named = std::env::var("HARNESS_SWITCH_TEST_SETTLED_MS").ok();
+    let named = named.filter(|_| cfg!(debug_assertions));
+    let millis = named.and_then(|millis| millis.parse().ok());
+    millis.map_or(SETTLED, Duration::from_millis)
 }
 
 /// Unix replaces this process, so bytes, signals and exit code are the CLI's own.
 #[cfg(unix)]
-fn run_in_place(command: &mut Command, setup: &CliSetup) -> i32 {
+fn run_in_place(command: &mut Command) -> io::Result<i32> {
     use std::os::unix::process::CommandExt;
-    let error = command.exec();
-    eprintln!(
-        "harness-switch: cannot start {}: {error}",
-        setup.binary.display()
-    );
-    127
+    Err(command.exec())
 }
 
 /// Windows cannot replace a process, so the CLI runs as a child that shares our stdio and console.
 #[cfg(not(unix))]
-fn run_in_place(command: &mut Command, setup: &CliSetup) -> i32 {
-    match command.status() {
-        Ok(status) => crate::proc::exit_code(status),
-        Err(error) => {
-            eprintln!(
-                "harness-switch: cannot start {}: {error}",
-                setup.binary.display()
-            );
-            127
-        }
-    }
+fn run_in_place(command: &mut Command) -> io::Result<i32> {
+    command.status().map(proc::exit_code)
 }
 
 #[cfg(test)]

@@ -55,6 +55,8 @@ pub static ADAPTER: Adapter = Adapter {
     session_id_arg,
     prompts,
     classify,
+    served,
+    one_shot: |args| matches!(positional(args), Some(("exec" | "e", _))),
     rewrite,
     switching: None,
     usage_args: None,
@@ -238,6 +240,21 @@ fn classify(line: &[u8]) -> Signal {
         (None, Some("turn.failed")) => exec_error(value["error"]["message"].as_str()),
         _ => Signal::Pass,
     }
+}
+
+/// `codex exec --json` shows its own warnings and errors as items too, of the type `error`.
+fn served(line: &[u8]) -> bool {
+    if !contains(line, b"turn.completed") && !contains(line, b"item.completed") {
+        return false;
+    }
+    let event = serde_json::from_slice::<Value>(line).unwrap_or_default();
+    let from_the_model = || {
+        matches!(
+            event["item"]["type"].as_str(),
+            Some("agent_message" | "reasoning")
+        )
+    };
+    event["type"] == "turn.completed" || event["type"] == "item.completed" && from_the_model()
 }
 
 #[derive(Deserialize)]
@@ -609,6 +626,28 @@ mod tests {
     #[test]
     fn prose_that_mentions_the_limit_is_not_a_limit() {
         assert_eq!(classify(EXEC_PROSE.as_bytes()), Signal::Pass);
+    }
+
+    #[test]
+    fn only_an_answer_of_the_model_shows_that_the_account_serves_the_session() {
+        let done = r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#;
+        for line in [EXEC_PROSE, done] {
+            assert!(served(line.as_bytes()), "{line}");
+        }
+        let started =
+            r#"{"type":"thread.started","thread_id":"0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30"}"#;
+        let warning = r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"no turn.completed"}}"#;
+        for line in [EXEC_ERROR, EXEC_FAILED, started, warning, ""] {
+            assert!(!served(line.as_bytes()), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_exec_is_one_shot() {
+        assert!((ADAPTER.one_shot)(&args(&["exec", "resume", "--last"])));
+        assert!((ADAPTER.one_shot)(&args(&["-c", "a=b", "e", "hi"])));
+        assert!(!(ADAPTER.one_shot)(&args(&["resume", "exec"])));
+        assert!(!(ADAPTER.one_shot)(&args(&[])));
     }
 
     #[test]

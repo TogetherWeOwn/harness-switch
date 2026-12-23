@@ -53,14 +53,20 @@ pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
     imp::forward_signals(pid)
 }
 
-/// Waits for a child that shares our terminal and returns its exit code. Ctrl-C already reaches the whole
-/// foreground group, so it only keeps this process alive; a termination signal is passed on.
-pub fn wait_in_foreground(child: &mut Child) -> i32 {
+/// Waits for a child that has our stdio, as if it had taken our place: it gets the signals that come to us, and we stop when
+/// it does. Ctrl-C reaches the whole foreground group of a terminal, so there the child has that one already.
+pub fn wait_in_foreground(child: &mut Child) -> ExitStatus {
     imp::wait_in_foreground(child)
+}
+
+/// Ends this process by the signal that ended the child. Returns when none did.
+pub fn end_like(status: ExitStatus) {
+    imp::end_like(status);
 }
 
 #[cfg(unix)]
 mod imp {
+    use std::fs::File;
     use std::io::{self, Write};
     use std::os::fd::AsFd;
     use std::os::unix::process::ExitStatusExt;
@@ -69,10 +75,12 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
+    use nix::errno::Errno;
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
+    use nix::sys::signal::{Signal, kill, raise};
+    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+    use nix::unistd::{Pid, getpgrp, tcgetpgrp};
 
     const GRACE: Duration = Duration::from_secs(3);
     const POLL: Duration = Duration::from_millis(20);
@@ -142,16 +150,40 @@ mod imp {
         }
     }
 
-    pub fn wait_in_foreground(child: &mut Child) -> i32 {
-        let swallowed = Arc::new(AtomicBool::new(false));
-        for signal in [Signal::SIGINT, Signal::SIGQUIT] {
-            let _ = signal_hook::flag::register(signal as i32, Arc::clone(&swallowed));
-        }
+    pub fn wait_in_foreground(child: &mut Child) -> ExitStatus {
+        let from_keys = |signal| matches!(signal, Signal::SIGINT | Signal::SIGQUIT);
         forward(
             Arc::new(AtomicU32::new(child.id())),
-            &[Signal::SIGTERM, Signal::SIGHUP],
+            &[&FORWARDED[..], &[Signal::SIGUSR1, Signal::SIGUSR2]].concat(),
+            move |signal| !(from_keys(signal) && in_foreground()),
         );
-        child.wait().map_or(1, exit_code)
+        let pid = i32::try_from(child.id()).map_or(Pid::this(), Pid::from_raw);
+        loop {
+            match waitpid(pid, Some(WaitPidFlag::WUNTRACED)) {
+                Ok(WaitStatus::Exited(_, code)) => return ExitStatus::from_raw(code << 8),
+                Ok(WaitStatus::Signaled(_, signal, _)) => {
+                    return ExitStatus::from_raw(signal as i32);
+                }
+                // Our own parent only sees us, so a CLI that stops itself on Ctrl-Z would leave the terminal without a shell.
+                Ok(WaitStatus::Stopped(..)) => {
+                    let _ = raise(Signal::SIGSTOP);
+                    send(child.id(), Signal::SIGCONT);
+                }
+                Ok(_) | Err(Errno::EINTR) => {}
+                Err(_) => return ExitStatus::from_raw(1 << 8),
+            }
+        }
+    }
+
+    /// Whether what is typed at our terminal goes to our process group.
+    fn in_foreground() -> bool {
+        File::open("/dev/tty").is_ok_and(|terminal| tcgetpgrp(terminal) == Ok(getpgrp()))
+    }
+
+    pub fn end_like(status: ExitStatus) {
+        if let Some(signal) = status.signal() {
+            let _ = signal_hook::low_level::emulate_default_handler(signal);
+        }
     }
 
     pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
@@ -159,11 +191,15 @@ mod imp {
         for signal in FORWARDED {
             let _ = signal_hook::flag::register(signal as i32, Arc::clone(&came));
         }
-        forward(pid, &FORWARDED);
+        forward(pid, &FORWARDED, |_| true);
         came
     }
 
-    fn forward(pid: Arc<AtomicU32>, signals: &[Signal]) {
+    fn forward(
+        pid: Arc<AtomicU32>,
+        signals: &[Signal],
+        passes_on: impl Fn(Signal) -> bool + Send + 'static,
+    ) {
         // Handlers only set flags; this thread does the forwarding. A signal that arrives while
         // no child is running stays pending until the next child exists.
         let pending: Vec<(Signal, Arc<AtomicBool>)> = signals
@@ -179,7 +215,7 @@ mod imp {
                 let target = pid.load(Ordering::SeqCst);
                 if target != 0 {
                     for (signal, flag) in &pending {
-                        if flag.swap(false, Ordering::SeqCst) {
+                        if flag.swap(false, Ordering::SeqCst) && passes_on(*signal) {
                             send(target, *signal);
                         }
                     }
@@ -195,6 +231,7 @@ mod imp {
     use std::fs::File;
     use std::io::{self, Write};
     use std::os::windows::io::AsHandle;
+    use std::os::windows::process::ExitStatusExt;
     use std::path::PathBuf;
     use std::process::{Child, ChildStdin, ExitStatus};
     use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -338,8 +375,10 @@ mod imp {
     }
 
     /// Ctrl-C and Ctrl-Break reach every process on the console; the handler keeps this one alive for the child.
-    pub fn wait_in_foreground(child: &mut Child) -> i32 {
+    pub fn wait_in_foreground(child: &mut Child) -> ExitStatus {
         let _ = ctrlc::set_handler(|| {});
-        child.wait().map_or(1, exit_code)
+        child.wait().unwrap_or_else(|_| ExitStatus::from_raw(1))
     }
+
+    pub fn end_like(_status: ExitStatus) {}
 }

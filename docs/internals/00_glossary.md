@@ -8,7 +8,7 @@
 - **May have run**: a CLI got the whole request, or nobody can tell whether it did, and has not answered it, or answered it with a limit. A prompt or a new session that may have run never goes to another account.
 - **Question**: a request that a harness CLI sends to the tool that started it, such as a form to fill in or a permission. Only the process that asked gets the answer.
 - **Usage API**: the `harness-switch-api` binary. It serves the usage the wrapper recorded, read-only and on loopback, in the shape CLIProxyAPI management clients expect.
-- **Binding**: which account a session last ran on. The next start of that session uses the same account while that account can serve it, however long the session was idle. It is forgotten 30 days after the session's last activity.
+- **Binding**: which account a session last ran on, also called its home. An account that a session comes to from its home counts only once it has answered there. The next start of that session uses the same account while that account can serve it, however long the session was idle. It is forgotten 30 days after the session's last activity.
 - **Active session**: one seen within `sticky_seconds`. `status` counts these per account. The count decides no pick.
 - **Short window**: a usage window of a day or less, in practice the five-hour one. A new session avoids an account whose short window is nearly full.
 - **Weekly window**: a usage window longer than a day: seven days, or the 30 days of a free Codex plan. Codex names its windows by their place, so `rank::kind` tells them apart by the length Codex reports.

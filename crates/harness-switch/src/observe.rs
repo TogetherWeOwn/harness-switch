@@ -1,7 +1,8 @@
 //! Runs a CLI that cannot switch accounts mid-session. Its stdout is copied to the host line for line
 //! while each line is classified, so the next launch knows the account's usage and its limits. A usage
 //! line shows the pool across accounts; every other byte is the CLI's own. The session it names is bound to the
-//! account, again when the run ends, so the next start of that session comes back to it.
+//! account, again when the run ends, so the next start of that session comes back to it. One that lives on another
+//! account is bound only once a line shows that this one serves it.
 //! Stderr, signals and the exit code are the CLI's own. So is stdin, unless the host's prompts come there:
 //! then its bytes are copied unchanged, and the first prompt makes the start count.
 
@@ -108,7 +109,11 @@ pub fn run(
     args: &[OsString],
     picked: Picked<'_>,
 ) -> i32 {
-    let Picked { account, start } = picked;
+    let Picked {
+        account,
+        start,
+        mut home,
+    } = picked;
     let mut command = match adapter.command(&setup.binary, &account.home, args) {
         Ok(command) => command,
         Err(error) => {
@@ -146,7 +151,10 @@ pub fn run(
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
-    let mut session = None;
+    let mut served = false;
+    if let Some(home) = &mut home {
+        home.ran_on(&account.id, served);
+    }
     let mut host_reads = true;
     while host_reads {
         line.clear();
@@ -154,9 +162,22 @@ pub fn run(
             break;
         }
         let signal = (adapter.classify)(&line);
+        let mut news = false;
         if let Signal::SessionId(named) = &signal {
-            sessions.bind_or_warn(named, &account.id);
-            session = Some(named.clone());
+            if home.as_ref().is_none_or(|home| !home.is_of(named)) {
+                home = Some(sessions.home(named));
+                served = false;
+            }
+            news = true;
+        }
+        if let Some(home) = &mut home {
+            if !served && home.is_not(&account.id) && (adapter.served)(&line) {
+                served = true;
+                news = true;
+            }
+            if news {
+                home.ran_on(&account.id, served);
+            }
         }
         record(store, account, signal);
         let rewritten =
@@ -170,8 +191,8 @@ pub fn run(
         proc::terminate(&mut child);
         1
     };
-    if let Some(session) = session {
-        sessions.bind_or_warn(&session, &account.id);
+    if let Some(home) = &mut home {
+        home.ran_on(&account.id, served);
     }
     code
 }

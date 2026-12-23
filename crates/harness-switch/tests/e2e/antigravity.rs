@@ -971,7 +971,7 @@ struct Moved<'a> {
     acts: [&'a [u8]; 2],
     /// The methods `acctB` gets.
     b_gets: &'a [&'a str],
-    /// The account of the session afterwards. Empty without a session.
+    /// The account of the session afterwards: `acctB` once it has answered a prompt. Empty without a session.
     owner: &'a str,
     code: i32,
     /// What stderr says. Nothing when empty.
@@ -1078,7 +1078,7 @@ fn a_session_leaves_an_account_that_is_out_once_no_other_acp_request_can_be_at_w
             replies: &["1 ok", "2 ok", "3 ok", "5 quota", end],
             acts: [&[4], &[]],
             b_gets: if moves { &SETUP } else { &[] },
-            owner: if moves { "acctB" } else { "acctA" },
+            owner: "acctA",
             code: 0,
             says: &[],
         }
@@ -1112,7 +1112,7 @@ fn a_session_leaves_an_account_that_is_out_once_no_other_acp_request_can_be_at_w
         replies: &["1 ok", "2 ok", "4 quota", "3 ok"],
         acts: [&[3], &[]],
         b_gets: &["initialize", "session/resume"],
-        owner: "acctB",
+        owner: "acctA",
         code: 0,
         says: &[CHECK_OUTCOME],
     }
@@ -1143,10 +1143,10 @@ fn work_that_ends_with_a_limit_runs_nowhere_else_and_the_next_acp_prompt_runs_on
         ("4 acts, 4 quota", &[4]),
     ] {
         for method in [PROMPT, NEW, "session/fork"] {
-            for (next, end) in [
-                ("4 acts, 4 ended", "5 ok"),
+            for (next, end, owner) in [
+                ("4 acts, 4 ended", "5 ok", "acctB"),
                 // The next account stops without a word.
-                ("4 acts unseen, 4 exits", "5 lost"),
+                ("4 acts unseen, 4 exits", "5 lost", "acctA"),
             ] {
                 Moved {
                     host: &[
@@ -1161,7 +1161,7 @@ fn work_that_ends_with_a_limit_runs_nowhere_else_and_the_next_acp_prompt_runs_on
                     replies: &["1 ok", "2 ok", "3 ok", "4 quota", end],
                     acts: [did, &[5]],
                     b_gets: &[&SETUP[..], &[PROMPT]].concat(),
-                    owner: "acctB",
+                    owner,
                     code: 0,
                     says: &[
                         "no other account runs the work that hit the limit",
@@ -1277,7 +1277,7 @@ fn a_finished_acp_request_keeps_its_answer_when_the_session_moves() {
         replies: &["1 ok", "2 ok", "3 ok", "4 ok"],
         acts: [&[3], &[]],
         b_gets: &["initialize", "session/resume", MODE],
-        owner: "acctB",
+        owner: "acctA",
         code: 0,
         says: &[],
     }
@@ -1320,7 +1320,7 @@ fn an_acp_request_that_no_account_got_ends_with_an_error_that_says_so() {
 
 /// `acctA` opens `CONVERSATION` and then `LATER`, and hits its limit in a prompt for the first. `acctB` takes over as
 /// `next` says and shows `script` instead of an answer to the next prompt, if there is one. Checks the `reply` to that prompt
-/// `id` and whose the sessions are. `LATER` always belongs to `acctB`.
+/// `id` and whose the sessions are. `LATER` always belongs to `acctB`, the first account to open it.
 #[cfg(target_os = "linux")]
 fn check_owner_after_a_move(
     case: &str,
@@ -1423,6 +1423,55 @@ fn an_earlier_acp_session_changes_its_account_only_with_an_answer_to_its_prompt(
     ] {
         let next = (next, script.map(String::as_str));
         check_owner_after_a_move(case, next, (2, reply), earlier);
+    }
+}
+
+/// A start of the session while its own account is out. `acctB` opens it either way.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_acp_session_that_only_opens_on_another_account_stays_at_home() {
+    let signed_out = ["1 ok", "2 Authentication required"];
+    for (case, prompts, script, home) in [
+        ("no prompt", false, None, "acctA"),
+        ("signed out", true, Some(&signed_out), "acctA"),
+        ("an answer", true, None, "acctB"),
+    ] {
+        let sandbox = sandbox("agy-acp-away");
+        let start = ["agy", "-p", "hi", "--output-format", "json"];
+        let again = |expected: &str| {
+            let output = run(
+                &sandbox,
+                &[&start[..], &["--conversation", CONVERSATION]].concat(),
+            );
+            let ran = format!("ok from {expected}");
+            assert!(text(&output.stdout).contains(&ran), "{case}: {output:?}");
+            assert_eq!(owner(&sandbox, CONVERSATION).as_deref(), Some(expected));
+        };
+        again("acctA");
+        sandbox.seed("acctA", &[], Some(FAR_RESET));
+        if let Some(lines) = script {
+            self::script(&sandbox, "acctB", lines);
+        }
+        let mut command = sandbox.wrapper(&[]);
+        command.args(["agy", "acp"]);
+        let mut host = Host::start(command);
+        host.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"session/load","params":{{"sessionId":"{CONVERSATION}","cwd":"/w","mcpServers":[]}}}}"#
+        ));
+        host.read_until("the load's answer", |line| id_of(line) == 1);
+        if prompts {
+            host.send(&prompt("2"));
+            host.read_until("the prompt's answer", |line| id_of(line) == 2);
+        }
+        host.finish();
+        assert_eq!(
+            owner(&sandbox, CONVERSATION).as_deref(),
+            Some(home),
+            "{case}"
+        );
+        sandbox.seed("acctA", &[], Some(1));
+        sandbox.set_behavior("acctB", "ok");
+        again(home);
     }
 }
 
