@@ -8,9 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::adapter::{
-    Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching, UNANSWERED, named_model,
-};
+use crate::adapter::{Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching, named_model};
 use crate::clock::{self, MONTHS};
 use crate::proc;
 use crate::rank;
@@ -59,6 +57,9 @@ pub static ADAPTER: Adapter = Adapter {
         withdrawn,
         reopen: |line, _| line.to_vec(),
         chosen_model,
+        works_in: |_| None,
+        // The next child gets `continue` instead of the message.
+        begun: |_| false,
         unanswered,
         // `replay` names no request that one cancels.
         cancelled: |_, _| Vec::new(),
@@ -331,10 +332,10 @@ fn withdrawn(id: &str) -> Vec<u8> {
     format!("{cancel}\n").into_bytes()
 }
 
-fn unanswered(id: &str) -> Vec<u8> {
+fn unanswered(id: &str, error: &str) -> Vec<u8> {
     let response = serde_json::json!({
         "type": "control_response",
-        "response": { "subtype": "error", "request_id": id, "error": UNANSWERED },
+        "response": { "subtype": "error", "request_id": id, "error": error },
     });
     let mut line = response.to_string().into_bytes();
     line.push(b'\n');

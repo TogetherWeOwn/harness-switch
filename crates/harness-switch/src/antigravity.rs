@@ -1,5 +1,5 @@
 //! The Antigravity CLI (`agy`) adapter. Every account shares `conversations` and `brain`, so when an account runs out
-//! of quota, the conversation reruns on the next account with `--conversation <id>`.
+//! of quota, a prompt that had not begun runs on the next account with `--conversation <id>`.
 //!
 //! `agy` has no documented way to use another home folder. Until google-antigravity/antigravity-cli#155 ships one,
 //! [`point_at_home`] uses the undocumented `--app_data_dir` flag, and checks before every start that `agy` still
@@ -23,7 +23,7 @@ use std::time::Duration;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching, UNANSWERED};
+use crate::adapter::{Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching};
 use crate::rewrite::{LazyView, Line, entries, field, items, string, string_field};
 use crate::usage::{UsageUpdate, Window};
 use crate::{clock, proc};
@@ -60,6 +60,8 @@ pub static ADAPTER: Adapter = Adapter {
         reopen,
         // Its windows are not per model, so the model never changes the ranking.
         chosen_model: |_, model| model,
+        works_in,
+        begun,
         unanswered,
         cancelled,
     }),
@@ -473,7 +475,7 @@ fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
     resumed
 }
 
-/// A prompt given as an argument reruns with the resumed start. With `--input-format stream-json` the host sends its
+/// A prompt given as an argument runs again with the resumed start. With `--input-format stream-json` the host sends its
 /// turns on stdin, and which one the limit stopped is unknown, so that start is only observed.
 fn moves(args: &[OsString]) -> bool {
     flag_value(args, "--input-format") != Some("stream-json")
@@ -626,8 +628,41 @@ fn reopen(line: &[u8], session: &str) -> Vec<u8> {
     reopened
 }
 
-fn unanswered(id: &str) -> Vec<u8> {
-    let message = Value::from(UNANSWERED);
+/// The updates that tell what a session is or can do, not what it does.
+const STATE_UPDATES: [&str; 5] = [
+    "available_commands_update",
+    "config_option_update",
+    "current_mode_update",
+    "session_info_update",
+    "user_message_chunk",
+];
+
+/// ACP has an agent report every reply and tool call of a prompt in a `session/update` before it answers the prompt, and
+/// ask for permissions and files in requests of the session.
+fn works_in(line: &[u8]) -> Option<String> {
+    let line = Line::new(line)?;
+    let params = field(line.root, "params")?;
+    let kind = field(params, "update").and_then(|update| string_field(update, "sessionUpdate"));
+    let state = kind.is_some_and(|kind| STATE_UPDATES.contains(&kind.as_str()));
+    session_in(Some(&params)).filter(|_| !state)
+}
+
+/// In print mode the prompt is an argument, and the result line counts what the model has written.
+fn begun(line: &[u8]) -> bool {
+    let written = Line::new(line).and_then(|line| {
+        let root = line.root;
+        let result = field(root, "result").unwrap_or(root);
+        Some(
+            field(field(result, "usage")?, "output_tokens")?
+                .get()
+                .to_owned(),
+        )
+    });
+    written.as_deref() != Some("0")
+}
+
+fn unanswered(id: &str, error: &str) -> Vec<u8> {
+    let message = Value::from(error);
     let error = format!(r#"{{"code":-32603,"message":{message}}}"#);
     format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{error}}}\n").into_bytes()
 }
@@ -753,6 +788,47 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn only_an_update_or_a_question_about_what_a_session_does_shows_work() {
+        let update = |kind: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{{{kind}}}}}}}"#
+            )
+        };
+        let kind = |kind: &str| update(&format!(r#""sessionUpdate":"{kind}""#));
+        let work = [
+            "agent_message_chunk",
+            "agent_thought_chunk",
+            "tool_call",
+            "plan",
+            "new",
+        ]
+        .map(kind);
+        let asks = r#"{"jsonrpc":"2.0","id":1,"method":"fs/write_text_file","params":{"sessionId":"s","path":"/w/x"}}"#;
+        for line in work.iter().map(String::as_str).chain([asks, &update("")]) {
+            assert_eq!(works_in(line.as_bytes()).as_deref(), Some("s"), "{line}");
+        }
+        let limit = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"You have exhausted your quota"}}"#;
+        let state = STATE_UPDATES.map(kind);
+        for line in state.iter().map(String::as_str).chain([limit, "{", "{}"]) {
+            assert_eq!(works_in(line.as_bytes()), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_print_run_had_not_begun_only_if_its_limit_counts_no_output() {
+        let bare = |line: &str| {
+            let value: Value = serde_json::from_str(line).expect("json");
+            value["result"].to_string()
+        };
+        let partway = RESULT_LIMIT.replace(r#""output_tokens":0"#, r#""output_tokens":12"#);
+        let uncounted = RESULT_LIMIT.replace(r#""output_tokens":0,"#, "");
+        for (line, expected) in [(RESULT_LIMIT, false), (&partway, true), (&uncounted, true)] {
+            assert_eq!(begun(line.as_bytes()), expected, "{line}");
+            assert_eq!(begun(bare(line).as_bytes()), expected, "{line}");
+        }
     }
 
     fn windows(five_hour: f64, seven_day: f64) -> UsageUpdate {

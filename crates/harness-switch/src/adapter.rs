@@ -100,7 +100,7 @@ pub enum Replay {
         request_id: String,
         opens: Opens,
     },
-    /// A request the host still waits on. Sent again as it is until its answer reaches the host.
+    /// A request the host still waits on. The next child gets it as it is, unless it may have run.
     Pending {
         request_id: String,
         /// The session it runs in.
@@ -201,16 +201,23 @@ pub struct Switching {
     /// The session's model after a kept line, given the one before it. `None` is the CLI's own default, which depends on
     /// the account, so it could be any model.
     pub chosen_model: fn(&[u8], Option<String>) -> Option<String>,
-    /// The error the host gets for the request with this id when no child is left to answer it.
-    pub unanswered: fn(&str) -> Vec<u8>,
+    /// Whose work a line of the child shows: the session it names, unless it only tells what that session is set to.
+    pub works_in: fn(&[u8]) -> Option<String>,
+    /// Whether a limit line that names no request ended a prompt which the next child would run again, though it had begun.
+    pub begun: fn(&[u8]) -> bool,
+    /// The error the host gets for the request with this id when no child is left to answer it, with this text.
+    pub unanswered: fn(&str, &str) -> Vec<u8>,
     /// The answer to the request with this id when the host cancelled it and no child will answer it. The flag tells a
     /// prompt from any other request.
     pub cancelled: fn(&str, bool) -> Vec<u8>,
 }
 
-/// What such an error says.
-pub const UNANSWERED: &str =
-    "harness-switch: the CLI stopped before it answered this request, which may have run.";
+/// What such an error says of a request a child got.
+pub const UNANSWERED: &str = "harness-switch: the CLI stopped before it answered this request. It may have run, so check \
+                              its outcome before you repeat it.";
+/// What it says of one that no child got.
+pub const UNSENT: &str =
+    "harness-switch: the CLI stopped before it got this request, so this request did not run.";
 
 /// How a CLI is pointed at an account home.
 pub enum HomeVia {
