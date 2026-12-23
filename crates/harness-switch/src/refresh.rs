@@ -43,7 +43,7 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
         return false;
     };
     let args: Vec<OsString> = usage_args.iter().map(OsString::from).collect();
-    let stdout = match adapter.command(&setup.binary, &account.home, &args) {
+    let stdout = match adapter.command(&setup.binary, account, &args) {
         Ok(mut command) => proc::stdout_within(&mut command, WAIT).unwrap_or_default(),
         Err(error) => {
             eprintln!("harness-switch: {error}");

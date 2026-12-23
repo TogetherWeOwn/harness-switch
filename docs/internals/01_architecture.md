@@ -6,7 +6,7 @@ The repository is a Cargo workspace under `crates/`. The wrapper, `crates/harnes
 
 ## The wrapper only picks a home folder
 
-The wrapper chooses one account's CLI home folder and starts the official CLI with it. It does nothing else to the CLI's work. It never reads, copies, logs, or passes a token, and never touches or rewrites a request. The one exception is a Claude Code `--settings` file on an added account, described below.
+The wrapper chooses one account's CLI home folder and starts the official CLI with it. It does nothing else to the CLI's work. It never reads, copies, logs, or passes a token, and never touches or rewrites a request. The two exceptions, on added accounts only, are a Claude Code `--settings` file and Codex's config files, both described below.
 
 ## No network in the wrapper
 
@@ -56,7 +56,19 @@ The version floor is the only check at start, because asking Claude Code itself 
 
 ## Codex links the caller's config into the account home
 
-Codex reads `auth.json` and hashes its keyring key from `CODEX_HOME`, with no setting that moves only the sign-in, so `CODEX_HOME` must stay the account home. Instead the account home links the entries Codex reads as user config (`codex::CALLER_CONFIG`) to those in `~/.codex`, the folder the shared `sessions/` links to as well. `accounts::prepare` adds any missing link before each start on an added account, so homes made before the links existed are repaired with no new sign-in, and leaves an entry the home already has, except a `skills/` that holds only Codex's bundled `.system` skills. Codex writes `config.toml` through the link. `.env` stays out, because it can set a route `route_env` drops. Codex's state (SQLite databases, `history.jsonl`, `session_index.jsonl`, logs, caches) stays per account. The wrapper only creates links; it opens none of the files.
+Codex reads `auth.json` and hashes its keyring key from `CODEX_HOME`, with no setting that moves only the sign-in, so `CODEX_HOME` must stay the account home. Instead the account home links the entries Codex reads as user config (`codex::CALLER_CONFIG`) to those in `~/.codex`, the folder the shared `sessions/` links to as well. `accounts::prepare` adds any missing link before each start on an added account, so homes made before the links existed are repaired with no new sign-in, and leaves an entry the home already has, except a `skills/` that holds only Codex's bundled `.system` skills. Codex writes `config.toml` through the link. `.env` stays out, because it can set a route `route_env` drops. Codex's state (SQLite databases, `history.jsonl`, `session_index.jsonl`, logs, caches) stays per account. The wrapper creates the links and opens only the config files, for the routes below.
+
+## A route in the Codex config is turned off or refused
+
+The linked `config.toml` can send the added account's sign-in to another address, as Claude Code's settings can. `codex::turn_routes_off` works out the config Codex will end up with: `/etc/codex/config.toml`, the account home's `config.toml`, the `-p` profile's file, the `-c` arguments, then `/etc/codex/managed_config.toml`, which outranks `-c`. When a route is in the files it leads the arguments with the `-c` values that turn it off, and it refuses the start if a route is still there after all layers. Checking the result, not each source, matters because a later `-c model_providers=…` replaces the whole table an earlier one set. Checked with Codex 0.179.0, offline and with dummy sign-ins:
+
+- An empty `openai_base_url` is none to Codex. An empty `chatgpt_base_url` or realtime address stays in force and breaks requests, and their defaults are vendor hostnames, which `scripts/policy-check.sh` bans from the source. So those are refused.
+- `-c` cannot delete a provider, only change it. A provider gets the account's sign-in only with `requires_openai_auth = true`, so that becomes `false` for every provider that has it. Setting `model_provider` alone is not enough: `codex app-server` goes back to a resumed session's saved provider.
+- Codex ignores these keys in a project's `.codex/config.toml`, and refuses `profile` and `[profiles]` itself.
+- A start without a route gets no extra argument. Any `-c` makes the interactive Codex run without its background server, and a `model_provider` one keeps `codex exec resume` from going back to the session's model.
+- The background server ignores the `-c` of the start that brings it up, so that start is refused.
+
+The caller's own account is left alone. `Account::is_added` decides which one that is, because the home variable alone does not: a Codex on an added account passes its `CODEX_HOME` on to the tools it runs.
 
 ## Antigravity's home is an undocumented flag, checked on every start
 

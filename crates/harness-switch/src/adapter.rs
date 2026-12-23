@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::config::Account;
 use crate::rewrite::LazyView;
 use crate::usage::{UsageUpdate, Window};
 use crate::{antigravity, claude, codex};
@@ -225,8 +226,12 @@ pub const UNSENT: &str =
 
 /// How a CLI is pointed at an account home.
 pub enum HomeVia {
-    /// The CLI reads its home from this environment variable.
-    Env(&'static str),
+    /// The CLI reads its home from this environment variable, and its config from the same home. For an added account the
+    /// function turns off what would send the account's sign-in elsewhere, or says why it cannot.
+    Env(
+        &'static str,
+        fn(&mut Command, &Path, &[OsString]) -> Result<(), String>,
+    ),
     /// The CLI has no such variable: this adds the caller's arguments with whatever arguments and environment pick
     /// the home, or says why it cannot.
     Custom(fn(&mut Command, &Path, &[OsString]) -> Result<(), String>),
@@ -275,11 +280,11 @@ impl Adapter {
             .or_else(self.builtin_home)
     }
 
-    /// `binary args` on the account at `home`, with inherited route overrides dropped.
+    /// `binary args` on `account`, with inherited route overrides dropped.
     pub fn command(
         &self,
         binary: &Path,
-        home: &Path,
+        account: &Account,
         args: &[OsString],
     ) -> Result<Command, String> {
         let mut command = Command::new(binary);
@@ -287,10 +292,14 @@ impl Adapter {
             command.env_remove(name);
         }
         match self.home {
-            HomeVia::Env(name) => {
-                command.env(name, home).args(args);
+            HomeVia::Env(name, turn_routes_off) => {
+                command.env(name, &account.home);
+                if account.is_added(self) {
+                    turn_routes_off(&mut command, &account.home, args)?;
+                }
+                command.args(args);
             }
-            HomeVia::Custom(point) => point(&mut command, home, args)?,
+            HomeVia::Custom(point) => point(&mut command, &account.home, args)?,
         }
         Ok(command)
     }

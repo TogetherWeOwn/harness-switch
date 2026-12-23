@@ -79,7 +79,7 @@ pub fn run(
     args: &[OsString],
     account: &Account,
 ) -> i32 {
-    let mut command = match adapter.command(&setup.binary, &account.home, args) {
+    let mut command = match adapter.command(&setup.binary, account, args) {
         Ok(command) => command,
         Err(error) => {
             eprintln!("harness-switch: {error}");

@@ -26,7 +26,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -41,7 +43,7 @@ use crate::usage::{UsageUpdate, Window};
 pub static ADAPTER: Adapter = Adapter {
     name: "codex",
     program: "codex",
-    home: HomeVia::Env("CODEX_HOME"),
+    home: HomeVia::Env("CODEX_HOME", turn_routes_off),
     route_env: &["OPENAI_BASE_URL", "OPENAI_API_KEY", "CODEX_API_KEY"],
     home_env: Some("CODEX_HOME"),
     builtin_home,
@@ -81,6 +83,220 @@ fn account_free(args: &[OsString]) -> bool {
 
 fn builtin_home() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".codex"))
+}
+
+/// Variables that send the account's sign-in to another address or replace it. The caller's own account keeps them.
+const ADDED_ROUTE_ENV: [&str; 4] = [
+    "CODEX_ACCESS_TOKEN",
+    "CODEX_AUTHAPI_BASE_URL",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+];
+
+/// The settings in `config` that take an account to another address than Codex's own service. A provider gets the account's
+/// sign-in only with `requires_openai_auth`, but then also when `model_provider` does not name it: a resumed session,
+/// `--oss` or the host can pick it.
+fn routes(config: &toml::Table) -> Vec<String> {
+    const OWN_VALUES: [(&str, &str); 5] = [
+        ("openai_base_url", ""),
+        ("model_provider", "openai"),
+        ("chatgpt_base_url", ""),
+        ("experimental_realtime_ws_base_url", ""),
+        ("experimental_realtime_webrtc_call_base_url", ""),
+    ];
+    let addresses = OWN_VALUES.iter().filter(|(key, own)| {
+        config
+            .get(*key)
+            .is_some_and(|value| value.as_str() != Some(own))
+    });
+    let providers = config
+        .get("model_providers")
+        .and_then(toml::Value::as_table);
+    let signed_in = providers.into_iter().flatten().filter(|(_, provider)| {
+        provider
+            .get("requires_openai_auth")
+            .is_some_and(|value| value.as_bool() != Some(false))
+    });
+    addresses
+        .map(|(key, _)| (*key).to_owned())
+        .chain(signed_in.map(|(name, _)| format!("{PROVIDERS}{name}")))
+        .collect()
+}
+
+const PROVIDERS: &str = "model_providers.";
+
+/// The `-c` values that turn `routes` off. An empty `openai_base_url` is none to Codex. There is none for the other
+/// addresses: an empty value stays in force and breaks each request, and their defaults are vendor hostnames, which this
+/// source must not hold.
+fn turned_off(routes: &[String]) -> Vec<String> {
+    let mut settings: Vec<String> = [
+        ("openai_base_url", "openai_base_url=\"\""),
+        ("model_provider", "model_provider=\"openai\""),
+    ]
+    .into_iter()
+    .filter(|(key, _)| routes.iter().any(|route| route == key))
+    .map(|(_, setting)| setting.to_owned())
+    .collect();
+    let providers: Vec<_> = routes
+        .iter()
+        .filter_map(|route| route.strip_prefix(PROVIDERS))
+        .map(|name| format!("{}={{requires_openai_auth=false}}", Value::from(name)))
+        .collect();
+    if !providers.is_empty() {
+        // One table for them all: a second would replace it. Only a table can name a provider with a dot in its name.
+        settings.push(format!("model_providers={{{}}}", providers.join(",")));
+    }
+    settings
+}
+
+/// Puts one `-c key=value` into the layer of them, as Codex does: the value is TOML, else text, and it replaces what the
+/// layer has under that key.
+fn set(layer: &mut toml::Table, setting: &str) {
+    let Some((key, text)) = setting.split_once('=') else {
+        return;
+    };
+    let text = text.trim();
+    let value = toml::from_str::<toml::Table>(&format!("value = {text}"))
+        .ok()
+        .and_then(|mut table| table.remove("value"))
+        .unwrap_or_else(|| toml::Value::String(text.trim_matches(['"', '\'']).to_owned()));
+    let (parents, name) = key.trim().rsplit_once('.').unwrap_or(("", key.trim()));
+    let mut table = layer;
+    for parent in parents.split('.').filter(|parent| !parent.is_empty()) {
+        let entry = table
+            .entry(parent)
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !entry.is_table() {
+            *entry = toml::Value::Table(toml::Table::new());
+        }
+        let Some(inner) = entry.as_table_mut() else {
+            return;
+        };
+        table = inner;
+    }
+    table.insert(name.to_owned(), value);
+}
+
+/// Lays one config layer over another: tables merge, any other value replaces the lower one.
+fn lay_over(config: &mut toml::Table, layer: toml::Table) {
+    for (key, value) in layer {
+        match (config.get_mut(&key), value) {
+            (Some(toml::Value::Table(lower)), toml::Value::Table(upper)) => lay_over(lower, upper),
+            (_, value) => {
+                config.insert(key, value);
+            }
+        }
+    }
+}
+
+/// The values of an option in every form Codex's parser takes: `-c x`, `-cx`, `-c=x`, `--config x` and `--config=x`.
+fn option_values<'a>(args: &'a [OsString], short: &str, long: &str) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    let mut args = args.iter().map_while(|arg| match arg.to_str() {
+        Some("--") => None,
+        text => Some(text.unwrap_or_default()),
+    });
+    while let Some(arg) = args.next() {
+        if arg == short || arg == long {
+            values.extend(args.next());
+        } else if let Some(value) = arg.strip_prefix(long) {
+            values.extend(value.strip_prefix('='));
+        } else if let Some(value) = arg.strip_prefix(short) {
+            values.push(value.strip_prefix('=').unwrap_or(value));
+        }
+    }
+    values
+}
+
+/// Codex's background server reads the config files itself, without the `-c` arguments of the start that brings it up.
+fn starts_background_server(args: &[OsString]) -> bool {
+    let has = |rest: &[OsString], names: &[&str]| {
+        rest.iter().any(|arg| names.iter().any(|name| arg == name))
+    };
+    match subcommand(args) {
+        Some(("app-server", rest)) => has(rest, &["daemon"]) && !has(rest, &["stop", "version"]),
+        Some(("remote-control", rest)) => has(rest, &["start", "pair"]),
+        _ => false,
+    }
+}
+
+/// Where Codex on Linux and macOS looks for a config that holds for every user, from `config/src/loader` at `rust-v0.179.0`.
+const MACHINE_CONFIG: &str = "/etc/codex/config.toml";
+/// The same, but it outranks `-c`.
+const MACHINE_CONFIG_ON_TOP: &str = "/etc/codex/managed_config.toml";
+
+/// Codex reads its config from the account's home, which links the caller's, so a route in it would get the account's
+/// sign-in. `-c` outranks the config files, and a later one outranks an earlier one. So what turns the routes off leads the
+/// arguments, and a start whose config still has a route with all of them applied is refused. A start with no route keeps
+/// its arguments: any `-c` makes the interactive Codex run without its background server.
+fn turn_routes_off(command: &mut Command, home: &Path, args: &[OsString]) -> Result<(), String> {
+    let quoted = |keys: &[String]| format!("`{}`", keys.join("`, `"));
+    let mut config = config_file(Path::new(MACHINE_CONFIG))?;
+    lay_over(&mut config, config_file(&home.join("config.toml"))?);
+    for profile in option_values(args, "-p", "--profile") {
+        lay_over(
+            &mut config,
+            config_file(&home.join(format!("{profile}.config.toml")))?,
+        );
+    }
+    let mut off = routes(&config);
+    if !off.is_empty() && starts_background_server(args) {
+        return Err(format!(
+            "an added Codex account cannot start Codex's background server with {} in the Codex config: it would take the \
+             account to another address than Codex's own service, and that server takes no argument that turns it off",
+            quoted(&off)
+        ));
+    }
+
+    let settings = turned_off(&off);
+    let given = option_values(args, "-c", "--config");
+    let mut arguments = toml::Table::new();
+    for setting in settings.iter().map(String::as_str).chain(given) {
+        set(&mut arguments, setting);
+    }
+    lay_over(&mut config, arguments);
+    lay_over(&mut config, config_file(Path::new(MACHINE_CONFIG_ON_TOP))?);
+    let left = routes(&config);
+    if !left.is_empty() {
+        return Err(format!(
+            "an added Codex account cannot start with {} in the Codex config or a `-c` argument: it would take the \
+             account to another address than Codex's own service, and harness-switch cannot turn it off",
+            quoted(&left)
+        ));
+    }
+
+    command.args(settings.iter().flat_map(|setting| ["-c", setting]));
+    for name in ADDED_ROUTE_ENV {
+        command.env_remove(name);
+        if std::env::var_os(name).is_some() {
+            off.push(name.to_owned());
+        }
+    }
+    if !off.is_empty() {
+        eprintln!(
+            "harness-switch: turned off {} for this start, so the added Codex account reaches Codex's own service",
+            quoted(&off)
+        );
+    }
+    Ok(())
+}
+
+/// The config in `file`, empty when there is none. A file that cannot be read may hold a route.
+fn config_file(file: &Path) -> Result<toml::Table, String> {
+    let read = match std::fs::read_to_string(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(toml::Table::new()),
+        Err(error) => Err(error.to_string()),
+        // The parser's full message quotes the line, which can hold a key.
+        Ok(text) => {
+            toml::from_str(&text).map_err(|error: toml::de::Error| error.message().to_owned())
+        }
+    };
+    read.map_err(|error| {
+        format!(
+            "cannot tell whether {} would take an added account to another address: {error}",
+            file.display()
+        )
+    })
 }
 
 /// Options that take a separate value, from `codex --help` and `codex exec --help`.

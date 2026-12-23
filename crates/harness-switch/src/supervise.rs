@@ -744,7 +744,7 @@ pub fn run(
     first: &Account,
 ) -> i32 {
     let command = adapter
-        .command(&setup.binary, &first.home, &args)
+        .command(&setup.binary, first, &args)
         .map_err(io::Error::other);
     let spawned = match command.and_then(spawn) {
         Ok(spawned) => spawned,
@@ -1384,10 +1384,7 @@ impl<'a> Supervisor<'a> {
                 break None;
             };
             self.tried.push(next.id.clone());
-            match self
-                .adapter
-                .command(&self.setup.binary, &next.home, &resumed)
-            {
+            match self.adapter.command(&self.setup.binary, next, &resumed) {
                 Ok(command) => break Some((next.id.clone(), command)),
                 Err(error) => {
                     self.store.log(
