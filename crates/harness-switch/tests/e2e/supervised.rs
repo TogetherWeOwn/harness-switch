@@ -1305,6 +1305,135 @@ fn rate_limit_events_show_the_pool_across_accounts() {
     assert_eq!(sandbox.usage_of("acctA").windows["five_hour"].used, 0.2);
 }
 
+const USAGE: &str = include_str!("../fixtures/usage_response.json");
+
+/// Another account's answer: a five-hour window as well, and less of the week used.
+fn other_usage() -> String {
+    let session =
+        r#"{"utilization":61,"resets_at":"2099-12-31T20:00:00+00:00","utilization_precise":60.2}"#;
+    line_of(USAGE)
+        .replace(r#""five_hour":null"#, &format!(r#""five_hour":{session}"#))
+        .replace("80.3", "20.2")
+        .replace("81", "21")
+        .replace(
+            r#""utilization":12,"utilization_precise":12"#,
+            r#""utilization":32,"utilization_precise":32"#,
+        )
+        .replace(r#""percent":12"#, r#""percent":32"#)
+        .replace(r#""percent_precise":12"#, r#""percent_precise":32"#)
+        .replace("2100-01-01T00", "2100-01-02T00")
+}
+
+/// Asks for the usage on `account` and returns the answer's line.
+fn usage_on(sandbox: &Sandbox, account: &str) -> String {
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    let now = harness_switch::clock::now();
+    let bound = sessions.bind(SESSION, &AccountId::new(account), now);
+    bound.expect("bind the session");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.send(&get_usage());
+    let (lines, _) = host.finish();
+    assert!(!sandbox.fake_note(&format!("{account}.args")).is_empty());
+    let answer = lines
+        .iter()
+        .find(|line| line.contains(r#""request_id":"u1""#));
+    answer.expect("the usage answer").clone()
+}
+
+fn get_usage() -> String {
+    control_request(
+        "u1",
+        &serde_json::json!({"subtype": "get_usage", "skip_behaviors": true}),
+    )
+}
+
+fn rate_limits(answer: &str) -> Value {
+    parsed(answer)["response"]["response"]["rate_limits"].take()
+}
+
+fn unix(rfc3339: &Value) -> i64 {
+    let text = rfc3339.as_str().expect("a time").replace("+00:00", "Z");
+    harness_switch::clock::parse_rfc3339_utc(&text).expect("RFC 3339")
+}
+
+#[test]
+fn the_usage_answer_and_the_usage_event_show_the_same_pool() {
+    let sandbox = Sandbox::new("usage-answer");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.seed("acctA", &[("seven_day", 0.7, FAR)], None);
+    let later = FAR + 86_400;
+    sandbox.seed("acctB", &[("seven_day", 0.2, later)], None);
+    std::fs::write(sandbox.fake_dir.join("acctA.usage"), USAGE).expect("usage");
+    let event = format!(
+        r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed_warning","resetsAt":{FAR},"rateLimitType":"seven_day","utilization":0.8}},"session_id":"{SESSION}"}}"#
+    );
+    sandbox.set_script("acctA", &[event]);
+
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.send(&get_usage());
+    host.read_until("the usage answer", |line| {
+        line.contains(r#""request_id":"u1""#)
+    });
+    let answered = rate_limits(host.seen.last().expect("the answer"));
+    let own = sandbox.usage_of("acctA").windows["seven_day"];
+    host.send(&user_message("Reply with just: ok"));
+    host.read_until_type("rate_limit_event");
+    let event = parsed(host.seen.last().expect("the event"));
+    let (lines, _) = host.finish();
+
+    assert_eq!(
+        (own.used, own.resets_at),
+        (0.8, FAR),
+        "the answer is a reading"
+    );
+    let week = &answered["seven_day"];
+    let shown = &event["rate_limit_info"];
+    assert_eq!(shown["utilization"], 0.5, "{lines:#?}");
+    assert_eq!(week["utilization"], 50, "{lines:#?}");
+    assert_eq!(unix(&week["resets_at"]), FAR);
+    assert_eq!(shown["resetsAt"], FAR);
+}
+
+#[test]
+fn the_usage_answer_is_the_same_on_every_account() {
+    let sandbox = Sandbox::new("usage-any-account");
+    sandbox.write_config(&["acctA", "acctB"]);
+    std::fs::write(sandbox.fake_dir.join("acctA.usage"), USAGE).expect("usage");
+    std::fs::write(sandbox.fake_dir.join("acctB.usage"), other_usage()).expect("usage");
+
+    let alone = usage_on(&sandbox, "acctA");
+    assert_eq!(
+        alone,
+        line_of(USAGE),
+        "one known account: the CLI's own line"
+    );
+    let on_b = rate_limits(&usage_on(&sandbox, "acctB"));
+    let on_a = rate_limits(&usage_on(&sandbox, "acctA"));
+    let hosts_read = |limits: &Value| {
+        ["five_hour", "seven_day", "model_scoped"].map(|part| {
+            let windows = match &limits[part] {
+                Value::Array(models) => models.clone(),
+                window => vec![window.clone()],
+            };
+            let read = |window: &Value| (window["utilization"].clone(), unix(&window["resets_at"]));
+            windows.iter().map(read).collect::<Vec<_>>()
+        })
+    };
+    let expected = [
+        vec![(60.into(), FAR - 14_400)],
+        vec![(50.into(), FAR)],
+        vec![(22.into(), FAR)],
+    ];
+    assert_eq!(hosts_read(&on_b), expected);
+    assert_eq!(hosts_read(&on_a), expected);
+}
+
 #[test]
 fn a_session_that_never_hits_a_limit_is_forwarded_untouched() {
     let sandbox = Sandbox::new("no-limit");

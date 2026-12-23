@@ -19,6 +19,7 @@
 //! limit once SIGTERM comes. Every behavior refuses a control request or ACP method named
 //! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
+//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
@@ -226,9 +227,14 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 }
                 _ => {}
             }
-            let answer = serde_json::json!({"type": "control_response", "response": response});
+            let usage = fs::read_to_string(dir.join(format!("{name}.usage")));
+            let answer = match usage {
+                Ok(usage) if subtype == "get_usage" => usage,
+                _ => serde_json::json!({"type": "control_response", "response": response})
+                    .to_string(),
+            };
             for _ in 0..copies {
-                emit(&answer.to_string());
+                emit(&answer);
             }
         } else if line.contains(r#""type":"user""#) {
             copies = 1;
