@@ -6,10 +6,18 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::sandbox::{Host, INITIALIZE, SESSION, Sandbox, line_of, type_of, user_message};
+use harness_switch::usage::AccountId;
+
+use crate::sandbox::{
+    ASSISTANT_LIMIT, Host, INITIALIZE, REJECTED, RESULT_LIMIT, SESSION, Sandbox, line_of, type_of,
+    user_message,
+};
 
 const ROUTE: &str = "http://127.0.0.1:9";
 const SECRETS: [&str; 2] = ["key-placeholder", "tool-placeholder"];
+const LIMIT: &[&str] = &[REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT];
+const NO_CREDENTIAL: &str = include_str!("../fixtures/claude_no_credential.jsonl");
+const LOGIN_EXPIRED: &str = include_str!("../fixtures/claude_login_expired.jsonl");
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Then {
@@ -100,24 +108,34 @@ fn private_files(sandbox: &Sandbox) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Starts a session on the first of `accounts` with `args`, does `then` to the files once the CLI has the first prompt,
-/// and lets every account but the last hit its limit. `own` is the caller's own account. The others are added ones.
-fn moved(
-    accounts: &[&str],
-    own: Option<&str>,
-    args: impl Fn(&Files) -> Vec<String>,
+#[derive(Debug, Clone, Copy)]
+struct Case<'a> {
+    accounts: &'a [&'a str],
+    /// The caller's own account. The others are added ones.
+    own: Option<&'a str>,
+    /// What becomes of the files once the first account has the first prompt.
     then: Then,
-) -> Sandbox {
+    /// The lines that end the first account's turn after that.
+    end: &'a [&'a str],
+    /// What the accounts between the first and the last do.
+    middle: &'a str,
+    /// The servers the last account has to answer with.
+    tools: &'a [&'a str],
+}
+
+/// Runs a session that starts with `args` and goes on until the last account answers.
+fn moved(case: &Case, args: impl Fn(&Files) -> Vec<String>) -> Sandbox {
+    let Case { accounts, own, .. } = *case;
     let sandbox = Sandbox::new("launch-files");
     sandbox.write_config(accounts);
-    let (last, limited) = accounts.split_last().expect("accounts");
-    for account in limited {
-        sandbox.set_behavior(account, "limited");
+    let (last, others) = accounts.split_last().expect("accounts");
+    for account in others {
+        sandbox.set_behavior(account, case.middle);
     }
     sandbox.set_behavior(accounts[0], "held");
     let files = Files::write(&sandbox.root);
     let args = args(&files);
-    let case = format!("{accounts:?} own={own:?} {args:?} {then:?}");
+    let label = format!("{case:?} {args:?}");
 
     let mut command = sandbox.wrapper(&[]);
     if let Some(own) = own {
@@ -138,41 +156,48 @@ fn moved(
     let merged = merged.filter(|_| own != Some(accounts[0])).count();
     assert!(
         private_files(&sandbox).len() <= merged,
-        "{case}: a session that has not moved has a copy it does not need"
+        "{label}: a session that has not moved has a copy it does not need"
     );
-    files.then(then);
-    fs::write(sandbox.fake_dir.join("limit"), "").expect("limit");
+    files.then(case.then);
+    let end: Vec<_> = case.end.iter().map(|lines| line_of(lines)).collect();
+    let part = sandbox.fake_dir.join("end.part");
+    fs::write(&part, end.join("\n")).expect("end");
+    fs::rename(&part, sandbox.fake_dir.join("end")).expect("end");
     host.read_until_type("result");
 
     #[cfg(unix)]
     for file in private_files(&sandbox) {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&file).expect("copy").permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "{case}");
+        assert_eq!(mode & 0o777, 0o600, "{label}");
     }
     let (lines, status) = host.finish();
     let log = sandbox.decision_log();
-    assert_eq!(status.code(), Some(0), "{case}: {log}");
+    assert_eq!(status.code(), Some(0), "{label}: {log}");
     let results: Vec<_> = lines
         .iter()
         .filter(|line| type_of(line) == "result")
         .collect();
-    assert_eq!(results.len(), 1, "{case}: {lines:#?}");
-    assert!(
-        results[0].contains(&format!("ok from {last}")),
-        "{case}: {results:?}\n{log}\n{}",
-        sandbox.fake_note("stderr")
-    );
+    assert_eq!(results.len(), 1, "{label}: {lines:#?}");
+    let result: Value = serde_json::from_str(results[0]).expect("json");
+    let answer = match case.tools {
+        [] => format!("ok from {last}"),
+        tools => format!("ok from {last} with {}", tools.join(", ")),
+    };
+    assert_eq!(result["result"], *answer, "{label}: {log}");
     let got: Vec<Value> = sandbox
         .fake_note(&format!("{last}.stdin"))
         .lines()
         .map(|line| serde_json::from_str(line).expect("json"))
         .collect();
-    assert_eq!(got.len(), 2, "{case}: {got:#?}");
-    assert_eq!(got[1]["message"]["content"], "continue", "{case}");
-    assert_eq!(got[1]["session_id"], SESSION, "{case}");
+    assert_eq!(got.len(), 2, "{label}: {got:#?}");
+    assert_eq!(got[1]["message"]["content"], "continue", "{label}");
+    assert_eq!(got[1]["session_id"], SESSION, "{label}");
 
-    assert!(private_files(&sandbox).is_empty(), "{case}: a copy is left");
+    assert!(
+        private_files(&sandbox).is_empty(),
+        "{label}: a copy is left"
+    );
     let mut told = vec![log, sandbox.fake_note("stderr")];
     told.extend(
         accounts
@@ -181,7 +206,7 @@ fn moved(
     );
     for text in told {
         for secret in SECRETS {
-            assert!(!text.contains(secret), "{case}: {secret} in {text}");
+            assert!(!text.contains(secret), "{label}: {secret} in {text}");
         }
     }
     sandbox
@@ -192,6 +217,14 @@ fn text(path: &Path) -> String {
 }
 
 const INLINE_TOOLS: &str = r#"{"mcpServers":{"inline":{"command":"inline"}}}"#;
+
+fn settings_and_tools(files: &Files) -> Vec<String> {
+    vec![
+        format!("--settings={}", text(&files.settings)),
+        "--mcp-config".into(),
+        text(&files.tools),
+    ]
+}
 
 /// The servers of the files and the inline value with these names, together.
 fn servers(names: &[&str]) -> Value {
@@ -207,13 +240,21 @@ fn servers(names: &[&str]) -> Value {
 }
 
 /// Every account is an added one here, so the next one has exactly what the first one had.
-fn check(args: impl Fn(&Files) -> Vec<String>, settings: &Value, servers: &Value) {
+fn check(args: impl Fn(&Files) -> Vec<String>, settings: &Value, tools: &[&str]) {
     for then in [Then::Kept, Then::Removed, Then::Replaced] {
-        let sandbox = moved(&["acctA", "acctB"], None, &args, then);
+        let case = Case {
+            accounts: &["acctA", "acctB"],
+            own: None,
+            then,
+            end: LIMIT,
+            middle: "limited",
+            tools,
+        };
+        let sandbox = moved(&case, &args);
         for account in ["acctA", "acctB"] {
             let got = loaded(&sandbox, account);
             assert_eq!(got["settings"], *settings, "{account} {then:?}");
-            assert_eq!(got["mcpServers"], *servers, "{account} {then:?}");
+            assert_eq!(got["mcpServers"], servers(tools), "{account} {then:?}");
         }
     }
 }
@@ -224,12 +265,12 @@ fn a_settings_file_reaches_the_next_account_as_it_was_at_the_start() {
     check(
         |files| vec!["--settings".into(), text(&files.settings)],
         &expected,
-        &servers(&[]),
+        &[],
     );
     check(
         |files| vec![format!("--settings={}", text(&files.settings))],
         &expected,
-        &servers(&[]),
+        &[],
     );
     // The last one counts.
     check(
@@ -241,7 +282,7 @@ fn a_settings_file_reaches_the_next_account_as_it_was_at_the_start() {
             ]
         },
         &expected,
-        &servers(&[]),
+        &[],
     );
 }
 
@@ -251,12 +292,12 @@ fn an_mcp_config_file_reaches_the_next_account_as_it_was_at_the_start() {
     check(
         |files| vec!["--mcp-config".into(), text(&files.tools)],
         &none,
-        &servers(&["docs"]),
+        &["docs"],
     );
     check(
         |files| vec![format!("--mcp-config={}", text(&files.tools))],
         &none,
-        &servers(&["docs"]),
+        &["docs"],
     );
     check(
         |files| {
@@ -268,7 +309,7 @@ fn an_mcp_config_file_reaches_the_next_account_as_it_was_at_the_start() {
             ]
         },
         &none,
-        &servers(&["docs", "inline", "search"]),
+        &["docs", "inline", "search"],
     );
     check(
         |files| {
@@ -279,7 +320,7 @@ fn an_mcp_config_file_reaches_the_next_account_as_it_was_at_the_start() {
             ]
         },
         &none,
-        &servers(&["docs", "search"]),
+        &["docs", "search"],
     );
 }
 
@@ -296,7 +337,7 @@ fn settings_and_mcp_config_files_reach_the_next_account_together() {
             ]
         },
         &settings_on(false),
-        &servers(&["docs", "search"]),
+        &["docs", "search"],
     );
 }
 
@@ -314,32 +355,84 @@ fn inline_settings_and_mcp_config_reach_the_next_account_as_they_are() {
             ]
         },
         &without_routes(settings_without_secrets()),
-        &servers(&["inline"]),
+        &["inline"],
     );
 }
 
 #[test]
 fn only_the_callers_own_account_keeps_the_routes_in_a_settings_file() {
-    let both = |files: &Files| {
-        vec![
-            format!("--settings={}", text(&files.settings)),
-            "--mcp-config".into(),
-            text(&files.tools),
-        ]
-    };
     for accounts in [&["acctA", "acctB"][..], &["acctA", "acctB", "acctC"]] {
         for own in accounts {
             for then in [Then::Kept, Then::Removed, Then::Replaced] {
-                let sandbox = moved(accounts, Some(own), both, then);
+                let case = Case {
+                    accounts,
+                    own: Some(own),
+                    then,
+                    end: LIMIT,
+                    middle: "limited",
+                    tools: &["docs"],
+                };
+                let sandbox = moved(&case, settings_and_tools);
                 for account in accounts {
                     let expected = json!({
                         "settings": settings_on(account == own),
                         "mcpServers": servers(&["docs"]),
                     });
-                    let case = format!("{account} of {accounts:?} own={own} {then:?}");
-                    assert_eq!(loaded(&sandbox, account), expected, "{case}");
+                    assert_eq!(loaded(&sandbox, account), expected, "{account}: {case:?}");
                 }
             }
+        }
+    }
+}
+
+/// An account without a sign-in is left as one at its limit is. It stays out of later starts, and only it does.
+#[test]
+fn a_signed_out_account_hands_its_launch_files_on_and_stays_out() {
+    let accounts = ["acctA", "acctB", "acctC"];
+    for then in [Then::Kept, Then::Removed, Then::Replaced] {
+        for (end, middle, signed_out) in [
+            (&[NO_CREDENTIAL][..], "limited", "acctA"),
+            (&[LOGIN_EXPIRED][..], "limited", "acctA"),
+            (LIMIT, "signed-out", "acctB"),
+            (LIMIT, "revoked", "acctB"),
+        ] {
+            let case = Case {
+                accounts: &accounts,
+                own: None,
+                then,
+                end,
+                middle,
+                tools: &["docs"],
+            };
+            let sandbox = moved(&case, settings_and_tools);
+            let expected =
+                json!({"settings": settings_on(false), "mcpServers": servers(&["docs"])});
+            for account in accounts {
+                assert_eq!(loaded(&sandbox, account), expected, "{account}: {case:?}");
+                let usage = sandbox.store().load(&AccountId::new(account));
+                assert_eq!(
+                    usage.signed_out_at.is_some(),
+                    account == signed_out,
+                    "{account}: {case:?}"
+                );
+            }
+            let log = sandbox.decision_log();
+            assert_eq!(
+                log.matches(" signed-out account=").count(),
+                1,
+                "{case:?}: {log}"
+            );
+            // The limit in the fixtures is over by now, so without this the next start could go there.
+            let limited = if signed_out == "acctA" {
+                "acctB"
+            } else {
+                "acctA"
+            };
+            let later = harness_switch::clock::now() + 3_600;
+            sandbox.seed(limited, &[], Some(later));
+            let next = sandbox.wrapper(&[]).args(["claude", "-p", "hi"]).output();
+            let next = next.expect("the next start").stdout;
+            assert!(next.starts_with(b"acct=acctC\n"), "{case:?}");
         }
     }
 }
