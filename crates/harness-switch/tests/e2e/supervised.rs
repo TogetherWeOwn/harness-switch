@@ -956,18 +956,21 @@ fn an_answer_reaches_only_a_question_the_cli_still_waits_on() {
 #[test]
 fn a_session_stays_when_no_other_account_can_start() {
     let sandbox = Sandbox::new("cannot-start");
-    sandbox.write_config(&["acctA", "acctB"]);
+    let [first, next] = ["ExamplePersonA", "ExamplePersonB"];
+    sandbox.write_config(&[first, next]);
     sandbox.set_script(
-        "acctA",
+        first,
         &[REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of),
     );
     let settings = sandbox.root.join("settings.json");
     std::fs::write(&settings, "{}").expect("settings");
     let mut command = sandbox.wrapper(&[]);
+    let errors = std::fs::File::create(sandbox.fake_dir.join("stderr")).expect("stderr");
     command
         .args(sandbox.stream_args())
         .arg("--settings")
-        .arg(&settings);
+        .arg(&settings)
+        .stderr(errors);
     let mut host = Host::start(command);
     host.send(&line_of(INITIALIZE));
     host.read_until_type("control_response");
@@ -976,12 +979,22 @@ fn a_session_stays_when_no_other_account_can_start() {
     host.read_until_type("result");
     assert!(result_text(&host.seen).starts_with("You've hit your weekly limit"));
 
-    std::fs::remove_file(sandbox.fake_dir.join("acctA.script")).expect("lift the limit");
+    std::fs::remove_file(sandbox.fake_dir.join(format!("{first}.script"))).expect("lift the limit");
     host.send(&user_message("Reply with just: two"));
     host.read_until_type("result");
     let (lines, status) = host.finish();
-    assert_eq!(result_text(&lines), "ok from acctA");
+    assert_eq!(result_text(&lines), format!("ok from {first}"));
     assert_eq!(status.code(), Some(0));
+
+    let stderr = sandbox.fake_note("stderr");
+    assert!(
+        stderr.contains("`--settings` must be a JSON object, inline or in a readable file"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("ExamplePerson"), "{stderr}");
+    let log = sandbox.decision_log();
+    let skipped = format!("switch-skipped account={next} reason=cannot-start");
+    assert!(log.contains(&skipped), "{log}");
 }
 
 #[test]
