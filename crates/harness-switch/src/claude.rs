@@ -505,10 +505,7 @@ fn is_rejected(status: &Option<String>) -> bool {
 fn window_of(utilization: Option<f64>, resets_at: Option<i64>, rejected: bool) -> Option<Window> {
     let resets_at = resets_at?;
     let used = utilization.or(rejected.then_some(1.0))?;
-    Some(Window {
-        used: used.clamp(0.0, 1.0),
-        resets_at,
-    })
+    Some(Window::new(used.clamp(0.0, 1.0), resets_at))
 }
 
 impl RateLimitInfo {
@@ -553,13 +550,7 @@ impl RateLimitInfo {
             return None;
         }
         let resets_at = self.blocked_until()?;
-        Some((
-            name.clone(),
-            Window {
-                used: 1.0,
-                resets_at,
-            },
-        ))
+        Some((name.clone(), Window::new(1.0, resets_at)))
     }
 }
 
@@ -868,7 +859,7 @@ mod tests {
     }
 
     fn window(used: f64, resets_at: i64) -> Window {
-        Window { used, resets_at }
+        Window::new(used, resets_at)
     }
 
     #[test]

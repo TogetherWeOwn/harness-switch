@@ -30,7 +30,7 @@ fn seed(
             .iter()
             .map(|&(name, used, resets_in)| {
                 let resets_at = now + resets_in;
-                (name.to_owned(), Window { used, resets_at })
+                (name.to_owned(), Window::new(used, resets_at))
             })
             .collect(),
         blocked_until: blocked_until.map(|wait| now + wait),
@@ -251,14 +251,7 @@ fn status_lists_accounts_and_marks_the_next_one() {
         .update(
             &harness_switch::usage::AccountId::new("acctA"),
             UsageUpdate {
-                windows: [(
-                    "five_hour".to_owned(),
-                    Window {
-                        used: 0.6,
-                        resets_at: now + 5000,
-                    },
-                )]
-                .into(),
+                windows: [("five_hour".to_owned(), Window::new(0.6, now + 5000))].into(),
                 blocked_until: None,
             },
             now,

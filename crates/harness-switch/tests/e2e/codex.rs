@@ -284,3 +284,195 @@ fn app_server_shows_the_pool_and_when_every_account_is_out_the_soonest_reset() {
     assert_eq!(format!("{}\n", lines.join("\n")), expected);
     assert_eq!(sandbox.usage_of("acctA").blocked_until, Some(FAR_RESET));
 }
+
+/// Codex 0.179.0's answer to `account/rateLimits/read` on a plan with no 5-hour window.
+const WEEKLY_ONLY: &str = include_str!("../fixtures/codex_rate_limits_response_weekly_only.json");
+const HOUR: i64 = 3_600;
+const DAY: i64 = 24 * HOUR;
+const FIVE_HOURS: i64 = 300;
+const WEEK: i64 = 10_080;
+const THIRTY_DAYS: i64 = 43_200;
+
+/// Used percent, length in minutes and seconds until the reset.
+type Reading = (i64, i64, i64);
+
+fn answer(primary: Reading, secondary: Option<Reading>) -> String {
+    let window = |(used, minutes, resets_in): Reading| {
+        serde_json::json!({
+            "usedPercent": used,
+            "windowDurationMins": minutes,
+            "resetsAt": harness_switch::clock::now() + resets_in,
+        })
+    };
+    let mut line: serde_json::Value = serde_json::from_str(WEEKLY_ONLY).expect("fixture");
+    let result = &mut line["result"];
+    for snapshot in ["/rateLimits", "/rateLimitsByLimitId/codex"] {
+        let snapshot = result.pointer_mut(snapshot).expect("snapshot");
+        snapshot["primary"] = window(primary);
+        snapshot["secondary"] = secondary.map_or(serde_json::Value::Null, window);
+    }
+    line.to_string()
+}
+
+/// Runs a session that gets `line` from Codex on `account`, with both accounts in the pool, and returns what the host
+/// saw of it.
+fn session_on(sandbox: &Sandbox, account: &str, line: String) -> serde_json::Value {
+    sandbox.set_script(account, &[line]);
+    let config = fs::read_to_string(&sandbox.config).expect("config");
+    sandbox.write_raw_config(&format!(
+        "{config}[codex.accounts.{account}]\npriority = -1\n"
+    ));
+    let lines = run_app_server(sandbox, &[]);
+    sandbox.write_raw_config(&config);
+    let seen = lines.iter().find(|line| line.contains("rateLimits"));
+    serde_json::from_str(seen.expect("a usage line")).expect("json")
+}
+
+fn next_start(sandbox: &Sandbox) -> String {
+    let output = sandbox
+        .wrapper(&[])
+        .args(["codex", "exec", "hi"])
+        .output()
+        .expect("run wrapper");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first = stdout.lines().next().unwrap_or_default();
+    first.strip_prefix("acct=").unwrap_or_default().to_owned()
+}
+
+#[test]
+fn the_length_codex_reports_decides_which_window_is_the_deadline() {
+    for (why, a, b, expected) in [
+        (
+            "the week that resets first is spent first",
+            ((10, WEEK, 6 * DAY), None),
+            ((50, WEEK, DAY), None),
+            "acctB",
+        ),
+        (
+            "a nearly full week is still spent before it resets",
+            ((96, WEEK, DAY), None),
+            ((50, WEEK, 6 * DAY), None),
+            "acctA",
+        ),
+        (
+            "a week counts the same in either place",
+            ((10, FIVE_HOURS, HOUR), Some((10, WEEK, 6 * DAY))),
+            ((50, WEEK, DAY), None),
+            "acctB",
+        ),
+        (
+            "a nearly full 5-hour window sends a new session elsewhere",
+            ((97, FIVE_HOURS, HOUR), Some((10, WEEK, DAY))),
+            ((50, WEEK, 6 * DAY), None),
+            "acctB",
+        ),
+        (
+            "a free plan's 30 days are lost at their reset too",
+            ((96, THIRTY_DAYS, DAY), None),
+            ((10, WEEK, 6 * DAY), None),
+            "acctA",
+        ),
+    ] {
+        let sandbox = sandbox("window-length");
+        session_on(&sandbox, "acctA", answer(a.0, a.1));
+        session_on(&sandbox, "acctB", answer(b.0, b.1));
+        assert_eq!(next_start(&sandbox), expected, "{why}");
+    }
+}
+
+#[test]
+fn status_shows_a_week_reported_alone_as_the_deadline_and_not_as_a_short_window() {
+    let sandbox = sandbox("weekly-status");
+    session_on(&sandbox, "acctA", answer((10, WEEK, 6 * DAY), None));
+    let output = sandbox
+        .wrapper(&[])
+        .args(["status", "codex", "--json"])
+        .output()
+        .expect("run status");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status JSON");
+    let account = &json["clis"][0]["accounts"][0];
+    assert_eq!(account["windows"][0]["name"], "primary");
+    assert_eq!(account["deadline"], account["windows"][0]["resets_at"]);
+    assert_eq!(account["priming"]["short_window"], "unknown");
+}
+
+fn write_record_without_lengths(sandbox: &Sandbox, account: &str, used: f64, resets_in: i64) {
+    let now = harness_switch::clock::now();
+    let file = sandbox
+        .store()
+        .file(&harness_switch::usage::AccountId::new(account));
+    fs::create_dir_all(file.parent().expect("state folder")).expect("state folder");
+    let resets_at = now + resets_in;
+    fs::write(
+        file,
+        format!(
+            r#"{{"windows":{{"primary":{{"used":{used},"resets_at":{resets_at}}}}},"blocked_until":null,"updated_at":{now}}}"#
+        ),
+    )
+    .expect("record");
+}
+
+#[test]
+fn a_record_from_before_lengths_were_kept_counts_as_a_week_when_five_hours_cannot_hold_it() {
+    let sandbox = sandbox("old-record");
+    write_record_without_lengths(&sandbox, "acctA", 0.1, 6 * DAY);
+    write_record_without_lengths(&sandbox, "acctB", 0.5, DAY);
+    assert_eq!(next_start(&sandbox), "acctB");
+    session_on(&sandbox, "acctA", answer((10, WEEK, 6 * DAY), None));
+    assert_eq!(
+        next_start(&sandbox),
+        "acctB",
+        "a new reading of one account does not push the other one back"
+    );
+}
+
+#[test]
+fn the_next_reading_corrects_a_record_from_before_lengths_were_kept() {
+    let sandbox = sandbox("old-record-corrected");
+    write_record_without_lengths(&sandbox, "acctA", 0.96, 2 * HOUR);
+    write_record_without_lengths(&sandbox, "acctB", 0.5, 6 * DAY);
+    assert_eq!(
+        next_start(&sandbox),
+        "acctB",
+        "two hours fit in a 5-hour window"
+    );
+    session_on(&sandbox, "acctA", answer((96, WEEK, 2 * HOUR), None));
+    assert_eq!(next_start(&sandbox), "acctA");
+}
+
+#[test]
+fn a_week_that_codex_reports_in_another_place_replaces_the_earlier_reading() {
+    let sandbox = sandbox("window-moved");
+    let both = answer((10, FIVE_HOURS, HOUR), Some((60, WEEK, DAY)));
+    session_on(&sandbox, "acctA", both);
+    session_on(&sandbox, "acctA", answer((10, WEEK, 6 * DAY), None));
+    session_on(&sandbox, "acctB", answer((50, WEEK, 3 * DAY), None));
+    assert_eq!(next_start(&sandbox), "acctB");
+}
+
+#[test]
+fn the_pool_averages_windows_of_one_length_wherever_codex_puts_them() {
+    let sandbox = sandbox("pool-by-length");
+    let both = || answer((80, FIVE_HOURS, HOUR), Some((20, WEEK, 3 * DAY)));
+    session_on(&sandbox, "acctB", both());
+    let seen = session_on(&sandbox, "acctA", answer((40, WEEK, 6 * DAY), None));
+    let week = &sandbox.usage_of("acctB").windows["secondary"];
+    for snapshot in ["/rateLimits", "/rateLimitsByLimitId/codex"] {
+        let snapshot = seen["result"].pointer(snapshot).expect("snapshot");
+        assert_eq!(
+            snapshot["primary"],
+            serde_json::json!({
+                "usedPercent": 30,
+                "windowDurationMins": WEEK,
+                "resetsAt": week.resets_at,
+            })
+        );
+        assert_eq!(snapshot["secondary"], serde_json::Value::Null);
+    }
+
+    let seen = session_on(&sandbox, "acctB", both());
+    let snapshot = &seen["result"]["rateLimits"];
+    assert_eq!(snapshot["primary"]["usedPercent"], 80);
+    assert_eq!(snapshot["primary"]["windowDurationMins"], FIVE_HOURS);
+    assert_eq!(snapshot["secondary"]["usedPercent"], 30);
+}
