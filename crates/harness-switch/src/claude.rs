@@ -40,11 +40,11 @@ pub static ADAPTER: Adapter = Adapter {
     login_args: &["auth", "login"],
     account_free,
     supervise,
+    session_id_arg,
     classify,
     rewrite,
     switching: Some(Switching {
         moves: |_| true,
-        session_id_arg,
         continues,
         forks: |args| args.iter().any(|arg| arg == "--fork-session"),
         resume_args,

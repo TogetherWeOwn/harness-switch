@@ -10,7 +10,7 @@ No. The wrapper opens no sockets and no connections. Only the official CLI talks
 
 ## Which CLIs does it support?
 
-Claude Code, Codex and Antigravity (`agy`). Muse and Devin are planned. Claude Code and Antigravity switch a running session on a limit; Codex picks its account at launch and records usage, with no mid-session switch ([why](../../README.md#harness-switch)).
+Claude Code, Codex and Antigravity (`agy`). Muse and Devin are planned. Claude Code and Antigravity switch a running session on a limit; Codex picks its account at launch, goes back to it for `codex exec resume <id>`, and records usage, with no mid-session switch ([why](../../README.md#harness-switch)).
 
 ## How do I add Antigravity accounts?
 

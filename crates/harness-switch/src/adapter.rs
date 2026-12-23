@@ -183,7 +183,6 @@ impl Replay {
 pub struct Switching {
     /// Whether this start can move to another account. One that cannot is observed instead.
     pub moves: fn(&[OsString]) -> bool,
-    pub session_id_arg: fn(&[OsString]) -> Option<String>,
     /// Whether a start continues an earlier conversation, with or without naming its session id.
     pub continues: fn(&[OsString]) -> bool,
     /// Whether a start runs on a copy of the session it names, so only the CLI's own lines name the one that runs.
@@ -260,6 +259,8 @@ pub struct Adapter {
     pub account_free: fn(&[OsString]) -> bool,
     /// Whether this invocation's stdout is a JSON-lines stream that `classify` can read.
     pub supervise: fn(&[OsString]) -> bool,
+    /// The id of the session a start goes on with, when its arguments name one.
+    pub session_id_arg: fn(&[OsString]) -> Option<String>,
     pub classify: fn(&[u8]) -> Signal,
     /// Fills a stdout line's usage numbers and reset times with the pool's, keeping the CLI's own shape. `None` keeps
     /// the line as it is.

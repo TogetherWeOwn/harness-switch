@@ -1,5 +1,8 @@
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
+
+use harness_switch::sessions::Sessions;
 
 use crate::sandbox::{Host, Sandbox};
 
@@ -9,6 +12,8 @@ const UPDATED: &str = include_str!("../fixtures/codex_rate_limits_updated.json")
 const REACHED: &str = include_str!("../fixtures/codex_rate_limits_reached.json");
 const INITIALIZE: &str =
     r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"t","version":"0"}}}"#;
+/// The session the stub names in `exec --json`.
+const THREAD: &str = "01a2a402-0000-7000-8000-000000000001";
 const TURN_START: &str = r#"{"id":2,"method":"turn/start","params":{"threadId":"t","input":[]}}"#;
 
 fn sandbox(name: &str) -> Sandbox {
@@ -124,6 +129,90 @@ fn exec_json_limit_has_no_reset_time_so_the_account_waits_a_short_while() {
         .expect("the limit blocks the account");
     assert!((before + 3600..=after + 3600).contains(&until), "{until}");
     assert_eq!(sandbox.usage_of("acctB").blocked_until, None);
+}
+
+/// The account `codex <args>` ran on.
+fn account_of(sandbox: &Sandbox, args: &[&str]) -> String {
+    let output = sandbox
+        .wrapper(&[])
+        .arg("codex")
+        .args(args)
+        .output()
+        .expect("run wrapper");
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let named = |account: &&str| {
+        printed.starts_with(&format!("acct={account}\n"))
+            || output.stdout == written_by(sandbox, account)
+    };
+    let account = ["acctA", "acctB"].into_iter().find(named);
+    for account in ["acctA", "acctB"] {
+        let _ = fs::remove_file(sandbox.fake_dir.join(format!("{account}.out")));
+    }
+    account.expect("one account's output").to_owned()
+}
+
+#[test]
+fn a_resumed_exec_session_stays_on_its_account_until_that_account_is_out() {
+    let sandbox = sandbox("exec-resume");
+    assert_eq!(account_of(&sandbox, &["exec", "--json", "hi"]), "acctA");
+    sandbox.seed("acctA", &[("primary", 0.5, FAR_WEEK)], None);
+    sandbox.seed("acctB", &[("primary", 0.1, FAR_RESET)], None);
+
+    assert_eq!(account_of(&sandbox, &["exec", "new work"]), "acctB");
+    for resume in [
+        &["exec", "resume", THREAD, "--json", "more"][..],
+        &["exec", "resume", THREAD, "more"],
+        &["resume", THREAD],
+    ] {
+        assert_eq!(account_of(&sandbox, resume), "acctA", "{resume:?}");
+    }
+    let log = sandbox.decision_log();
+    let stays = format!("stay account=acctA session={THREAD}");
+    assert_eq!(log.matches(&stays).count(), 3, "{log}");
+    assert!(log.contains("best-new=acctB"), "{log}");
+
+    sandbox.set_behavior("acctA", "limited");
+    let resume = ["exec", "resume", THREAD, "--json", "more"];
+    assert_eq!(account_of(&sandbox, &resume), "acctA");
+    assert_eq!(account_of(&sandbox, &resume), "acctB");
+    assert!(
+        sandbox
+            .decision_log()
+            .contains("pick account=acctB reason=account-spent"),
+        "{}",
+        sandbox.decision_log()
+    );
+    let binding = Sessions::new(&sandbox.state, "codex").get(THREAD);
+    assert_eq!(binding.expect("bound").account.as_str(), "acctB");
+}
+
+#[test]
+fn an_exec_session_counts_as_active_until_its_run_ends() {
+    let sandbox = sandbox("exec-active");
+    sandbox.set_behavior("acctA", "busy");
+    let mut run = sandbox
+        .wrapper(&[])
+        .args(["codex", "exec", "--json", "hi"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start wrapper");
+    let binding = sandbox
+        .state
+        .join("codex-sessions")
+        .join(format!("{THREAD}.json"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !binding.exists() {
+        assert!(std::time::Instant::now() < deadline, "bound at its start");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fs::remove_file(&binding).expect("a cleanup takes the binding of a long run");
+    sandbox.set_behavior("acctA", "ok");
+    let mut printed = Vec::new();
+    let mut stdout = run.stdout.take().expect("stdout");
+    stdout.read_to_end(&mut printed).expect("read the run");
+    assert_eq!(run.wait().expect("wait").code(), Some(0));
+    assert!(printed.ends_with(b"tail"));
+    assert!(binding.exists());
 }
 
 #[test]
