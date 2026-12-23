@@ -318,20 +318,20 @@ fn help_and_version_answer_without_a_cli() {
 
 #[test]
 fn the_updater_runs_with_the_callers_own_config_and_picks_no_account() {
-    let sandbox = Sandbox::new("update");
-    sandbox.write_config(&["acctA", "acctB"]);
-    let output = sandbox
-        .wrapper(&[])
-        .env("CLAUDE_CONFIG_DIR", sandbox.root.join("callers"))
-        .args(["claude", "update"])
-        .output()
-        .expect("run wrapper");
-    assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=callers\n"));
-    assert!(
-        sandbox.decision_log().is_empty(),
-        "{}",
-        sandbox.decision_log()
-    );
+    for (cli, home) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
+        let sandbox = Sandbox::for_cli("update", cli);
+        sandbox.write_config(&["acctA", "acctB"]);
+        let output = sandbox
+            .wrapper(&[])
+            .env(home, sandbox.root.join("callers"))
+            .args([cli, "update"])
+            .output()
+            .expect("run wrapper");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.starts_with("acct=callers\n"), "{cli}: {stdout}");
+        let log = sandbox.decision_log();
+        assert!(log.is_empty(), "{cli}: {log}");
+    }
 }
 
 #[test]
