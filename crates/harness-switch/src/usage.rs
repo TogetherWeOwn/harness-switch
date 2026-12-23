@@ -122,6 +122,32 @@ pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     }
 }
 
+/// Codex's readings of one window give resets up to 13 seconds apart. Two windows reset hours apart.
+const SAME_RESET: i64 = 600;
+
+/// Whether a block until `until` waited for a window that is not in `windows`, all the account has. With an hour or less to
+/// go it can also be the guess of [`block_end`], which is no window's reset.
+fn waited_for_a_gone_window(until: i64, windows: &BTreeMap<String, Window>, now: i64) -> bool {
+    until - now > UNKNOWN_RESET_WAIT
+        && windows
+            .values()
+            .all(|window| (window.resets_at - until).abs() > SAME_RESET)
+}
+
+/// Puts `full`, every window the account has, in place of the recorded ones.
+pub fn replace(usage: Usage, full: UsageUpdate, confirmed_usable: bool, now: i64) -> Usage {
+    let block = usage.blocked_until.filter(|&until| {
+        let over = confirmed_usable && waited_for_a_gone_window(until, &full.windows, now);
+        until > now && !over
+    });
+    Usage {
+        blocked_until: full.blocked_until.or(block),
+        windows: full.windows,
+        updated_at: now,
+        ..usage
+    }
+}
+
 const UNKNOWN_RESET_WAIT: i64 = 3600;
 
 /// When a limit lifts: the reset time the CLI reported, else the latest reset among windows that are full,

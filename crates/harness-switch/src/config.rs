@@ -75,7 +75,8 @@ pub struct CliSection {
     /// Seconds a session stays on its account after its last activity (default 3600, Claude Code's
     /// prompt-cache lifetime on a subscription). 0 re-picks on every launch.
     pub sticky_seconds: Option<i64>,
-    /// A new session avoids an account whose short window is at least this full (0..=1, default 0.95).
+    /// A new session avoids an account whose short window is at least this full (0..=1, default 0.95). For Codex, and
+    /// for Antigravity except `agy acp`, the weekly window counts too.
     pub new_session_max_used: Option<f64>,
     /// Session starts per account per minute before new ones prefer another account (default 4, 0 = off).
     pub storm_starts_per_minute: Option<u32>,
@@ -234,6 +235,8 @@ pub fn resolve(
         new_session_max_used: section
             .and_then(|s| s.new_session_max_used)
             .unwrap_or(defaults.new_session_max_used),
+        // `status` ranks with this one. A launch sets its own, by its arguments.
+        needs_week_room: adapter.switching.is_none(),
         storm_starts_per_minute: section
             .and_then(|s| s.storm_starts_per_minute)
             .unwrap_or(defaults.storm_starts_per_minute),

@@ -21,6 +21,8 @@ pub struct Report {
     pub strategy: &'static str,
     pub sticky_seconds: i64,
     pub new_session_max_used_percent: f64,
+    #[serde(skip)]
+    pub needs_week_room: bool,
     pub storm_starts_per_minute: u32,
     pub prime_idle_windows: bool,
     pub next: Option<Next>,
@@ -155,6 +157,7 @@ pub fn report(
         strategy: setup.rules.strategy.name(),
         sticky_seconds: setup.sticky_seconds,
         new_session_max_used_percent: percent(setup.rules.new_session_max_used),
+        needs_week_room: setup.rules.needs_week_room,
         storm_starts_per_minute: setup.rules.storm_starts_per_minute,
         prime_idle_windows: setup.rules.prime_idle_windows,
         next: next.map(|(index, reason)| Next {
@@ -294,11 +297,16 @@ pub fn table(report: &Report) -> String {
         })
         .collect();
     let mut text = format!(
-        "{} (binary: {}; strategy: {}; sessions stay {}s; new sessions avoid short windows at {:.0}% or more; {} starts per account per minute; priming idle short windows: {})\n",
+        "{} (binary: {}; strategy: {}; sessions stay {}s; new sessions avoid {} at {:.0}% or more; {} starts per account per minute; priming idle short windows: {})\n",
         report.cli,
         report.binary,
         report.strategy,
         report.sticky_seconds,
+        if report.needs_week_room {
+            "short and weekly windows"
+        } else {
+            "short windows"
+        },
         report.new_session_max_used_percent,
         match report.storm_starts_per_minute {
             0 => "no limit on".to_owned(),

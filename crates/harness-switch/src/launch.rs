@@ -245,6 +245,9 @@ pub fn launch(
         return run_in_place(Command::new(&setup.binary).args(&args), setup);
     }
     refresh::stale(adapter, setup, store);
+    let mut setup = setup.clone();
+    setup.rules.needs_week_room = adapter.needs_week_room(&args);
+    let setup = &setup;
     let model = adapter::model_arg(&args);
     let Some(mut picked) = choose(
         setup,

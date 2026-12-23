@@ -469,7 +469,11 @@ const THIRTY_DAYS: i64 = 43_200;
 /// Used percent, length in minutes and seconds until the reset.
 type Reading = (i64, i64, i64);
 
-fn answer(primary: Reading, secondary: Option<Reading>) -> String {
+fn put_windows(
+    snapshot: &mut serde_json::Value,
+    primary: Option<Reading>,
+    secondary: Option<Reading>,
+) {
     let window = |(used, minutes, resets_in): Reading| {
         serde_json::json!({
             "usedPercent": used,
@@ -477,28 +481,44 @@ fn answer(primary: Reading, secondary: Option<Reading>) -> String {
             "resetsAt": harness_switch::clock::now() + resets_in,
         })
     };
+    snapshot["primary"] = primary.map_or(serde_json::Value::Null, window);
+    snapshot["secondary"] = secondary.map_or(serde_json::Value::Null, window);
+}
+
+fn answer(primary: Reading, secondary: Option<Reading>) -> String {
     let mut line: serde_json::Value = serde_json::from_str(WEEKLY_ONLY).expect("fixture");
     let result = &mut line["result"];
     for snapshot in ["/rateLimits", "/rateLimitsByLimitId/codex"] {
         let snapshot = result.pointer_mut(snapshot).expect("snapshot");
-        snapshot["primary"] = window(primary);
-        snapshot["secondary"] = secondary.map_or(serde_json::Value::Null, window);
+        put_windows(snapshot, Some(primary), secondary);
     }
+    line.to_string()
+}
+
+/// An `account/rateLimits/updated` notification, which can leave out windows that still apply.
+fn update(primary: Option<Reading>, secondary: Option<Reading>) -> String {
+    let mut line: serde_json::Value = serde_json::from_str(UPDATED).expect("fixture");
+    put_windows(&mut line["params"]["rateLimits"], primary, secondary);
     line.to_string()
 }
 
 /// Runs a session that gets `line` from Codex on `account`, with both accounts in the pool, and returns what the host
 /// saw of it.
 fn session_on(sandbox: &Sandbox, account: &str, line: String) -> serde_json::Value {
-    sandbox.set_script(account, &[line]);
+    let lines = app_server_prints(sandbox, account, &[line]);
+    let seen = lines.iter().find(|line| line.contains("rateLimits"));
+    serde_json::from_str(seen.expect("a usage line")).expect("json")
+}
+
+fn app_server_prints(sandbox: &Sandbox, account: &str, lines: &[String]) -> Vec<String> {
+    sandbox.set_script(account, lines);
     let config = fs::read_to_string(&sandbox.config).expect("config");
     sandbox.write_raw_config(&format!(
         "{config}[codex.accounts.{account}]\npriority = -1\n"
     ));
-    let lines = run_app_server(sandbox, &[]);
+    let seen = run_app_server(sandbox, &[]);
     sandbox.write_raw_config(&config);
-    let seen = lines.iter().find(|line| line.contains("rateLimits"));
-    serde_json::from_str(seen.expect("a usage line")).expect("json")
+    seen
 }
 
 fn next_start(sandbox: &Sandbox) -> String {
@@ -522,8 +542,8 @@ fn the_length_codex_reports_decides_which_window_is_the_deadline() {
             "acctB",
         ),
         (
-            "a nearly full week is still spent before it resets",
-            ((96, WEEK, DAY), None),
+            "a well-used week is still spent before it resets",
+            ((90, WEEK, DAY), None),
             ((50, WEEK, 6 * DAY), None),
             "acctA",
         ),
@@ -541,7 +561,7 @@ fn the_length_codex_reports_decides_which_window_is_the_deadline() {
         ),
         (
             "a free plan's 30 days are lost at their reset too",
-            ((96, THIRTY_DAYS, DAY), None),
+            ((90, THIRTY_DAYS, DAY), None),
             ((10, WEEK, 6 * DAY), None),
             "acctA",
         ),
@@ -550,6 +570,19 @@ fn the_length_codex_reports_decides_which_window_is_the_deadline() {
         session_on(&sandbox, "acctA", answer(a.0, a.1));
         session_on(&sandbox, "acctB", answer(b.0, b.1));
         assert_eq!(next_start(&sandbox), expected, "{why}");
+    }
+}
+
+#[test]
+fn a_week_that_is_95_percent_used_takes_no_new_session_but_keeps_the_ones_it_has() {
+    for (used, new) in [(94, "acctA"), (95, "acctB")] {
+        let sandbox = sandbox("nearly-used-up");
+        assert_eq!(account_of(&sandbox, &["exec", "--json", "hi"]), "acctA");
+        session_on(&sandbox, "acctB", answer((50, WEEK, 6 * DAY), None));
+        session_on(&sandbox, "acctA", answer((used, WEEK, DAY), None));
+        assert_eq!(account_of(&sandbox, &["exec", "new work"]), new, "{used}%");
+        let resume = ["exec", "resume", THREAD, "more"];
+        assert_eq!(account_of(&sandbox, &resume), "acctA", "{used}%");
     }
 }
 
@@ -602,14 +635,14 @@ fn a_record_from_before_lengths_were_kept_counts_as_a_week_when_five_hours_canno
 #[test]
 fn the_next_reading_corrects_a_record_from_before_lengths_were_kept() {
     let sandbox = sandbox("old-record-corrected");
-    write_record_without_lengths(&sandbox, "acctA", 0.96, 2 * HOUR);
+    write_record_without_lengths(&sandbox, "acctA", 0.9, 2 * HOUR);
     write_record_without_lengths(&sandbox, "acctB", 0.5, 6 * DAY);
     assert_eq!(
         next_start(&sandbox),
         "acctB",
         "two hours fit in a 5-hour window"
     );
-    session_on(&sandbox, "acctA", answer((96, WEEK, 2 * HOUR), None));
+    session_on(&sandbox, "acctA", answer((90, WEEK, 2 * HOUR), None));
     assert_eq!(next_start(&sandbox), "acctA");
 }
 
@@ -648,4 +681,137 @@ fn the_pool_averages_windows_of_one_length_wherever_codex_puts_them() {
     assert_eq!(snapshot["primary"]["usedPercent"], 80);
     assert_eq!(snapshot["primary"]["windowDurationMins"], FIVE_HOURS);
     assert_eq!(snapshot["secondary"]["usedPercent"], 30);
+}
+
+const LIMIT_ERROR: &str = include_str!("../fixtures/codex_error_usage_limit.json");
+const SPENT_WEEK: Reading = (100, WEEK, 4 * DAY);
+const FREE_PLAN: Reading = (10, THIRTY_DAYS, 3 * DAY);
+
+fn next_start_after(sandbox: &Sandbox, lines: &[String]) -> String {
+    let resets_last = (50, WEEK, 5 * DAY);
+    session_on(sandbox, "acctB", answer(resets_last, None));
+    app_server_prints(sandbox, "acctA", lines);
+    next_start(sandbox)
+}
+
+#[test]
+fn a_full_reading_ends_what_the_old_plan_left_behind() {
+    let both = answer((10, FIVE_HOURS, HOUR), Some(SPENT_WEEK));
+    let limit = LIMIT_ERROR.trim_end().to_owned();
+    for (why, lines) in [
+        ("a spent week", vec![both, answer(FREE_PLAN, None)]),
+        (
+            "a week whose limit was hit",
+            vec![
+                update(Some(SPENT_WEEK), None),
+                limit.clone(),
+                answer(FREE_PLAN, None),
+            ],
+        ),
+        (
+            "the same, when an update names the new window first",
+            vec![
+                update(Some(SPENT_WEEK), None),
+                limit,
+                update(Some(FREE_PLAN), None),
+                answer(FREE_PLAN, None),
+            ],
+        ),
+    ] {
+        let sandbox = sandbox("plan-change");
+        assert_eq!(next_start_after(&sandbox, &lines), "acctA", "{why}");
+        let usage = sandbox.usage_of("acctA");
+        assert_eq!(usage.windows.len(), 1, "{why}: {usage:?}");
+        assert_eq!(usage.blocked_until, None, "{why}");
+    }
+}
+
+#[test]
+fn a_resumed_session_leaves_its_spent_account_until_a_full_reading_ends_the_old_week() {
+    let sandbox = sandbox("plan-change-resumed");
+    let config = fs::read_to_string(&sandbox.config).expect("config");
+    sandbox.write_raw_config(&format!("{config}storm_starts_per_minute = 0\n"));
+    let resume = |session: &str| account_of(&sandbox, &["exec", "resume", session, "more"]);
+    let sessions = [1, 2, 3].map(|n| format!("01a2a402-0000-7000-8000-00000000000{n}"));
+    for session in &sessions {
+        assert_eq!(resume(session), "acctA");
+    }
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["codex", "app-server"]);
+    let mut on_a = Host::start(command);
+    let mut reports = |lines: &[String]| {
+        sandbox.set_script("acctA", lines);
+        on_a.send(TURN_START);
+        on_a.read_until("turn/completed", |line| line.contains("turn/completed"));
+    };
+    let [at_limit, after_update, after_reading] = &sessions;
+
+    let limit = LIMIT_ERROR.trim_end().to_owned();
+    reports(&[update(Some(SPENT_WEEK), None), limit]);
+    assert_eq!(resume(at_limit), "acctB");
+    reports(&[update(Some(FREE_PLAN), None)]);
+    assert_eq!(resume(after_update), "acctB");
+    reports(&[answer(FREE_PLAN, None)]);
+    assert_eq!(resume(after_reading), "acctA");
+    assert_eq!(account_of(&sandbox, &["exec", "new work"]), "acctA");
+    assert_eq!(resume(at_limit), "acctB", "it stays where it went");
+}
+
+#[test]
+fn a_limit_on_the_new_plan_lasts_until_the_new_window_resets() {
+    let sandbox = sandbox("plan-change-limited");
+    let reached = answer((100, THIRTY_DAYS, 3 * DAY), None).replace(
+        r#""rateLimitReachedType":null"#,
+        r#""rateLimitReachedType":"rate_limit_reached""#,
+    );
+    let both = answer((10, FIVE_HOURS, HOUR), Some(SPENT_WEEK));
+    assert_eq!(next_start_after(&sandbox, &[both, reached]), "acctB");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(
+        usage.blocked_until,
+        Some(usage.windows["primary"].resets_at)
+    );
+}
+
+#[test]
+fn a_spent_week_holds_until_a_full_reading_says_it_is_gone() {
+    let both = answer((10, FIVE_HOURS, HOUR), Some(SPENT_WEEK));
+    let limit = LIMIT_ERROR.trim_end().to_owned();
+    let spent = update(Some(SPENT_WEEK), None);
+    let mut empty: serde_json::Value = serde_json::from_str(WEEKLY_ONLY).expect("fixture");
+    put_windows(&mut empty["result"]["rateLimits"], None, None);
+    let empty = empty.to_string();
+    let unconfirmed = answer(FREE_PLAN, None).replace(
+        r#""ordinaryUsageAllowed":true"#,
+        r#""ordinaryUsageAllowed":null"#,
+    );
+    for (why, lines) in [
+        (
+            "updates leave windows out",
+            vec![
+                both.clone(),
+                update(None, None),
+                update(Some((11, FIVE_HOURS, HOUR)), None),
+            ],
+        ),
+        ("an answer can name no window", vec![both, empty]),
+        (
+            "Codex does not say that the account can be used",
+            vec![spent.clone(), limit.clone(), unconfirmed],
+        ),
+        (
+            "an answer from before the limit can come in after it, with a reset that is some seconds off",
+            vec![spent, limit.clone(), answer((90, WEEK, 4 * DAY + 13), None)],
+        ),
+        (
+            "the same, when no window says how long the limit lasts",
+            vec![limit, answer((90, WEEK, 4 * DAY), None)],
+        ),
+    ] {
+        let sandbox = sandbox("still-spent");
+        assert_eq!(next_start_after(&sandbox, &lines), "acctB", "{why}");
+        let usage = sandbox.usage_of("acctA");
+        let full = usage.windows.values().any(|window| window.used >= 1.0);
+        assert!(full || usage.blocked_until.is_some(), "{why}: {usage:?}");
+    }
 }
