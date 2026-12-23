@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::io::Write;
 use std::process::{Output, Stdio};
 
 use harness_switch::usage::{AccountId, UsageUpdate, Window};
@@ -11,6 +13,23 @@ use crate::sandbox::Sandbox;
 const FAR_RESET: i64 = 4_102_444_800;
 const FAR_WEEK: i64 = 4_103_049_600;
 const USAGE: &str = include_str!("../fixtures/antigravity_usage.json");
+
+/// `run` with this on its stdin.
+#[cfg(target_os = "linux")]
+fn run_piped(sandbox: &Sandbox, args: &[&str], piped: &[u8]) -> Output {
+    let mut wrapper = sandbox
+        .wrapper(&[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args(args)
+        .spawn()
+        .expect("run wrapper");
+    let mut stdin = wrapper.stdin.take().expect("stdin");
+    stdin.write_all(piped).expect("pipe the input");
+    drop(stdin);
+    wrapper.wait_with_output().expect("output")
+}
 
 fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
     sandbox
@@ -87,17 +106,31 @@ const CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
 #[cfg(target_os = "linux")]
 const LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
 
+/// What is piped into a print run is no request, also when it looks like the setup of `agy acp`. Here one id comes twice,
+/// and the last line has a byte that is no UTF-8.
+#[cfg(target_os = "linux")]
+const PIPED: [&[u8]; 3] = [
+    b"",
+    b"notes for the prompt\n",
+    b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n\
+      {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/set_mode\",\"params\":{}}\n\xe9",
+];
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_print_run_that_hits_its_limit_runs_nowhere_else_and_the_next_start_does() {
-    for format in ["stream-json", "json"] {
+    let formats = [("stream-json", 2), ("json", 1)];
+    let cases = PIPED
+        .into_iter()
+        .flat_map(|piped| formats.map(|it| (piped, it)));
+    for (piped, (format, lines)) in cases {
         // `acting` prints the same bytes as `limited` and has done the work.
         let mut shown = Vec::new();
-        for behavior in ["limited", "acting", "partway"] {
+        for (behavior, work) in [("limited", 0), ("acting", 1), ("partway", 1)] {
             let sandbox = sandbox(&format!("agy-print-{format}"));
             sandbox.set_behavior("acctA", behavior);
-            let start = |prompt| {
-                run(
+            let start = |prompt, piped| {
+                run_piped(
                     &sandbox,
                     &[
                         "agy",
@@ -108,21 +141,26 @@ fn a_print_run_that_hits_its_limit_runs_nowhere_else_and_the_next_start_does() {
                         "-r",
                         CONVERSATION,
                     ],
+                    piped,
                 )
             };
-            let output = start("hi");
+            let output = start("hi", piped);
             assert_eq!(output.status.code(), Some(1), "{output:?}");
             let stdout = text(&output.stdout);
             assert_eq!(stdout.matches("exhausted your quota").count(), 1);
+            assert_eq!(stdout.lines().count(), lines, "{stdout}");
             assert!(text(&output.stderr).contains(CHECK_OUTCOME), "{output:?}");
             assert!(!sandbox.fake_note("acctB.args").contains("hi"));
+            assert_eq!(sandbox.fake_note("acctA.acts").lines().count(), work);
+            let got = fs::read(sandbox.fake_dir.join("acctA.stdin")).expect("input");
+            assert_eq!(got, piped, "{}", got.escape_ascii());
             shown.push(stdout);
             let log = sandbox.decision_log();
             assert!(log.contains("account=acctA reason=may-have-run"), "{log}");
             assert_eq!(owner(&sandbox, CONVERSATION).as_deref(), Some("acctA"));
 
             // The account is known to be out, so the next start is on the other one.
-            assert!(text(&start("next").stdout).contains("ok from acctB"));
+            assert!(text(&start("next", b"").stdout).contains("ok from acctB"));
             assert_eq!(
                 sandbox.fake_note("acctB.args").lines().collect::<Vec<_>>(),
                 [

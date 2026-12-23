@@ -712,7 +712,8 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
 }
 
 /// In print mode `limited` ends with the quota error before the model has written anything, and so does `acting`, which has
-/// worked on the prompt all the same and only notes that in `<account>.acts`. `partway` ends so once the model has written.
+/// worked on the prompt all the same and only notes that in `<account>.acts`. `partway` has done so too and ends once the
+/// model has written. All but `ok` read their input to the end first.
 fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
     let bus = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
     let _ = fs::write(
@@ -737,6 +738,11 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             0
         }
         _ if args.iter().any(|arg| arg.contains("json")) => {
+            if behavior != "ok" {
+                let mut piped = Vec::new();
+                let _ = io::stdin().lock().read_to_end(&mut piped);
+                let _ = fs::write(dir.join(format!("{name}.stdin")), piped);
+            }
             let conversation =
                 flag_value(args, "--conversation").unwrap_or_else(|| AGY_CONVERSATION.to_owned());
             if args.iter().any(|arg| arg == "stream-json") {
@@ -744,7 +750,7 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
                     r#"{{"event":"init","conversation_id":"{conversation}"}}"#
                 ));
             }
-            if behavior == "acting" {
+            if ["acting", "partway"].contains(&behavior.as_str()) {
                 append(&dir.join(format!("{name}.acts")), "the prompt");
             }
             if ["limited", "acting"].contains(&behavior.as_str()) {
@@ -752,7 +758,7 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
                 return 1;
             }
             if behavior == "partway" {
-                emit(&AGY_RESULT_LIMIT.replace(r#""output_tokens":0"#, r#""output_tokens":12"#));
+                emit(&AGY_RESULT_LIMIT.replace(r#""output_tokens":0"#, r#""output_tokens":3"#));
                 return 1;
             }
             if behavior == "disabled" {
