@@ -320,6 +320,64 @@ fn a_host_line_the_old_cli_has_only_the_start_of_goes_to_the_new_account_once() 
     }
 }
 
+/// Windows reports each write from a thread of its own, so a CLI can act on a line before the wrapper knows that it has it.
+#[test]
+fn a_line_whose_write_is_reported_late_reaches_no_second_account() {
+    // The line in question is the message itself, or a request that comes while its turn runs.
+    for request in [None, Some("rewind_files"), Some("interrupt")] {
+        let sandbox = Sandbox::new("late-report");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let behavior = request.map_or("limited", |_| "interrupted");
+        sandbox.set_behavior("acctA", behavior);
+        let held = sandbox.root.join("held");
+        let hold = || std::fs::write(&held, "").expect("hold the next report back");
+        let errors = sandbox.root.join("stderr");
+        let mut command = sandbox.wrapper(&[]);
+        command
+            .args(sandbox.stream_args())
+            .env("HARNESS_SWITCH_TEST_HELD_REPORT", &held)
+            .stderr(std::fs::File::create(&errors).expect("stderr file"));
+        let mut host = Host::start(command);
+        let message = user_message("Reply with just: ok");
+        if request.is_none() {
+            hold();
+        }
+        host.send(&message);
+        if let Some(subtype) = request {
+            assert!(comes_true(|| {
+                sandbox.fake_note("acctA.stdin").contains(&message)
+            }));
+            hold();
+            let request = serde_json::json!({"subtype": subtype});
+            host.send(&control_request("second", &request));
+        }
+        host.read_until_type("result");
+        std::fs::remove_file(&held).expect("let the reports go on");
+        let (lines, status) = host.finish();
+
+        assert_eq!(status.code(), Some(0));
+        let b_stdin = sandbox.fake_note("acctB.stdin");
+        let sent: Vec<_> = b_stdin
+            .lines()
+            .map(|line| parsed(line)["message"]["content"].clone())
+            .collect();
+        // The host stopped that turn, so it goes on nowhere.
+        let expected: &[_] = match request {
+            Some("interrupt") => &[],
+            _ => &["continue"],
+        };
+        assert_eq!(sent, expected, "{request:?}: {b_stdin}");
+        assert_eq!(count_type(&lines, "result"), 1, "{lines:#?}");
+        let answers = count_type(&lines, "control_response");
+        assert_eq!(answers, usize::from(request.is_some()), "{lines:#?}");
+        // A request gets an answer of its own. Only stderr can tell of a message.
+        let stderr = std::fs::read_to_string(&errors).expect("stderr");
+        let told = stderr.contains("check its outcome before you repeat it");
+        assert_eq!(told, cfg!(windows) && request.is_none(), "{stderr}");
+        assert!(!stderr.contains("acct"), "{stderr}");
+    }
+}
+
 /// The id is 1,000 digits long and comes back in the answer, so 300 requests overfill the pipes both ways.
 fn long_settings(ids: std::ops::Range<usize>) -> Vec<String> {
     let high =

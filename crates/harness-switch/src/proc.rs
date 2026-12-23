@@ -195,6 +195,7 @@ mod imp {
     use std::fs::File;
     use std::io::{self, Write};
     use std::os::windows::io::AsHandle;
+    use std::path::PathBuf;
     use std::process::{Child, ChildStdin, ExitStatus};
     use std::sync::atomic::{AtomicBool, AtomicU32};
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -244,10 +245,15 @@ mod imp {
             let pipe = File::from(stdin.as_handle().try_clone_to_owned()?);
             std::thread::spawn(move || {
                 for job in queue {
-                    let _ = reporter.send(match job {
+                    let held = held_by_a_test(&job);
+                    let report = match job {
                         Job::Write(piece) => stdin.write_all(&piece).map(|()| piece.len()),
                         Job::Drain => pipe.sync_data().map(|()| 0),
-                    });
+                    };
+                    while held.as_ref().is_some_and(|held| held.exists()) {
+                        std::thread::sleep(POLL);
+                    }
+                    let _ = reporter.send(report);
                 }
             });
             Ok(Self {
@@ -315,6 +321,16 @@ mod imp {
                     .or_else(|| writes.reports.recv_timeout(REPORT).ok())
                     .is_some_and(|report| report.is_ok())
         }
+    }
+
+    /// The file that holds back the report of this write of a line's last byte while it exists. Only the tests of a debug
+    /// build name one: nothing else makes a report late every time.
+    fn held_by_a_test(job: &Job) -> Option<PathBuf> {
+        if !cfg!(debug_assertions) || !matches!(job, Job::Write(piece) if piece.len() == 1) {
+            return None;
+        }
+        let held = std::env::var_os("HARNESS_SWITCH_TEST_HELD_REPORT")?;
+        Some(PathBuf::from(held)).filter(|held| held.exists())
     }
 
     pub fn forward_signals(_pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
