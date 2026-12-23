@@ -1,5 +1,5 @@
 //! The Antigravity CLI (`agy`) adapter. Every account shares `conversations` and `brain`, so when an account runs out
-//! of quota, a prompt that had not begun runs on the next account with `--conversation <id>`.
+//! of quota, the conversation goes on on the next one. A prompt that `agy` had never runs again there.
 //!
 //! `agy` has no documented way to use another home folder. Until google-antigravity/antigravity-cli#155 ships one,
 //! [`point_at_home`] uses the undocumented `--app_data_dir` flag, and checks before every start that `agy` still
@@ -49,8 +49,10 @@ pub static ADAPTER: Adapter = Adapter {
         session_id_arg,
         continues,
         forks: |_| false,
-        resume_args,
-        continue_line,
+        // Only `agy acp` moves, and the host's own requests open its session there.
+        resume_args: |args, _| args.to_vec(),
+        // In print mode the prompt is an argument.
+        continue_line: None,
         replay,
         new_id,
         with_id,
@@ -60,8 +62,6 @@ pub static ADAPTER: Adapter = Adapter {
         reopen,
         // Its windows are not per model, so the model never changes the ranking.
         chosen_model: |_, model| model,
-        works_in,
-        begun,
         unanswered,
         cancelled,
     }),
@@ -434,29 +434,21 @@ fn flag_name(arg: &str) -> Option<(&str, Option<&str>)> {
 const CONVERSATION_FLAGS: [&str; 3] = ["conversation", "resume", "r"];
 const CONTINUE_FLAGS: [&str; 2] = ["continue", "c"];
 
-fn strip_conversation_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
-    let mut rest = Vec::new();
+fn session_id_arg(args: &[OsString]) -> Option<String> {
     let mut session = None;
     let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
-        match arg.to_str().and_then(flag_name) {
-            Some((name, value)) if CONVERSATION_FLAGS.contains(&name) => {
-                let value = value.map(str::to_owned).or_else(|| {
-                    iter.next_if(|next| !next.to_str().is_some_and(|n| n.starts_with('-')))
-                        .and_then(|next| next.to_str())
-                        .map(str::to_owned)
-                });
-                session = value.or(session);
-            }
-            Some((name, _)) if CONTINUE_FLAGS.contains(&name) => {}
-            _ => rest.push(arg.clone()),
+        if let Some((name, value)) = arg.to_str().and_then(flag_name)
+            && CONVERSATION_FLAGS.contains(&name)
+        {
+            let value = value.or_else(|| {
+                iter.next_if(|next| !next.to_str().is_some_and(|n| n.starts_with('-')))
+                    .and_then(|next| next.to_str())
+            });
+            session = value.map(str::to_owned).or(session);
         }
     }
-    (rest, session)
-}
-
-fn session_id_arg(args: &[OsString]) -> Option<String> {
-    strip_conversation_flags(args).1
+    session
 }
 
 fn continues(args: &[OsString]) -> bool {
@@ -465,24 +457,10 @@ fn continues(args: &[OsString]) -> bool {
         .any(|(name, _)| CONVERSATION_FLAGS.contains(&name) || CONTINUE_FLAGS.contains(&name))
 }
 
-fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
-    if is_acp(args) {
-        return args.to_vec();
-    }
-    let mut resumed = strip_conversation_flags(args).0;
-    resumed.push("--conversation".into());
-    resumed.push(session_id.into());
-    resumed
-}
-
-/// A prompt given as an argument runs again with the resumed start. With `--input-format stream-json` the host sends its
-/// turns on stdin, and which one the limit stopped is unknown, so that start is only observed.
+/// With `--input-format stream-json` the host sends its turns on stdin, and which one the limit stopped is unknown, so that
+/// start is only observed.
 fn moves(args: &[OsString]) -> bool {
     flag_value(args, "--input-format") != Some("stream-json")
-}
-
-fn continue_line(_session_id: &str) -> Vec<u8> {
-    Vec::new()
 }
 
 fn replay(line: &[u8]) -> Replay {
@@ -509,7 +487,7 @@ fn replay(line: &[u8]) -> Replay {
     let names = session_in(params);
     let slot = match method {
         "session/prompt" => {
-            return Replay::Pending {
+            return Replay::Prompt {
                 request_id,
                 session: names,
             };
@@ -535,6 +513,7 @@ fn replay(line: &[u8]) -> Replay {
                 request_id,
                 opens,
                 cancels: closed.map(Cancels::Session),
+                reads: method == "session/list",
             };
         }
     };
@@ -626,39 +605,6 @@ fn reopen(line: &[u8], session: &str) -> Vec<u8> {
     let mut reopened = value.to_string().into_bytes();
     reopened.push(b'\n');
     reopened
-}
-
-/// The updates that tell what a session is or can do, not what it does.
-const STATE_UPDATES: [&str; 5] = [
-    "available_commands_update",
-    "config_option_update",
-    "current_mode_update",
-    "session_info_update",
-    "user_message_chunk",
-];
-
-/// ACP has an agent report every reply and tool call of a prompt in a `session/update` before it answers the prompt, and
-/// ask for permissions and files in requests of the session.
-fn works_in(line: &[u8]) -> Option<String> {
-    let line = Line::new(line)?;
-    let params = field(line.root, "params")?;
-    let kind = field(params, "update").and_then(|update| string_field(update, "sessionUpdate"));
-    let state = kind.is_some_and(|kind| STATE_UPDATES.contains(&kind.as_str()));
-    session_in(Some(&params)).filter(|_| !state)
-}
-
-/// In print mode the prompt is an argument, and the result line counts what the model has written.
-fn begun(line: &[u8]) -> bool {
-    let written = Line::new(line).and_then(|line| {
-        let root = line.root;
-        let result = field(root, "result").unwrap_or(root);
-        Some(
-            field(field(result, "usage")?, "output_tokens")?
-                .get()
-                .to_owned(),
-        )
-    });
-    written.as_deref() != Some("0")
 }
 
 fn unanswered(id: &str, error: &str) -> Vec<u8> {
@@ -790,47 +736,6 @@ mod tests {
         items.iter().map(OsString::from).collect()
     }
 
-    #[test]
-    fn only_an_update_or_a_question_about_what_a_session_does_shows_work() {
-        let update = |kind: &str| {
-            format!(
-                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{{{kind}}}}}}}"#
-            )
-        };
-        let kind = |kind: &str| update(&format!(r#""sessionUpdate":"{kind}""#));
-        let work = [
-            "agent_message_chunk",
-            "agent_thought_chunk",
-            "tool_call",
-            "plan",
-            "new",
-        ]
-        .map(kind);
-        let asks = r#"{"jsonrpc":"2.0","id":1,"method":"fs/write_text_file","params":{"sessionId":"s","path":"/w/x"}}"#;
-        for line in work.iter().map(String::as_str).chain([asks, &update("")]) {
-            assert_eq!(works_in(line.as_bytes()).as_deref(), Some("s"), "{line}");
-        }
-        let limit = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"You have exhausted your quota"}}"#;
-        let state = STATE_UPDATES.map(kind);
-        for line in state.iter().map(String::as_str).chain([limit, "{", "{}"]) {
-            assert_eq!(works_in(line.as_bytes()), None, "{line}");
-        }
-    }
-
-    #[test]
-    fn a_print_run_had_not_begun_only_if_its_limit_counts_no_output() {
-        let bare = |line: &str| {
-            let value: Value = serde_json::from_str(line).expect("json");
-            value["result"].to_string()
-        };
-        let partway = RESULT_LIMIT.replace(r#""output_tokens":0"#, r#""output_tokens":12"#);
-        let uncounted = RESULT_LIMIT.replace(r#""output_tokens":0,"#, "");
-        for (line, expected) in [(RESULT_LIMIT, false), (&partway, true), (&uncounted, true)] {
-            assert_eq!(begun(line.as_bytes()), expected, "{line}");
-            assert_eq!(begun(bare(line).as_bytes()), expected, "{line}");
-        }
-    }
-
     fn windows(five_hour: f64, seven_day: f64) -> UsageUpdate {
         UsageUpdate {
             windows: [
@@ -960,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn a_resumed_start_keeps_the_prompt_and_names_only_the_stopped_conversation() {
+    fn a_start_names_its_last_conversation() {
         let original = args(&[
             "-p",
             "hi",
@@ -974,17 +879,6 @@ mod tests {
         ]);
         assert!(continues(&original));
         assert_eq!(session_id_arg(&original).as_deref(), Some("older"));
-        assert_eq!(
-            resume_args(&original, CONVERSATION),
-            args(&[
-                "-p",
-                "hi",
-                "--output-format",
-                "stream-json",
-                "--conversation",
-                CONVERSATION
-            ])
-        );
         assert!(!continues(&args(&["-p", "hi"])));
         assert!(moves(&original));
         assert!(!moves(&args(&[
@@ -1060,7 +954,7 @@ mod tests {
             replay(&line(
                 r#"{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"s"}}"#
             )),
-            Replay::Pending {
+            Replay::Prompt {
                 request_id: "5".to_owned(),
                 session: Some("s".to_owned()),
             }
@@ -1073,6 +967,7 @@ mod tests {
                 request_id: "6".to_owned(),
                 opens: Opens::Nothing,
                 cancels: None,
+                reads: true,
             }
         );
         for (cancel, replayed) in [
@@ -1090,6 +985,7 @@ mod tests {
                     request_id: "8".to_owned(),
                     opens: Opens::Nothing,
                     cancels: Some(Cancels::Session("s".to_owned())),
+                    reads: false,
                 },
             ),
             (
@@ -1122,7 +1018,6 @@ mod tests {
         assert!(reopened.ends_with(b"\n"));
         let init = br#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#;
         assert_eq!(reopen(init, CONVERSATION), init.to_vec());
-        assert_eq!(resume_args(&args(&["acp"]), CONVERSATION), args(&["acp"]));
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub static ADAPTER: Adapter = Adapter {
         continues,
         forks: |args| args.iter().any(|arg| arg == "--fork-session"),
         resume_args,
-        continue_line,
+        continue_line: Some(continue_line),
         replay,
         new_id: |_, number| format!("harness-switch-{number}"),
         with_id,
@@ -57,9 +57,6 @@ pub static ADAPTER: Adapter = Adapter {
         withdrawn,
         reopen: |line, _| line.to_vec(),
         chosen_model,
-        works_in: |_| None,
-        // The next child gets `continue` instead of the message.
-        begun: |_| false,
         unanswered,
         // `replay` names no request that one cancels.
         cancelled: |_, _| Vec::new(),
@@ -399,6 +396,7 @@ fn replay(line: &[u8]) -> Replay {
                 request_id,
                 opens: Opens::Nothing,
                 cancels: (other == "interrupt").then_some(Cancels::Turn),
+                reads: false,
             };
         }
     };
@@ -1095,6 +1093,7 @@ mod tests {
                 request_id: "r3".to_owned(),
                 opens: Opens::Nothing,
                 cancels: Some(Cancels::Turn),
+                reads: false,
             }
         );
         let user = br#"{"type":"user","message":{"role":"user","content":"control_request, control_response"}}"#;

@@ -22,7 +22,7 @@ Run `harness-switch account disable <cli> <name>`, and `harness-switch account e
 
 ## What happens when an account hits its limit?
 
-In stream-json mode (T3 Code, the Agent SDK) the session moves to the next account and continues: your tool sees the reply stop and pick up again, in the same session, with no limit message. Antigravity (`agy acp`, `agy -p` with json output) moves a prompt only if it had not begun, because running it again could repeat what it did. One that had begun ends with the limit message, and your next prompt moves. In other modes the CLI's limit message is shown and the next start uses another account. When every account is out, the limit message shows when the first account comes back, not when the last one used does. See [How switching works](../../README.md#how-switching-works).
+In stream-json mode (T3 Code, the Agent SDK) the session moves to the next account and continues: your tool sees the reply stop and pick up again, in the same session, with no limit message. In Antigravity the prompt that hits the limit ends with the limit message, because running it again could repeat what it did. An `agy acp` session is on the next account for your next prompt, and after `agy -p` the next start uses another account. In other modes the CLI's limit message is shown and the next start uses another account. When every account is out, the limit message shows when the first account comes back, not when the last one used does. See [How switching works](../../README.md#how-switching-works).
 
 ## Which usage does my tool see?
 

@@ -53,27 +53,11 @@ struct ReplayEntry {
     left_out: Vec<String>,
 }
 
-/// A request that no later CLI gets.
-struct Other {
-    request_id: String,
-    opens: Opens,
-}
-
-/// A prompt the host still waits on.
-struct Prompt {
-    request_id: String,
-    session: Option<String>,
-    line: Vec<u8>,
-    /// A CLI showed that it works on it.
-    begun: bool,
-}
-
 #[derive(Default)]
 struct ReplayLog {
     entries: Vec<ReplayEntry>,
-    pending: Vec<Prompt>,
-    /// The other requests the current CLI has yet to answer.
-    others: Vec<Other>,
+    /// The prompts and other requests that the current CLI has yet to answer. No later CLI gets them.
+    others: Vec<Replay>,
     /// The ids of all requests that the current CLI has in full and has yet to answer, also of those whose answer the host
     /// has already.
     owed: HashSet<String>,
@@ -82,7 +66,6 @@ struct ReplayLog {
 impl ReplayLog {
     /// Returns whether the log has `line` now.
     fn note(&mut self, line: &HostLine) -> bool {
-        let bytes = with_newline(&line.bytes);
         match line.replay.clone() {
             Replay::Keep {
                 slot,
@@ -93,68 +76,22 @@ impl ReplayLog {
                 slot,
                 merges,
                 request_id,
-                line: bytes,
+                line: with_newline(&line.bytes),
                 opens,
                 answered: false,
                 left_out: Vec::new(),
             }),
-            Replay::Pending {
-                request_id,
-                session,
-            } => self.pending.push(Prompt {
-                request_id,
-                session,
-                line: bytes,
-                begun: false,
-            }),
-            Replay::Once {
-                request_id, opens, ..
-            } => self.others.push(Other { request_id, opens }),
+            other @ (Replay::Prompt { .. } | Replay::Once { .. }) => self.others.push(other),
             Replay::Cancel(_) | Replay::Turn | Replay::Answer { .. } | Replay::No => return false,
         }
         true
     }
 
-    /// The current CLI did not get the noted ordinary request `id` after all.
+    /// The current CLI did not get the noted request `id` after all.
     fn withdraw(&mut self, id: &str) {
-        let mut others = self.others.iter();
-        if let Some(at) = others.rposition(|other| other.request_id == id) {
-            self.others.remove(at);
-        }
-    }
-
-    /// Notes which prompts the current CLI shows to have begun with a line. `session` tells whose work that line shows, and
-    /// is only asked while a prompt could still begin.
-    fn note_work(&mut self, signal: &Signal, session: impl FnOnce() -> Option<String>) {
-        let owed = &self.owed;
-        let waits = |prompt: &&mut Prompt| !prompt.begun && owed.contains(&prompt.request_id);
-        let mut waiting = self.pending.iter_mut().filter(waits).peekable();
-        if waiting.peek().is_none() {
-            return;
-        }
-        let about = match signal {
-            Signal::Asks { about, .. } => about.as_ref(),
-            _ => None,
-        };
-        let session = session();
-        for prompt in waiting {
-            prompt.begun =
-                about == Some(&prompt.request_id) || session.is_some() && prompt.session == session;
-        }
-    }
-
-    /// Whether the open request `id` may have run on the current CLI, or in part. A CLI acts long before it answers, and need
-    /// not show it, so a request it has may have run until it answers. A limit that answers a prompt means that it did not
-    /// run, unless the CLI showed work on it before. Setup changes only the CLI's own process, except for a new session.
-    fn may_have_run(&self, id: &str) -> bool {
-        let owed = self.owed.contains(id);
-        let mut prompts = self.pending.iter();
-        if let Some(prompt) = prompts.find(|prompt| prompt.request_id == id) {
-            return owed || prompt.begun;
-        }
-        owed && self
-            .open(id)
-            .is_none_or(|at| self.entries[at].opens == Opens::Unnamed)
+        self.others.retain(|other| other.request_id() != Some(id));
+        self.entries
+            .retain(|entry| entry.answered || entry.request_id != id);
     }
 
     /// The setup request an answer to `id` belongs to, unless it has one.
@@ -164,28 +101,41 @@ impl ReplayLog {
             .position(|entry| !entry.answered && entry.request_id == id)
     }
 
-    /// Whether a later CLI gets the request `id`, which has no answer yet, and so can answer it instead.
+    /// Whether the next CLI gets the request `id` again. Setup does, because it changes only the CLI's own process, except for a
+    /// new session.
     fn goes_again(&self, id: &str) -> bool {
-        self.open(id).is_some() || self.pending.iter().any(|prompt| prompt.request_id == id)
+        let mut entries = self.entries.iter();
+        entries.any(|entry| {
+            entry.request_id == id && (entry.answered || entry.opens != Opens::Unnamed)
+        })
+    }
+
+    /// Whether the request `id`, which a limit answers, may have run. A CLI acts long before it answers and need not show it, so
+    /// neither its silence nor the limit proves that nothing ran.
+    fn may_have_run(&self, id: &str) -> bool {
+        let reads = |other: &Replay| matches!(other, Replay::Once { reads: true, .. });
+        !self.goes_again(id) && !self.other(id).is_some_and(reads)
+    }
+
+    fn other(&self, id: &str) -> Option<&Replay> {
+        let mut others = self.others.iter();
+        others.find(|other| other.request_id() == Some(id))
     }
 
     /// The ids of the requests the host still waits on.
-    fn unanswered(&self) -> impl Iterator<Item = &String> {
+    fn unanswered(&self) -> impl Iterator<Item = &str> {
         let setup = self.entries.iter().filter(|entry| !entry.answered);
         setup
-            .map(|entry| &entry.request_id)
-            .chain(self.pending.iter().map(|prompt| &prompt.request_id))
-            .chain(self.others.iter().map(|other| &other.request_id))
+            .map(|entry| entry.request_id.as_str())
+            .chain(self.others.iter().filter_map(Replay::request_id))
     }
 
     /// What the open request `id` opens. An answer nobody waits for opens nothing.
     fn opens(&self, id: &str) -> &Opens {
-        let mut others = self.others.iter();
-        match self.open(id) {
-            Some(at) => &self.entries[at].opens,
-            None => others
-                .find(|other| other.request_id == id)
-                .map_or(&Opens::Nothing, |other| &other.opens),
+        match (self.open(id), self.other(id)) {
+            (Some(at), _) => &self.entries[at].opens,
+            (None, Some(Replay::Once { opens, .. })) => opens,
+            _ => &Opens::Nothing,
         }
     }
 
@@ -193,8 +143,10 @@ impl ReplayLog {
     /// can tell the host anything else about an open session while the prompt still lies unread in its pipe.
     fn answered_prompt(&self, signal: &Signal) -> Option<String> {
         let id = signal.answers().filter(|_| signal.can_answer_prompt())?;
-        let prompt = self.pending.iter().find(|prompt| prompt.request_id == id)?;
-        prompt.session.clone()
+        match self.other(id)? {
+            Replay::Prompt { session, .. } => session.clone(),
+            _ => None,
+        }
     }
 
     /// Notes the answer to `id` that the host gets. Of the accepted setup requests in a slot only the last one sent still
@@ -222,19 +174,9 @@ impl ReplayLog {
             self.entries.append(&mut later);
             return false;
         }
-        if let Some(at) = self
-            .pending
-            .iter()
-            .position(|prompt| prompt.request_id == id)
-        {
-            self.pending.remove(at);
-            return true;
-        }
         let mut others = self.others.iter();
-        if let Some(at) = others.position(|other| other.request_id == id) {
-            self.others.remove(at);
-        }
-        false
+        let at = others.position(|other| other.request_id() == Some(id));
+        at.is_some_and(|at| matches!(self.others.remove(at), Replay::Prompt { .. }))
     }
 }
 
@@ -265,8 +207,8 @@ struct Link {
     input: Option<Arc<Input>>,
     /// The lines the current CLI gets before the host's next one. The replay log has them.
     replaying: VecDeque<HostLine>,
-    /// The line that starts its turn, until it has answered its setup. Up to then it gets nothing that could start one, no
-    /// prompt of the replay log either.
+    /// The line that starts its turn, if there is one, until it has answered its setup. Up to then it gets nothing that could
+    /// start one.
     after_setup: Option<Vec<u8>>,
     /// The line on its way to the current CLI.
     next: Option<HostLine>,
@@ -282,8 +224,7 @@ struct Link {
     host_closed: bool,
     /// The wrapper stopped a CLI. What that left unanswered is the wrapper's to answer, and what it asked needs none.
     moved: bool,
-    /// A CLI went on after a limit, because another would have repeated its work. What it leaves unanswered is the wrapper's
-    /// to answer too.
+    /// A CLI went on after a limit that can have ended some work. What it leaves unanswered is the wrapper's to answer too.
     stayed: bool,
     /// The host's requests. The ids in the log and in every line here are the ones the CLIs get.
     requests: Ids,
@@ -520,16 +461,16 @@ impl Link {
 
     /// The prompts without an answer, each with its session, that came from the host so far.
     fn prompts(&self) -> impl Iterator<Item = (&String, Option<&String>)> {
-        let sent = self.replay.pending.iter();
-        let sent = sent.map(|prompt| (&prompt.request_id, prompt.session.as_ref()));
         let unsent = self.next.iter().chain(&self.waiting);
-        sent.chain(unsent.filter_map(|line| match &line.replay {
-            Replay::Pending {
-                request_id,
-                session,
-            } => Some((request_id, session.as_ref())),
-            _ => None,
-        }))
+        let sent = self.replay.others.iter();
+        sent.chain(unsent.map(|line| &line.replay))
+            .filter_map(|replay| match replay {
+                Replay::Prompt {
+                    request_id,
+                    session,
+                } => Some((request_id, session.as_ref())),
+                _ => None,
+            })
     }
 
     /// The request `id`, which no CLI will answer.
@@ -552,17 +493,21 @@ impl Link {
         }
     }
 
-    /// Whether the next CLI would get a request again that may have run on this one.
-    fn would_repeat(&self) -> bool {
-        let setup = self.replay.entries.iter().filter(|entry| !entry.answered);
-        let setup = setup.map(|entry| &entry.request_id);
-        let prompts = self.replay.pending.iter();
-        setup
-            .chain(prompts.map(|prompt| &prompt.request_id))
-            .any(|id| !self.cancelled.contains(id) && self.replay.may_have_run(id))
+    /// Whether the current CLI may be at work on a prompt or a new session. A move would stop it, and no other CLI could do it
+    /// instead.
+    fn at_work(&self) -> bool {
+        let opening = self.replay.entries.iter().filter_map(|entry| {
+            let new = !entry.answered && entry.opens == Opens::Unnamed;
+            new.then_some(entry.request_id.as_str())
+        });
+        let others = self.replay.others.iter();
+        let prompts = others.filter(|other| matches!(other, Replay::Prompt { .. }));
+        opening
+            .chain(prompts.filter_map(Replay::request_id))
+            .any(|id| !self.cancelled.contains(id))
     }
 
-    /// Takes out the open requests that the host cancelled, before a CLI that has none of them gets the others. Returns
+    /// Takes out the open requests that the host cancelled, before a CLI that has none of them gets the rest. Returns
     /// them. Cancellations go too, because there is nothing left for them to cancel.
     fn take_cancelled(&mut self, switching: &Switching) -> Vec<Lost> {
         let mut ids = self.unanswered();
@@ -588,8 +533,8 @@ impl Link {
 
     /// The ids of the requests the host still waits on.
     fn unanswered(&self) -> Vec<String> {
-        let sent = self.replay.unanswered().cloned();
-        sent.chain(self.unsent().map(str::to_owned)).collect()
+        let ids = self.replay.unanswered().chain(self.unsent());
+        ids.map(str::to_owned).collect()
     }
 
     /// Whether the current CLI has all of this request of the host.
@@ -615,30 +560,28 @@ impl Link {
     fn interrupted(&self) -> bool {
         self.interrupts.iter().any(|interrupt| {
             let id = &interrupt.request_id;
-            let mut others = self.replay.others.iter();
-            self.arrived(id)
-                && (!interrupt.turn_ended || others.any(|other| other.request_id == *id))
+            self.arrived(id) && (!interrupt.turn_ended || self.replay.other(id).is_some())
         })
     }
 
     /// Ends the input of a CLI that has stopped, though a process it left behind may still hold the other end. The next
-    /// CLI gets the host's line whole, unless the replay has it, the old CLI had all of it and may have acted on it, or
-    /// it answers the old CLI.
+    /// CLI gets the host's line whole, unless the replay has it, the old CLI had all of it, or it answers the old CLI.
     fn end_input(&mut self) {
         self.moved = true;
         let input = self.input.take();
         let kept = self.next.take().filter(|next| {
             let only_last_missing = self.sent + 1 == next.bytes.len();
             let landed = || only_last_missing && input.is_some_and(|input| input.landed());
-            let once = matches!(next.replay, Replay::Once { .. });
+            let id = next.replay.request_id();
+            let once = id.is_some_and(|id| !self.replay.goes_again(id));
             let answer = matches!(next.replay, Replay::Answer { .. });
             (once || !next.recorded) && !answer && !landed()
         });
         if let Some(mut line) = kept {
-            if let Replay::Once { request_id, .. } = &line.replay
-                && std::mem::take(&mut line.recorded)
+            if std::mem::take(&mut line.recorded)
+                && let Some(id) = line.replay.request_id()
             {
-                self.replay.withdraw(request_id);
+                self.replay.withdraw(id);
             }
             self.waiting.push_front(line);
         }
@@ -705,6 +648,7 @@ struct Switched {
     /// What the host gets about the questions the old CLI left open.
     withdrawn: Vec<Vec<u8>>,
     lost: Vec<Lost>,
+    moving: Moving,
 }
 
 /// A request that a stopped CLI left open and no later one gets.
@@ -717,9 +661,13 @@ struct Lost {
 
 /// The move of a session that has yet to go on on its new account.
 struct Moving {
-    session: Option<String>,
-    /// The limit lines that ended its turn, which the host has not seen.
+    session: String,
+    /// The limit lines of what goes on there, which the host has not seen.
     limits: Vec<Vec<u8>>,
+    /// The session of the prompt that the limit ended.
+    prompted: Option<String>,
+    /// The limit ended work that may have run.
+    uncertain: bool,
 }
 
 /// Why the wrapper stopped a new CLI.
@@ -747,6 +695,8 @@ struct Supervisor<'a> {
     /// The model the last switch picked its account for.
     picked_for: Option<String>,
     machine: Machine,
+    /// The account is out, but its CLI may be at work. The session moves once that is over.
+    leaving: bool,
     /// Something told the wrapper to stop.
     signalled: Arc<AtomicBool>,
 }
@@ -801,6 +751,7 @@ pub fn run(
         opened: HashSet::new(),
         picked_for: None,
         machine: Machine::new(),
+        leaving: false,
         signalled,
     };
     supervisor.pump_stdout(BufReader::new(spawned.stdout))
@@ -854,9 +805,6 @@ impl<'a> Supervisor<'a> {
             let setting_up = self.machine.setting_up();
             let mut guard = lock(&self.shared.link);
             let link = &mut *guard;
-            let switching = self.switching;
-            link.replay
-                .note_work(&signal, || (switching.works_in)(&line));
             // The current CLI answered this one before or never got it, so the line is no answer.
             let stray = |id: &str| !link.replay.owed.remove(id) && link.requests.used(id);
             if signal.answers().is_some_and(stray) {
@@ -899,23 +847,28 @@ impl<'a> Supervisor<'a> {
             if let Some(session) = answered {
                 self.bind_to(&session);
             }
-            let delivered = match self.machine.step(signal.clone(), line) {
-                Step::Forward(lines) => {
+            // What the host gets now.
+            let mut lines = Vec::new();
+            let mut switched = None;
+            match self.machine.step(signal.clone(), line) {
+                Step::Forward(shown) => {
                     if !setting_up {
                         moving = None;
                     }
+                    let answers = signal.answers().is_some();
                     self.note_answer(signal);
-                    self.emit(&mut out, &lines)
+                    lines = shown;
+                    // The host gets this answer only after the move, so what it sends next goes to the next account.
+                    if answers && self.leaving && !lock(&self.shared.link).at_work() {
+                        switched = self.switch(None, &mut lines);
+                    }
                 }
-                Step::Hold => Ok(()),
-                Step::Accepted => {
-                    deadline = Instant::now() + ANSWER_WAIT;
-                    Ok(())
-                }
+                Step::Hold => {}
+                Step::Accepted => deadline = Instant::now() + ANSWER_WAIT,
                 Step::Answered(line) => {
                     deadline = Instant::now() + ANSWER_WAIT;
                     self.note_answer(signal);
-                    self.emit(&mut out, &[line])
+                    lines.push(line);
                 }
                 Step::Refused(slot) => {
                     let why = match &slot {
@@ -925,74 +878,55 @@ impl<'a> Supervisor<'a> {
                     let rest = Some(reader);
                     break Some(GivenUp { why, rest });
                 }
-                Step::Switch { mut held, cause } => match self.switch(cause, &held) {
-                    Some(switched) => {
-                        // The host gets an answer now to what no later account answers.
-                        let mut replies = switched.withdrawn;
-                        let answers_none = |id| !lock(&self.shared.link).replay.goes_again(id);
-                        if !setting_up && signal.answers().is_some_and(answers_none) {
-                            replies.append(&mut held);
-                        }
-                        let mut lost = switched.lost;
-                        replies.extend(self.last_answers(Some(reader), &mut lost));
-                        replies.extend(lost.into_iter().map(|lost| lost.answer));
-                        // No turn ran on an account that was still setting up, so the host's turn ended with the limit
-                        // before this one.
-                        moving = moving.filter(|_| setting_up).or_else(|| {
-                            Some(Moving {
-                                session: self.session.clone(),
-                                limits: held,
-                            })
-                        });
-                        billing_reported = false;
-                        self.machine.replayed(switched.replayed);
-                        deadline = Instant::now() + ANSWER_WAIT;
-                        reader = switched.reader;
-                        self.emit(&mut out, &replies)
-                    }
-                    None if setting_up => {
+                Step::Switch { held, cause } => {
+                    lines = held;
+                    switched = self.switch(Some(cause), &mut lines);
+                    if switched.is_none() && setting_up {
                         let why = "hit its own limit".to_owned();
                         let rest = Some(reader);
                         break Some(GivenUp { why, rest });
                     }
-                    None => {
+                    if switched.is_none() {
                         moving = None;
-                        // The host gets the limit, or hears that the request it cancelled is over. When that answers an
-                        // open turn, the host's next turn is a new one.
+                        // The host gets the limit. When that answers an open turn, the host's next turn is a new one.
+                        let mut link = lock(&self.shared.link);
                         if limit_ends_turn {
-                            lock(&self.shared.link).end_turn();
+                            link.end_turn();
                         }
-                        let ended_turn = signal.answers().is_some_and(|id| {
-                            let mut link = lock(&self.shared.link);
-                            if link.cancelled.contains(id) {
-                                held = vec![link.lose(self.switching, id).answer];
-                            }
-                            link.replay.answer(id, true, None, Vec::new())
-                        });
-                        if ended_turn {
-                            self.start_over();
+                        if let Some(id) = signal.answers() {
+                            link.replay.answer(id, true, None, Vec::new());
                         }
-                        self.emit(&mut out, &held)
                     }
-                },
-            };
+                }
+            }
+            if let Some(switched) = switched {
+                // The host gets an answer now to what no later account answers.
+                let mut replies = switched.withdrawn;
+                replies.append(&mut lines);
+                let mut lost = switched.lost;
+                replies.extend(self.last_answers(Some(reader), &mut lost));
+                replies.extend(lost.into_iter().map(|lost| lost.answer));
+                lines = replies;
+                // Nothing ran on an account that was still setting up, so what goes on ended with the limit before this one.
+                moving = moving.filter(|_| setting_up).or(Some(switched.moving));
+                billing_reported = false;
+                self.machine.replayed(switched.replayed);
+                deadline = Instant::now() + ANSWER_WAIT;
+                reader = switched.reader;
+            }
+            let delivered = self.emit(&mut out, &lines);
             if delivered.is_err() {
                 proc::terminate(&mut self.child);
                 return 1;
             }
-            match self.start_turn() {
+            let prompted = moving.as_ref().and_then(|moving| moving.prompted.as_ref());
+            match self.start_turn(prompted) {
                 Err(why) => {
                     let why = why.to_owned();
                     let rest = Some(reader);
                     break Some(GivenUp { why, rest });
                 }
-                Ok(replies) if replies.is_empty() => {}
                 Ok(replies) => {
-                    if lock(&self.shared.link).replay.pending.is_empty() {
-                        // The host stopped all that hit the limit.
-                        moving = None;
-                        self.start_over();
-                    }
                     let replies: Vec<_> = replies.into_iter().map(|lost| lost.answer).collect();
                     if self.emit(&mut out, &replies).is_err() {
                         proc::terminate(&mut self.child);
@@ -1007,10 +941,10 @@ impl<'a> Supervisor<'a> {
         }
         let gave_up = given_up.is_some();
         let (why, rest) = given_up.map_or((None, None), |it| (Some(it.why), it.rest));
-        let (session, mut released) = match &mut moving {
-            Some(moving) => (moving.session.take(), std::mem::take(&mut moving.limits)),
-            None => (None, Vec::new()),
-        };
+        let limits = moving
+            .as_mut()
+            .map(|moving| std::mem::take(&mut moving.limits));
+        let mut released = limits.unwrap_or_default();
         // A limit that names no request ended a turn.
         let answers = |line: &Vec<u8>| (self.adapter.classify)(line).answers().is_some();
         let in_turn = !released.is_empty() && !released.iter().any(answers);
@@ -1019,14 +953,8 @@ impl<'a> Supervisor<'a> {
         let mut lost = Vec::new();
         if link.moved || link.stayed {
             released.retain(|line| match (self.adapter.classify)(line).answers() {
-                // A new account has answered it or may have run it, or the host cancelled it. The host hears that below.
-                Some(id)
-                    if link.requests.closed(id)
-                        || link.cancelled.contains(id)
-                        || link.replay.may_have_run(id) =>
-                {
-                    false
-                }
+                // A new account has answered it, or the host cancelled it. The host hears that below.
+                Some(id) if link.requests.closed(id) || link.cancelled.contains(id) => false,
                 Some(id) => {
                     link.replay.answer(id, true, None, Vec::new());
                     true
@@ -1038,10 +966,12 @@ impl<'a> Supervisor<'a> {
         }
         drop(link);
         let mut replies = self.last_answers(rest, &mut lost);
-        if moving.is_some() && (failed || !lost.is_empty() || !released.is_empty()) {
+        if let Some(moving) = moving
+            && (failed || !lost.is_empty() || !released.is_empty())
+        {
             // The new account stopped before it showed anything, as when the CLI finds no saved conversation to resume,
             // or it did not take the setup.
-            let session = session.as_deref().map_or("-", sessions::shown);
+            let session = sessions::shown(&moving.session);
             let why = why.as_deref().unwrap_or("ended");
             self.store.log(
                 clock::now(),
@@ -1051,7 +981,8 @@ impl<'a> Supervisor<'a> {
                     why.replace(' ', "-")
                 ),
             );
-            let outcome = if in_turn || lost.iter().any(|it| it.error == Some(UNANSWERED)) {
+            let unanswered = |lost: &Lost| lost.error == Some(UNANSWERED);
+            let outcome = if moving.uncertain || in_turn || lost.iter().any(unanswered) {
                 UNCERTAIN
             } else if !released.is_empty() || lost.iter().any(|it| it.error.is_some()) {
                 NONE_RAN
@@ -1121,21 +1052,16 @@ impl<'a> Supervisor<'a> {
         }
     }
 
-    /// Lets a new CLI run the turn once it has answered its whole setup, or says why no turn may run there. The host has
-    /// heard of a refused open request, but it can leave the CLI without the session of a waiting prompt, or on another
-    /// model than the one its account was picked for. Returns the answers to what the host cancelled meanwhile.
-    fn start_turn(&self) -> Result<Vec<Lost>, &'static str> {
+    /// Lets a new CLI run turns once it has answered its whole setup, or says why none may run there. The host has heard of a
+    /// refused open request, but it can leave the CLI without the session the host last `prompted`, or on another model than
+    /// the one its account was picked for. Returns the answers to what the host cancelled meanwhile.
+    fn start_turn(&self, prompted: Option<&String>) -> Result<Vec<Lost>, &'static str> {
         let mut guard = lock(&self.shared.link);
         let link = &mut *guard;
         if self.machine.setting_up() || link.after_setup.is_none() {
             return Ok(Vec::new());
         }
-        let opened = |prompt: &Prompt| {
-            let session = prompt.session.as_ref();
-            session.is_some_and(|session| self.opened.contains(session))
-        };
-        let mut waiting = link.replay.pending.iter();
-        if !waiting.all(|prompt| link.cancelled.contains(&prompt.request_id) || opened(prompt)) {
+        if prompted.is_some_and(|session| !self.opened.contains(session)) {
             return Err("did not open the session of a prompt");
         }
         let model = self.model(&link.replay);
@@ -1146,14 +1072,6 @@ impl<'a> Supervisor<'a> {
         let turn = link.after_setup.take().filter(|line| !line.is_empty());
         let turn = turn.map(|line| HostLine::again(line, Replay::No));
         link.replaying.extend(turn);
-        let prompts = link.replay.pending.iter().map(|prompt| {
-            let replay = Replay::Pending {
-                request_id: prompt.request_id.clone(),
-                session: prompt.session.clone(),
-            };
-            HostLine::again(prompt.line.clone(), replay)
-        });
-        link.replaying.extend(prompts);
         link.ahead = 0;
         drop(guard);
         self.shared.changed.notify_all();
@@ -1323,43 +1241,54 @@ impl<'a> Supervisor<'a> {
         }
     }
 
-    /// Moves the session to the next account, or says no when the CLI goes on. `held` are the lines that tell of the limit.
-    fn switch(&mut self, cause: Signal, held: &[Vec<u8>]) -> Option<Switched> {
+    /// Moves the session to the next account, or says no when the CLI goes on. `cause` is the limit that `lines` tell of. It is
+    /// `None` when the session waited to leave, and then `lines` are the answer it waited for. Leaves in `lines` what the host
+    /// gets now.
+    fn switch(&mut self, cause: Option<Signal>, lines: &mut Vec<Vec<u8>>) -> Option<Switched> {
         let now = clock::now();
         let shared = Arc::clone(&self.shared);
         let mut link = lock(&shared.link);
-        let limited = cause.answers().map(str::to_owned);
+        let out = cause.is_some();
+        let limited = cause.as_ref().and_then(Signal::answers).map(str::to_owned);
         let limited = limited.as_deref();
-        let cancelled = limited.is_some_and(|id| link.cancelled.contains(id)) || link.interrupted();
-        // Whether what hit the limit had begun.
-        let begun = limited.map_or_else(
-            || held.iter().any(|line| (self.switching.begun)(line)),
-            |id| link.replay.may_have_run(id),
-        );
-        let repeats = begun || link.would_repeat();
-        if let Some(current) = self.setup.accounts.iter().find(|a| a.id == self.account) {
+        let setting_up = self.machine.setting_up();
+        let cancelled = limited.is_some_and(|id| link.cancelled.contains(id));
+        // Of what the limit ended, the next CLI gets only setup, or carries on a turn from what the old one saved of it.
+        let goes_on = match limited {
+            Some(id) => setting_up || !cancelled && link.replay.goes_again(id),
+            None => out && self.switching.continue_line.is_some(),
+        };
+        let may_have_run = |id| !cancelled && link.replay.may_have_run(id);
+        let uncertain = out && !goes_on && limited.is_none_or(may_have_run);
+        let mut prompted = None;
+        if let (Some(id), false) = (limited, goes_on) {
+            if let Some(Replay::Prompt { session, .. }) = link.replay.other(id) {
+                prompted = session.clone();
+            }
+            if cancelled {
+                *lines = vec![link.lose(self.switching, id).answer];
+            }
+            if link.replay.answer(id, true, None, Vec::new()) {
+                self.start_over();
+            }
+        }
+        if let Some(cause) = cause
+            && let Some(current) = self.setup.accounts.iter().find(|a| a.id == self.account)
+        {
             observe::record(self.store, current, cause);
         }
-        // What hit the limit is over for the host. Anything else that runs here ends here, or hits the limit too.
+        let at_work = link.at_work();
+        self.leaving = at_work;
+        link.stayed |= at_work || uncertain;
+        // The prompt of a print run is in its arguments, which the next CLI would run again.
+        let print_run = self.switching.continue_line.is_none() && link.replay.entries.is_empty();
         let why = if self.signalled.load(Ordering::SeqCst) {
             Some("stopped")
-        } else if cancelled && !self.machine.setting_up() {
+        } else if link.interrupted() && !setting_up {
             Some("cancelled")
         } else {
-            repeats.then_some("may-have-run")
+            (at_work || print_run).then_some("may-have-run")
         };
-        if let Some(why) = why {
-            link.stayed |= repeats;
-            if begun && why == "may-have-run" {
-                eprintln!(
-                    "harness-switch: the work that hit the limit had begun, so no other account runs it again. {UNCERTAIN}"
-                );
-            }
-            let entry = format!("switch-skipped account={} reason={why}", self.account);
-            self.store.log(now, &entry);
-            return None;
-        }
-        let model = self.model(&link.replay);
         let opened = |answered: bool| {
             let mut entries = link.replay.entries.iter();
             entries.find_map(|entry| {
@@ -1372,24 +1301,37 @@ impl<'a> Supervisor<'a> {
         let session = opened(true)
             .or_else(|| self.session.clone())
             .or_else(|| opened(false));
+        if uncertain && (why.is_some() || session.is_some()) {
+            eprintln!(
+                "harness-switch: no other account runs the work that hit the limit again. {UNCERTAIN}"
+            );
+        }
+        if let Some(why) = why {
+            let entry = format!("switch-skipped account={} reason={why}", self.account);
+            self.store.log(now, &entry);
+            return None;
+        }
         let Some(session) = session else {
             self.store.log(
                 now,
                 &format!("switch-skipped account={} reason=no-session", self.account),
             );
-            // The host can keep this text too, so only the log names the account.
-            eprintln!(
-                "harness-switch: the account hit its limit before {} named a valid session id, so the session cannot \
-                 move to another account. {}",
-                self.adapter.name,
-                if limited.is_some() {
-                    NONE_RAN
-                } else {
-                    UNCERTAIN
-                }
-            );
+            let outcome = if limited.is_none() || cancelled || uncertain {
+                UNCERTAIN
+            } else {
+                NONE_RAN
+            };
+            if out {
+                // The host can keep this text too, so only the log names the account.
+                eprintln!(
+                    "harness-switch: the account hit its limit before {} named a valid session id, so the session \
+                     cannot move to another account. {outcome}",
+                    self.adapter.name
+                );
+            }
             return None;
         };
+        let model = self.model(&link.replay);
         let resumed = (self.switching.resume_args)(&self.args, &session);
         // The next CLI is ready to start before the old one stops, so an account it cannot start on costs nothing.
         let ready = loop {
@@ -1456,9 +1398,7 @@ impl<'a> Supervisor<'a> {
 
         let mut lost = link.take_cancelled(self.switching);
         let others = std::mem::take(&mut link.replay.others);
-        let others = others.iter().map(|other| other.request_id.as_str());
-        // The limit answers the one it names.
-        let others = others.filter(|id| Some(*id) != limited);
+        let others = others.iter().filter_map(Replay::request_id);
         lost.extend(others.map(|id| link.lose(self.switching, id)));
         link.replay.owed.clear();
         let mut replayed = VecDeque::new();
@@ -1481,7 +1421,8 @@ impl<'a> Supervisor<'a> {
             });
         }
         link.replaying = setup;
-        link.after_setup = Some((self.switching.continue_line)(&session));
+        let continue_line = self.switching.continue_line;
+        link.after_setup = Some(continue_line.map_or_else(Vec::new, |line| line(&session)));
         link.input = Some(spawned.stdin);
         drop(link);
         shared.changed.notify_all();
@@ -1489,7 +1430,7 @@ impl<'a> Supervisor<'a> {
         self.shared.pid.store(spawned.child.id(), Ordering::SeqCst);
         self.child = spawned.child;
         self.account = next_id;
-        self.session = Some(session);
+        self.session = Some(session.clone());
         self.opened.clear();
         self.picked_for = model;
         Some(Switched {
@@ -1497,6 +1438,16 @@ impl<'a> Supervisor<'a> {
             replayed,
             withdrawn,
             lost,
+            moving: Moving {
+                session,
+                limits: if goes_on {
+                    std::mem::take(lines)
+                } else {
+                    Vec::new()
+                },
+                prompted,
+                uncertain,
+            },
         })
     }
 

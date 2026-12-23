@@ -100,8 +100,8 @@ pub enum Replay {
         request_id: String,
         opens: Opens,
     },
-    /// A request the host still waits on. The next child gets it as it is, unless it may have run.
-    Pending {
+    /// A prompt. As with `Once`, no later child gets it.
+    Prompt {
         request_id: String,
         /// The session it runs in.
         session: Option<String>,
@@ -111,6 +111,8 @@ pub enum Replay {
         request_id: String,
         opens: Opens,
         cancels: Option<Cancels>,
+        /// It only reads, so nobody has to check what it did.
+        reads: bool,
     },
     Cancel(Cancels),
     /// A message that a turn answers, in a CLI whose host never names a turn.
@@ -167,7 +169,7 @@ impl Replay {
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::Keep { request_id, .. }
-            | Self::Pending { request_id, .. }
+            | Self::Prompt { request_id, .. }
             | Self::Once { request_id, .. } => Some(request_id),
             Self::Cancel(_) | Self::Turn | Self::Answer { .. } | Self::No => None,
         }
@@ -184,7 +186,9 @@ pub struct Switching {
     /// Whether a start runs on a copy of the session it names, so only the CLI's own lines name the one that runs.
     pub forks: fn(&[OsString]) -> bool,
     pub resume_args: fn(&[OsString], &str) -> Vec<OsString>,
-    pub continue_line: fn(&str) -> Vec<u8>,
+    /// The message that carries on a turn whose limit names no request. `None` when only the old child had that turn, in its
+    /// arguments, so it ends there.
+    pub continue_line: Option<fn(&str) -> Vec<u8>>,
     pub replay: fn(&[u8]) -> Replay,
     /// Makes an id from a number, of the same kind as the id it replaces.
     pub new_id: fn(&str, u32) -> String,
@@ -201,10 +205,6 @@ pub struct Switching {
     /// The session's model after a kept line, given the one before it. `None` is the CLI's own default, which depends on
     /// the account, so it could be any model.
     pub chosen_model: fn(&[u8], Option<String>) -> Option<String>,
-    /// Whose work a line of the child shows: the session it names, unless it only tells what that session is set to.
-    pub works_in: fn(&[u8]) -> Option<String>,
-    /// Whether a limit line that names no request ended a prompt which the next child would run again, though it had begun.
-    pub begun: fn(&[u8]) -> bool,
     /// The error the host gets for the request with this id when no child is left to answer it, with this text.
     pub unanswered: fn(&str, &str) -> Vec<u8>,
     /// The answer to the request with this id when the host cancelled it and no child will answer it. The flag tells a
