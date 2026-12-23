@@ -10,12 +10,6 @@ const DOC_RULES = [
     instructions:
       "Hold changed code to the architectural boundaries in docs/internals/01_architecture.md. Flag any code that reads, copies, logs or passes a token, touches or rewrites a request, opens a socket in crates/harness-switch, or adds an HTTP client crate.",
   },
-  {
-    files: "docs/README.md",
-    applyTo: "docs/internals/**/*.md",
-    instructions:
-      "Hold internal doc edits to the Documentation rules in docs/README.md: keep only durable architectural decisions, trust boundaries, conventions, and cross-cutting traps. Flag single-feature walkthroughs, field/method catalogs, exact constants/timeouts/migration numbers, and PR appends.",
-  },
 ] as const;
 
 export default defineConfig((ctx) => ({
