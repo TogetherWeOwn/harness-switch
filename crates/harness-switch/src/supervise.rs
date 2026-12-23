@@ -1377,10 +1377,10 @@ impl<'a> Supervisor<'a> {
                 now,
                 &format!("switch-skipped account={} reason=no-session", self.account),
             );
+            // The host can keep this text too, so only the log names the account.
             eprintln!(
-                "harness-switch: {} hit its limit before {} named a valid session id, so the session cannot move to \
-                 another account. {}",
-                self.account,
+                "harness-switch: the account hit its limit before {} named a valid session id, so the session cannot \
+                 move to another account. {}",
                 self.adapter.name,
                 if limited.is_some() {
                     NONE_RAN

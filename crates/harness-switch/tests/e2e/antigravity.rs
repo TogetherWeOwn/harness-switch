@@ -903,7 +903,7 @@ struct Moved<'a> {
     acts: [&'a [u8]; 2],
     /// The methods `acctB` gets.
     b_gets: &'a [&'a str],
-    /// The account of the session afterwards.
+    /// The account of the session afterwards. Empty without a session.
     owner: &'a str,
     code: i32,
     /// What stderr says. Nothing when empty.
@@ -966,8 +966,8 @@ impl Moved<'_> {
             "{case}"
         );
         assert_eq!(
-            owner(&sandbox, CONVERSATION).as_deref(),
-            Some(self.owner),
+            owner(&sandbox, CONVERSATION).unwrap_or_default(),
+            self.owner,
             "{case}"
         );
         assert_eq!(status.code(), Some(self.code), "{case}");
@@ -976,6 +976,7 @@ impl Moved<'_> {
         }
         assert_eq!(stderr.is_empty(), self.says.is_empty(), "{case}");
         assert!(!stderr.contains("send"), "{case}");
+        assert!(!stderr.contains("acct"), "names an account: {case}");
     }
 }
 
@@ -1205,6 +1206,26 @@ fn a_failed_move_tells_what_ran_and_never_asks_for_a_retry() {
         }
         .check();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_limit_before_the_first_acp_session_moves_nothing_and_says_that_nothing_ran() {
+    Moved {
+        host: &["initialize", "authenticate"],
+        acct_a: &["1 ok", "2 quota"],
+        acct_b: &[],
+        replies: &["1 ok", "2 quota"],
+        acts: [&[], &[]],
+        b_gets: &[],
+        owner: "",
+        code: 0,
+        says: &[
+            "before antigravity named a valid session id",
+            "No open request ran.",
+        ],
+    }
+    .check();
 }
 
 #[cfg(target_os = "linux")]
