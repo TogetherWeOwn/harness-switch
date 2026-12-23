@@ -8,7 +8,7 @@ use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::proc::StandIn;
 use crate::rank::{self, Candidate, Closed};
-use crate::sessions::{Census, Picking, Primes, Sessions};
+use crate::sessions::{Census, Picking, Primes, Sessions, Start};
 use crate::store::Store;
 use crate::usage::{AccountId, Usage};
 use crate::{accounts, observe, refresh, supervise};
@@ -32,6 +32,20 @@ pub fn candidates<'a>(
             recent_starts: census.get(id).map_or(0, |count| count.recent_starts),
         })
         .collect()
+}
+
+/// The account a CLI starts on, with that start recorded.
+pub struct Picked<'a> {
+    pub account: &'a Account,
+    pub start: Start,
+}
+
+impl<'a> Picked<'a> {
+    /// `primes` says whether the start is to begin the account's idle short window.
+    pub fn new(picking: &Picking<'_>, account: &'a Account, primes: bool, now: i64) -> Self {
+        let start = picking.start(&account.id, primes, now);
+        Self { account, start }
+    }
 }
 
 fn when(time: Option<i64>) -> String {
@@ -97,7 +111,7 @@ fn choose<'a>(
     model: Option<&str>,
     priming: Priming,
     now: i64,
-) -> Option<&'a Account> {
+) -> Option<Picked<'a>> {
     let picking = sessions.pick(now, setup.sticky_seconds);
     let usages = store.load_all(&setup.accounts);
     let cands = candidates(setup, &usages, &picking.census);
@@ -132,8 +146,7 @@ fn choose<'a>(
                         facts(setup, &usages, &account.id, model, now),
                     ),
                 );
-                record(&picking, &account.id, now);
-                return Some(account);
+                return Some(Picked::new(&picking, account, false, now));
             }
         },
     };
@@ -147,23 +160,16 @@ fn choose<'a>(
         let primes = sessions.primes(now);
         if let Some(index) = prime_candidate(setup, &cands, &primes, model, now) {
             let account = &setup.accounts[index];
-            match sessions.claim_prime(&account.id, now) {
-                Ok(true) => {
-                    store.log(
-                        now,
-                        &format!(
-                            "prime account={} reason={reason} session={label} short-window=idle instead-of={} {}",
-                            account.id,
-                            best.as_ref().map_or("-", AccountId::as_str),
-                            facts(setup, &usages, &account.id, model, now),
-                        ),
-                    );
-                    record(&picking, &account.id, now);
-                    return Some(account);
-                }
-                Ok(false) => {}
-                Err(error) => eprintln!("harness-switch: cannot record the priming pick: {error}"),
-            }
+            store.log(
+                now,
+                &format!(
+                    "prime account={} reason={reason} session={label} short-window=idle instead-of={} {}",
+                    account.id,
+                    best.as_ref().map_or("-", AccountId::as_str),
+                    facts(setup, &usages, &account.id, model, now),
+                ),
+            );
+            return Some(Picked::new(&picking, account, true, now));
         }
     }
     // With no account free, the one that frees up first starts, so the CLI shows its own limit message.
@@ -188,14 +194,7 @@ fn choose<'a>(
             facts(setup, &usages, &account.id, model, now),
         ),
     );
-    record(&picking, &account.id, now);
-    Some(account)
-}
-
-fn record(picking: &Picking<'_>, account: &AccountId, now: i64) {
-    if let Err(error) = picking.started(account, now) {
-        eprintln!("harness-switch: cannot record the session start: {error}");
-    }
+    Some(Picked::new(&picking, account, false, now))
 }
 
 /// Where `binary` resolves the way a spawn finds it: as given when it names a folder, else the first match on `PATH`.
@@ -247,7 +246,7 @@ pub fn launch(
     }
     refresh::stale(adapter, setup, store);
     let model = adapter::model_arg(&args);
-    let Some(account) = choose(
+    let Some(mut picked) = choose(
         setup,
         store,
         sessions,
@@ -274,11 +273,15 @@ pub fn launch(
         );
         return 1;
     };
+    let account = picked.account;
     accounts::prepare(adapter, account);
     let supervised = (adapter.supervise)(&args);
+    if !supervised || (adapter.prompts)(&args).is_none() {
+        picked.start.prompted(clock::now());
+    }
     let moves = |switching: &&Switching| supervised && (switching.moves)(&args);
     if let Some(switching) = adapter.switching.as_ref().filter(moves) {
-        return supervise::run(adapter, switching, setup, store, sessions, args, account);
+        return supervise::run(adapter, switching, setup, store, sessions, args, picked);
     }
     // Nothing here reads whether the CLI has the session, so the start itself binds it.
     if let Some(session) = &session {
@@ -434,7 +437,10 @@ mod tests {
                 priming,
                 now,
             )
-            .map_or("-", |account| account.id.as_str())
+            .map_or("-", |mut picked| {
+                picked.start.prompted(now);
+                picked.account.id.as_str()
+            })
         }
     }
 
