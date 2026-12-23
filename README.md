@@ -8,7 +8,7 @@ One entry per AI harness CLI that starts the official CLI on the best subscripti
 | Codex | `harness-switch codex` | at launch | `account/rateLimits/updated` from `codex app-server` | the account is marked blocked until its reset, so the next launch uses another one; the running session is not moved |
 | Antigravity | `harness-switch antigravity` (or `agy`) | at launch | `agy usage --json`, which harness-switch runs on each account whose record is over 10 minutes old before a launch | an `agy acp` session moves to the next account and the prompt that hit the limit ends; a print run (`-p`) ends, and the next start uses another account |
 
-Codex has no mid-session switch because resuming a Codex session on another account is untested, and moving a session on a guess could lose it. Codex's `codex exec --json` output carries no usage numbers, only the limit message, so there the next launch learns only that the account is blocked.
+A Codex session can go on on another account: with Codex 0.179.0, a session resumed on a second ChatGPT account knew its earlier turns, its session file lost and repeated nothing, and its MCP server worked. harness-switch does not move a running one yet, because one `codex app-server` runs many sessions at once. Your next `codex exec resume <id>` moves it instead, when its account is out. Codex's `codex exec --json` output carries no usage numbers, only the limit message, so there the next launch learns only that the account is blocked.
 
 Antigravity sessions report no quota, so harness-switch asks `agy` itself: `agy usage --json` prints each account's Gemini five-hour and weekly quota, and harness-switch records it. It never asks Google itself; only `agy` does. See [Antigravity accounts](#antigravity-accounts) for how its accounts are kept apart.
 
@@ -112,6 +112,8 @@ Keep that folder off your `PATH`, or set `binary` under `[antigravity]` to the r
 - the session was idle for longer than `sticky_seconds`, the prompt-cache lifetime, so there is no cache left to keep (`reason=cache-cold`).
 
 Idle time is measured from the session's last sign of life that harness-switch sees. In stream-json mode that is every usage line and every finished turn. An interactive or plain `-p` start hands the terminal to the CLI, so its last sign of life is the start itself: a resume more than `sticky_seconds` after that start may be re-picked even though the session was busy.
+
+Codex sessions follow the same rules when a start names the session's id: `codex exec resume <id>` and `codex resume <id>`. harness-switch learns the id from that start, and from the output of `codex exec --json`, which also counts as a sign of life when it ends. So a session first run without `--json` is remembered from its first resume. A resume by session name or with `--last`, and every session inside `codex app-server`, is not remembered: the start picks an account as for a new session.
 
 Without a `--model`, a full model-family bucket (`seven_day_sonnet`) does not move a session off its account. If the session does use that family, the CLI's own rejection switches it.
 
@@ -232,7 +234,7 @@ Your tool talks to harness-switch as it would to the CLI: the same commands, fla
 - On Windows, harness-switch can stop the old account's CLI before Windows has confirmed that it got the last line your tool sent. The next account does not get that line, because the old one may have acted on it. For a request your tool gets the error that it may have run. For a message, see [Check every unanswered message after a switch](#check-every-unanswered-message-after-a-switch).
 - Any other mode (the interactive terminal UI, `-p` with text output, `agy` with `--input-format stream-json`) picks the account at start only and cannot switch mid-session.
 - T3 Code reads some Antigravity files straight from its own profile folder (subagent transcripts, the model a turn ran on). Through harness-switch those files are in the shared account folders, so T3 Code shows none of them, and it shows no Antigravity usage for that instance; `harness-switch status antigravity` and the usage API do.
-- Codex never switches mid-session. When an account hits its limit the turn ends with Codex's own limit message, and the next launch uses another account. Only the account-wide limit blocks an account; a limit on a single model does not.
+- Codex never switches mid-session. When an account hits its limit the turn ends with Codex's own limit message, and the next launch uses another account. A running `codex app-server` stays on its account, so its sessions move only when your tool starts a new one. Only the account-wide limit blocks an account; a limit on a single model does not.
 - Usage is known only for accounts that have run through harness-switch in stream-json mode (Codex: `app-server` or `exec --json`). A fresh account shows no data until its first run. Antigravity is the exception: harness-switch asks `agy usage --json` before a launch and on `status`.
 - Antigravity ranks only on the Gemini quota. A session on a Claude or GPT model in `agy` is ranked by the Gemini buckets, and its own quota message still blocks the account.
 - Antigravity's per-account folders rely on `agy`'s undocumented `--app_data_dir` until [#155](https://github.com/google-antigravity/antigravity-cli/issues/155) ships a supported way.

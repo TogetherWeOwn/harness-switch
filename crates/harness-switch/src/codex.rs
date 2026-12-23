@@ -1,5 +1,5 @@
-//! The Codex adapter. Codex only picks its account at launch: its stream is observed for usage and
-//! for the limit error, never switched, because resuming a session on another account is unproven.
+//! The Codex adapter. Codex only picks its account at launch: its stream is observed for usage, for the limit error and
+//! for the session `codex exec --json` runs, never switched.
 //!
 //! Wire shapes come from the public `openai/codex` source at commit
 //! 97c6e6c4d22fb45d7a84fb2a2a5610c244c639f7:
@@ -11,8 +11,8 @@
 //! - `codex-rs/app-server-protocol/src/protocol/v2/shared.rs`: `CodexErrorInfo::UsageLimitExceeded`,
 //!   serialized `usageLimitExceeded`;
 //! - `codex-rs/app-server/src/outgoing_message.rs`: the serialized notification used as a fixture;
-//! - `codex-rs/exec/src/exec_events.rs`: `ThreadEvent` (`error`, `turn.failed`) for `codex exec --json`,
-//!   which carries no usage numbers, only the limit error's message;
+//! - `codex-rs/exec/src/exec_events.rs`: `ThreadEvent` (`thread.started`, `error`, `turn.failed`) for
+//!   `codex exec --json`, which carries no usage numbers, only the limit error's message;
 //! - `codex-rs/protocol/src/error.rs`: the limit message text and its per-model variant;
 //! - `codex-rs/utils/home-dir/src/lib.rs` and `codex-rs/rollout/src/lib.rs`: `CODEX_HOME`,
 //!   default `~/.codex`, and the `sessions` directory.
@@ -36,6 +36,7 @@ use crate::adapter::{Adapter, HomeVia, Signal};
 use crate::clock::{self, MONTHS};
 use crate::rank;
 use crate::rewrite::{LazyView, Line, View, field, number_field, string, string_field};
+use crate::sessions::is_session_id;
 use crate::usage::{UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
@@ -51,6 +52,7 @@ pub static ADAPTER: Adapter = Adapter {
     login_args: &["login"],
     account_free,
     supervise,
+    session_id_arg,
     classify,
     rewrite,
     switching: None,
@@ -114,7 +116,8 @@ const VALUE_FLAGS: [&str; 27] = [
     "--output-last-message",
 ];
 
-fn subcommand(args: &[OsString]) -> Option<(&str, &[OsString])> {
+/// The first argument that is no option, such as a subcommand, and what follows it.
+fn positional(args: &[OsString]) -> Option<(&str, &[OsString])> {
     let mut at = 0;
     while let Some(arg) = args.get(at) {
         let text = arg.to_str()?;
@@ -130,11 +133,28 @@ fn subcommand(args: &[OsString]) -> Option<(&str, &[OsString])> {
 }
 
 fn supervise(args: &[OsString]) -> bool {
-    match subcommand(args) {
+    match positional(args) {
         Some(("app-server", _)) => true,
         Some(("exec" | "e", rest)) => rest.iter().any(|arg| arg == "--json"),
         _ => false,
     }
+}
+
+/// The session of `codex exec resume <id>` and `codex resume <id>`. A session name or `--last` does not say which it is.
+fn session_id_arg(args: &[OsString]) -> Option<String> {
+    let resumed = match positional(args)? {
+        ("exec" | "e", rest) => match positional(rest)? {
+            ("resume", rest) => rest,
+            _ => return None,
+        },
+        ("resume", rest) => rest,
+        _ => return None,
+    };
+    if resumed.iter().any(|arg| arg == "--last") {
+        return None;
+    }
+    let (session, _) = positional(resumed)?;
+    is_session_id(session).then(|| session.to_owned())
 }
 
 /// The metered bucket that gates ordinary use. Snapshots of other buckets (a single model's cap) say nothing about the account.
@@ -162,7 +182,12 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-const PARSE_MARKERS: [&[u8]; 3] = [b"rateLimits", b"usageLimitExceeded", b"usage limit"];
+const PARSE_MARKERS: [&[u8]; 4] = [
+    b"rateLimits",
+    b"usageLimitExceeded",
+    b"usage limit",
+    b"thread.started",
+];
 
 fn classify(line: &[u8]) -> Signal {
     if !PARSE_MARKERS.iter().any(|marker| contains(line, marker)) {
@@ -178,6 +203,9 @@ fn classify(line: &[u8]) -> Signal {
         }
         // A response to `account/rateLimits/read` has no method and no type.
         (None, None) => snapshot_signal(&value["result"]["rateLimits"]),
+        (None, Some("thread.started")) => value["thread_id"]
+            .as_str()
+            .map_or(Signal::Pass, |id| Signal::SessionId(id.to_owned())),
         (None, Some("error")) => exec_error(value["message"].as_str()),
         (None, Some("turn.failed")) => exec_error(value["error"]["message"].as_str()),
         _ => Signal::Pass,
@@ -584,6 +612,51 @@ mod tests {
         assert!(!supervise(&args(&["--", "app-server"])));
         assert!(!supervise(&args(&["login", "status"])));
         assert!(!supervise(&args(&[])));
+    }
+
+    #[test]
+    fn a_resumed_session_is_known_only_by_its_id() {
+        const ID: &str = "01a2a402-0000-7000-8000-000000000001";
+        let session = |items: &[&str]| session_id_arg(&args(items));
+        for named in [
+            &["exec", "resume", ID][..],
+            &["exec", "resume", ID, "go on"],
+            &[
+                "exec", "--json", "-m", "gpt", "resume", "-c", "a=b", ID, "-",
+            ],
+            &["e", "resume", "--json", "-i", "shot.png", ID],
+            &["-p", "work", "resume", "--all", ID],
+        ] {
+            assert_eq!(session(named).as_deref(), Some(ID), "{named:?}");
+        }
+        for unknown in [
+            &["exec", "resume", "--last", ID][..],
+            &["exec", "resume", "my session", ID],
+            &["exec", "resume"],
+            &["exec", "fork", ID],
+            &["exec", ID],
+            &["exec", "--", "resume", ID],
+            &["app-server"],
+            &[],
+        ] {
+            assert_eq!(session(unknown), None, "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn exec_json_names_its_session_and_text_about_it_does_not() {
+        assert_eq!(
+            classify(br#"{"type":"thread.started","thread_id":"s"}"#),
+            Signal::SessionId("s".to_owned())
+        );
+        assert_eq!(
+            classify(br#"{"type":"item.completed","item":{"text":"thread.started"}}"#),
+            Signal::Pass
+        );
+        assert_eq!(
+            classify(br#"{"method":"thread/started","params":{"thread":{"id":"s","preview":"thread.started"}}}"#),
+            Signal::Pass
+        );
     }
 
     fn view_of(
