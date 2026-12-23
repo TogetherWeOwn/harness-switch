@@ -42,9 +42,10 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
 
 pub fn record(store: &Store, account: &Account, signal: Signal) {
     let now = clock::now();
-    if let Signal::Disabled { .. } = signal {
-        disable(store, account, now);
-        return;
+    match signal {
+        Signal::Disabled { .. } => return disable(store, account, now),
+        Signal::BillingSuspended { .. } => return unpaid(store, account, now),
+        _ => {}
     }
     let Some(update) = update_for(signal, &store.load(&account.id), now) else {
         return;
@@ -57,6 +58,16 @@ pub fn record(store: &Store, account: &Account, signal: Signal) {
     }
     if let Err(error) = store.update(&account.id, update, now) {
         eprintln!("harness-switch: cannot record usage: {error}");
+    }
+}
+
+fn unpaid(store: &Store, account: &Account, now: i64) {
+    match store.unpaid(&account.id, now) {
+        Ok(until) => store.log(
+            now,
+            &format!("unpaid account={} blocked-until={until}", account.id),
+        ),
+        Err(error) => eprintln!("harness-switch: cannot record the unpaid account: {error}"),
     }
 }
 

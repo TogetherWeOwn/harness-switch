@@ -23,9 +23,6 @@ use crate::sessions::{self, Sessions};
 use crate::store::Store;
 use crate::usage::{AccountId, UsageUpdate};
 
-// Billing has no quota reset. Retry independently of full model-specific windows.
-const BILLING_RETRY_SECONDS: i64 = 3600;
-
 /// How long a new CLI may take for its next answer to the replayed setup. The Agent SDK waits as long for each.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
@@ -820,17 +817,12 @@ impl<'a> Supervisor<'a> {
                 Signal::BillingSuspended { turn_end: true, .. } if billing_reported => {
                     Signal::TurnEnd
                 }
-                Signal::BillingSuspended { session, turn_end } => {
-                    billing_reported = !turn_end;
-                    limit_ends_turn = turn_end;
-                    Signal::LimitReached {
-                        resets_at: Some(clock::now() + BILLING_RETRY_SECONDS),
-                        session,
-                        request_id: None,
-                    }
-                }
                 signal => signal,
             };
+            if let Signal::BillingSuspended { turn_end, .. } = signal {
+                billing_reported = !turn_end;
+                limit_ends_turn = turn_end;
+            }
             if matches!(signal, Signal::TurnEnd | Signal::SessionId(_)) {
                 billing_reported = false;
             }
@@ -1221,6 +1213,10 @@ impl<'a> Supervisor<'a> {
                 session: Some(session),
                 ..
             }
+            | Signal::BillingSuspended {
+                session: Some(session),
+                ..
+            }
             | Signal::ModelLimitReached {
                 session: Some(session),
                 ..
@@ -1275,8 +1271,11 @@ impl<'a> Supervisor<'a> {
             ..
         } = signal
             && !update.windows.is_empty()
+            && let Err(error) = self
+                .store
+                .update_answered(account, update.clone(), clock::now())
         {
-            self.update_usage(account, update.clone());
+            eprintln!("harness-switch: cannot record usage: {error}");
         }
     }
 
@@ -1513,9 +1512,7 @@ impl<'a> Supervisor<'a> {
         let usages = self.store.load_all(&self.setup.accounts);
         let cands = launch::candidates(self.setup, &usages, &picking.census);
         let next = rank::pick(&cands, &self.setup.rules, model, now, &self.tried)?;
-        if let Err(error) = picking.started(next, now) {
-            eprintln!("harness-switch: cannot record the session start: {error}");
-        }
+        launch::record(&picking, self.store, next, now);
         self.setup
             .accounts
             .iter()

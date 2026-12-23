@@ -131,7 +131,7 @@ fn choose<'a>(
                         facts(setup, &usages, &account.id, model, now),
                     ),
                 );
-                record(&picking, &account.id, now);
+                record(&picking, store, &account.id, now);
                 return Some(account);
             }
         },
@@ -157,7 +157,7 @@ fn choose<'a>(
                             facts(setup, &usages, &account.id, model, now),
                         ),
                     );
-                    record(&picking, &account.id, now);
+                    record(&picking, store, &account.id, now);
                     return Some(account);
                 }
                 Ok(false) => {}
@@ -187,12 +187,13 @@ fn choose<'a>(
             facts(setup, &usages, &account.id, model, now),
         ),
     );
-    record(&picking, &account.id, now);
+    record(&picking, store, &account.id, now);
     Some(account)
 }
 
-fn record(picking: &Picking<'_>, account: &AccountId, now: i64) {
-    if let Err(error) = picking.started(account, now) {
+pub fn record(picking: &Picking<'_>, store: &Store, account: &AccountId, now: i64) {
+    let recorded = picking.started(account, now);
+    if let Err(error) = recorded.and_then(|()| store.test_unpaid(account, now)) {
         eprintln!("harness-switch: cannot record the session start: {error}");
     }
 }
