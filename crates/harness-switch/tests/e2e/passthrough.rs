@@ -88,17 +88,15 @@ fn a_session_stays_on_its_account_and_new_ones_drain_the_soonest_reset() {
 }
 
 #[test]
-fn most_headroom_and_sticky_off_are_config_options() {
+fn most_headroom_is_a_config_option_for_new_sessions() {
     let sandbox = Sandbox::new("pick-start");
     sandbox.write_config(&["acctA", "acctB"]);
     let config = std::fs::read_to_string(&sandbox.config).expect("config");
-    sandbox.write_raw_config(&format!(
-        "{config}strategy = 'most-headroom'\nsticky_seconds = 0\n"
-    ));
+    sandbox.write_raw_config(&format!("{config}strategy = 'most-headroom'\n"));
     seed(&sandbox, "acctA", &[("seven_day", 0.9, 2 * DAY)], None);
     assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctB");
     seed(&sandbox, "acctB", &[("seven_day", 0.95, 6 * DAY)], None);
-    assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctA");
+    assert_eq!(account_for(&sandbox, &["--resume", S2]), "acctA");
     assert!(
         sandbox
             .decision_log()

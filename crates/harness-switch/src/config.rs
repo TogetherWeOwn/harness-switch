@@ -13,8 +13,8 @@ use crate::usage::AccountId;
 
 pub const DEFAULT_ACCOUNT: &str = "default";
 
-/// How long a session stays on its account after its last activity: Claude Code's prompt-cache lifetime on a
-/// subscription. After that the cache is cold, so the next launch may pick afresh.
+/// How long after its last activity `status` counts a session as active: Claude Code's prompt-cache lifetime on a
+/// subscription.
 pub const DEFAULT_STICKY_SECONDS: i64 = 3600;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -47,7 +47,8 @@ pub struct CliSetup {
     pub binary: PathBuf,
     pub accounts: Vec<Account>,
     pub rules: Rules,
-    /// Seconds a session stays bound to its account after its last activity. 0 re-picks on every launch.
+    /// Seconds after its last activity that `status` counts a session as active. It decides no pick: a session returns to
+    /// its account however long it was idle.
     pub sticky_seconds: i64,
 }
 
@@ -72,8 +73,8 @@ pub struct CliSection {
     pub default_account: Option<bool>,
     /// How a new session picks among accounts: `drain-soonest` (default), `most-headroom` or `fill-first`.
     pub strategy: Option<Strategy>,
-    /// Seconds a session stays on its account after its last activity (default 3600, Claude Code's
-    /// prompt-cache lifetime on a subscription). 0 re-picks on every launch.
+    /// Seconds after its last activity that `status` counts a session as active (default 3600). Before sessions always
+    /// returned to their account, it was how long they did.
     pub sticky_seconds: Option<i64>,
     /// A new session avoids an account whose short window is at least this full (0..=1, default 0.95).
     pub new_session_max_used: Option<f64>,

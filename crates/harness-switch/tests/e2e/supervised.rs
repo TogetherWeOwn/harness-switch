@@ -72,11 +72,11 @@ fn limit_on_the_first_account_moves_the_session_to_the_second() {
         "{b_args:?}"
     );
     assert!(b_args.windows(2).any(|pair| pair == ["--model", "opus"]));
-    let census =
-        Sessions::new(&sandbox.state, "claude").census(harness_switch::clock::now(), 3_600);
-    let starts: Vec<_> = census
+    let starts =
+        Sessions::new(&sandbox.state, "claude").recent_starts(harness_switch::clock::now());
+    let starts: Vec<_> = starts
         .iter()
-        .map(|(id, count)| (id.as_str(), count.recent_starts))
+        .map(|(id, &count)| (id.as_str(), count))
         .collect();
     assert_eq!(
         starts,
@@ -1181,7 +1181,7 @@ fn a_binding_a_cleanup_removed_comes_back_on_the_sessions_next_turn() {
     let mut host = start(&sandbox);
     host.read_until_type("result");
     let sessions = Sessions::new(&sandbox.state, "claude");
-    sessions.census(harness_switch::clock::now() + 86_400, 0);
+    sessions.sweep(harness_switch::clock::now() + 31 * 86_400);
     assert_eq!(sessions.get(SESSION), None);
     host.send(&user_message("Reply with just: again"));
     host.read_until_type("result");

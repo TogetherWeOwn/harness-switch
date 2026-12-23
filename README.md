@@ -104,14 +104,16 @@ Keep that folder off your `PATH`, or set `binary` under `[antigravity]` to the r
 
 ## How the account is chosen
 
-**A session stays where it started.** Claude Code caches the prompt on the account that served it, and each personal subscription is its own organization, so moving a session costs its cache. harness-switch remembers which account each session (its `--resume`, `--session-id` or the `session_id` the CLI prints) ran on, in `<state folder>/claude-sessions/<session id>.json`. The next start of that session goes back to the same account, even when another account has more room, until one of these happens:
+**A session returns to the account it last ran on.** Only that account has the session's prompt cache. For Claude Opus 5.6, Sonnet 5.6, Sonnet 5.5, Haiku 5.5 and Fable 5.2 it is also the only one where Claude can use its reasoning from earlier turns: each personal subscription is its own organization, and [the API drops that reasoning in any other](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking). harness-switch remembers which account each session (its `--resume`, `--session-id` or the `session_id` the CLI prints) ran on, in `<state folder>/claude-sessions/<session id>.json`. The next start of that session goes back to the same account, however long the session was idle, and even when another account has more room or a better `priority`, until one of these happens:
 
 - the account is blocked by a limit or a window it counts is 100% used (`reason=account-spent`),
 - the account left the config (`reason=account-gone`),
-- the account was disabled with `harness-switch account disable` (`reason=account-disabled`),
-- the session was idle for longer than `sticky_seconds`, the prompt-cache lifetime, so there is no cache left to keep (`reason=cache-cold`).
+- the account was disabled with `harness-switch account disable`, or by its provider (`reason=account-disabled`),
+- the account is past its `ends_at` (`reason=account-ended`).
 
-Idle time is measured from the session's last sign of life that harness-switch sees. In stream-json mode that is every usage line and every finished turn. An interactive or plain `-p` start hands the terminal to the CLI, so its last sign of life is the start itself: a resume more than `sticky_seconds` after that start may be re-picked even though the session was busy.
+Then the session moves like a new one, and the account it moves to is the one it returns to from then on. It does not go back when the old account has room again: that would be a second move, away from the reasoning since the first.
+
+harness-switch forgets a session 30 days after its last sign of life. In stream-json mode that is every usage line and every finished turn. An interactive or plain `-p` start hands the terminal to the CLI, so there it is the start itself. A start that does not name its session, such as `--continue`, picks an account as for a new session. So does a program that opens its sessions only once it runs: `agy acp` and `codex app-server`.
 
 Without a `--model`, a full model-family bucket (`seven_day_sonnet`) does not move a session off its account. If the session does use that family, the CLI's own rejection switches it.
 
@@ -130,12 +132,12 @@ A short throttle or an overloaded error never moves a session: only a spent usag
 
 Codex calls its windows `primary` and `secondary`, and the plan decides what each one is: `primary` can be a 5-hour, a 7-day or a 30-day window. harness-switch goes by the length Codex reports with each window. One of a day or less is a short window. Anything longer is a weekly one, whichever name it has. That includes the 30-day window of a free plan, because its unspent usage is lost at its reset in the same way. A reading recorded by an older harness-switch has no length. Until the account's next reading, a `primary` that stood alone and had more than six hours left counts as weekly.
 
-When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only a session on that model counts it: the model your tool last set, else its `--model`. On the CLI's own default model, which depends on the account, every such bucket counts. Another model's full bucket does not rule an account out, and when Claude Code reports that only such a bucket ran out, the account stays open to other models. When every open account is blocked or full, the start uses the one that frees up first, so the CLI shows its own limit message, with that same time. An account frees up when its block ends and each full window that limits the model has reset, whichever comes last. A disabled, cordoned or ended account is never that fallback: when no account takes new sessions, nothing starts and harness-switch says so on stderr, naming why for each one. A session already bound to a cordoned or ended account still resumes there.
+When a model has its own weekly bucket (`seven_day_opus`, `seven_day_sonnet`), only a session on that model counts it: the model your tool last set, else its `--model`. On the CLI's own default model, which depends on the account, every such bucket counts. Another model's full bucket does not rule an account out, and when Claude Code reports that only such a bucket ran out, the account stays open to other models. When every open account is blocked or full, the start uses the one that frees up first, so the CLI shows its own limit message, with that same time. An account frees up when its block ends and each full window that limits the model has reset, whichever comes last. A disabled, cordoned or ended account is never that fallback: when no account takes new sessions, nothing starts and harness-switch says so on stderr, naming why for each one. A session already bound to a cordoned account still resumes there.
 
 ```toml
 [claude]
 strategy = "drain-soonest"        # or "most-headroom", "fill-first"
-sticky_seconds = 3600             # 0 re-picks on every start
+sticky_seconds = 3600             # how long `status` counts a session as active; moves no session
 new_session_max_used = 0.95       # 1.0 turns it off
 storm_starts_per_minute = 4       # 0 turns it off
 prime_idle_windows = true         # false turns priming off
@@ -146,15 +148,15 @@ ends_at = 2026-12-20              # a cancelled plan's last day (date or date-ti
 cordon = true                     # no new sessions; sessions already here stay
 ```
 
-**Priming starts an idle short window early.** It applies to Claude Code only. A five-hour window starts counting at an account's first request, not when the last one ended. An account that sits unused keeps its window stopped, so when the ranking finally reaches it, its five hours only begin then. With `prime_idle_windows` on, which is the default, the next new session goes to one idle account instead, so its countdown starts now and its usage comes back sooner. The session stays there for `sticky_seconds` like any other; later new sessions follow the strategy again. It repeats after each reset, and only while real sessions start. harness-switch never sends a request of its own. The rules:
+**Priming starts an idle short window early.** It applies to Claude Code only. A five-hour window starts counting at an account's first request, not when the last one ended. An account that sits unused keeps its window stopped, so when the ranking finally reaches it, its five hours only begin then. With `prime_idle_windows` on, which is the default, the next new session goes to one idle account instead, so its countdown starts now and its usage comes back sooner. The session stays there like any other; later new sessions follow the strategy again. It repeats after each reset, and only while real sessions start. harness-switch never sends a request of its own. The rules:
 
-- Only a new session primes, or one idle for longer than `sticky_seconds`, logged as `reason=cache-cold`. A session with a warm prompt cache never moves for it. A start with `--continue`, `--resume` without a session id, or `--fork-session` primes only when harness-switch knows its cache is cold.
+- Only a new session primes. A start with `--continue`, `--resume` or `--fork-session` never does.
 - Only stream-json sessions prime, because only their usage lines show that the window started. A version check, the updater, an interactive start or `-p` with text output never primes.
 - An account is idle when the CLI's own readings say so. It never ran through harness-switch, or its short window reset and no reading came in since. Use outside stream-json sessions sends no reading, so such an account can look idle while its window runs. When Claude Code reports only the weekly window, as it does past the weekly warning, the short window counts as unknown and is not primed.
 - Blocked, disabled, cordoned and ended accounts, accounts below the top `priority`, and accounts whose weekly window is 90% used or more are never primed.
 - One priming pick per clock minute, and each account at most once an hour, so a burst of new sessions does not all land on idle accounts.
 
-Each pick, stay, priming pick and switch is one line in `<state folder>/claude.log` with the reason, the account's headroom and deadline, and, for a stay, what a new session would have got (`best-new=`). A priming pick reads `prime account=<name> reason=new ... instead-of=<the strategy's pick>`. `harness-switch status` shows each account's rank, deadline, bound sessions and short-window state, which is `running`, `idle` or `unknown` (as for a Codex account whose plan has no 5-hour window), with the minute of its last priming pick within the hour. It marks the account a new stream-json session would prime.
+Each pick, stay, priming pick and switch is one line in `<state folder>/claude.log` with the reason, the account's headroom and deadline, and, for a stay, what a new session would have got (`best-new=`). A priming pick reads `prime account=<name> reason=new ... instead-of=<the strategy's pick>`. `harness-switch status` shows each account's rank, deadline, active sessions (seen within `sticky_seconds`) and short-window state, which is `running`, `idle` or `unknown` (as for a Codex account whose plan has no 5-hour window), with the minute of its last priming pick within the hour. It marks the account a new stream-json session would prime.
 
 `harness-switch status [<cli>] --json` prints the same report as JSON. Times are UTC RFC 3339 strings, shares are percent from 0 to 100, and a missing value is `null`. Fields may be added; a renamed or removed field raises `version`.
 

@@ -293,8 +293,9 @@ Config file (TOML; every key is optional):
                                                 (or ends_at) first
                                  most-headroom  the most usage left
                                  fill-first     config order
-  sticky_seconds = 3600        a session stays on its account this long
-                               after its last activity; 0 re-picks always
+  sticky_seconds = 3600        `status` counts a session as active this
+                               long after its last activity; it moves no
+                               session: each returns to its account
   new_session_max_used = 0.95  new sessions avoid an account whose 5-hour
                                window is this full (0 to 1; 1 = off)
   storm_starts_per_minute = 4  an account that took this many starts in a

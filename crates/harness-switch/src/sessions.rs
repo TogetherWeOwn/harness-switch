@@ -1,8 +1,10 @@
-//! Which account each session runs on, so the next launch of the same session lands where its prompt cache is.
+//! Which account each session last ran on, so its next launch goes back there: the account has the session's prompt cache,
+//! and it is the only one where some models can read the reasoning of its earlier turns.
 //!
 //! One small JSON file per session in `<state>/<cli>-sessions/<session-id>.json`:
 //! `{"account":"a","bound_at":1796700000,"seen_at":1796700300}`. Only session ids that are UUIDs are stored, so a
-//! file name never holds anything else. Files are replaced by rename, like the usage files.
+//! file name never holds anything else. Files are replaced by rename, like the usage files. A launch reads only the file of
+//! its own session, so it takes no longer with thousands of them.
 //!
 //! Every launch and switch also drops a start marker in `<state>/<cli>-sessions/starts/`, holding just the account
 //! id, so storm control sees a burst of starts before any of them has a session id.
@@ -27,6 +29,13 @@ pub const PRIME_SPACING: i64 = 60;
 
 pub const PRIME_COOLDOWN: i64 = 3600;
 
+/// How long a session's account is remembered after its last activity. By default Claude Code deletes a conversation after
+/// 30 days too, and then nothing is left to resume.
+const REMEMBERED: i64 = 30 * 86_400;
+
+/// How often a launch looks through all bindings for old ones.
+const SWEEP_SPACING: i64 = 86_400;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub account: AccountId,
@@ -40,10 +49,11 @@ pub struct Sessions {
     dir: PathBuf,
 }
 
-/// One account pick, holding the CLI's pick lock from before the census was read until it drops. Only a pick can
+/// One account pick, holding the CLI's pick lock from before the starts were read until it drops. Only a pick can
 /// record a start, so no pick leaves the lock out.
 pub struct Picking<'a> {
-    pub census: BTreeMap<AccountId, Census>,
+    /// Per account: sessions started in the last [`STORM_WINDOW`].
+    pub recent_starts: BTreeMap<AccountId, u32>,
     sessions: &'a Sessions,
     /// `None` when the lock could not be taken: the pick still happens.
     _lock: Option<fs::File>,
@@ -99,14 +109,14 @@ impl Sessions {
         )
     }
 
-    /// Waits for this CLI's other picks, then starts one. `ttl` is the census's.
-    pub fn pick(&self, now: i64, ttl: i64) -> Picking<'_> {
+    /// Waits for this CLI's other picks, then starts one.
+    pub fn pick(&self, now: i64) -> Picking<'_> {
         let lock = self
             .lock_picks()
             .inspect_err(|error| eprintln!("harness-switch: cannot lock the account pick: {error}"))
             .ok();
         Picking {
-            census: self.census(now, ttl),
+            recent_starts: self.recent_starts(now),
             sessions: self,
             _lock: lock,
         }
@@ -124,7 +134,7 @@ impl Sessions {
         Ok(file)
     }
 
-    fn recent_starts(&self, now: i64) -> BTreeMap<AccountId, u32> {
+    pub fn recent_starts(&self, now: i64) -> BTreeMap<AccountId, u32> {
         let mut counts = BTreeMap::new();
         let Ok(entries) = fs::read_dir(self.dir.join("starts")) else {
             return counts;
@@ -228,30 +238,40 @@ impl Sessions {
             .collect()
     }
 
-    /// Per account: sessions started in the last [`STORM_WINDOW`], and sessions still bound (seen within `ttl`).
-    /// Also deletes bindings idle for longer than both `ttl` and the storm window, so the folder stays small; a
-    /// binding another process refreshed meanwhile is kept.
-    pub fn census(&self, now: i64, ttl: i64) -> BTreeMap<AccountId, Census> {
-        let mut counts: BTreeMap<AccountId, Census> = BTreeMap::new();
-        for (account, starts) in self.recent_starts(now) {
-            counts.entry(account).or_default().recent_starts = starts;
-        }
-        let stale = |binding: &Binding| now - binding.seen_at > ttl.max(STORM_WINDOW);
-        for (path, binding) in self.all() {
-            if stale(&binding) {
-                let again = fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Binding>(&bytes).ok());
-                if again.as_ref().is_none_or(stale) {
-                    let _ = fs::remove_file(path);
-                }
-                continue;
-            }
-            if now - binding.seen_at < ttl {
-                counts.entry(binding.account).or_default().bound += 1;
+    /// Per account: sessions seen within the last `period` seconds.
+    pub fn active(&self, now: i64, period: i64) -> BTreeMap<AccountId, u32> {
+        let mut counts = BTreeMap::new();
+        for (_, binding) in self.all() {
+            if now - binding.seen_at < period {
+                *counts.entry(binding.account).or_insert(0) += 1;
             }
         }
         counts
+    }
+
+    /// Deletes bindings older than [`REMEMBERED`], at most once in [`SWEEP_SPACING`], so the folder stays bounded and few
+    /// launches read all of it. A binding another process refreshed meanwhile is kept.
+    pub fn sweep(&self, now: i64) {
+        let marker = self.dir.join(".swept");
+        let last = fs::read_to_string(&marker)
+            .ok()
+            .and_then(|at| at.parse::<i64>().ok());
+        if last.is_some_and(|at| (0..SWEEP_SPACING).contains(&(now - at))) {
+            return;
+        }
+        // Without the marker every launch would sweep. This fails too when there is no folder yet, so nothing to sweep.
+        if fs::write(&marker, now.to_string()).is_err() {
+            return;
+        }
+        let old = |binding: &Binding| now - binding.seen_at > REMEMBERED;
+        for (path, _) in self.all().iter().filter(|(_, binding)| old(binding)) {
+            let again = fs::read(path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            if again.as_ref().is_none_or(old) {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -274,12 +294,6 @@ impl Picking<'_> {
 pub struct Primes {
     pub accounts: BTreeMap<AccountId, i64>,
     pub slot_free: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Census {
-    pub recent_starts: u32,
-    pub bound: u32,
 }
 
 #[cfg(test)]
@@ -325,32 +339,36 @@ mod tests {
     }
 
     #[test]
-    fn census_counts_recent_starts_and_live_bindings_and_drops_stale_ones() {
-        let sessions = scratch("census");
+    fn starts_count_for_a_minute_and_sessions_for_the_period_asked() {
+        let sessions = scratch("counts");
         let a = AccountId::new("a");
         sessions.bind(S1, &a, 1_000).expect("bind");
-        let start = |now| sessions.pick(now, 3_600).started(&a, now).expect("start");
+        let start = |now| sessions.pick(now).started(&a, now).expect("start");
         start(1_000);
         sessions.bind(S2, &a, 1_050).expect("bind");
         start(1_050);
-        let census = sessions.census(1_070, 3_600);
-        assert_eq!(
-            census[&a],
-            Census {
-                recent_starts: 1,
-                bound: 2
-            }
-        );
-        let later = sessions.census(1_000 + 3_601, 3_600);
-        assert_eq!(
-            later[&a],
-            Census {
-                recent_starts: 0,
-                bound: 1
-            }
-        );
-        assert_eq!(sessions.get(S1), None, "an expired binding is deleted");
-        assert!(sessions.get(S2).is_some());
+        assert_eq!(sessions.recent_starts(1_070)[&a], 1);
+        assert_eq!(sessions.active(1_070, 3_600)[&a], 2);
+        assert_eq!(sessions.active(1_000 + 3_601, 3_600)[&a], 1);
+        assert_eq!(sessions.active(1_070, 0), BTreeMap::new());
+        assert!(sessions.get(S1).is_some(), "counting deletes nothing");
+    }
+
+    #[test]
+    fn a_sweep_deletes_only_what_is_past_a_month_and_runs_once_a_day() {
+        let sessions = scratch("sweep");
+        let a = AccountId::new("a");
+        sessions.sweep(0);
+        assert!(!sessions.dir.exists(), "nothing to sweep");
+        sessions.bind(S1, &a, 0).expect("bind");
+        sessions.bind(S2, &a, 1).expect("bind");
+        sessions.sweep(REMEMBERED + 1);
+        assert_eq!(sessions.get(S1), None);
+        assert!(sessions.get(S2).is_some(), "a month old, not older");
+        sessions.sweep(REMEMBERED + SWEEP_SPACING);
+        assert!(sessions.get(S2).is_some(), "swept within the day");
+        sessions.sweep(REMEMBERED + 1 + SWEEP_SPACING);
+        assert_eq!(sessions.get(S2), None);
     }
 
     #[test]

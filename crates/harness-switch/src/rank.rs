@@ -158,6 +158,11 @@ pub fn can_continue(usage: &Usage, model: Option<&str>, now: i64) -> bool {
             .all(|(_, window)| window.used < 1.0)
 }
 
+/// Whether the account's plan is over, by the end date in the config.
+pub fn ended(ends_at: Option<i64>, now: i64) -> bool {
+    ends_at.is_some_and(|end| end <= now)
+}
+
 /// Why new sessions may not start on an account, whatever its usage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Closed {
@@ -185,7 +190,7 @@ pub fn closed(cand: &Candidate<'_>, now: i64) -> Option<Closed> {
         Some(Closed::DisabledByProvider)
     } else if cand.cordon {
         Some(Closed::Cordoned)
-    } else if cand.ends_at.is_some_and(|end| end <= now) {
+    } else if ended(cand.ends_at, now) {
         Some(Closed::Ended)
     } else {
         None

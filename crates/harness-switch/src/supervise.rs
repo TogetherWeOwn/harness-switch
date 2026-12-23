@@ -1511,9 +1511,9 @@ impl<'a> Supervisor<'a> {
     /// The best account this turn has not tried, with its start recorded under the pick lock, so switches and launches
     /// that pick at once see each other.
     fn reserve(&self, now: i64, model: Option<&str>) -> Option<&'a Account> {
-        let picking = self.sessions.pick(now, self.setup.sticky_seconds);
+        let picking = self.sessions.pick(now);
         let usages = self.store.load_all(&self.setup.accounts);
-        let cands = launch::candidates(self.setup, &usages, &picking.census);
+        let cands = launch::candidates(self.setup, &usages, &picking.recent_starts);
         let next = rank::pick(&cands, &self.setup.rules, model, now, &self.tried)?;
         if let Err(error) = picking.started(next, now) {
             eprintln!("harness-switch: cannot record the session start: {error}");

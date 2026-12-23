@@ -51,6 +51,7 @@ pub struct AccountReport {
     pub disabled_since: Option<String>,
     /// Taken out of rotation with `account disable`: no new or resumed session runs here.
     pub disabled: bool,
+    /// Sessions seen here within `sticky_seconds`.
     pub sessions: u32,
     pub options: Options,
     pub home: String,
@@ -111,9 +112,9 @@ pub fn report(
     now: i64,
 ) -> Report {
     let usages = store.load_all(&setup.accounts);
-    let census = sessions.census(now, setup.sticky_seconds);
+    let active = sessions.active(now, setup.sticky_seconds);
     let primes = sessions.primes(now);
-    let cands = launch::candidates(setup, &usages, &census);
+    let cands = launch::candidates(setup, &usages, &sessions.recent_starts(now));
     let order = rank::order(&cands, &setup.rules, None, now);
     let prime = launch::prime_candidate(setup, &cands, &primes, None, now);
     let next = match prime {
@@ -140,7 +141,7 @@ pub fn report(
                 .map(clock::rfc3339),
             disabled_since: usage.disabled_at.map(clock::rfc3339),
             disabled: usage.disabled_by_user,
-            sessions: census.get(id).map_or(0, |count| count.bound),
+            sessions: active.get(id).copied().unwrap_or(0),
             options: options(account),
             home: account.home.display().to_string(),
             priming: Priming {
@@ -294,7 +295,7 @@ pub fn table(report: &Report) -> String {
         })
         .collect();
     let mut text = format!(
-        "{} (binary: {}; strategy: {}; sessions stay {}s; new sessions avoid short windows at {:.0}% or more; {} starts per account per minute; priming idle short windows: {})\n",
+        "{} (binary: {}; strategy: {}; sessions return to their account, active for {}s after their last activity; new sessions avoid short windows at {:.0}% or more; {} starts per account per minute; priming idle short windows: {})\n",
         report.cli,
         report.binary,
         report.strategy,

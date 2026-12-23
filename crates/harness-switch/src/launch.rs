@@ -7,7 +7,7 @@ use crate::adapter::{self, Adapter, Switching};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::rank::{self, Candidate, Closed};
-use crate::sessions::{Census, Picking, Primes, Sessions};
+use crate::sessions::{Picking, Primes, Sessions};
 use crate::store::Store;
 use crate::usage::{AccountId, Usage};
 use crate::{accounts, observe, refresh, supervise};
@@ -16,7 +16,7 @@ use crate::{accounts, observe, refresh, supervise};
 pub fn candidates<'a>(
     setup: &'a CliSetup,
     usages: &'a [(AccountId, Usage)],
-    census: &BTreeMap<AccountId, Census>,
+    recent_starts: &BTreeMap<AccountId, u32>,
 ) -> Vec<Candidate<'a>> {
     setup
         .accounts
@@ -28,7 +28,7 @@ pub fn candidates<'a>(
             priority: account.priority,
             ends_at: account.ends_at,
             cordon: account.cordon,
-            recent_starts: census.get(id).map_or(0, |count| count.recent_starts),
+            recent_starts: recent_starts.get(id).copied().unwrap_or(0),
         })
         .collect()
 }
@@ -71,20 +71,20 @@ pub fn prime_candidate(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Priming {
     Off,
-    ColdOnly,
     On,
 }
 
+/// An earlier conversation never primes: it has an account already, even when its start does not name the session.
 fn priming(adapter: &Adapter, args: &[OsString]) -> Priming {
     let supervised = adapter.switching.is_some() && (adapter.supervise)(args);
     let continues = adapter
         .switching
         .as_ref()
         .is_some_and(|switching| (switching.continues)(args));
-    match (supervised, continues) {
-        (false, _) => Priming::Off,
-        (true, true) => Priming::ColdOnly,
-        (true, false) => Priming::On,
+    if supervised && !continues {
+        Priming::On
+    } else {
+        Priming::Off
     }
 }
 
@@ -97,19 +97,19 @@ fn choose<'a>(
     priming: Priming,
     now: i64,
 ) -> Option<&'a Account> {
-    let picking = sessions.pick(now, setup.sticky_seconds);
+    let picking = sessions.pick(now);
     let usages = store.load_all(&setup.accounts);
-    let cands = candidates(setup, &usages, &picking.census);
+    let cands = candidates(setup, &usages, &picking.recent_starts);
     let best = rank::pick(&cands, &setup.rules, model, now, &[]).cloned();
     let label = session.unwrap_or("-");
 
     let binding = session.and_then(|session| sessions.get(session));
     let reason = match &binding {
         None => "new",
-        Some(binding) if now - binding.seen_at >= setup.sticky_seconds => "cache-cold",
         Some(binding) => match setup.accounts.iter().position(|a| a.id == binding.account) {
             None => "account-gone",
             Some(index) if usages[index].1.disabled() => "account-disabled",
+            Some(index) if rank::ended(setup.accounts[index].ends_at, now) => "account-ended",
             Some(index) if !rank::can_continue(&usages[index].1, model, now) => "account-spent",
             Some(index) => {
                 let account = &setup.accounts[index];
@@ -137,12 +137,7 @@ fn choose<'a>(
         },
     };
 
-    let may_prime = match priming {
-        Priming::On => matches!(reason, "new" | "cache-cold"),
-        Priming::ColdOnly => reason == "cache-cold",
-        Priming::Off => false,
-    };
-    if may_prime {
+    if priming == Priming::On && reason == "new" {
         let primes = sessions.primes(now);
         if let Some(index) = prime_candidate(setup, &cands, &primes, model, now) {
             let account = &setup.accounts[index];
@@ -276,6 +271,7 @@ pub fn launch(
         );
         return 1;
     };
+    sessions.sweep(clock::now());
     accounts::prepare(adapter, account);
     let supervised = (adapter.supervise)(&args);
     let moves = |switching: &&Switching| supervised && (switching.moves)(&args);
@@ -446,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn only_stream_json_claude_starts_prime_and_a_continued_one_only_when_cold() {
+    fn only_stream_json_claude_starts_of_a_new_conversation_prime() {
         let stream = [
             "--input-format",
             "stream-json",
@@ -464,7 +460,7 @@ mod tests {
         ] {
             let mut with = args(&stream);
             with.push(flag.into());
-            assert_eq!(priming(claude, &with), Priming::ColdOnly, "{flag}");
+            assert_eq!(priming(claude, &with), Priming::Off, "{flag}");
         }
         assert_eq!(priming(claude, &args(&["-p", "hi"])), Priming::Off);
         assert_eq!(
@@ -479,15 +475,10 @@ mod tests {
         assert_eq!(start("prime-on", true, Priming::On), "idle");
         assert_eq!(start("prime-off", false, Priming::On), "busy");
         assert_eq!(start("prime-plain", true, Priming::Off), "busy");
-        assert_eq!(
-            start("prime-continued", true, Priming::ColdOnly),
-            "busy",
-            "a continued conversation with no known binding may still have a warm cache"
-        );
     }
 
     #[test]
-    fn a_session_with_a_warm_cache_or_a_lost_account_never_primes() {
+    fn a_session_that_ran_before_never_primes_even_when_its_account_is_gone() {
         let world = world("prime-bound", true);
         let bind = |session, account| {
             world
@@ -499,16 +490,6 @@ mod tests {
         assert_eq!(world.start(Some(S1), Priming::On, NOW), "busy");
         bind(S2, "gone");
         assert_eq!(world.start(Some(S2), Priming::On, NOW), "busy");
-    }
-
-    #[test]
-    fn a_session_idle_past_the_sticky_period_counts_as_new() {
-        let world = world("prime-cold", true);
-        world
-            .sessions
-            .bind(S1, &AccountId::new("busy"), NOW - 3600)
-            .expect("bind");
-        assert_eq!(world.start(Some(S1), Priming::ColdOnly, NOW), "idle");
     }
 
     #[test]
