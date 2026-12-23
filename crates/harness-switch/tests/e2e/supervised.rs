@@ -1726,8 +1726,8 @@ fn cached_usage_of_another_account_is_neither_recorded_nor_shown() {
     );
     for mut answer in [before, after] {
         let limits = answer["response"]["response"]["rate_limits"].take();
-        for of_one_account in ["extra_usage", "spend", "seven_day_breakdown"] {
-            assert_eq!(limits[of_one_account], none, "{of_one_account}");
+        for field in ["extra_usage", "spend", "seven_day_breakdown"] {
+            assert_eq!(limits[field], none, "{field}");
         }
         let mut cached = parsed(&cached_from_a());
         cached["response"]["response"]["rate_limits"] = none.clone();
