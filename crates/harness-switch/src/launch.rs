@@ -241,10 +241,7 @@ pub fn launch(
         );
         return 1;
     }
-    let session = adapter
-        .switching
-        .as_ref()
-        .and_then(|switching| (switching.session_id_arg)(&args));
+    let session = (adapter.session_id_arg)(&args);
     if (adapter.account_free)(&args) {
         return run_in_place(Command::new(&setup.binary).args(&args), setup);
     }
@@ -284,17 +281,23 @@ pub fn launch(
         return supervise::run(adapter, switching, setup, store, sessions, args, account);
     }
     // Nothing here reads whether the CLI has the session, so the start itself binds it.
-    if let Some(session) = &session
-        && let Err(error) = sessions.bind(session, &account.id, clock::now())
-    {
-        eprintln!("harness-switch: cannot record the session: {error}");
+    if let Some(session) = &session {
+        sessions.bind_or_warn(session, &account.id);
     }
     if supervised && adapter.name != claude::ADAPTER.name {
-        return observe::run(adapter, setup, store, &args, account, None);
+        return observe::run(adapter, setup, store, sessions, &args, account, None);
     }
     // Without a stand-in, a killed run would leave Claude Code at work. Then its output goes unread instead.
     if supervised && let Ok(stand_in) = StandIn::start() {
-        return observe::run(adapter, setup, store, &args, account, Some(stand_in));
+        return observe::run(
+            adapter,
+            setup,
+            store,
+            sessions,
+            &args,
+            account,
+            Some(stand_in),
+        );
     }
     passthrough(adapter, setup, account, &args)
 }

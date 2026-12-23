@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::clock;
 use crate::usage::AccountId;
 
 pub const STORM_WINDOW: i64 = 60;
@@ -97,6 +98,13 @@ impl Sessions {
                 seen_at: now,
             },
         )
+    }
+
+    /// Binds `session` now. A binding that cannot be written costs at most a prompt cache, so the CLI goes on.
+    pub fn bind_or_warn(&self, session: &str, account: &AccountId) {
+        if let Err(error) = self.bind(session, account, clock::now()) {
+            eprintln!("harness-switch: cannot record the session: {error}");
+        }
     }
 
     /// Waits for this CLI's other picks, then starts one. `ttl` is the census's.

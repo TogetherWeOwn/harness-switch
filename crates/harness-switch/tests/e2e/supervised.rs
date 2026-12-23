@@ -1498,12 +1498,16 @@ fn a_print_run_with_stream_json_output_shows_the_pool_and_is_a_reading() {
         )
     };
     let result = r#"{"type":"result","subtype":"success","result":"caf\u00e9"}"#.to_owned();
-    sandbox.set_script("acctA", &[event(0.4), result.clone()]);
+    let init = format!(r#"{{"type":"system","subtype":"init","session_id":"{SESSION}"}}"#);
+    sandbox.set_script("acctA", &[init.clone(), event(0.4), result.clone()]);
     let (lines, code) = print_run(&sandbox);
 
     assert_eq!(code, Some(0));
-    assert_eq!(lines[1..], [event(0.6), result]);
+    assert_eq!(lines[1..], [init, event(0.6), result]);
     assert_eq!(sandbox.usage_of("acctA").windows["seven_day"].used, 0.4);
+    let bound = Sessions::new(&sandbox.state, "claude").get(SESSION);
+    let account = bound.map(|binding| binding.account);
+    assert_eq!(account, Some(AccountId::new("acctA")), "a resume goes back");
 }
 
 #[test]

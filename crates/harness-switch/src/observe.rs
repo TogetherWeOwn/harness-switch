@@ -1,6 +1,7 @@
 //! Runs a CLI that cannot switch accounts mid-session. Its stdout is copied to the host line for line
 //! while each line is classified, so the next launch knows the account's usage and its limits. A usage
-//! line shows the pool across accounts; every other byte is the CLI's own.
+//! line shows the pool across accounts; every other byte is the CLI's own. The session it names is bound to the
+//! account, again when the run ends, so the next start of that session comes back to it.
 //! Stdin, stderr, signals and the exit code are the CLI's own.
 
 use std::ffi::OsString;
@@ -13,6 +14,7 @@ use crate::adapter::{Adapter, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::proc;
+use crate::sessions::Sessions;
 use crate::store::Store;
 use crate::usage::{self, Usage, UsageUpdate};
 
@@ -77,6 +79,7 @@ pub fn run(
     adapter: &Adapter,
     setup: &CliSetup,
     store: &Store,
+    sessions: &Sessions,
     args: &[OsString],
     account: &Account,
     stand_in: Option<proc::StandIn>,
@@ -114,34 +117,41 @@ pub fn run(
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
-    loop {
+    let mut session = None;
+    let mut host_reads = true;
+    while host_reads {
         line.clear();
         if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
         }
-        record(store, account, (adapter.classify)(&line));
+        let signal = (adapter.classify)(&line);
+        if let Signal::SessionId(named) = &signal {
+            sessions.bind_or_warn(named, &account.id);
+            session = Some(named.clone());
+        }
+        record(store, account, signal);
         let rewritten =
             (adapter.rewrite)(&line, &|| store.view(setup, &account.id, model.as_deref()));
         let shown = rewritten.as_deref().unwrap_or(&line);
-        if out.write_all(shown).and_then(|()| out.flush()).is_err() {
-            if stand_in.is_some() {
-                break;
-            }
-            proc::terminate(&mut child);
-            return 1;
-        }
+        host_reads = out.write_all(shown).and_then(|()| out.flush()).is_ok();
     }
-    // A CLI that still writes finds its stdout closed, as it would without this process between.
-    drop(reader);
-    let Ok(status) = child.wait() else {
-        return 1;
+    let status = if host_reads || stand_in.is_some() {
+        // A CLI that still writes finds its stdout closed, as it would without this process between.
+        drop(reader);
+        child.wait().ok()
+    } else {
+        proc::terminate(&mut child);
+        None
     };
-    match stand_in {
-        Some(stand_in) => {
+    if let Some(session) = session {
+        sessions.bind_or_warn(&session, &account.id);
+    }
+    match (status, stand_in) {
+        (Some(status), Some(stand_in)) => {
             crate::private::remove_all();
             stand_in.end_as(status)
         }
-        None => proc::exit_code(status),
+        (status, _) => status.map_or(1, proc::exit_code),
     }
 }
 
