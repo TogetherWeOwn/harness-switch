@@ -188,6 +188,8 @@ pub fn replace(usage: Usage, full: UsageUpdate, confirmed_usable: bool, now: i64
     Usage {
         blocked_until: full.blocked_until.or(block),
         windows: full.windows,
+        // As in [`apply`].
+        signed_out_at: None,
         updated_at: now,
         ..usage
     }

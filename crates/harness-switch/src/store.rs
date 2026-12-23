@@ -98,7 +98,7 @@ impl Store {
         confirmed_usable: bool,
         now: i64,
     ) -> io::Result<()> {
-        self.change(id, |usage| {
+        self.change_signed_in(id, now, |usage| {
             usage::replace(usage, full, confirmed_usable, now)
         })
     }
@@ -161,7 +161,7 @@ impl Store {
 
     /// As [`Self::update`], for an answer about usage. An unpaid account may give one too, so it stays unpaid.
     pub fn update_answered(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
-        self.change(id, |usage| match usage.unpaid {
+        self.change_signed_in(id, now, |usage| match usage.unpaid {
             None => usage::apply(usage, update, now),
             unpaid => Usage {
                 blocked_until: usage.blocked_until,

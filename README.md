@@ -130,7 +130,7 @@ Without a `--model`, a full model-family bucket (`seven_day_sonnet`) does not mo
 
 A short throttle or an overloaded error never moves a session: only a spent usage window does. Claude Code retries those by itself.
 
-**A new session goes to the best account.** Accounts that are blocked, disabled, cordoned or past their `ends_at` are left out; the rest are ordered by:
+**A new session goes to the best account.** Accounts that are blocked, disabled, signed out, cordoned or past their `ends_at` are left out; the rest are ordered by:
 
 1. `priority`, lowest first;
 2. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. A running session that harness-switch cannot move to another account stops when any window runs out, so for it the weekly window must be under it too. That is every Codex session and every Antigravity one except `agy acp`, for which `harness-switch status` shows the ranks. Claude Code always goes by the short window alone. When every account is over it, this step is skipped;
@@ -175,7 +175,7 @@ Any other start counts as soon as it starts, because harness-switch does not see
 - Only a new session primes, or one idle for longer than `sticky_seconds`, logged as `reason=cache-cold`. A session with a warm prompt cache never moves for it. A start with `--continue`, `--resume` without a session id, or `--fork-session` primes only when harness-switch knows its cache is cold.
 - Only stream-json sessions prime, because only their usage lines show that the window started. A version check, the updater, an interactive start or `-p` with text output never primes.
 - An account is idle when the CLI's own readings say so. It never ran through harness-switch, or its short window reset and no reading came in since. Use outside stream-json sessions sends no reading, so such an account can look idle while its window runs. When Claude Code reports only the weekly window, as it does past the weekly warning, the short window counts as unknown and is not primed.
-- Blocked, disabled, cordoned and ended accounts, accounts below the top `priority`, and accounts whose weekly window is 90% used or more are never primed.
+- Blocked, disabled, signed-out, cordoned and ended accounts, accounts below the top `priority`, and accounts whose weekly window is 90% used or more are never primed.
 - Only a session that [gets a prompt](#what-counts-as-a-start) keeps its priming pick. When the CLI ends without one, the pick is free for the next session, logged as `prime-released account=<name> reason=no-prompt`.
 - One priming pick per clock minute, and each account at most once an hour, so a burst of new sessions does not all land on idle accounts.
 
