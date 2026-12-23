@@ -33,7 +33,8 @@ pub static ADAPTER: Adapter = Adapter {
     program: "agy",
     home: HomeVia::Custom(point_at_home),
     // Documented in the agy changelog: an API key or Application Default Credentials replace the account's sign-in.
-    route_env: &["GEMINI_API_KEY", "AGY_ADC_AUTH"],
+    // `CLOUD_CODE_URL` is not documented: agy 1.6.3 sends the sign-in to the address in it.
+    route_env: &["GEMINI_API_KEY", "AGY_ADC_AUTH", "CLOUD_CODE_URL"],
     home_env: None,
     builtin_home: default_home,
     shared_dirs: &["conversations", "brain"],
