@@ -2,10 +2,11 @@
 //!
 //! One JSON file per account holds a serialized [`Usage`]:
 //! `{"windows":{"five_hour":{"used":0.4,"resets_at":1796706000}},"blocked_until":null,"updated_at":1796700000}`.
-//! `used` is 0..=1, every time is unix seconds. Missing fields read as empty. An account its provider disabled also has
-//! `"disabled_at":<when it was seen>`, which only `harness-switch account restore` clears. An account the user took out
-//! of rotation has `"disabled_by_user":true`, which only `harness-switch account enable` clears. No reading or reset
-//! clears either.
+//! `used` is 0..=1, every time is unix seconds. Missing fields read as empty. A window whose CLI reports its length also
+//! has `"minutes"`; [`Usage::with_codex_lengths`] adds it to Codex records from before it was kept. An account its
+//! provider disabled also has `"disabled_at":<when it was seen>`, which only `harness-switch account restore` clears. An
+//! account the user took out of rotation has `"disabled_by_user":true`, which only `harness-switch account enable`
+//! clears. No reading or reset clears either.
 
 use std::collections::BTreeMap;
 
@@ -32,10 +33,26 @@ impl std::fmt::Display for AccountId {
     }
 }
 
+const WEEK_MINUTES: i64 = 7 * 24 * 60;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Window {
     pub used: f64,
     pub resets_at: i64,
+    /// The window's length, from a CLI that reports it. [`rank::kind`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<i64>,
+}
+
+impl Window {
+    /// A window whose name says how long it is.
+    pub fn new(used: f64, resets_at: i64) -> Self {
+        Self {
+            used,
+            resets_at,
+            minutes: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -53,6 +70,24 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Fills in the length of the Codex windows in a record from before lengths were kept. Codex reported either 5 hours
+    /// and a week, or later one window alone. That one is a week when, at the last reading, it had more time left than
+    /// 5 hours; the sixth hour allows for clocks that disagree. The next reading brings the real length.
+    #[must_use]
+    pub fn with_codex_lengths(mut self) -> Self {
+        let alone = !self.windows.contains_key("secondary");
+        for (name, window) in &mut self.windows {
+            let left = window.resets_at - self.updated_at;
+            window.minutes = window.minutes.or(match name.as_str() {
+                "secondary" => Some(WEEK_MINUTES),
+                "primary" if alone && left > 6 * 3600 => Some(WEEK_MINUTES),
+                "primary" => Some(5 * 60),
+                _ => None,
+            });
+        }
+        self
+    }
+
     /// Disabled by its provider or by the user: nothing starts or resumes here, and it is no part of the pool.
     pub fn disabled(&self) -> bool {
         self.disabled_at.is_some() || self.disabled_by_user
@@ -67,6 +102,14 @@ pub struct UsageUpdate {
 
 pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     let mut windows = usage.windows;
+    // Codex may report a window under another name than before, as when a plan loses its 5-hour window.
+    windows.retain(|name, old| {
+        let kind = rank::kind(name, old.minutes);
+        !update
+            .windows
+            .iter()
+            .any(|(name, new)| rank::kind(name, new.minutes) == kind)
+    });
     windows.extend(update.windows);
     let blocked_until = update
         .blocked_until
@@ -99,7 +142,7 @@ pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now:
 /// usage nor keeps the pool from being out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pool {
-    /// Per window: the mean use over the accounts that report it, and its soonest reset still ahead.
+    /// Per [`rank::kind`] of window: the mean use over the accounts that report it, and its soonest reset still ahead.
     pub windows: BTreeMap<String, Window>,
     /// When no account can take `model`'s work: when the first one can again, as [`crate::rank::free_at`] says.
     pub all_out_until: Option<i64>,
@@ -114,7 +157,9 @@ pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
     let mut seen = BTreeMap::<&str, Vec<Window>>::new();
     for usage in &open {
         for (name, window) in &usage.windows {
-            seen.entry(name).or_default().push(*window);
+            seen.entry(rank::kind(name, window.minutes))
+                .or_default()
+                .push(*window);
         }
     }
     let windows = seen
@@ -130,7 +175,7 @@ pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
                     .min()
             };
             let resets_at = soonest(true).or_else(|| soonest(false))?;
-            Some((name.to_owned(), Window { used, resets_at }))
+            Some((name.to_owned(), Window::new(used, resets_at)))
         })
         .collect();
     let all_out_until = open
@@ -155,7 +200,7 @@ mod tests {
     }
 
     fn window(used: f64, resets_at: i64) -> Window {
-        Window { used, resets_at }
+        Window::new(used, resets_at)
     }
 
     fn usage_with(windows: &[(&str, Window)], blocked_until: Option<i64>) -> Usage {
@@ -245,6 +290,46 @@ mod tests {
         assert_eq!(pooled.windows["five_hour"], window(0.4, NOW + 300));
         assert_eq!(pooled.windows["seven_day"], window(0.3, NOW + 9_000));
         assert_eq!(pooled.all_out_until, None);
+    }
+
+    #[test]
+    fn a_codex_record_from_before_lengths_were_kept_gets_them() {
+        const DAY: i64 = 86_400;
+        let (short, week) = (Some(300), Some(10_080));
+        for (why, windows, expected) in [
+            ("a week alone", vec![("primary", 6 * DAY)], vec![week]),
+            ("five hours alone", vec![("primary", 5 * 3600)], vec![short]),
+            (
+                "with a second one, the first is the short one",
+                vec![("primary", 6 * DAY), ("secondary", 3600)],
+                vec![short, week],
+            ),
+            (
+                "other CLIs name the length",
+                vec![("five_hour", 3600), ("seven_day", 6 * DAY)],
+                vec![None, None],
+            ),
+        ] {
+            // Read ten days ago, so every window has rolled over since.
+            let read_at = NOW - 10 * DAY;
+            let windows: Vec<_> = windows
+                .into_iter()
+                .map(|(name, left)| (name, window(0.5, read_at + left)))
+                .collect();
+            let record = Usage {
+                updated_at: read_at,
+                ..usage_with(&windows, None)
+            };
+            let filled = record.with_codex_lengths();
+            let minutes: Vec<_> = filled.windows.values().map(|w| w.minutes).collect();
+            assert_eq!(minutes, expected, "{why}");
+        }
+        let known = Window {
+            minutes: Some(43_200),
+            ..window(0.5, NOW + 3600)
+        };
+        let record = usage_with(&[("primary", known)], None);
+        assert_eq!(record.clone().with_codex_lengths(), record);
     }
 
     #[test]

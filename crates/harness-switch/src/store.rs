@@ -40,8 +40,9 @@ impl Store {
     pub fn load(&self, id: &AccountId) -> Usage {
         fs::read(self.file(id))
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice::<Usage>(&bytes).ok())
             .unwrap_or_default()
+            .with_codex_lengths()
     }
 
     pub fn load_all(&self, accounts: &[Account]) -> Vec<(AccountId, Usage)> {
@@ -180,14 +181,7 @@ mod tests {
         let store = Store::new(&dir, "claude");
         let (a, b) = (AccountId::new("a"), AccountId::new("b"));
         let five_hour = |used| UsageUpdate {
-            windows: [(
-                "five_hour".to_owned(),
-                Window {
-                    used,
-                    resets_at: 99,
-                },
-            )]
-            .into(),
+            windows: [("five_hour".to_owned(), Window::new(used, 99))].into(),
             blocked_until: None,
         };
         store.update(&a, five_hour(0.1), 10).expect("update");
@@ -209,14 +203,7 @@ mod tests {
         let store = Store::new(&dir, "antigravity");
         let id = AccountId::new("a");
         let limit = UsageUpdate {
-            windows: [(
-                "five_hour".to_owned(),
-                Window {
-                    used: 0.5,
-                    resets_at: 99,
-                },
-            )]
-            .into(),
+            windows: [("five_hour".to_owned(), Window::new(0.5, 99))].into(),
             blocked_until: Some(99),
         };
         std::thread::scope(|scope| {
@@ -254,10 +241,7 @@ mod tests {
                                 let update = UsageUpdate {
                                     windows: [(
                                         format!("w{writer}"),
-                                        Window {
-                                            used: f64::from(round) / 20.0,
-                                            resets_at: 99,
-                                        },
+                                        Window::new(f64::from(round) / 20.0, 99),
                                     )]
                                     .into(),
                                     blocked_until: None,

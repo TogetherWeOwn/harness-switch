@@ -378,7 +378,7 @@ mod tests {
     fn seen(store: &Store, name: &str, windows: &[(&str, f64, i64)], at: i64) {
         let windows = windows
             .iter()
-            .map(|&(window, used, resets_at)| (window.to_owned(), Window { used, resets_at }))
+            .map(|&(window, used, resets_at)| (window.to_owned(), Window::new(used, resets_at)))
             .collect();
         let update = UsageUpdate {
             windows,

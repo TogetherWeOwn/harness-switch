@@ -121,7 +121,7 @@ impl Sandbox {
     pub fn seed(&self, account: &str, windows: &[(&str, f64, i64)], blocked_until: Option<i64>) {
         let windows = windows
             .iter()
-            .map(|&(name, used, resets_at)| (name.to_owned(), Window { used, resets_at }))
+            .map(|&(name, used, resets_at)| (name.to_owned(), Window::new(used, resets_at)))
             .collect();
         let update = UsageUpdate {
             windows,

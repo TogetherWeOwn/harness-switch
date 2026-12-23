@@ -53,14 +53,7 @@ fn sandbox(name: &str) -> Sandbox {
 #[cfg(target_os = "linux")]
 fn nearly_full(sandbox: &Sandbox, account: &str) {
     let update = UsageUpdate {
-        windows: [(
-            "five_hour".to_owned(),
-            Window {
-                used: 0.99,
-                resets_at: FAR_RESET,
-            },
-        )]
-        .into(),
+        windows: [("five_hour".to_owned(), Window::new(0.99, FAR_RESET))].into(),
         blocked_until: None,
     };
     sandbox

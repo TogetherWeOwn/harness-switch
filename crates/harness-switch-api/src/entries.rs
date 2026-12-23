@@ -217,7 +217,7 @@ mod tests {
         Usage {
             windows: windows
                 .iter()
-                .map(|&(name, used, resets_at)| (name.to_owned(), Window { used, resets_at }))
+                .map(|&(name, used, resets_at)| (name.to_owned(), Window::new(used, resets_at)))
                 .collect(),
             blocked_until,
             updated_at: 90,
@@ -228,14 +228,7 @@ mod tests {
     #[test]
     fn codex_windows_become_codex_percent_signals() {
         let usage = Usage {
-            windows: [(
-                "primary".to_owned(),
-                Window {
-                    used: 0.73,
-                    resets_at: 500,
-                },
-            )]
-            .into(),
+            windows: [("primary".to_owned(), Window::new(0.73, 500))].into(),
             updated_at: 90,
             ..Usage::default()
         };
