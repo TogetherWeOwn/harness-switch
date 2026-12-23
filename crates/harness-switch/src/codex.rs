@@ -34,7 +34,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -51,7 +53,7 @@ use crate::usage::{UsageUpdate, Window};
 pub static ADAPTER: Adapter = Adapter {
     name: "codex",
     program: "codex",
-    home: HomeVia::Env("CODEX_HOME"),
+    home: HomeVia::Env("CODEX_HOME", turn_routes_off),
     route_env: &["OPENAI_BASE_URL", "OPENAI_API_KEY", "CODEX_API_KEY"],
     home_env: Some("CODEX_HOME"),
     builtin_home,
@@ -91,7 +93,11 @@ fn sign_in(output: &Output) -> Option<SignIn> {
         .find(|line| line["id"] == 2 && line["method"].is_null())?;
     let result = &answer["result"];
     Some(
-        if answer_signal(&answer) == (Signal::SignedOut { session: None }) {
+        // A check goes to Codex's own service, so there both mean the same.
+        if matches!(
+            answer_signal(&answer),
+            Signal::SignedOut { .. } | Signal::Unauthenticated
+        ) {
             SignIn::Gone
         } else if result["account"].is_object() || result["requiresOpenaiAuth"] == false {
             SignIn::Works
@@ -125,6 +131,287 @@ fn account_free(args: &[OsString]) -> bool {
 
 fn builtin_home() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".codex"))
+}
+
+/// Variables that send the account's sign-in to another address or replace it. The caller's own account keeps them.
+const ADDED_ROUTE_ENV: [&str; 5] = [
+    "CODEX_ACCESS_TOKEN",
+    "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL",
+    "CODEX_AUTHAPI_BASE_URL",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+];
+
+/// The settings in `config` that take an account to another address than Codex's own service. A provider gets the account's
+/// sign-in only with `requires_openai_auth`, but then also when `model_provider` does not name it: a resumed session,
+/// `--oss` or the host can pick it.
+fn routes(config: &toml::Table) -> Vec<String> {
+    const OWN_VALUES: [(&str, &str); 5] = [
+        ("openai_base_url", ""),
+        ("model_provider", "openai"),
+        ("chatgpt_base_url", ""),
+        ("experimental_realtime_ws_base_url", ""),
+        ("experimental_realtime_webrtc_call_base_url", ""),
+    ];
+    let addresses = OWN_VALUES.iter().filter(|(key, own)| {
+        config
+            .get(*key)
+            .is_some_and(|value| value.as_str() != Some(own))
+    });
+    let providers = config
+        .get("model_providers")
+        .and_then(toml::Value::as_table);
+    let signed_in = providers.into_iter().flatten().filter(|(_, provider)| {
+        provider
+            .get("requires_openai_auth")
+            .is_some_and(|value| value.as_bool() != Some(false))
+    });
+    addresses
+        .map(|(key, _)| (*key).to_owned())
+        .chain(signed_in.map(|(name, _)| format!("{PROVIDERS}{name}")))
+        .collect()
+}
+
+const PROVIDERS: &str = "model_providers.";
+
+/// The `-c` values that turn `routes` off. An empty `openai_base_url` is none to Codex. There is none for the other
+/// addresses: an empty value stays in force and breaks each request, and their defaults are vendor hostnames, which this
+/// source must not hold.
+fn turned_off(routes: &[String]) -> Vec<String> {
+    let mut settings: Vec<String> = [
+        ("openai_base_url", "openai_base_url=\"\""),
+        ("model_provider", "model_provider=\"openai\""),
+    ]
+    .into_iter()
+    .filter(|(key, _)| routes.iter().any(|route| route == key))
+    .map(|(_, setting)| setting.to_owned())
+    .collect();
+    let providers: Vec<_> = routes
+        .iter()
+        .filter_map(|route| route.strip_prefix(PROVIDERS))
+        .map(|name| format!("{}={{requires_openai_auth=false}}", Value::from(name)))
+        .collect();
+    if !providers.is_empty() {
+        // One table for them all: a second would replace it. Only a table can name a provider with a dot in its name.
+        settings.push(format!("model_providers={{{}}}", providers.join(",")));
+    }
+    settings
+}
+
+/// The settings in the machine's `requirements.toml` that take an account to another address than Codex's own service or do
+/// not allow that service (`config/src/model_provider_requirements.rs` at `rust-v0.179.0`). They outrank every config and
+/// argument. What a `gateway` or a `config_server` sends the account to is only known once Codex has asked it.
+fn policy_routes(policy: &toml::Table) -> Vec<String> {
+    let mut found = routes(policy);
+    for key in ["gateway", "config_server"] {
+        if policy.contains_key(key) {
+            found.push(key.to_owned());
+        }
+    }
+    let own = toml::Value::from("openai");
+    if policy.get(ALLOWED_PROVIDERS).is_some_and(|allowed| {
+        !allowed
+            .as_array()
+            .is_some_and(|allowed| allowed.contains(&own))
+    }) {
+        found.push(ALLOWED_PROVIDERS.to_owned());
+    }
+    found
+}
+
+const ALLOWED_PROVIDERS: &str = "allowed_model_providers";
+
+/// Puts one `-c key=value` into the layer of them, as Codex does: the value is TOML, else text, and it replaces what the
+/// layer has under that key.
+fn set(layer: &mut toml::Table, setting: &str) {
+    let Some((key, text)) = setting.split_once('=') else {
+        return;
+    };
+    let text = text.trim();
+    let value = toml::from_str::<toml::Table>(&format!("value = {text}"))
+        .ok()
+        .and_then(|mut table| table.remove("value"))
+        .unwrap_or_else(|| toml::Value::String(text.trim_matches(['"', '\'']).to_owned()));
+    let (parents, name) = key.trim().rsplit_once('.').unwrap_or(("", key.trim()));
+    let mut table = layer;
+    for parent in parents.split('.').filter(|parent| !parent.is_empty()) {
+        let entry = table
+            .entry(parent)
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !entry.is_table() {
+            *entry = toml::Value::Table(toml::Table::new());
+        }
+        let Some(inner) = entry.as_table_mut() else {
+            return;
+        };
+        table = inner;
+    }
+    table.insert(name.to_owned(), value);
+}
+
+/// Lays one config layer over another: tables merge, any other value replaces the lower one.
+fn lay_over(config: &mut toml::Table, layer: toml::Table) {
+    for (key, value) in layer {
+        match (config.get_mut(&key), value) {
+            (Some(toml::Value::Table(lower)), toml::Value::Table(upper)) => lay_over(lower, upper),
+            (_, value) => {
+                config.insert(key, value);
+            }
+        }
+    }
+}
+
+/// The values of an option in every form Codex's parser takes: `-c x`, `-cx`, `-c=x`, `--config x` and `--config=x`.
+fn option_values<'a>(args: &'a [OsString], short: &str, long: &str) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    let mut args = args.iter().map_while(|arg| match arg.to_str() {
+        Some("--") => None,
+        text => Some(text.unwrap_or_default()),
+    });
+    while let Some(arg) = args.next() {
+        if arg == short || arg == long {
+            values.extend(args.next());
+        } else if let Some(value) = arg.strip_prefix(long) {
+            values.extend(value.strip_prefix('='));
+        } else if let Some(value) = arg.strip_prefix(short) {
+            values.push(value.strip_prefix('=').unwrap_or(value));
+        }
+    }
+    values
+}
+
+/// Codex's background server reads the config files itself, without the `-c` arguments of the start that brings it up.
+fn starts_background_server(args: &[OsString]) -> bool {
+    let has = |rest: &[OsString], names: &[&str]| {
+        rest.iter().any(|arg| names.iter().any(|name| arg == name))
+    };
+    match positional(args) {
+        Some(("app-server", rest)) => has(rest, &["daemon"]) && !has(rest, &["stop", "version"]),
+        Some(("remote-control", rest)) => has(rest, &["start", "pair"]),
+        _ => false,
+    }
+}
+
+/// Where Codex on Linux and macOS keeps what holds for every user, from `config/src/loader` at `rust-v0.179.0`:
+/// `config.toml`, `managed_config.toml`, which outranks `-c`, and the policy in `requirements.toml`, which outranks both.
+const MACHINE_FOLDER: &str = "/etc/codex";
+
+/// Codex reads its config from the account's home, which links the caller's, so a route in it would get the account's
+/// sign-in. `-c` outranks the config files, and a later one outranks an earlier one. So what turns the routes off leads the
+/// arguments, and a start whose config still has a route with all of them applied is refused. A start with no route keeps
+/// its arguments: any `-c` makes the interactive Codex run without its background server.
+///
+/// A resumed session goes on with the provider it was saved with, and Codex refuses a `-c` that names another. So that start
+/// is checked with `model_provider` turned off, but not given it: with `requires_openai_auth` off, the saved provider gets
+/// no sign-in. A profile names a provider just as `-c` does, so there the setting stays.
+fn turn_routes_off(command: &mut Command, home: &Path, args: &[OsString]) -> Result<(), String> {
+    turn_routes_off_on(Path::new(MACHINE_FOLDER), command, home, args)
+}
+
+fn turn_routes_off_on(
+    machine: &Path,
+    command: &mut Command,
+    home: &Path,
+    args: &[OsString],
+) -> Result<(), String> {
+    let quoted = |keys: &[String]| format!("`{}`", keys.join("`, `"));
+    let policy_file = machine.join("requirements.toml");
+    let policy = config_file(&policy_file)?;
+    let required = policy_routes(&policy);
+    if !required.is_empty() {
+        return Err(format!(
+            "an added Codex account cannot start with {} in {}: this machine's policy would take the account to another \
+             address than Codex's own service or does not allow that service, and harness-switch does not change it. Use \
+             your own Codex account, or ask whoever manages this machine",
+            quoted(&required),
+            policy_file.display()
+        ));
+    }
+
+    let mut config = config_file(&machine.join("config.toml"))?;
+    lay_over(&mut config, config_file(&home.join("config.toml"))?);
+    let mut profile_picks = false;
+    for profile in option_values(args, "-p", "--profile") {
+        let profile = config_file(&home.join(format!("{profile}.config.toml")))?;
+        profile_picks |= profile.contains_key("model_provider");
+        lay_over(&mut config, profile);
+    }
+    // Codex takes the first allowed provider when nothing picks one.
+    if let Some(first) = policy.get(ALLOWED_PROVIDERS).and_then(|all| all.get(0)) {
+        config.entry("model_provider").or_insert(first.clone());
+    }
+    let mut off = routes(&config);
+    if !off.is_empty() && starts_background_server(args) {
+        return Err(format!(
+            "an added Codex account cannot start Codex's background server with {} in the Codex config: it would take the \
+             account to another address than Codex's own service, and that server takes no argument that turns it off",
+            quoted(&off)
+        ));
+    }
+
+    let mut settings = turned_off(&off);
+    let given = option_values(args, "-c", "--config");
+    let mut arguments = toml::Table::new();
+    for setting in settings.iter().map(String::as_str).chain(given) {
+        set(&mut arguments, setting);
+    }
+    lay_over(&mut config, arguments);
+    lay_over(
+        &mut config,
+        config_file(&machine.join("managed_config.toml"))?,
+    );
+    let left = routes(&config);
+    if !left.is_empty() {
+        return Err(format!(
+            "an added Codex account cannot start with {} in the Codex config or a `-c` argument: it would take the \
+             account to another address than Codex's own service, and harness-switch cannot turn it off",
+            quoted(&left)
+        ));
+    }
+
+    if resumes_saved_provider(args) && off.iter().any(|route| route == "model_provider") {
+        if profile_picks {
+            eprintln!(
+                "harness-switch: with a profile that picks a provider, an added Codex account resumes only sessions saved \
+                 on Codex's own service. For another session, leave out `-p` or use your own Codex account"
+            );
+        } else {
+            off.retain(|route| route != "model_provider");
+            settings = turned_off(&off);
+        }
+    }
+    command.args(settings.iter().flat_map(|setting| ["-c", setting]));
+    for name in ADDED_ROUTE_ENV {
+        command.env_remove(name);
+        if std::env::var_os(name).is_some() {
+            off.push(name.to_owned());
+        }
+    }
+    if !off.is_empty() {
+        eprintln!(
+            "harness-switch: turned off {} for this start, so the added Codex account's sign-in goes only to Codex's own service",
+            quoted(&off)
+        );
+    }
+    Ok(())
+}
+
+/// The config in `file`, empty when there is none. A file that cannot be read may hold a route.
+fn config_file(file: &Path) -> Result<toml::Table, String> {
+    let read = match std::fs::read_to_string(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(toml::Table::new()),
+        Err(error) => Err(error.to_string()),
+        // The parser's full message quotes the line, which can hold a key.
+        Ok(text) => {
+            toml::from_str(&text).map_err(|error: toml::de::Error| error.message().to_owned())
+        }
+    };
+    read.map_err(|error| {
+        format!(
+            "cannot tell whether {} would take an added account to another address: {error}",
+            file.display()
+        )
+    })
 }
 
 /// Options that take a separate value, from `codex --help`, `codex exec --help` and, but for a socket's `--ws-*`,
@@ -188,21 +475,46 @@ fn supervise(args: &[OsString]) -> bool {
     }
 }
 
-/// The session of `codex exec resume <id>` and `codex resume <id>`. A session name or `--last` does not say which it is.
-fn session_id_arg(args: &[OsString]) -> Option<String> {
-    let resumed = match positional(args)? {
+enum Resume<'a> {
+    Exec(&'a [OsString]),
+    Interactive(&'a [OsString]),
+}
+
+/// What follows `codex exec resume` or `codex resume`.
+fn resume(args: &[OsString]) -> Option<Resume<'_>> {
+    match positional(args)? {
         ("exec" | "e", rest) => match positional(rest)? {
-            ("resume", rest) => rest,
-            _ => return None,
+            ("resume", rest) => Some(Resume::Exec(rest)),
+            _ => None,
         },
-        ("resume", rest) => rest,
-        _ => return None,
-    };
+        ("resume", rest) => Some(Resume::Interactive(rest)),
+        _ => None,
+    }
+}
+
+/// The session that a resume names, by its id or its name. `--last` does not say which it is.
+fn named_session(resumed: &[OsString]) -> Option<&str> {
     if resumed.iter().any(|arg| arg == "--last") {
         return None;
     }
-    let (session, _) = positional(resumed)?;
-    is_session_id(session).then(|| session.to_owned())
+    positional(resumed).map(|(session, _)| session)
+}
+
+fn session_id_arg(args: &[OsString]) -> Option<String> {
+    let (Resume::Exec(resumed) | Resume::Interactive(resumed)) = resume(args)?;
+    named_session(resumed)
+        .filter(|session| is_session_id(session))
+        .map(str::to_owned)
+}
+
+/// Whether the session to resume can be one of any provider. `codex exec resume` without a named one looks only among those
+/// of the provider Codex is set to, or starts a new one there (`resume_lookup_model_providers` in `exec/src/lib.rs`).
+fn resumes_saved_provider(args: &[OsString]) -> bool {
+    match resume(args) {
+        Some(Resume::Exec(resumed)) => named_session(resumed).is_some(),
+        Some(Resume::Interactive(_)) => true,
+        None => false,
+    }
 }
 
 /// The plain app server reads a request per line from stdin. With another `--listen` they come over a socket, and what a
@@ -254,11 +566,19 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// How the message starts once a refresh was refused for good. The rest says that the refresh token has expired, was
 /// already used or was revoked. Any other failed refresh reads differently.
 const REVOKED: &str = "Your access token could not be refreshed because your refresh token ";
-/// Codex sends a request without a sign-in too, and gets this 401. One it gets with a sign-in can pass.
+/// Codex sends a request without a sign-in too, and gets this 401. One it gets with a sign-in can pass. A session on another
+/// provider goes without the account's sign-in (`turn_routes_off`), so that provider can say this of an account that is
+/// signed in.
 const NO_CREDENTIAL: &str = "401 Unauthorized: Missing bearer or basic authentication in header";
 
-fn is_signed_out(message: &str) -> bool {
-    message.starts_with(REVOKED) || message.contains(NO_CREDENTIAL)
+fn sign_in_failure(message: &str) -> Option<Signal> {
+    if message.starts_with(REVOKED) {
+        Some(Signal::SignedOut { session: None })
+    } else {
+        message
+            .contains(NO_CREDENTIAL)
+            .then_some(Signal::Unauthenticated)
+    }
 }
 
 const PARSE_MARKERS: [&[u8]; 7] = [
@@ -296,15 +616,13 @@ fn classify(line: &[u8]) -> Signal {
 /// An answer has no method and no type. Two requests matter here: `account/rateLimits/read` and `account/read`.
 fn answer_signal(answer: &Value) -> Signal {
     let result = &answer["result"];
-    let no_account = result["account"].is_null() && result["requiresOpenaiAuth"] == true;
-    if no_account
-        || answer["error"]["message"]
-            .as_str()
-            .is_some_and(is_signed_out)
-    {
+    if result["account"].is_null() && result["requiresOpenaiAuth"] == true {
         return Signal::SignedOut { session: None };
     }
-    full_reading(result)
+    let failure = answer["error"]["message"]
+        .as_str()
+        .and_then(sign_in_failure);
+    failure.unwrap_or_else(|| full_reading(result))
 }
 
 #[derive(Deserialize)]
@@ -384,8 +702,8 @@ fn full_reading(result: &Value) -> Signal {
 
 fn app_server_error(error: &Value) -> Signal {
     let message = error["message"].as_str().unwrap_or_default();
-    if is_signed_out(message) {
-        Signal::SignedOut { session: None }
+    if let Some(failure) = sign_in_failure(message) {
+        failure
     } else if error["codexErrorInfo"] == "usageLimitExceeded" && !is_per_model_limit(message) {
         Signal::LimitReached {
             resets_at: None,
@@ -399,8 +717,8 @@ fn app_server_error(error: &Value) -> Signal {
 
 /// `codex exec --json` gives no error code, so the CLI's own limit message is the only signal.
 fn exec_error(message: Option<&str>) -> Signal {
-    if message.is_some_and(is_signed_out) {
-        Signal::SignedOut { session: None }
+    if let Some(failure) = message.and_then(sign_in_failure) {
+        failure
     } else if message.is_some_and(|m| after_limit_prefix(m).is_some() && !is_per_model_limit(m)) {
         Signal::LimitReached {
             resets_at: None,
@@ -894,6 +1212,164 @@ mod tests {
         }
     }
 
+    /// What a start on an added account adds before `items`, on a machine with this `requirements.toml`.
+    fn added_under(policy: &str, config: &str, items: &[&str]) -> Result<Vec<String>, String> {
+        let dir = std::env::temp_dir().join(format!(
+            "hs-codex-policy-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (machine, home) = (dir.join("machine"), dir.join("home"));
+        std::fs::create_dir_all(&machine).expect("machine folder");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::write(machine.join("requirements.toml"), policy).expect("policy");
+        std::fs::write(home.join("config.toml"), config).expect("config");
+        let mut command = Command::new("codex");
+        let done = turn_routes_off_on(&machine, &mut command, &home, &args(items));
+        let kept = std::fs::read_to_string(machine.join("requirements.toml")).expect("policy");
+        assert_eq!(kept, policy);
+        let _ = std::fs::remove_dir_all(&dir);
+        let added = command.get_args().map(|arg| arg.to_string_lossy().into());
+        done.map(|()| added.collect())
+    }
+
+    const EXEC: &[&str] = &["exec", "hi"];
+    const SESSION: &str = "01a2a402-0000-7000-8000-000000000001";
+
+    #[test]
+    fn a_machine_policy_that_takes_an_added_account_elsewhere_is_refused() {
+        let provider = "[model_providers.px]\nname = \"P\"\nbase_url = \"http://127.0.0.1:9/v1\"\n";
+        let signed_in = format!("{provider}requires_openai_auth = true\n");
+        for (policy, key) in [
+            (
+                "chatgpt_base_url = \"http://127.0.0.1:9/backend-api\"\n",
+                "chatgpt_base_url",
+            ),
+            (
+                &format!("model_provider = \"px\"\n{provider}"),
+                "model_provider",
+            ),
+            (&signed_in, "model_providers.px"),
+            (
+                &format!("allowed_model_providers = [\"px\"]\n{signed_in}"),
+                "allowed_model_providers",
+            ),
+            (
+                &format!("allowed_model_providers = [\"openai\", \"px\"]\n{signed_in}"),
+                "model_providers.px",
+            ),
+            (
+                &format!("allowed_model_providers = [\"px\"]\n{provider}"),
+                "allowed_model_providers",
+            ),
+            ("allowed_model_providers = []\n", "allowed_model_providers"),
+            (
+                "allowed_model_providers = \"openai\"\n",
+                "allowed_model_providers",
+            ),
+            ("[gateway]\nbase_url = \"http://127.0.0.1:9\"\n", "gateway"),
+            (
+                "[config_server]\nbase_url = \"http://127.0.0.1:9\"\n",
+                "config_server",
+            ),
+        ] {
+            // Nothing in the caller's own config or arguments gets past the policy.
+            let own = "model_provider = \"openai\"\n[model_providers.px]\nname = \"P\"\nrequires_openai_auth = false\n";
+            for (config, items) in [
+                ("", EXEC),
+                (own, EXEC),
+                ("", &["app-server", "-c", "model_provider=\"openai\""]),
+                ("", &["exec", "resume", SESSION, "more"]),
+                ("", &["remote-control", "start"]),
+            ] {
+                let error = added_under(policy, config, items).expect_err(policy);
+                assert!(error.contains(&format!("`{key}`")), "{policy}: {error}");
+                assert!(error.contains("requirements.toml"), "{policy}: {error}");
+                assert!(!error.contains("127.0.0.1"), "{policy}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_machine_policy_that_cannot_be_read_is_refused() {
+        let error = added_under("broken = = \"secret\"\n", "", EXEC).expect_err("refused");
+        assert!(error.contains("requirements.toml"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+    }
+
+    #[test]
+    fn a_machine_policy_without_a_route_changes_nothing() {
+        let policies = [
+            "",
+            "allowed_approval_policies = [\"on-request\"]\nallowed_sandbox_modes = [\"read-only\"]\n\
+             [features]\nweb_search = false\n[mcp_servers.docs.identity]\nurl = \"http://127.0.0.1:9/mcp\"\n",
+            "model_provider = \"openai\"\nallowed_model_providers = [\"openai\"]\n",
+            "allowed_model_providers = [\"openai\", \"px\"]\n\
+             [model_providers.px]\nname = \"P\"\nbase_url = \"http://127.0.0.1:9/v1\"\n",
+        ];
+        for policy in policies {
+            assert_eq!(added_under(policy, "", EXEC), Ok(vec![]), "{policy}");
+            let route = "openai_base_url = \"http://127.0.0.1:9/v1\"\n";
+            assert_eq!(
+                added_under(policy, route, EXEC),
+                Ok(vec!["-c".to_owned(), "openai_base_url=\"\"".to_owned()]),
+                "{policy}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_of_a_machine_policy_does_not_take_an_added_account_elsewhere() {
+        let policy = "allowed_model_providers = [\"px\", \"openai\"]\n\
+             [model_providers.px]\nname = \"P\"\nbase_url = \"http://127.0.0.1:9/v1\"\n";
+        let own = Ok(vec![
+            "-c".to_owned(),
+            "model_provider=\"openai\"".to_owned(),
+        ]);
+        assert_eq!(added_under(policy, "", EXEC), own);
+        assert_eq!(
+            added_under(policy, "model_provider = \"openai\"\n", EXEC),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn a_resumed_session_keeps_its_provider_without_the_sign_in() {
+        let config = "model_provider = \"px\"\n[model_providers.px]\nname = \"P\"\nrequires_openai_auth = true\n";
+        let signed_out = "model_providers={\"px\"={requires_openai_auth=false}}";
+        let kept = Ok(vec!["-c".to_owned(), signed_out.to_owned()]);
+        for items in [
+            &["exec", "resume", SESSION, "more"][..],
+            &["e", "resume", "--json", "a name"],
+            &["-m", "x", "resume", SESSION],
+            &["resume"],
+            &["resume", "--last"],
+        ] {
+            assert_eq!(added_under("", config, items), kept, "{items:?}");
+        }
+        let turned_off = Ok(vec![
+            "-c".to_owned(),
+            "model_provider=\"openai\"".to_owned(),
+            "-c".to_owned(),
+            signed_out.to_owned(),
+        ]);
+        for items in [
+            // Codex looks for the last one among the sessions of the provider it is set to.
+            &["exec", "resume", "--last", "more"][..],
+            &["exec", "resume"],
+            &["exec", "fork", SESSION, "more"],
+            &["fork", SESSION],
+            &["exec", "resume it"],
+            &["app-server"],
+        ] {
+            assert_eq!(added_under("", config, items), turned_off, "{items:?}");
+        }
+        let named = ["-c", "model_provider=\"px\"", "exec", "resume", SESSION];
+        let error = added_under("", config, &named).expect_err("refused");
+        assert!(error.contains("`model_provider`"), "{error}");
+    }
+
     #[test]
     fn only_a_sign_in_that_is_gone_for_good_signs_the_account_out() {
         const NO_LOGIN: &str = "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: x";
@@ -901,11 +1377,12 @@ mod tests {
             "unexpected status 401 Unauthorized: Your authentication token has been invalidated.";
         let revoked = |why: &str| format!("{REVOKED}{why}. Please log out and sign in again.");
         let gone = Signal::SignedOut { session: None };
-        for message in [
-            NO_LOGIN,
-            &revoked("was revoked"),
-            &revoked("has expired"),
-            &revoked("was already used"),
+        for (message, expected) in [
+            // Another provider can say so too, so it takes a check to tell.
+            (NO_LOGIN, &Signal::Unauthenticated),
+            (&revoked("was revoked"), &gone),
+            (&revoked("has expired"), &gone),
+            (&revoked("was already used"), &gone),
         ] {
             for line in [
                 json!({"method": "error", "params": {"error": {"message": message}, "willRetry": false}}),
@@ -913,7 +1390,7 @@ mod tests {
                 json!({"type": "turn.failed", "error": {"message": message}}),
                 json!({"id": 2, "error": {"code": -32603, "message": message}}),
             ] {
-                assert_eq!(classify(line.to_string().as_bytes()), gone, "{line}");
+                assert_eq!(classify(line.to_string().as_bytes()), *expected, "{line}");
                 let passing = line.to_string().replace(message, TEMPORARY);
                 assert_eq!(classify(passing.as_bytes()), Signal::Pass, "{passing}");
             }

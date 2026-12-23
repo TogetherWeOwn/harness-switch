@@ -317,7 +317,7 @@ pub fn launch(
 }
 
 fn passthrough(adapter: &Adapter, setup: &CliSetup, account: &Account, args: &[OsString]) -> i32 {
-    match adapter.command(&setup.binary, &account.home, args) {
+    match adapter.command(&setup.binary, account, args) {
         Ok(mut command) if crate::private::held() => run_and_wait(&mut command, setup),
         Ok(mut command) => run_in_place(&mut command, setup),
         Err(error) => {

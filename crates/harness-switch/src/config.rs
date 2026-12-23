@@ -30,7 +30,7 @@ pub struct Account {
 }
 
 impl Account {
-    fn new(id: AccountId, home: PathBuf) -> Self {
+    pub(crate) fn new(id: AccountId, home: PathBuf) -> Self {
         Self {
             id,
             home,
@@ -38,6 +38,17 @@ impl Account {
             ends_at: None,
             cordon: false,
         }
+    }
+
+    /// Whether this is an account beside the caller's own. The home variable alone does not tell: a CLI on an added
+    /// account passes that account's home on to the tools it runs.
+    pub fn is_added(&self, adapter: &Adapter) -> bool {
+        let own = if self.id.as_str() == DEFAULT_ACCOUNT {
+            adapter.default_home()
+        } else {
+            (adapter.builtin_home)()
+        };
+        own.is_none_or(|own| same_folder_key(&own) != same_folder_key(&self.home))
     }
 }
 
