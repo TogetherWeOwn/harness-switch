@@ -395,10 +395,14 @@ fn run_and_wait(
     settles: bool,
 ) -> io::Result<i32> {
     let mut child = command.spawn()?;
+    proc::hold_stops();
     if let Some(mut home) = away.clone().filter(|_| settles) {
         let account = account.id.clone();
         thread::spawn(move || {
-            thread::sleep(settled());
+            // In steps, because a sleep goes on while Ctrl-Z has us stopped. Of that time one step counts at most.
+            for _ in 0..60 {
+                thread::sleep(settled() / 60);
+            }
             home.ran_on(&account, true);
         });
     }

@@ -409,12 +409,14 @@ fn classify_acp(line: &[u8]) -> Signal {
         };
     }
     let result = message.get("result");
+    let stopped = result.and_then(|result| string_field(result, "stopReason"));
     Signal::Response {
         id,
         session: session_in(result),
         refused: error.is_some(),
         unauthenticated: error.is_some_and(|error| error.contains(UNAUTHENTICATED)),
-        ends_turn: result.is_some_and(|result| string_field(result, "stopReason").is_some()),
+        ends_turn: stopped.is_some(),
+        cancelled: stopped.as_deref() == Some("cancelled"),
         left_out: Vec::new(),
         usage: None,
     }
@@ -486,7 +488,9 @@ fn served(line: &[u8]) -> bool {
     } else {
         &value
     };
-    result["status"] == "SUCCESS" && conversation(result).is_some()
+    // A command that `agy` runs itself succeeds too, in no turn of the model.
+    let no_turn = result["num_turns"] == 0;
+    result["status"] == "SUCCESS" && !no_turn && conversation(result).is_some()
 }
 
 /// agy reads flags Go-style: one or two dashes, and a value after `=` or as the next argument.
@@ -900,6 +904,7 @@ mod tests {
                 refused: true,
                 unauthenticated: false,
                 ends_turn: false,
+                cancelled: false,
                 left_out: Vec::new(),
                 usage: None,
             }
@@ -925,7 +930,10 @@ mod tests {
             assert!(served(line.as_bytes()), "{line}");
         }
         let init = format!(r#"{{"event":"init","conversation_id":"{CONVERSATION}"}}"#);
-        for line in [RESULT_LIMIT, RESULT_DISABLED, USAGE, &init, ""] {
+        let named = format!(r#""conversation_id":"{CONVERSATION}""#);
+        let command = USAGE.replace(r#""conversation_id":"""#, &named);
+        assert_ne!(command, USAGE);
+        for line in [RESULT_LIMIT, RESULT_DISABLED, USAGE, &command, &init, ""] {
             assert!(!served(line.as_bytes()), "{line}");
         }
     }
@@ -1178,6 +1186,7 @@ mod tests {
             refused,
             unauthenticated: false,
             ends_turn,
+            cancelled: false,
             left_out: Vec::new(),
             usage: None,
         };
@@ -1194,6 +1203,16 @@ mod tests {
             classify(br#"{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":3}"#),
             response("3", None, false, true)
         );
+        let stopped = |reason: &str| {
+            let line =
+                format!(r#"{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"{reason}"}}}}"#);
+            let signal = classify(line.as_bytes());
+            (signal.can_answer_prompt(), signal.ends_turn_well())
+        };
+        for answered in ["end_turn", "max_tokens", "max_turn_requests", "refusal"] {
+            assert_eq!(stopped(answered), (true, true), "{answered}");
+        }
+        assert_eq!(stopped("cancelled"), (true, false));
         assert_eq!(
             classify(
                 br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Internal error","data":"You have exhausted your quota on this model."}}"#

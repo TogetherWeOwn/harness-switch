@@ -557,6 +557,27 @@ fn a_chat_that_has_to_move_while_it_runs_changes_its_home_once_the_next_account_
     }
 }
 
+/// Claude Code 2.1.357 ran `/cost` for this without a sign-in or a network. Older versions print the type first.
+#[test]
+fn a_local_command_on_another_account_leaves_the_chat_at_home_and_an_answer_moves_it() {
+    let printed = include_str!("../fixtures/claude_local_command.jsonl");
+    let type_first = printed.replace(r#""type":"result","#, "").replace(
+        r#"{"is_error":false"#,
+        r#"{"type":"result","is_error":false"#,
+    );
+    assert_ne!(type_first, printed);
+    for lines in [printed, &type_first] {
+        let chat = a_is_out(&CLAUDE_STREAM, "home-local-command");
+        let lines: Vec<_> = lines.lines().map(str::to_owned).collect();
+        chat.sandbox.set_script("acctB", &lines);
+        assert_eq!(chat.resumes_on(), "acctB");
+        assert_eq!(chat.home(), "acctA");
+        std::fs::remove_file(chat.sandbox.fake_dir.join("acctB.script")).expect("script");
+        assert_eq!(chat.resumes_on(), "acctB");
+        assert_eq!(chat.home(), "acctB");
+    }
+}
+
 #[test]
 fn a_cli_that_cannot_be_started_moves_no_chat_and_records_no_new_one() {
     for resume in resumes() {
@@ -672,6 +693,209 @@ fn a_plain_start_away_from_home_gets_the_signals_and_ends_by_them() {
             assert_eq!(chat.home(), "acctA", "{case}");
         }
     }
+}
+
+/// The stop of a CLI is old news once somebody has let the group go on. A wrapper that stops for it then leaves the shell and
+/// the running CLI both reading the terminal.
+#[cfg(unix)]
+#[test]
+fn a_plain_start_away_from_home_stops_and_goes_on_with_its_group_each_time() {
+    use nix::sys::signal::{Signal, killpg};
+    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+    use nix::unistd::Pid;
+    use std::os::unix::process::CommandExt;
+    for resume in [&CLAUDE_INTERACTIVE, &CODEX_EXEC] {
+        for signal in [Signal::SIGTSTP, Signal::SIGSTOP] {
+            let case = format!("{} {signal}", resume.name);
+            let chat = a_is_out(resume, "home-group-stop");
+            chat.sandbox.set_behavior("acctB", "busy");
+            let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
+            wait_until(&case, || chat.busy_on_b().is_some());
+            let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
+            for round in 0..30 {
+                killpg(wrapper, signal).expect("stop the group");
+                let seen = waitpid(wrapper, Some(WaitPidFlag::WUNTRACED)).expect("wait");
+                assert_eq!(seen, WaitStatus::Stopped(wrapper, signal), "{case} {round}");
+                // Both are down now, as when a person comes back to it.
+                std::thread::sleep(Duration::from_millis(2));
+                killpg(wrapper, Signal::SIGCONT).expect("go on");
+                std::thread::sleep(Duration::from_millis(5));
+                let news = WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG;
+                let seen = waitpid(wrapper, Some(news)).expect("wait");
+                assert_eq!(seen, WaitStatus::StillAlive, "{case} {round}");
+            }
+            assert_eq!(chat.home(), "acctA", "{case}");
+            chat.sandbox.set_behavior("acctB", "ok");
+            assert!(run.wait().expect("wait").success(), "{case}");
+            assert_eq!(chat.home(), "acctB", "{case}");
+        }
+    }
+}
+
+/// A shell at a terminal, and what its screen shows.
+#[cfg(target_os = "linux")]
+struct Shell {
+    script: Child,
+    keys: std::process::ChildStdin,
+    screen: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Shell {
+    fn open(chat: &Chat) -> Self {
+        use std::io::Read;
+        let mut command = Command::new("/usr/bin/script");
+        chat.sandbox.configure(&mut command);
+        let mut script = command
+            .env("SHELL", "/bin/sh")
+            .env("PS1", "> ")
+            .args(["-qec", "exec /bin/bash --norc --noprofile --noediting -i"])
+            .arg("/dev/null")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("open a shell");
+        let mut output = script.stdout.take().expect("stdout");
+        let screen = std::sync::Arc::<std::sync::Mutex<String>>::default();
+        let shown = std::sync::Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Ok(read @ 1..) = output.read(&mut bytes) {
+                let text = String::from_utf8_lossy(&bytes[..read]);
+                shown.lock().expect("screen").push_str(&text);
+            }
+        });
+        let keys = script.stdin.take().expect("stdin");
+        Self {
+            script,
+            keys,
+            screen,
+        }
+    }
+
+    fn types(&mut self, keys: &str) {
+        self.keys.write_all(keys.as_bytes()).expect("type");
+    }
+
+    fn times(&self, text: &str) -> usize {
+        self.screen.lock().expect("screen").matches(text).count()
+    }
+
+    fn waits_for(&self, text: &str, times: usize) {
+        let what = || format!("{text} {times}: {}", self.screen.lock().expect("screen"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.times(text) < times {
+            assert!(Instant::now() < deadline, "{}", what());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Resumes the chat, whose next account is `acctB`.
+    fn resumes(&mut self, chat: &Chat, tail: &str) {
+        chat.sandbox.set_behavior("acctB", "typing");
+        let wrapper = crate::sandbox::wrapper_exe();
+        let args = [chat.resume.args, &[SESSION]].concat().join(" ");
+        self.types(&format!("'{}' {args}{tail}\n", wrapper.display()));
+        self.waits_for("acctB reads", 1);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let _ = self.script.kill();
+        let _ = self.script.wait();
+    }
+}
+
+/// Every line goes to the one that the screen shows: to the shell while the CLI is stopped, and after one `fg` to the CLI.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_fg_brings_a_stopped_cli_back_however_it_was_stopped() {
+    const ROUNDS: usize = 15;
+    for resume in [&CLAUDE_INTERACTIVE, &CODEX_INTERACTIVE] {
+        for (stop, status, ends, home) in [
+            ("\x1a", 148, 4, "acctA"),
+            ("stop-group\n", 148, 0, "acctB"),
+            ("stop-group-hard\n", 147, 4, "acctA"),
+            ("stop-self\n", 147, 0, "acctB"),
+        ] {
+            let chat = a_is_out(resume, "home-fg");
+            let mut shell = Shell::open(&chat);
+            shell.resumes(&chat, "");
+            for round in 1..=ROUNDS {
+                shell.types(stop);
+                shell.waits_for("Stopped", round);
+                shell.types(&format!("echo shell-$?-$((100+{round}))\n"));
+                shell.waits_for(&format!("shell-{status}-{}", 100 + round), 1);
+                shell.types(&format!("fg\nline-{round}\n"));
+                shell.waits_for(&format!("acctB got line-{round}\r"), 1);
+            }
+            assert_eq!(shell.times("Stopped"), ROUNDS, "{} {stop:?}", resume.name);
+            assert_eq!(shell.times("not found"), 0, "{} {stop:?}", resume.name);
+            shell.types(&format!("quit {ends}\necho end-$?\n"));
+            shell.waits_for(&format!("end-{ends}"), 1);
+            assert_eq!(chat.home(), home, "{} {stop:?}", resume.name);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cli_that_ctrl_z_does_not_stop_keeps_the_terminal() {
+    let chat = a_is_out(&CLAUDE_INTERACTIVE, "home-hold");
+    let mut shell = Shell::open(&chat);
+    shell.resumes(&chat, "");
+    shell.types("hold\n");
+    shell.waits_for("acctB got hold", 1);
+    for round in 1..=5 {
+        shell.types("\x1a");
+        std::thread::sleep(Duration::from_millis(50));
+        shell.types(&format!("line-{round}\n"));
+        shell.waits_for(&format!("acctB got line-{round}"), 1);
+    }
+    assert_eq!(shell.times("Stopped"), 0);
+}
+
+/// The terminal stops a group in the background that reads there.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_fg_brings_a_cli_to_the_front_that_read_in_the_background() {
+    for _ in 0..10 {
+        let chat = a_is_out(&CLAUDE_INTERACTIVE, "home-background");
+        let mut shell = Shell::open(&chat);
+        shell.resumes(&chat, " &");
+        let started = Instant::now();
+        while shell.times("Stopped") == 0 {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            shell.types("jobs\n");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        shell.types("echo at-$((1+1))\n");
+        shell.waits_for("at-2", 1);
+        let before = shell.times("Stopped");
+        shell.types("fg\nline\n");
+        shell.waits_for("acctB got line", 1);
+        assert_eq!(shell.times("Stopped"), before);
+    }
+}
+
+/// A sign-in screen that was put aside for an hour has not lasted for a minute.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_time_a_session_is_stopped_does_not_make_it_last() {
+    let chat = a_is_out(&CLAUDE_INTERACTIVE, "home-stopped-time");
+    let mut shell = Shell::open(&chat);
+    shell.types("export HARNESS_SWITCH_TEST_SETTLED_MS=1500\n");
+    shell.resumes(&chat, "");
+    shell.types("\x1a");
+    shell.waits_for("Stopped", 1);
+    std::thread::sleep(Duration::from_millis(1_700));
+    shell.types("fg\nline\n");
+    shell.waits_for("acctB got line", 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(chat.home(), "acctA");
+    wait_until("it lasts", || chat.home() == "acctB");
 }
 
 /// Some CLIs stop only themselves on Ctrl-Z. The shell sees the wrapper, so that has to stop too, and go on again.

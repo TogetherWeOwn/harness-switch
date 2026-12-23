@@ -1401,6 +1401,7 @@ fn an_earlier_acp_session_changes_its_account_only_with_an_answer_to_its_prompt(
     let asking = format!(
         r#"{{"jsonrpc":"2.0","id":"cli","method":"session/request_permission","params":{{"sessionId":"{CONVERSATION}","toolCall":{{"toolCallId":"t"}},"options":[]}}}}"#
     );
+    let cancelled = r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled"}}"#.to_owned();
     for (case, next, script, reply, earlier) in [
         ("an answer", "ok", None, "ok", "acctB"),
         (
@@ -1418,6 +1419,7 @@ fn an_earlier_acp_session_changes_its_account_only_with_an_answer_to_its_prompt(
             "unsent",
             "acctA",
         ),
+        ("cancelled", "ok", Some(&cancelled), "ok", "acctA"),
         ("no kind", "leaving", Some(&update("")), "lost", "acctA"),
         ("a question", "ok", Some(&asking), "lost", "acctA"),
     ] {
@@ -1431,10 +1433,13 @@ fn an_earlier_acp_session_changes_its_account_only_with_an_answer_to_its_prompt(
 #[test]
 fn an_acp_session_that_only_opens_on_another_account_stays_at_home() {
     let lost_later = ["1 ok", "2 Authentication required"];
+    let (cancelled, ended) = (["1 ok", "2 cancelled"], ["1 ok", "2 ended"]);
     for (case, prompts, script, home) in [
         ("no prompt", false, None, "acctA"),
         ("signed out from the start", true, None, "acctA"),
         ("signed out later", true, Some(&lost_later), "acctA"),
+        ("cancelled", true, Some(&cancelled), "acctA"),
+        ("ended", true, Some(&ended), "acctB"),
         ("an answer", true, None, "acctB"),
     ] {
         let sandbox = sandbox("agy-acp-away");

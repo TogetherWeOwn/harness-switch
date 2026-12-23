@@ -118,8 +118,16 @@ pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
     imp::forward_signals(pid)
 }
 
+/// From here on the stop signals of a terminal wait at this process and at every thread it starts. They go to the whole group,
+/// so the child stops by itself, or it does not and nobody else may. [`wait_in_foreground`] then stops us with it. Call this
+/// once the child runs, because a child starts with the signals held that its parent holds.
+pub fn hold_stops() {
+    imp::hold_stops();
+}
+
 /// Waits for a child that has our stdio, as if it had taken our place: it gets the signals that come to us, and we stop when
-/// it does. Ctrl-C reaches the whole foreground group of a terminal, so there the child has that one already.
+/// it does and only while it is stopped. Ctrl-C reaches the whole foreground group of a terminal, so there the child has that
+/// one already.
 pub fn wait_in_foreground(child: &mut Child) -> ExitStatus {
     imp::wait_in_foreground(child)
 }
@@ -143,7 +151,7 @@ mod imp {
     use nix::errno::Errno;
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    use nix::sys::signal::{Signal, kill, raise};
+    use nix::sys::signal::{SigSet, Signal, kill, raise};
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
     use nix::unistd::{Pid, getpgrp, tcgetpgrp};
 
@@ -155,6 +163,8 @@ mod imp {
         Signal::SIGHUP,
         Signal::SIGQUIT,
     ];
+    /// What a terminal stops a group with: on Ctrl-Z, and when a background group reads or writes there.
+    const STOPS: [Signal; 3] = [Signal::SIGTSTP, Signal::SIGTTIN, Signal::SIGTTOU];
 
     pub fn exit_code(status: ExitStatus) -> i32 {
         status
@@ -215,6 +225,27 @@ mod imp {
         }
     }
 
+    /// What the last news of the CLI said of it.
+    enum Cli {
+        Runs,
+        Stopped(Signal),
+        /// It was, we stopped too, and somebody let us go on.
+        WeGoOn,
+    }
+
+    pub fn hold_stops() {
+        let _ = SigSet::from_iter(STOPS).thread_block();
+    }
+
+    /// Stops us by the signal that stopped the CLI, so the shell says the same as without us.
+    fn stop_by(signal: Signal) {
+        let _ = raise(signal);
+        if STOPS.contains(&signal) {
+            let _ = SigSet::from(signal).thread_unblock();
+            hold_stops();
+        }
+    }
+
     pub fn wait_in_foreground(child: &mut Child) -> ExitStatus {
         let from_keys = |signal| matches!(signal, Signal::SIGINT | Signal::SIGQUIT);
         forward(
@@ -223,19 +254,35 @@ mod imp {
             move |signal| !(from_keys(signal) && in_foreground()),
         );
         let pid = i32::try_from(child.id()).map_or(Pid::this(), Pid::from_raw);
+        let news = WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED;
+        let mut cli = Cli::Runs;
         loop {
-            match waitpid(pid, Some(WaitPidFlag::WUNTRACED)) {
-                Ok(WaitStatus::Exited(_, code)) => return ExitStatus::from_raw(code << 8),
-                Ok(WaitStatus::Signaled(_, signal, _)) => {
+            // By the time we act on a stop it can be over: a signal to the group also stops and continues us, between any two
+            // steps. To stop for an old one would leave the shell and a running CLI both reading the terminal. So each step
+            // first asks for later news.
+            let wait = match cli {
+                Cli::Runs => news,
+                Cli::Stopped(_) | Cli::WeGoOn => news | WaitPidFlag::WNOHANG,
+            };
+            match (waitpid(pid, Some(wait)), &cli) {
+                (Ok(WaitStatus::Exited(_, code)), _) => return ExitStatus::from_raw(code << 8),
+                (Ok(WaitStatus::Signaled(_, signal, _)), _) => {
                     return ExitStatus::from_raw(signal as i32);
                 }
-                // Our own parent only sees us, so a CLI that stops itself on Ctrl-Z would leave the terminal without a shell.
-                Ok(WaitStatus::Stopped(..)) => {
-                    let _ = raise(Signal::SIGSTOP);
-                    send(child.id(), Signal::SIGCONT);
+                (Ok(WaitStatus::Stopped(_, signal)), _) => cli = Cli::Stopped(signal),
+                // Our parent sees only us, so a CLI that stopped alone would leave the terminal without a shell.
+                (Ok(WaitStatus::StillAlive), Cli::Stopped(signal)) => {
+                    stop_by(*signal);
+                    cli = Cli::WeGoOn;
                 }
-                Ok(_) | Err(Errno::EINTR) => {}
-                Err(_) => return ExitStatus::from_raw(1 << 8),
+                // A shell continues the group. Whoever continued only us means the CLI.
+                (Ok(WaitStatus::StillAlive), Cli::WeGoOn) => {
+                    send(child.id(), Signal::SIGCONT);
+                    cli = Cli::Runs;
+                }
+                (Ok(_), _) => cli = Cli::Runs,
+                (Err(Errno::EINTR), _) => {}
+                (Err(_), _) => return ExitStatus::from_raw(1 << 8),
             }
         }
     }
@@ -438,6 +485,8 @@ mod imp {
     pub fn forward_signals(_pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
         Arc::default()
     }
+
+    pub fn hold_stops() {}
 
     /// Ctrl-C and Ctrl-Break reach every process on the console; the handler keeps this one alive for the child.
     pub fn wait_in_foreground(child: &mut Child) -> ExitStatus {

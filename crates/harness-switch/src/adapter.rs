@@ -58,6 +58,8 @@ pub enum Signal {
         unauthenticated: bool,
         /// Whether it says how a turn ended, as only the answer to a prompt does.
         ends_turn: bool,
+        /// The host stopped that turn, perhaps before the CLI asked its model anything.
+        cancelled: bool,
         /// The MCP servers the CLI would not take, though it took the request.
         left_out: Vec<String>,
         /// The usage of the CLI's account, when the host asked for that.
@@ -91,13 +93,14 @@ impl Signal {
         }
     }
 
-    /// Whether it says that a prompt's turn ended as it should.
+    /// Whether it says that a prompt's turn ended as it should, which takes an answer of the model.
     pub fn ends_turn_well(&self) -> bool {
         matches!(
             self,
             Self::Response {
                 refused: false,
                 ends_turn: true,
+                cancelled: false,
                 ..
             }
         )

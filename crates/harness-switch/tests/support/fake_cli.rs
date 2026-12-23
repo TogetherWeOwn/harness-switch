@@ -27,7 +27,9 @@
 //! `agy acp`).
 //! A start that runs a session obeys these before it says a thing: `failing` complains on stderr and exits 3, as a CLI that
 //! is signed out; `silent` exits 0; `busy` writes `<name>.pid` and waits for another behavior; `suspended` stops itself, as
-//! on Ctrl-Z, and goes on as `ok`. Its arguments are in `<name>.ran` then, which no later check of the sign-in replaces.
+//! on Ctrl-Z, and goes on as `ok`; `typing` says which lines it reads, as an interactive CLI, until `quit <code>`. Of these
+//! `stop-self`, `stop-group` and `stop-group-hard` stop it as CLIs do that read Ctrl-Z as a key, and after `hold` the
+//! Ctrl-Z of the terminal does not stop it. Its arguments are in `<name>.ran` then, which no later check of the sign-in replaces.
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
 //! a new `exec --json` has named its session and does not end.
@@ -536,6 +538,27 @@ fn count_sigint() -> Option<i32> {
 }
 
 /// The exit code of a start that ends before it says a thing.
+#[cfg(unix)]
+fn typing(name: &str) -> i32 {
+    use nix::sys::signal::{SigSet, Signal, kill, raise};
+    let group = nix::unistd::Pid::from_raw(0);
+    emit(&format!("{name} reads"));
+    for line in io::stdin().lines().map_while(Result::ok) {
+        let _ = match line.trim() {
+            "stop-self" => raise(Signal::SIGSTOP),
+            "stop-group" => kill(group, Signal::SIGTSTP),
+            "stop-group-hard" => kill(group, Signal::SIGSTOP),
+            "hold" => SigSet::from(Signal::SIGTSTP).thread_block(),
+            _ => Ok(()),
+        };
+        if let Some(code) = line.trim().strip_prefix("quit ") {
+            return code.parse().unwrap_or(1);
+        }
+        emit(&format!("{name} got {}", line.trim()));
+    }
+    1
+}
+
 fn before_it_speaks(name: &str, dir: &Path, args: &[String]) -> Option<i32> {
     if !dir.as_os_str().is_empty() {
         let _ = fs::write(dir.join(format!("{name}.ran")), args.join("\n"));
@@ -546,6 +569,8 @@ fn before_it_speaks(name: &str, dir: &Path, args: &[String]) -> Option<i32> {
             return Some(3);
         }
         "silent" => return Some(0),
+        #[cfg(unix)]
+        "typing" => return Some(typing(name)),
         #[cfg(unix)]
         "suspended" => {
             let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP);
@@ -713,6 +738,7 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                 let (key, end) = match how {
                     "ok" => ("result", serde_json::json!({})),
                     "ended" => ("result", serde_json::json!({"stopReason": "end_turn"})),
+                    "cancelled" => ("result", serde_json::json!({"stopReason": "cancelled"})),
                     "opened" => ("result", serde_json::json!({"sessionId": AGY_LATER})),
                     _ => (
                         "error",
