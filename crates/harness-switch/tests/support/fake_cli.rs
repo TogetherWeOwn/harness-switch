@@ -27,7 +27,9 @@
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
 //! `exec --json` has named its session and does not end.
 //! `<name>.routes` lists what would send that start to another address or sign it in as someone else, one name per line:
-//! from `config.toml`, the `-p` profile's file, each `-c` and the environment.
+//! from `config.toml`, the `-p` profile's file, each `-c` and the environment. When `$FAKE_DIR/saved_provider` exists, it
+//! names the provider of every saved session, and `exec resume` with a `-c model_provider` or a profile that picks another
+//! one fails, as in Codex 0.179.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
 //! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
@@ -201,6 +203,7 @@ fn codex_routes(home: &Path, args: &[String]) -> Vec<String> {
     routes.extend(
         [
             "CODEX_ACCESS_TOKEN",
+            "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL",
             "CODEX_AUTHAPI_BASE_URL",
             "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
             "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
@@ -210,6 +213,29 @@ fn codex_routes(home: &Path, args: &[String]) -> Vec<String> {
         .map(str::to_owned),
     );
     routes
+}
+
+/// Why Codex 0.179 does not resume a session: only a `-c` or a profile counts as a request for a provider.
+fn codex_resume_refusal(home: &Path, dir: &Path, args: &[String]) -> Option<String> {
+    let saved = fs::read_to_string(dir.join("saved_provider")).ok()?;
+    let named = args
+        .windows(2)
+        .any(|pair| pair[0] == "resume" && pair[1] != "--last");
+    let argument = args
+        .windows(2)
+        .filter(|pair| pair[0] == "-c")
+        .filter_map(|pair| pair[1].strip_prefix("model_provider="))
+        .next_back()
+        .map(|value| value.trim_matches('"').to_owned());
+    let profile = || {
+        let file = home.join(format!("{}.config.toml", flag_value(args, "-p")?));
+        let table: toml::Table = toml::from_str(&fs::read_to_string(file).ok()?).ok()?;
+        Some(table.get("model_provider")?.as_str()?.to_owned())
+    };
+    let asked = argument.or_else(profile)?;
+    (named && asked != saved).then(|| {
+        format!("Cannot change this thread's model provider from `{saved}` to `{asked}` on resume.")
+    })
 }
 
 fn codex_app_server(name: &str, dir: &Path) -> i32 {
@@ -992,6 +1018,9 @@ fn main() {
         login(&dir, &home, &args)
     } else if is_codex && first == Some("app-server") {
         codex_app_server(&name, &dir)
+    } else if let (true, Some(refusal)) = (is_codex, codex_resume_refusal(&home, &dir, &args)) {
+        eprintln!("Error: thread/resume: {refusal}");
+        1
     } else if is_codex && args.iter().any(|arg| arg == "--json") {
         codex_exec_json(&name, &dir, &args)
     } else if args.iter().any(|arg| arg.contains("stream-json")) {

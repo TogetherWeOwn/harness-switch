@@ -837,8 +837,48 @@ fn an_added_codex_account_refuses_a_route_it_cannot_turn_off() {
     assert_eq!(start(&sandbox, &prompt).0, Some(0));
 }
 
-const ROUTE_VARIABLES: [&str; 4] = [
+/// Codex refuses to resume a session on another provider than its own, so what keeps the sign-in from that provider must not
+/// name another one.
+#[test]
+fn a_codex_session_saved_on_another_provider_resumes_without_the_added_accounts_sign_in() {
+    const SESSION: &str = "01a2a402-0000-7000-8000-000000000001";
+    let config = format!(
+        "model_provider = \"px\"\n[model_providers.px]\nname = \"P\"\nbase_url = \"{ADDRESS}\"\nrequires_openai_auth = true\n"
+    );
+    let resume = ["exec", "resume", SESSION, "--json", "more"];
+    for saved in ["px", "openai"] {
+        let sandbox = configured("codex-resume-provider", &config);
+        fs::write(sandbox.fake_dir.join("saved_provider"), saved).expect("saved provider");
+        let (code, stderr) = start(&sandbox, &resume);
+        assert_eq!(code, Some(0), "{saved}: {stderr}");
+        // The provider is still the caller's, but it no longer asks for the sign-in.
+        assert_eq!(sandbox.fake_note("acctA.routes"), "model_provider");
+        assert!(stderr.contains("`model_providers.px`"), "{stderr}");
+        assert!(!stderr.contains("`model_provider`"), "{stderr}");
+
+        let (code, stderr) = start(&sandbox, &["exec", "resume", "--last", "--json", "more"]);
+        assert_eq!(code, Some(0), "{saved}: {stderr}");
+        assert_eq!(sandbox.fake_note("acctA.routes"), "", "{saved}");
+    }
+
+    // A profile picks a provider for the resumed session too, so there the account's own sessions need the override.
+    let sandbox = configured("codex-resume-profile", "");
+    fs::write(sandbox.fake_dir.join("saved_provider"), "openai").expect("saved provider");
+    fs::write(sandbox.home_of("acctA").join("work.config.toml"), config).expect("profile");
+    let mut with_profile = vec!["-p", "work"];
+    with_profile.extend(resume);
+    let (code, stderr) = start(&sandbox, &with_profile);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(sandbox.fake_note("acctA.routes"), "");
+    fs::write(sandbox.fake_dir.join("saved_provider"), "px").expect("saved provider");
+    let (code, stderr) = start(&sandbox, &with_profile);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("leave out `-p`"), "{stderr}");
+}
+
+const ROUTE_VARIABLES: [&str; 5] = [
     "CODEX_ACCESS_TOKEN",
+    "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL",
     "CODEX_AUTHAPI_BASE_URL",
     "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
     "CODEX_REVOKE_TOKEN_URL_OVERRIDE",

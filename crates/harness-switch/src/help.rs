@@ -335,7 +335,8 @@ Environment:
       that account's sign-in in its own folder
   Each start drops variables that would route the CLI elsewhere. An added
   Codex account also ignores such settings in your Codex config, and does
-  not start with one it cannot turn off (chatgpt_base_url).
+  not start with one it cannot turn off (chatgpt_base_url) or that the
+  machine's Codex policy sets (/etc/codex/requirements.toml).
 
 State and logs (in the state folder):
   <cli>.log                one line per pick, stay and switch, with reason

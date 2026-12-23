@@ -184,6 +184,7 @@ impl Sandbox {
             .env_remove("FAKE_VERSION_GATE")
             .env_remove("CODEX_HOME")
             .env_remove("CODEX_ACCESS_TOKEN")
+            .env_remove("CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL")
             .env_remove("CODEX_AUTHAPI_BASE_URL")
             .env_remove("CODEX_REFRESH_TOKEN_URL_OVERRIDE")
             .env_remove("CODEX_REVOKE_TOKEN_URL_OVERRIDE")
