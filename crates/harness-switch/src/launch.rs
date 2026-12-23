@@ -13,6 +13,19 @@ use crate::store::Store;
 use crate::usage::{AccountId, Usage};
 use crate::{accounts, observe, refresh, supervise};
 
+/// The usage a pick goes by. A start that has yet to get a prompt may still test an unpaid account, so that one stays blocked
+/// for the others until then.
+pub fn usages(setup: &CliSetup, store: &Store, picking: &Picking<'_>) -> Vec<(AccountId, Usage)> {
+    let mut usages = store.load_all(&setup.accounts);
+    for (id, usage) in &mut usages {
+        if usage.unpaid.is_some() {
+            let pending = picking.census.get(id).and_then(|count| count.pending_until);
+            usage.blocked_until = usage.blocked_until.max(pending);
+        }
+    }
+    usages
+}
+
 /// The ranking's view of every account: its usage, options and recent starts.
 pub fn candidates<'a>(
     setup: &'a CliSetup,
@@ -42,8 +55,14 @@ pub struct Picked<'a> {
 
 impl<'a> Picked<'a> {
     /// `primes` says whether the start is to begin the account's idle short window.
-    pub fn new(picking: &Picking<'_>, account: &'a Account, primes: bool, now: i64) -> Self {
-        let start = picking.start(&account.id, primes, now);
+    pub fn new(
+        picking: &Picking<'_>,
+        store: &Store,
+        account: &'a Account,
+        primes: bool,
+        now: i64,
+    ) -> Self {
+        let start = picking.start(store, &account.id, primes, now);
         Self { account, start }
     }
 }
@@ -113,7 +132,7 @@ fn choose<'a>(
     now: i64,
 ) -> Option<Picked<'a>> {
     let picking = sessions.pick(now, setup.sticky_seconds);
-    let usages = store.load_all(&setup.accounts);
+    let usages = usages(setup, store, &picking);
     let cands = candidates(setup, &usages, &picking.census);
     let best = rank::pick(&cands, &setup.rules, model, now, &[]).cloned();
     let label = session.unwrap_or("-");
@@ -125,6 +144,7 @@ fn choose<'a>(
         Some(binding) => match setup.accounts.iter().position(|a| a.id == binding.account) {
             None => "account-gone",
             Some(index) if usages[index].1.disabled() => "account-disabled",
+            Some(index) if usages[index].1.signed_out_at.is_some() => "account-signed-out",
             Some(index) if !rank::can_continue(&usages[index].1, model, now) => "account-spent",
             Some(index) => {
                 let account = &setup.accounts[index];
@@ -146,7 +166,7 @@ fn choose<'a>(
                         facts(setup, &usages, &account.id, model, now),
                     ),
                 );
-                return Some(Picked::new(&picking, account, false, now));
+                return Some(Picked::new(&picking, store, account, false, now));
             }
         },
     };
@@ -169,32 +189,33 @@ fn choose<'a>(
                     facts(setup, &usages, &account.id, model, now),
                 ),
             );
-            return Some(Picked::new(&picking, account, true, now));
+            return Some(Picked::new(&picking, store, account, true, now));
         }
     }
-    // With no account free, the one that frees up first starts, so the CLI shows its own limit message.
-    let (id, free_at) = match best {
+    // With no account free, the one that frees up first starts, so the CLI shows its own limit or sign-in message.
+    let (id, why) = match best {
         Some(id) => (id, String::new()),
         None => {
             store.log(now, "no-account-left");
             let (index, at) = rank::soonest_free(&cands, model, now)?;
-            (
-                cands[index].id.clone(),
-                format!(" free-at={}", clock::rfc3339(at)),
-            )
+            let why = match cands[index].usage.signed_out_at {
+                Some(since) => format!(" signed-out-since={}", clock::rfc3339(since)),
+                None => format!(" free-at={}", clock::rfc3339(at)),
+            };
+            (cands[index].id.clone(), why)
         }
     };
     let account = setup.accounts.iter().find(|account| account.id == id)?;
     store.log(
         now,
         &format!(
-            "pick account={} reason={reason} strategy={} session={label} {}{free_at}",
+            "pick account={} reason={reason} strategy={} session={label} {}{why}",
             account.id,
             setup.rules.strategy.name(),
             facts(setup, &usages, &account.id, model, now),
         ),
     );
-    Some(Picked::new(&picking, account, false, now))
+    Some(Picked::new(&picking, store, account, false, now))
 }
 
 /// Where `binary` resolves the way a spawn finds it: as given when it names a folder, else the first match on `PATH`.
@@ -679,5 +700,31 @@ mod tests {
             "next minute: the other idle account, not `idle` again"
         );
         assert_eq!(world.start(None, Priming::On, NOW + 120), "busy");
+    }
+
+    #[test]
+    fn a_start_holds_the_test_of_an_unpaid_account_while_it_may_get_a_prompt_and_from_that_prompt()
+    {
+        let world = world("unpaid-test", false);
+        let busy = AccountId::new("busy");
+        let due = world.store.unpaid(&busy, NOW).expect("unpaid");
+        let opened = |now| {
+            let (setup, store, sessions) = (&world.setup, &world.store, &world.sessions);
+            choose(setup, store, sessions, None, None, Priming::Off, now).expect("a pick")
+        };
+        let name = |picked: &Picked<'_>| picked.account.id.to_string();
+        assert_eq!(name(&opened(due - 1)), "idle");
+
+        let check = opened(due);
+        assert_eq!(name(&check), "busy");
+        assert_eq!(name(&opened(due + 1)), "idle");
+        drop(check);
+        let mut late = opened(due + 2);
+        assert_eq!(name(&late), "busy", "the first one had no prompt");
+        assert_eq!(name(&opened(due + 16)), "idle");
+        assert_eq!(name(&opened(due + 17)), "busy", "it has waited too long");
+        late.start.prompted(due + 60);
+        assert_eq!(name(&opened(due + 179)), "idle");
+        assert_eq!(name(&opened(due + 180)), "busy", "it has told nothing");
     }
 }

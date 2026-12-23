@@ -40,8 +40,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, HomeVia, IsPrompt, Signal};
+use crate::adapter::{Adapter, Check, HomeVia, IsPrompt, SignIn, Signal};
 use crate::clock::{self, MONTHS};
+use crate::proc::Output;
 use crate::rank;
 use crate::rewrite::{LazyView, Line, View, field, number_field, string, string_field};
 use crate::sessions::is_session_id;
@@ -65,8 +66,40 @@ pub static ADAPTER: Adapter = Adapter {
     classify,
     rewrite,
     switching: None,
-    usage_args: None,
+    check: Check {
+        // `codex login status` still says "Logged in" once the sign-in is revoked.
+        args: &["app-server"],
+        stdin: concat!(
+            r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"harness-switch","version":"1"}}}"#,
+            "\n",
+            r#"{"method":"initialized"}"#,
+            "\n",
+            r#"{"id":2,"method":"account/read","params":{}}"#,
+            "\n",
+        ),
+        reports_usage: false,
+        sign_in,
+    },
 };
+
+fn sign_in(output: &Output) -> Option<SignIn> {
+    let answer = output
+        .stdout
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| line.ends_with(b"\n"))
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find(|line| line["id"] == 2 && line["method"].is_null())?;
+    let result = &answer["result"];
+    Some(
+        if answer_signal(&answer) == (Signal::SignedOut { session: None }) {
+            SignIn::Gone
+        } else if result["account"].is_object() || result["requiresOpenaiAuth"] == false {
+            SignIn::Works
+        } else {
+            SignIn::Unknown
+        },
+    )
+}
 
 /// What Codex reads from its home besides the sign-in and its own state. Codex has no setting that moves only the
 /// sign-in (its sign-in file and keyring key both follow `CODEX_HOME`), so an added account's home links these to the
@@ -218,11 +251,24 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-const PARSE_MARKERS: [&[u8]; 4] = [
+/// How the message starts once a refresh was refused for good. The rest says that the refresh token has expired, was
+/// already used or was revoked. Any other failed refresh reads differently.
+const REVOKED: &str = "Your access token could not be refreshed because your refresh token ";
+/// Codex sends a request without a sign-in too, and gets this 401. One it gets with a sign-in can pass.
+const NO_CREDENTIAL: &str = "401 Unauthorized: Missing bearer or basic authentication in header";
+
+fn is_signed_out(message: &str) -> bool {
+    message.starts_with(REVOKED) || message.contains(NO_CREDENTIAL)
+}
+
+const PARSE_MARKERS: [&[u8]; 7] = [
     b"rateLimits",
     b"usageLimitExceeded",
     b"usage limit",
     b"thread.started",
+    b"requiresOpenaiAuth",
+    REVOKED.as_bytes(),
+    NO_CREDENTIAL.as_bytes(),
 ];
 
 fn classify(line: &[u8]) -> Signal {
@@ -237,8 +283,7 @@ fn classify(line: &[u8]) -> Signal {
         (Some("error"), _) if value["params"]["willRetry"] != true => {
             app_server_error(&value["params"]["error"])
         }
-        // A response to `account/rateLimits/read` has no method and no type.
-        (None, None) => full_reading(&value["result"]),
+        (None, None) => answer_signal(&value),
         (None, Some("thread.started")) => value["thread_id"]
             .as_str()
             .map_or(Signal::Pass, |id| Signal::SessionId(id.to_owned())),
@@ -246,6 +291,20 @@ fn classify(line: &[u8]) -> Signal {
         (None, Some("turn.failed")) => exec_error(value["error"]["message"].as_str()),
         _ => Signal::Pass,
     }
+}
+
+/// An answer has no method and no type. Two requests matter here: `account/rateLimits/read` and `account/read`.
+fn answer_signal(answer: &Value) -> Signal {
+    let result = &answer["result"];
+    let no_account = result["account"].is_null() && result["requiresOpenaiAuth"] == true;
+    if no_account
+        || answer["error"]["message"]
+            .as_str()
+            .is_some_and(is_signed_out)
+    {
+        return Signal::SignedOut { session: None };
+    }
+    full_reading(result)
 }
 
 #[derive(Deserialize)]
@@ -325,7 +384,9 @@ fn full_reading(result: &Value) -> Signal {
 
 fn app_server_error(error: &Value) -> Signal {
     let message = error["message"].as_str().unwrap_or_default();
-    if error["codexErrorInfo"] == "usageLimitExceeded" && !is_per_model_limit(message) {
+    if is_signed_out(message) {
+        Signal::SignedOut { session: None }
+    } else if error["codexErrorInfo"] == "usageLimitExceeded" && !is_per_model_limit(message) {
         Signal::LimitReached {
             resets_at: None,
             session: None,
@@ -338,7 +399,9 @@ fn app_server_error(error: &Value) -> Signal {
 
 /// `codex exec --json` gives no error code, so the CLI's own limit message is the only signal.
 fn exec_error(message: Option<&str>) -> Signal {
-    if message.is_some_and(|m| after_limit_prefix(m).is_some() && !is_per_model_limit(m)) {
+    if message.is_some_and(is_signed_out) {
+        Signal::SignedOut { session: None }
+    } else if message.is_some_and(|m| after_limit_prefix(m).is_some() && !is_per_model_limit(m)) {
         Signal::LimitReached {
             resets_at: None,
             session: None,
@@ -515,6 +578,8 @@ fn retry_text(message: &str, shown: i64, until: i64, now: i64) -> Option<(String
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     const UPDATED: &str = include_str!("../tests/fixtures/codex_rate_limits_updated.json");
@@ -826,6 +891,66 @@ mod tests {
                 Some(("3:04 AM".to_owned(), "2:04 AM".to_owned()))
             );
             assert_eq!(retry_text(message, shown_at, today(30, offset), now), None);
+        }
+    }
+
+    #[test]
+    fn only_a_sign_in_that_is_gone_for_good_signs_the_account_out() {
+        const NO_LOGIN: &str = "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: x";
+        const TEMPORARY: &str =
+            "unexpected status 401 Unauthorized: Your authentication token has been invalidated.";
+        let revoked = |why: &str| format!("{REVOKED}{why}. Please log out and sign in again.");
+        let gone = Signal::SignedOut { session: None };
+        for message in [
+            NO_LOGIN,
+            &revoked("was revoked"),
+            &revoked("has expired"),
+            &revoked("was already used"),
+        ] {
+            for line in [
+                json!({"method": "error", "params": {"error": {"message": message}, "willRetry": false}}),
+                json!({"type": "error", "message": message}),
+                json!({"type": "turn.failed", "error": {"message": message}}),
+                json!({"id": 2, "error": {"code": -32603, "message": message}}),
+            ] {
+                assert_eq!(classify(line.to_string().as_bytes()), gone, "{line}");
+                let passing = line.to_string().replace(message, TEMPORARY);
+                assert_eq!(classify(passing.as_bytes()), Signal::Pass, "{passing}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_account_answer_tells_whether_the_sign_in_works() {
+        let revoked = format!("{REVOKED}was revoked. Please log out and sign in again.");
+        for (answer, expected) in [
+            (
+                json!({"result": {"account": null, "requiresOpenaiAuth": true}}),
+                SignIn::Gone,
+            ),
+            (json!({"error": {"message": revoked}}), SignIn::Gone),
+            (
+                json!({"result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true}}),
+                SignIn::Works,
+            ),
+            (
+                json!({"result": {"account": null, "requiresOpenaiAuth": false}}),
+                SignIn::Works,
+            ),
+            (
+                json!({"error": {"message": "workspace routing discovery failed"}}),
+                SignIn::Unknown,
+            ),
+        ] {
+            let mut answer = answer;
+            answer["id"] = 2.into();
+            let mut output = Output {
+                stdout: format!("{{\"id\":1,\"result\":{{}}}}\n{answer}").into_bytes(),
+                ..Output::default()
+            };
+            assert_eq!(sign_in(&output), None, "not all of it is there yet");
+            output.stdout.push(b'\n');
+            assert_eq!(sign_in(&output), Some(expected), "{answer}");
         }
     }
 }
