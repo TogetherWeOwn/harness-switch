@@ -1212,19 +1212,19 @@ fn a_session_stays_when_no_other_account_can_start() {
         first,
         &[REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of),
     );
+    // The caller's own account gets the settings unread. An added one refuses them.
     let settings = sandbox.root.join("settings.json");
-    std::fs::write(&settings, "{}").expect("settings");
+    std::fs::write(&settings, "[]").expect("settings");
     let mut command = sandbox.wrapper(&[]);
     let errors = std::fs::File::create(sandbox.fake_dir.join("stderr")).expect("stderr");
     command
         .args(sandbox.stream_args())
+        .env("CLAUDE_CONFIG_DIR", sandbox.home_of(first))
         .arg("--settings")
         .arg(&settings)
         .stderr(errors);
     let mut host = Host::start(command);
     host.send(&line_of(INITIALIZE));
-    host.read_until_type("control_response");
-    std::fs::remove_file(&settings).expect("remove settings");
     host.send(&user_message("Reply with just: ok"));
     host.read_until_type("result");
     assert!(result_text(&host.seen).starts_with("You've hit your weekly limit"));
