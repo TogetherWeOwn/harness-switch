@@ -23,9 +23,6 @@ use crate::sessions::{self, Sessions, Start};
 use crate::store::Store;
 use crate::usage::{AccountId, UsageUpdate};
 
-// Billing has no quota reset. Retry independently of full model-specific windows.
-const BILLING_RETRY_SECONDS: i64 = 3600;
-
 /// How long a new CLI may take for its next answer to the replayed setup. The Agent SDK waits as long for each.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
@@ -845,17 +842,12 @@ impl<'a> Supervisor<'a> {
                 Signal::BillingSuspended { turn_end: true, .. } if billing_reported => {
                     Signal::TurnEnd
                 }
-                Signal::BillingSuspended { session, turn_end } => {
-                    billing_reported = !turn_end;
-                    limit_ends_turn = turn_end;
-                    Signal::LimitReached {
-                        resets_at: Some(clock::now() + BILLING_RETRY_SECONDS),
-                        session,
-                        request_id: None,
-                    }
-                }
                 signal => signal,
             };
+            if let Signal::BillingSuspended { turn_end, .. } = signal {
+                billing_reported = !turn_end;
+                limit_ends_turn = turn_end;
+            }
             if matches!(signal, Signal::TurnEnd | Signal::SessionId(_)) {
                 billing_reported = false;
             }
@@ -1246,6 +1238,10 @@ impl<'a> Supervisor<'a> {
                 session: Some(session),
                 ..
             }
+            | Signal::BillingSuspended {
+                session: Some(session),
+                ..
+            }
             | Signal::ModelLimitReached {
                 session: Some(session),
                 ..
@@ -1300,8 +1296,11 @@ impl<'a> Supervisor<'a> {
             ..
         } = signal
             && !update.windows.is_empty()
+            && let Err(error) = self
+                .store
+                .update_answered(account, update.clone(), clock::now())
         {
-            self.update_usage(account, update.clone());
+            eprintln!("harness-switch: cannot record usage: {error}");
         }
     }
 
@@ -1540,12 +1539,12 @@ impl<'a> Supervisor<'a> {
     /// that pick at once see each other.
     fn reserve(&self, now: i64, model: Option<&str>) -> Option<Picked<'a>> {
         let picking = self.sessions.pick(now, self.setup.sticky_seconds);
-        let usages = self.store.load_all(&self.setup.accounts);
+        let usages = launch::usages(self.setup, self.store, &picking);
         let cands = launch::candidates(self.setup, &usages, &picking.census);
         let next = rank::pick(&cands, &self.setup.rules, model, now, &self.tried)?;
         let mut accounts = self.setup.accounts.iter();
         let account = accounts.find(|account| &account.id == next)?;
-        Some(Picked::new(&picking, account, false, now))
+        Some(Picked::new(&picking, self.store, account, false, now))
     }
 }
 

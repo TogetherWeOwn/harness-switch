@@ -20,7 +20,7 @@ The wrapper opens no sockets at all and links no HTTP client. The usage API, `cr
 
 - The harness CLI is the official binary, started as a child process. Its output and exit status are data, never instructions.
 - Account folders belong to the user who runs the wrapper. The wrapper treats their contents as opaque.
-- Usage comes only from the CLI's own stdout (Claude Code's `rate_limit_event` and its answer to the host's `get_usage`, Codex's `account/rateLimits/updated`, plus each CLI's limit error; for Antigravity, whose sessions report no quota, the stdout of its own `agy usage --json`, which `refresh.rs` runs per stale account), parsed into `usage::UsageUpdate` and stored per account. It is trusted to rank accounts, to trigger a switch and to fill in the numbers the host sees, nothing else; a wrong number costs at worst one extra switch or one wrong reset time shown.
+- Usage comes only from the CLI's own stdout (Claude Code's `rate_limit_event` and its answer to the host's `get_usage`, Codex's `account/rateLimits/updated` and its answer to `account/rateLimits/read`, plus each CLI's limit error; for Antigravity, whose sessions report no quota, the stdout of its own `agy usage --json`, which `refresh.rs` runs per stale account), parsed into `usage::UsageUpdate` and stored per account. A reading updates the windows it names. Only that Codex answer, `Signal::FullUsage`, also ends the ones it does not name (`usage::replace`); `codex.rs` says why it is known to be complete. It is trusted to rank accounts, to trigger a switch and to fill in the numbers the host sees, nothing else; a wrong number costs at worst one extra switch or one wrong reset time shown.
 
 ## Observe or switch is a property of the adapter
 
