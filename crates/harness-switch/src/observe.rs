@@ -13,10 +13,10 @@ use std::sync::atomic::AtomicU32;
 use crate::adapter::{Adapter, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
-use crate::proc;
 use crate::sessions::Sessions;
 use crate::store::Store;
 use crate::usage::{self, Usage, UsageUpdate};
+use crate::{proc, refresh};
 
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
     let (mut update, reported) = match signal {
@@ -42,9 +42,11 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
 
 pub fn record(store: &Store, account: &Account, signal: Signal) {
     let now = clock::now();
-    if let Signal::Disabled { .. } = signal {
-        disable(store, account, now);
-        return;
+    match signal {
+        Signal::Disabled { .. } => return disable(store, account, now),
+        Signal::SignedOut { .. } => return sign_out(store, account, now),
+        Signal::Unauthenticated => return doubt(store, account, now),
+        _ => {}
     }
     let Some(update) = update_for(signal, &store.load(&account.id), now) else {
         return;
@@ -71,6 +73,35 @@ fn disable(store: &Store, account: &Account, now: i64) {
         name = account.id,
         cli = store.cli(),
     );
+}
+
+fn sign_out(store: &Store, account: &Account, now: i64) {
+    match store.sign_out(&account.id, now) {
+        Ok(true) => {
+            store.log(now, &format!("signed-out account={}", account.id));
+            // The host can keep this text, and an account's folder can have a person's name. Only the log names it.
+            eprintln!(
+                "harness-switch: an account is signed out, so starts use the others until it is signed in again; \
+                 `harness-switch status {}` names it",
+                store.cli()
+            );
+        }
+        Ok(false) => {}
+        Err(error) => eprintln!("harness-switch: cannot record the signed-out account: {error}"),
+    }
+}
+
+/// A CLI that fails for want of a network does so on every start, and must not be checked before each.
+const DOUBT_AFTER: i64 = 60;
+
+/// Has the next start check the account, unless one just did.
+pub fn doubt(store: &Store, account: &Account, now: i64) {
+    if now - store.load(&account.id).updated_at < DOUBT_AFTER {
+        return;
+    }
+    if let Err(error) = store.expire(&account.id) {
+        eprintln!("harness-switch: cannot record the failed sign-in: {error}");
+    }
 }
 
 /// Starts the CLI on `account` and returns the exit code to use.
@@ -110,12 +141,14 @@ pub fn run(
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
     let mut session = None;
+    let mut silent = true;
     let mut host_reads = true;
     while host_reads {
         line.clear();
         if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
         }
+        silent = false;
         let signal = (adapter.classify)(&line);
         if let Signal::SessionId(named) = &signal {
             sessions.bind_or_warn(named, &account.id);
@@ -133,6 +166,11 @@ pub fn run(
         proc::terminate(&mut child);
         1
     };
+    // `codex exec` without a sign-in says so on stderr only, which is the host's.
+    let signed_out = || store.load(&account.id).signed_out_at.is_some();
+    if silent && code == 1 && !signed_out() {
+        refresh::account_now(adapter, setup, store, account);
+    }
     if let Some(session) = session {
         sessions.bind_or_warn(&session, &account.id);
     }

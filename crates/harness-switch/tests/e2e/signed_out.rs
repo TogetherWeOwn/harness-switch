@@ -123,6 +123,18 @@ fn a_signed_out_codex_account_is_left_out_and_status_says_so() {
     is_left_out("codex");
 }
 
+#[test]
+fn a_resumed_codex_session_leaves_the_account_that_is_signed_out() {
+    let sandbox = sandbox("codex");
+    let thread = "01a2a402-0000-7000-8000-000000000001";
+    let resume = ["codex", "exec", "resume", thread, "--json", "more"];
+    assert!(start(&sandbox, &resume).contains("ok from acctA"));
+    sandbox.set_behavior("acctA", "revoked");
+    start(&sandbox, &resume);
+    let output = start(&sandbox, &resume);
+    assert!(output.contains("ok from acctB"), "{output}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_signed_out_antigravity_account_is_left_out_and_status_says_so() {

@@ -8,10 +8,12 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching, named_model};
+use crate::adapter::{
+    Adapter, Cancels, Check, HomeVia, Opens, Replay, SignIn, Signal, Switching, named_model,
+};
 use crate::clock::{self, MONTHS};
 use crate::plan_usage;
-use crate::proc;
+use crate::proc::{self, Output};
 use crate::rank;
 use crate::rewrite::{
     LazyView, Line, View, entries, field, items, number_field, string, string_field,
@@ -64,8 +66,22 @@ pub static ADAPTER: Adapter = Adapter {
         // `replay` names no request that one cancels.
         cancelled: |_, _| Vec::new(),
     }),
-    usage_args: None,
+    check: Check {
+        args: &["auth", "status"],
+        stdin: "",
+        reports_usage: false,
+        sign_in,
+    },
 };
+
+/// `claude auth status` finds no sign-in either once a refresh was refused for good, because Claude Code then clears it.
+fn sign_in(output: &Output) -> Option<SignIn> {
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    match status["loggedIn"].as_bool()? {
+        true => Some(SignIn::Works),
+        false => Some(SignIn::Gone),
+    }
+}
 
 /// T3 Code reads the update channel from the caller's own config folder, so `update` must run with that folder too.
 fn account_free(args: &[OsString]) -> bool {
@@ -441,6 +457,8 @@ struct StdoutLine {
     request_id: Option<String>,
     session_id: Option<String>,
     rate_limit_info: Option<RateLimitInfo>,
+    #[serde(default)]
+    error: serde_json::Value,
     api_error: Option<String>,
     api_error_params: Option<ApiErrorParams>,
     response: Option<ControlResponseBody>,
@@ -449,6 +467,20 @@ struct StdoutLine {
 #[derive(Deserialize)]
 struct ApiErrorParams {
     rate_limit_info: Option<RateLimitInfo>,
+    #[serde(default)]
+    login_expired: bool,
+}
+
+impl StdoutLine {
+    /// A 401 that can pass has neither of the two marks.
+    fn signed_out(&self) -> bool {
+        let expired = self
+            .api_error_params
+            .as_ref()
+            .is_some_and(|p| p.login_expired);
+        self.error == AUTHENTICATION_FAILED
+            && (expired || self.api_error.as_deref() == Some("no_credential"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -564,7 +596,10 @@ impl RateLimitInfo {
     }
 }
 
-const PARSE_MARKERS: [&[u8]; 4] = [
+const AUTHENTICATION_FAILED: &str = "authentication_failed";
+
+const PARSE_MARKERS: [&[u8]; 5] = [
+    AUTHENTICATION_FAILED.as_bytes(),
     b"rate_limit",
     b"usage_limit_reached",
     br#""subtype":"init""#,
@@ -640,6 +675,9 @@ fn classify(line: &[u8]) -> Signal {
                 },
             }
         }
+        "assistant" if parsed.signed_out() => Signal::SignedOut {
+            session: session_of(parsed.session_id.as_deref()),
+        },
         "system" if parsed.subtype.as_deref() == Some("init") => {
             parsed.session_id.map_or(Signal::Pass, Signal::SessionId)
         }
@@ -654,6 +692,7 @@ fn classify(line: &[u8]) -> Signal {
                     id: response.request_id?,
                     session: None,
                     refused: response.subtype.as_deref() == Some("error"),
+                    unauthenticated: false,
                     ends_turn: false,
                     left_out: servers.map(McpServers::left_out).unwrap_or_default(),
                     usage,
@@ -961,6 +1000,7 @@ mod tests {
             id: id.to_owned(),
             session: None,
             refused,
+            unauthenticated: false,
             ends_turn: false,
             left_out: Vec::new(),
             usage: None,
@@ -1288,5 +1328,40 @@ mod tests {
             Some(("Dec 11, 1am".to_owned(), "Jan 1, 2027, 1:30am".to_owned()))
         );
         assert_eq!(reset_text("resets soon (UTC)", SHOWN, next_year, NOW), None);
+    }
+
+    #[test]
+    fn only_a_missing_or_refused_sign_in_signs_the_account_out() {
+        let signals = |stream: &str| {
+            stream
+                .lines()
+                .map(|l| classify(l.as_bytes()))
+                .collect::<Vec<_>>()
+        };
+        let signed_out = |signal: &Signal| matches!(signal, Signal::SignedOut { session: Some(_) });
+        for stream in [
+            include_str!("../tests/fixtures/claude_no_credential.jsonl"),
+            include_str!("../tests/fixtures/claude_login_expired.jsonl"),
+        ] {
+            assert_eq!(signals(stream).iter().filter(|s| signed_out(s)).count(), 1);
+        }
+        let can_pass = include_str!("../tests/fixtures/claude_unauthorized.jsonl");
+        assert!(!signals(can_pass).iter().any(signed_out));
+        let said = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"authentication_failed, no_credential"}]}}"#;
+        assert_eq!(classify(said.as_bytes()), Signal::Pass);
+    }
+
+    #[test]
+    fn auth_status_tells_whether_the_sign_in_works() {
+        let says = |stdout: &str| {
+            sign_in(&Output {
+                stdout: stdout.into(),
+                ..Output::default()
+            })
+        };
+        let out = "{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\"\n}\n";
+        assert_eq!(says(out), Some(SignIn::Gone));
+        assert_eq!(says(&out.replace("false", "true")), Some(SignIn::Works));
+        assert_eq!(says(""), None);
     }
 }

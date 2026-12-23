@@ -1225,6 +1225,9 @@ impl<'a> Supervisor<'a> {
                 session: Some(session),
                 ..
             }
+            | Signal::SignedOut {
+                session: Some(session),
+            }
             | Signal::Disabled {
                 session: Some(session),
                 ..
@@ -1244,6 +1247,17 @@ impl<'a> Supervisor<'a> {
             Signal::TurnEnd => {
                 self.start_over();
                 None
+            }
+            Signal::Response {
+                unauthenticated: true,
+                ..
+            }
+            | Signal::Unauthenticated => {
+                let mut accounts = self.setup.accounts.iter();
+                if let Some(current) = accounts.find(|account| account.id == self.account) {
+                    observe::doubt(self.store, current, clock::now());
+                }
+                return;
             }
             Signal::Response { .. } => None,
             _ => return,

@@ -112,6 +112,7 @@ impl Machine {
                 }
                 Signal::LimitReached { .. }
                 | Signal::ModelLimitReached { .. }
+                | Signal::SignedOut { .. }
                 | Signal::Disabled { .. } => Step::Switch {
                     held: vec![line],
                     cause: signal,
@@ -127,6 +128,7 @@ impl Machine {
                     }
                     Signal::LimitReached { .. }
                     | Signal::ModelLimitReached { .. }
+                    | Signal::SignedOut { .. }
                     | Signal::Disabled { .. } => Step::Switch {
                         held,
                         cause: signal,
@@ -247,6 +249,7 @@ mod tests {
             id: "mcp".to_owned(),
             session: None,
             refused,
+            unauthenticated: false,
             ends_turn: false,
             left_out: left_out.iter().map(|&name| name.to_owned()).collect(),
             usage: None,

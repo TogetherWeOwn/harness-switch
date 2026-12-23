@@ -110,6 +110,7 @@ fn choose<'a>(
         Some(binding) => match setup.accounts.iter().position(|a| a.id == binding.account) {
             None => "account-gone",
             Some(index) if usages[index].1.disabled() => "account-disabled",
+            Some(index) if usages[index].1.signed_out_at.is_some() => "account-signed-out",
             Some(index) if !rank::can_continue(&usages[index].1, model, now) => "account-spent",
             Some(index) => {
                 let account = &setup.accounts[index];
@@ -165,23 +166,24 @@ fn choose<'a>(
             }
         }
     }
-    // With no account free, the one that frees up first starts, so the CLI shows its own limit message.
-    let (id, free_at) = match best {
+    // With no account free, the one that frees up first starts, so the CLI shows its own limit or sign-in message.
+    let (id, why) = match best {
         Some(id) => (id, String::new()),
         None => {
             store.log(now, "no-account-left");
             let (index, at) = rank::soonest_free(&cands, model, now)?;
-            (
-                cands[index].id.clone(),
-                format!(" free-at={}", clock::rfc3339(at)),
-            )
+            let why = match cands[index].usage.signed_out_at {
+                Some(since) => format!(" signed-out-since={}", clock::rfc3339(since)),
+                None => format!(" free-at={}", clock::rfc3339(at)),
+            };
+            (cands[index].id.clone(), why)
         }
     };
     let account = setup.accounts.iter().find(|account| account.id == id)?;
     store.log(
         now,
         &format!(
-            "pick account={} reason={reason} strategy={} session={label} {}{free_at}",
+            "pick account={} reason={reason} strategy={} session={label} {}{why}",
             account.id,
             setup.rules.strategy.name(),
             facts(setup, &usages, &account.id, model, now),

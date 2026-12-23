@@ -66,13 +66,62 @@ impl Store {
     }
 
     pub fn update(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
-        self.change(id, |usage| usage::apply(usage, update, now))
+        self.change_signed_in(id, now, |usage| usage::apply(usage, update, now))
+    }
+
+    /// A change that takes the mark off a signed-out account, which the log tells.
+    fn change_signed_in(
+        &self,
+        id: &AccountId,
+        now: i64,
+        edit: impl FnOnce(Usage) -> Usage,
+    ) -> io::Result<()> {
+        let mut was_signed_out = false;
+        self.change(id, |usage| {
+            was_signed_out = usage.signed_out_at.is_some();
+            edit(usage)
+        })?;
+        if was_signed_out {
+            self.log(now, &format!("signed-in account={id}"));
+        }
+        Ok(())
     }
 
     /// Makes the next start check the account's usage, as after a sign-in, which may have put another account behind
     /// the home. The old windows and any limit hold until that check.
     pub fn expire(&self, id: &AccountId) -> io::Result<()> {
         self.change(id, |usage| Usage {
+            updated_at: 0,
+            ..usage
+        })
+    }
+
+    /// Notes that a check of the account told nothing new, so the next one waits as after a reading.
+    pub fn checked(&self, id: &AccountId, now: i64) -> io::Result<()> {
+        self.change(id, |usage| Usage {
+            updated_at: now,
+            ..usage
+        })
+    }
+
+    /// Returns whether the account counted as signed in before.
+    pub fn sign_out(&self, id: &AccountId, now: i64) -> io::Result<bool> {
+        let mut was_signed_in = false;
+        self.change(id, |usage| {
+            was_signed_in = usage.signed_out_at.is_none();
+            Usage {
+                signed_out_at: usage.signed_out_at.or(Some(now)),
+                updated_at: now,
+                ..usage
+            }
+        })?;
+        Ok(was_signed_in)
+    }
+
+    /// As [`Self::expire`], for an account that is signed in for all anyone knows.
+    pub fn sign_in(&self, id: &AccountId, now: i64) -> io::Result<()> {
+        self.change_signed_in(id, now, |usage| Usage {
+            signed_out_at: None,
             updated_at: 0,
             ..usage
         })
@@ -219,6 +268,7 @@ mod tests {
                 windows: limit.windows,
                 blocked_until: limit.blocked_until,
                 disabled_at: Some(10),
+                signed_out_at: None,
                 updated_at: 0,
                 disabled_by_user: true,
             }
@@ -275,5 +325,27 @@ mod tests {
             text,
             "1970-01-01T00:00:00Z pick account=a headroom=1.00\n1970-01-01T00:00:00Z no-account-left\n"
         );
+    }
+
+    #[test]
+    fn a_signed_out_account_keeps_its_first_time_until_a_reading_or_a_sign_in() {
+        let dir = std::env::temp_dir().join(format!("hs-store-signed-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (store, a) = (Store::new(&dir, "claude"), AccountId::new("a"));
+        let since = || store.load(&a).signed_out_at;
+        assert!(store.sign_out(&a, 10).expect("sign out"));
+        assert!(!store.sign_out(&a, 20).expect("again"));
+        store.checked(&a, 30).expect("check");
+        assert_eq!((since(), store.load(&a).updated_at), (Some(10), 30));
+        store
+            .update(&a, UsageUpdate::default(), 40)
+            .expect("reading");
+        assert_eq!(since(), None);
+        store.sign_out(&a, 50).expect("sign out");
+        store.sign_in(&a, 60).expect("sign in");
+        assert_eq!((since(), store.load(&a).updated_at), (None, 0));
+        let log = fs::read_to_string(dir.join("claude.log")).expect("log");
+        assert_eq!(log.matches("signed-in account=a").count(), 2, "{log}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
