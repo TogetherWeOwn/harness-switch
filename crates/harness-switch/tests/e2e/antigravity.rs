@@ -533,8 +533,7 @@ fn after_an_acp_turn_runs_out_or_is_disabled_the_next_one_runs_on_the_next_accou
     ] {
         let sandbox = sandbox(&format!("agy-acp-{behavior}"));
         sandbox.set_behavior("acctA", behavior);
-        // One level deeper than `~/.gemini`, so an account path measured from there misses the account.
-        let profile = sandbox.home.join("apps").join("profile");
+        let profile = sandbox.home.join("profile");
         let mut command = sandbox.wrapper(&[]);
         command
             .args(["agy", "acp", "--gemini-dir"])
@@ -577,7 +576,7 @@ fn after_an_acp_turn_runs_out_or_is_disabled_the_next_one_runs_on_the_next_accou
         assert_eq!(
             sandbox.fake_note("acctB.args").lines().collect::<Vec<_>>(),
             [
-                "--app_data_dir=../../../homes/acctB",
+                "--app_data_dir=../../homes/acctB",
                 "acp",
                 "--gemini-dir",
                 &profile

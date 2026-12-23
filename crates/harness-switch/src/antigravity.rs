@@ -98,7 +98,6 @@ fn account_free(args: &[OsString]) -> bool {
 /// The folder an app names for agy's own files, as T3 Code does with `acp --gemini-dir <profile> --app-data-dir
 /// antigravity-acp`. The app's settings and MCP servers live under `--gemini-dir`, so it stays. `--app-data-dir` holds
 /// the sign-in and conversations, so the account's home replaces it.
-#[derive(Default)]
 struct CallerHome {
     rest: Vec<OsString>,
     gemini_dir: Option<PathBuf>,
@@ -109,7 +108,11 @@ const APP_DATA_FLAGS: [&str; 2] = ["app-data-dir", "app_data_dir"];
 const GEMINI_DIR_FLAGS: [&str; 2] = ["gemini-dir", "gemini_dir"];
 
 fn caller_home(args: &[OsString]) -> CallerHome {
-    let mut home = CallerHome::default();
+    let mut home = CallerHome {
+        rest: Vec::new(),
+        gemini_dir: None,
+        named: false,
+    };
     let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
         let flag = arg.to_str().and_then(flag_name);
@@ -135,11 +138,9 @@ fn caller_home(args: &[OsString]) -> CallerHome {
     home
 }
 
-/// `--app_data_dir` must be relative: `agy` resolves it against its Gemini folder, the caller's when it names one.
-fn app_data_dir_flag(caller: &CallerHome, home: &Path) -> Result<OsString, String> {
-    let root = caller
-        .gemini_dir
-        .as_deref()
+/// `--app_data_dir` must be relative: `agy` resolves it against its Gemini folder.
+fn app_data_dir_flag(root: Option<&Path>, home: &Path) -> Result<OsString, String> {
+    let root = root
         .and_then(|root| std::path::absolute(root).ok())
         .or_else(gemini_root);
     let relative = root
@@ -190,7 +191,7 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
     if !default {
         keyring_is_per_home()?;
     }
-    let flag = app_data_dir_flag(&caller, home)?;
+    let flag = app_data_dir_flag(caller.gemini_dir.as_deref(), home)?;
     if !default {
         override_still_works(command.get_program())?;
         command.env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
@@ -245,7 +246,7 @@ fn probe_lists_planted(program: &OsStr, probe: &Path) -> Result<bool, String> {
         .map_err(|e| format!("cannot write {}: {e}", probe.display()))?;
     let mut command = Command::new(program);
     command
-        .arg(app_data_dir_flag(&CallerHome::default(), probe)?)
+        .arg(app_data_dir_flag(None, probe)?)
         .args(["conversations", "list"])
         .env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
     let stdout = proc::stdout_within(&mut command, PROBE_WAIT).ok_or_else(|| {
