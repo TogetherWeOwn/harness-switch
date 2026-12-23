@@ -289,8 +289,10 @@ pub fn launch(
     }
     // Without a stand-in, a killed run would leave the CLI at work. Then its output goes unread instead.
     if supervised && let Ok(stand_in) = StandIn::start() {
-        return observe::run(adapter, setup, store, sessions, &args, account, stand_in);
+        return observe::run(adapter, setup, store, sessions, &args, picked, stand_in);
     }
+    // Then nobody sees its prompts either.
+    picked.start.prompted(clock::now());
     passthrough(adapter, setup, account, &args)
 }
 

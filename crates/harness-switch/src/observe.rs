@@ -2,16 +2,22 @@
 //! while each line is classified, so the next launch knows the account's usage and its limits. A usage
 //! line shows the pool across accounts; every other byte is the CLI's own. The session it names is bound to the
 //! account, again when the run ends, so the next start of that session comes back to it.
-//! Stdin, stderr, signals and the exit code are the CLI's own.
+//! Stderr, signals and the exit code are the CLI's own. So is stdin, unless the host's prompts come there:
+//! then its bytes are copied unchanged, and the first prompt makes the start count.
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
+use std::process::{ChildStdin, Stdio};
+use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::thread;
 
-use crate::adapter::{Adapter, Signal};
+use crate::adapter::{Adapter, IsPrompt, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
+use crate::launch::Picked;
 use crate::proc::{self, StandIn};
-use crate::sessions::Sessions;
+use crate::sessions::{Sessions, Start};
 use crate::store::Store;
 use crate::usage::{self, Usage, UsageUpdate};
 
@@ -70,24 +76,56 @@ fn disable(store: &Store, account: &Account, now: i64) {
     );
 }
 
-/// Starts the CLI on `account` and returns the exit code to use. The caller can treat this process as the CLI's own.
+/// Copies the host's lines to the CLI up to the first prompt, and the bytes after it.
+fn relay(mut cli: ChildStdin, is_prompt: IsPrompt, start: &Weak<Mutex<Start>>) {
+    let mut host = io::stdin().lock();
+    let mut line = Vec::new();
+    let mut prompted = false;
+    while !prompted {
+        line.clear();
+        if !matches!(host.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            return;
+        }
+        prompted = is_prompt(&line);
+        // It counts before the CLI has it, because a CLI can answer and end at once.
+        if prompted && let Some(start) = start.upgrade() {
+            let mut start = start.lock().unwrap_or_else(PoisonError::into_inner);
+            start.prompted(clock::now());
+        }
+        if cli.write_all(&line).is_err() {
+            return;
+        }
+    }
+    let _ = io::copy(&mut host, &mut cli);
+}
+
+/// Starts the CLI on the picked account and returns the exit code to use. The caller can treat this process as
+/// the CLI's own.
 pub fn run(
     adapter: &Adapter,
     setup: &CliSetup,
     store: &Store,
     sessions: &Sessions,
     args: &[OsString],
-    account: &Account,
+    picked: Picked<'_>,
     stand_in: StandIn,
 ) -> i32 {
-    let mut command = match adapter.command(&setup.binary, &account.home, args) {
+    let Picked { account, start } = picked;
+    let command = match adapter.command(&setup.binary, &account.home, args) {
         Ok(command) => command,
         Err(error) => {
             eprintln!("harness-switch: {error}");
             return 1;
         }
     };
-    let mut child = match stand_in.spawn(&mut command) {
+    let prompts = (adapter.prompts)(args);
+    let started = stand_in.command(command).and_then(|mut command| {
+        if prompts.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        command.stdout(Stdio::piped()).spawn()
+    });
+    let mut child = match started {
         Ok(child) => child,
         Err(error) => {
             eprintln!(
@@ -101,6 +139,14 @@ pub fn run(
         proc::terminate(&mut child);
         return 1;
     };
+    proc::forward_signals(Arc::new(AtomicU32::new(child.id())));
+    // Only this function keeps the start, so it ends with the CLI while the thread may still wait for the host.
+    let start = Arc::new(Mutex::new(start));
+    if let Some((stdin, is_prompt)) = child.stdin.take().zip(prompts) {
+        let start = Arc::downgrade(&start);
+        thread::spawn(move || relay(stdin, is_prompt, &start));
+    }
+
     let model = crate::adapter::model_arg(args);
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
@@ -130,6 +176,8 @@ pub fn run(
     if let Some(session) = session {
         sessions.bind_or_warn(&session, &account.id);
     }
+    // `end_as` may not return, so what this process leaves behind goes first.
+    drop(start);
     crate::private::remove_all();
     status.map_or(1, |status| stand_in.end_as(status))
 }

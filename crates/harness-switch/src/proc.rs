@@ -194,8 +194,8 @@ mod imp {
             Ok(Self { watcher, line })
         }
 
-        /// Starts `cli` through `become_cli`, so the watcher knows its pid before it runs.
-        pub fn spawn(&self, cli: &mut Command) -> io::Result<Child> {
+        /// The start of `cli` through `become_cli`, so the watcher knows its pid before it runs. The caller sets its stdio.
+        pub fn command(&self, cli: Command) -> io::Result<Command> {
             fcntl(&self.line, FcntlArg::F_SETFD(FdFlag::empty()))?;
             let mut command = Command::new(std::env::current_exe()?);
             command
@@ -210,9 +210,7 @@ mod imp {
                     None => command.env_remove(name),
                 };
             }
-            let child = command.stdout(Stdio::piped()).spawn()?;
-            forward_signals(Arc::new(AtomicU32::new(child.id())));
-            Ok(child)
+            Ok(command)
         }
 
         /// Ends this process by the signal that ended the CLI, or returns the exit code to use.
@@ -437,8 +435,8 @@ mod imp {
             Ok(Self)
         }
 
-        pub fn spawn(&self, cli: &mut Command) -> io::Result<Child> {
-            cli.stdout(Stdio::piped()).spawn()
+        pub fn command(&self, cli: Command) -> io::Result<Command> {
+            Ok(cli)
         }
 
         pub fn end_as(self, cli: ExitStatus) -> i32 {

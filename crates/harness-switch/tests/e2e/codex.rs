@@ -67,6 +67,45 @@ fn app_server_lines_reach_the_host_unchanged_and_usage_is_recorded() {
     assert!(sandbox.fake_note("acctB.args").is_empty());
 }
 
+/// The wrapper looks for a prompt in these bytes and must change none of them, also not in a last line that no newline ends.
+#[test]
+fn app_server_gets_the_hosts_bytes_unchanged_before_and_after_the_first_prompt() {
+    let sandbox = sandbox("app-server-stdin");
+    let long = format!(
+        r#"{{"id":3,"method":"x","params":"{}"}}"#,
+        "é".repeat(200_000)
+    );
+    let lines = [
+        "not json",
+        " {\"id\" : 1}\r",
+        INITIALIZE,
+        &long,
+        TURN_START,
+        "",
+        &long,
+        "{\"id\":4",
+    ];
+    let mut child = sandbox
+        .wrapper(&[])
+        .args(["codex", "app-server"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("run wrapper");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let sent = lines.join("\n");
+    std::io::Write::write_all(&mut stdin, sent.as_bytes()).expect("send");
+    drop(stdin);
+    assert!(child.wait().expect("wait").success());
+    let got = fs::read(sandbox.fake_dir.join("acctA.raw")).expect("what the CLI read");
+    assert!(
+        got == sent.as_bytes(),
+        "{} of {} bytes",
+        got.len(),
+        sent.len()
+    );
+}
+
 #[test]
 fn app_server_limit_blocks_the_account_without_switching_and_the_next_launch_uses_another() {
     let sandbox = sandbox("app-server-limited");
@@ -125,6 +164,22 @@ fn exec_at_work(sandbox: &Sandbox) -> Host {
 fn killing_an_exec_json_run_kills_its_cli() {
     let sandbox = sandbox("exec-killed");
     exec_at_work(&sandbox).kill_wrapper();
+    assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
+}
+
+/// Its stdin comes through the wrapper, so it ends too. A Codex in the middle of a turn does not look there.
+#[cfg(unix)]
+#[test]
+fn killing_an_app_server_in_a_turn_kills_its_cli() {
+    let sandbox = sandbox("app-server-killed");
+    sandbox.set_behavior("acctA", "working");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["codex", "app-server"]);
+    let mut host = Host::start(command);
+    host.send(INITIALIZE);
+    host.send(TURN_START);
+    host.read_until("the CLI at work", |line| line == "working");
+    host.kill_wrapper();
     assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
 }
 
