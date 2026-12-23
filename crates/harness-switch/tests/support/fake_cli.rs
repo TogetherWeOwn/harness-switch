@@ -1,4 +1,5 @@
-//! Stand-in for a vendor CLI, driven by the e2e tests. It never reads anything inside its home directory.
+//! Stand-in for a vendor CLI, driven by the e2e tests. It never reads anything inside its home directory, except its config
+//! files as Codex.
 //!
 //! It names itself after the last component of its sign-in folder (`CODEX_HOME`; for Claude Code
 //! `CLAUDE_SECURESTORAGE_CONFIG_DIR`, else `CLAUDE_CONFIG_DIR`, else `~/.claude`) and keeps notes in `$FAKE_DIR`:
@@ -23,7 +24,8 @@
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
-//! every byte it writes to stdout in `<name>.out`.
+//! every byte it writes to stdout in `<name>.out`. `<name>.routes` lists what would send that start to another address or
+//! sign it in as someone else, one name per line: from `config.toml`, the `-p` profile's file, each `-c` and the environment.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
 //! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
@@ -114,6 +116,97 @@ fn put(name: &str, dir: &Path, bytes: &[u8]) {
 
 fn put_line(name: &str, dir: &Path, line: &str) {
     put(name, dir, format!("{}\n", line.trim_end()).as_bytes());
+}
+
+fn merge(base: &mut toml::Table, over: toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(over)) => merge(base, over),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+/// As Codex 0.179 reads them: a later layer wins, tables of two layers merge, an empty `openai_base_url` is none, and a provider gets the
+/// account's sign-in only with `requires_openai_auth`.
+fn codex_routes(home: &Path, args: &[String]) -> Vec<String> {
+    let file = |name: String| {
+        fs::read_to_string(home.join(name))
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+            .unwrap_or_default()
+    };
+    let mut config = file("config.toml".to_owned());
+    if let Some(profile) = flag_value(args, "-p") {
+        merge(&mut config, file(format!("{profile}.config.toml")));
+    }
+    let mut given = toml::Table::new();
+    for pair in args.windows(2).filter(|pair| pair[0] == "-c") {
+        let Some((key, text)) = pair[1].split_once('=') else {
+            continue;
+        };
+        let value = toml::from_str::<toml::Table>(&format!("value = {text}"))
+            .ok()
+            .and_then(|mut table| table.remove("value"))
+            .unwrap_or_else(|| toml::Value::String(text.to_owned()));
+        // A later `-c` replaces what an earlier one set under its key.
+        let mut table = &mut given;
+        let mut path = key.split('.').peekable();
+        while let Some(part) = path.next() {
+            if path.peek().is_none() {
+                table.insert(part.to_owned(), value);
+                break;
+            }
+            table = table
+                .entry(part)
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .expect("a table on the way to a key");
+        }
+    }
+    merge(&mut config, given);
+    let set = |key: &str, off: &str| {
+        config
+            .get(key)
+            .is_some_and(|value| value.as_str() != Some(off))
+    };
+    let mut routes: Vec<String> = [
+        ("openai_base_url", ""),
+        ("model_provider", "openai"),
+        ("chatgpt_base_url", "unset"),
+        ("experimental_realtime_ws_base_url", "unset"),
+        ("experimental_realtime_webrtc_call_base_url", "unset"),
+    ]
+    .into_iter()
+    .filter(|(key, off)| set(key, off))
+    .map(|(key, _)| key.to_owned())
+    .collect();
+    let providers = config
+        .get("model_providers")
+        .and_then(toml::Value::as_table);
+    routes.extend(
+        providers
+            .into_iter()
+            .flatten()
+            .filter(|(_, provider)| {
+                provider.get("requires_openai_auth") == Some(&toml::Value::Boolean(true))
+            })
+            .map(|(name, _)| name.clone()),
+    );
+    routes.extend(
+        [
+            "CODEX_ACCESS_TOKEN",
+            "CODEX_AUTHAPI_BASE_URL",
+            "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+            "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+        ]
+        .into_iter()
+        .filter(|name| env::var_os(name).is_some())
+        .map(str::to_owned),
+    );
+    routes
 }
 
 fn codex_app_server(name: &str, dir: &Path) -> i32 {
@@ -818,7 +911,13 @@ fn main() {
     }
     let codex_home = env::var_os("CODEX_HOME");
     let is_codex = codex_home.is_some();
-    let first = args.first().map(String::as_str);
+    let mut command = args.as_slice();
+    while let (true, [flag, _, rest @ ..]) = (is_codex, command)
+        && flag == "-c"
+    {
+        command = rest;
+    }
+    let first = command.first().map(String::as_str);
     if !is_codex && first == Some("--version") {
         if let Some(gate) = env::var_os("FAKE_VERSION_GATE").map(PathBuf::from) {
             let _ = fs::write(gate.with_extension("asked"), "");
@@ -848,6 +947,10 @@ fn main() {
             |dir| dir.to_string_lossy().into_owned(),
         );
         let _ = fs::write(dir.join(format!("{name}.config")), config);
+        if is_codex {
+            let routes = codex_routes(&home, &args).join("\n");
+            let _ = fs::write(dir.join(format!("{name}.routes")), routes);
+        }
         #[cfg(unix)]
         if let Some(mode) = settings_file_mode() {
             let _ = fs::write(
