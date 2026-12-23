@@ -43,11 +43,11 @@ pub static ADAPTER: Adapter = Adapter {
     login_args: &[],
     account_free,
     supervise,
+    session_id_arg,
     classify,
     rewrite,
     switching: Some(Switching {
         moves,
-        session_id_arg,
         continues,
         forks: |_| false,
         // Only `agy acp` moves, and the host's own requests open its session there.

@@ -774,7 +774,7 @@ pub fn run(
         setup,
         store,
         sessions,
-        session: (switching.session_id_arg)(&args).filter(|_| !(switching.forks)(&args)),
+        session: (adapter.session_id_arg)(&args).filter(|_| !(switching.forks)(&args)),
         args,
         shared,
         child: spawned.child,
@@ -1266,9 +1266,7 @@ impl<'a> Supervisor<'a> {
     }
 
     fn bind_to(&self, session: &str) {
-        if let Err(error) = self.sessions.bind(session, &self.account, clock::now()) {
-            eprintln!("harness-switch: cannot record the session: {error}");
-        }
+        self.sessions.bind_or_warn(session, &self.account);
     }
 
     fn record_answered_usage(&self, account: &AccountId, signal: &Signal) {

@@ -23,7 +23,7 @@
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
-//! every byte it writes to stdout in `<name>.out`.
+//! every byte it writes to stdout in `<name>.out`. While `busy`, `exec --json` has named its session and does not end.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
 //! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
@@ -46,6 +46,7 @@ const CODEX_REACHED: &str = include_str!("../fixtures/codex_rate_limits_reached.
 const CODEX_ERROR_LIMIT: &str = include_str!("../fixtures/codex_error_usage_limit.json");
 const CODEX_EXEC_ERROR: &str = include_str!("../fixtures/codex_exec_error.json");
 const CODEX_EXEC_FAILED: &str = include_str!("../fixtures/codex_exec_turn_failed.json");
+const CODEX_THREAD: &str = "01a2a402-0000-7000-8000-000000000001";
 const AGY_USAGE: &str = include_str!("../fixtures/antigravity_usage.json");
 const AGY_RESULT_LIMIT: &str = include_str!("../fixtures/antigravity_result_limit.json");
 const AGY_RESULT_DISABLED: &str = include_str!("../fixtures/antigravity_result_disabled.json");
@@ -157,8 +158,17 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
     0
 }
 
-fn codex_exec_json(name: &str, dir: &Path) -> i32 {
-    put_line(name, dir, r#"{"type":"thread.started","thread_id":"t"}"#);
+fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
+    let thread = flag_value(args, "resume").unwrap_or_else(|| CODEX_THREAD.to_owned());
+    put_line(
+        name,
+        dir,
+        &format!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#),
+    );
+    let started = std::time::Instant::now();
+    while behavior_of(name, dir) == "busy" && started.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     put(name, dir, b"warning \xff not json\n");
     if behavior_of(name, dir) == "limited" {
         put_line(name, dir, CODEX_EXEC_ERROR);
@@ -862,7 +872,7 @@ fn main() {
     } else if is_codex && first == Some("app-server") {
         codex_app_server(&name, &dir)
     } else if is_codex && args.iter().any(|arg| arg == "--json") {
-        codex_exec_json(&name, &dir)
+        codex_exec_json(&name, &dir, &args)
     } else if args.iter().any(|arg| arg.contains("stream-json")) {
         stream(&name, &dir, &args)
     } else {
