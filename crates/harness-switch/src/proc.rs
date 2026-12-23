@@ -329,7 +329,7 @@ mod imp {
                     }
                 }
                 // Our parent sees only us, so a CLI that stopped alone would leave the terminal without a shell.
-                (Ok(WaitStatus::StillAlive), Cli::Stopped(signal)) => {
+                (Ok(WaitStatus::StillAlive), Cli::Stopped(signal)) if still_stopped(child) => {
                     stop_by(*signal);
                     cli = Cli::WeGoOn;
                 }
@@ -343,6 +343,15 @@ mod imp {
                 (Err(_), _) => return ExitStatus::from_raw(1 << 8),
             }
         }
+    }
+
+    /// Whether no later news of a stopped CLI means that it still is. On Linux there is none either from the moment a CLI that
+    /// went on begins to end, and then nobody would let us go on.
+    fn still_stopped(child: &Child) -> bool {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", child.id()));
+        let status = status.unwrap_or_default();
+        let state = status.lines().find_map(|line| line.strip_prefix("State:"));
+        state.is_none_or(|state| state.trim_start().starts_with(['T', 't']))
     }
 
     /// Whether what is typed at our terminal goes to our process group.

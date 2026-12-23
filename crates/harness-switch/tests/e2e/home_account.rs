@@ -809,6 +809,42 @@ fn a_plain_start_away_from_home_stops_and_goes_on_with_its_group_each_time() {
     }
 }
 
+/// Linux forgets that a CLI went on once that CLI begins to end. A wrapper that takes the silence for a CLI that is still
+/// stopped stops for one that is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cli_that_ends_right_after_a_stop_does_not_stop_its_wrapper() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+    use nix::unistd::Pid;
+    for step in 0..40 {
+        let chat = a_is_out(&CLAUDE_INTERACTIVE, "home-ends-late");
+        chat.sandbox.set_behavior("acctB", "busy");
+        let mut run = chat.command(SESSION).spawn().expect("run");
+        wait_until("busy", || chat.busy_on_b().is_some());
+        let cli = chat.busy_on_b().expect("pid");
+        std::thread::sleep(Duration::from_millis(20));
+        let stopped = Instant::now();
+        kill(Pid::from_raw(cli), Signal::SIGSTOP).expect("stop the CLI");
+        std::thread::sleep(Duration::from_millis(2));
+        kill(Pid::from_raw(cli), Signal::SIGCONT).expect("let it go on");
+        // The wrapper stops for a CLI that is stopped for longer than this.
+        let in_time = stopped.elapsed() < Duration::from_millis(15);
+        // The wrapper looks again about 20 ms after the stop.
+        while stopped.elapsed() < Duration::from_micros(19_000 + 50 * step) {}
+        kill(Pid::from_raw(cli), Signal::SIGKILL).expect("end the CLI");
+        let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
+        let seen = waitpid(wrapper, Some(WaitPidFlag::WUNTRACED)).expect("wait");
+        if matches!(seen, WaitStatus::Stopped(..)) {
+            run.kill().expect("end the wrapper");
+        }
+        // Fails for a wrapper that has ended, because `waitpid` has seen that already.
+        let _ = run.wait();
+        let ended = WaitStatus::Signaled(wrapper, Signal::SIGKILL, false);
+        assert!(seen == ended || !in_time, "{step}: {seen:?}");
+    }
+}
+
 /// A shell at a terminal, and what its screen shows.
 #[cfg(target_os = "linux")]
 struct Shell {
