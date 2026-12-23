@@ -1,5 +1,5 @@
-//! A host can write its settings and MCP servers to files for one start and remove them once the CLI runs. Every account
-//! the session moves to needs what the files held at that start.
+//! A host can write its settings and MCP servers to files for one start and remove them once the CLI runs. Every
+//! account the session moves to needs what the files held at that start.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -100,8 +100,8 @@ fn private_files(sandbox: &Sandbox) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Starts a session on the first of `accounts` with `args`, does `then` to the files once the CLI has the first prompt, and
-/// lets every account but the last hit its limit. `own` is the caller's own account. The others are added ones.
+/// Starts a session on the first of `accounts` with `args`, does `then` to the files once the CLI has the first prompt,
+/// and lets every account but the last hit its limit. `own` is the caller's own account. The others are added ones.
 fn moved(
     accounts: &[&str],
     own: Option<&str>,
@@ -127,6 +127,7 @@ fn moved(
     command
         .args(sandbox.stream_args())
         .args(&args)
+        .current_dir(&sandbox.root)
         .stderr(errors);
     let mut host = Host::start(command);
     host.send(&line_of(INITIALIZE));
@@ -272,7 +273,7 @@ fn an_mcp_config_file_reaches_the_next_account_as_it_was_at_the_start() {
     check(
         |files| {
             vec![
-                format!("--mcp-config={}", text(&files.tools)),
+                "--mcp-config=host-tools.json".into(),
                 "--mcp-config".into(),
                 text(&files.more_tools),
             ]
@@ -300,9 +301,12 @@ fn settings_and_mcp_config_files_reach_the_next_account_together() {
 }
 
 #[test]
-fn inline_settings_and_mcp_config_need_no_copy() {
+fn inline_settings_and_mcp_config_reach_the_next_account_as_they_are() {
     check(
-        |_| {
+        |files| {
+            // A file in the working folder can have the JSON as its name. Windows allows no such name.
+            let same_name = files.tools.with_file_name(INLINE_TOOLS);
+            let _ = fs::write(same_name, server("other").to_string());
             vec![
                 "--settings".into(),
                 settings_without_secrets().to_string(),

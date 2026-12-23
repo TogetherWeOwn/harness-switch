@@ -1,6 +1,7 @@
 //! Files only the user can read, written for the CLI this process starts and removed once the launch is over.
 //! Each one stays share-locked while its process lives, so a later run can tell a dead run's copy and remove it.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ static WRITTEN: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
 const SWEEP_AFTER: Duration = Duration::from_secs(60);
 
 /// Writes `contents` to a new private file in the state folder and returns its path.
-pub fn write(contents: &str) -> io::Result<PathBuf> {
+pub fn write(contents: &[u8]) -> io::Result<PathBuf> {
     let dir = Paths::from_env()
         .map_err(|error| io::Error::other(error.to_string()))?
         .state_dir
@@ -27,10 +28,39 @@ pub fn write(contents: &str) -> io::Result<PathBuf> {
     let path = dir.join(format!("{}-{}.json", std::process::id(), written.len()));
     let _ = fs::remove_file(&path);
     let mut file = create_private_file(&path)?;
-    file.write_all(contents.as_bytes())?;
+    file.write_all(contents)?;
     file.lock_shared()?;
     written.push((path.clone(), file));
     Ok(path)
+}
+
+/// A file that an argument of a start names, with the bytes it held then, which can include a key. They stay in memory
+/// until another CLI needs the file.
+pub struct LaunchFile {
+    /// Where the argument is.
+    at: usize,
+    /// What the argument holds before the path, such as `--settings=`.
+    flag: &'static str,
+    contents: Vec<u8>,
+}
+
+impl LaunchFile {
+    /// `None` when `path` is no file. A pipe is none either: it can be read only once, and the CLI has to do that.
+    pub fn read(at: usize, flag: &'static str, path: &OsStr) -> Option<Self> {
+        if !fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let contents = fs::read(path).ok()?;
+        Some(Self { at, flag, contents })
+    }
+
+    /// Writes the file anew and makes its argument in `args` name that copy.
+    pub fn restore(&self, args: &mut [OsString]) -> io::Result<()> {
+        let mut arg = OsString::from(self.flag);
+        arg.push(write(&self.contents)?);
+        args[self.at] = arg;
+        Ok(())
+    }
 }
 
 /// Whether this process wrote a file the CLI still needs, so it has to outlive the CLI to remove it.

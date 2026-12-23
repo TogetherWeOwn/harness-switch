@@ -249,9 +249,10 @@ harness-switch starts an AI harness CLI on the subscription account with the
 most usage left and keeps each session on its account. For a Claude Code
 stream-json session it moves the session to the next account when one hits
 its limit.
-It opens no network connection and never reads your sign-in. On an added
-Claude Code account it reads a `--settings` file you pass, which may hold a
-key, and hands the CLI a private merged copy it removes afterwards.
+It opens no network connection and never reads your sign-in. It reads the
+files you pass to Claude Code with `--settings` or `--mcp-config`, which may
+hold a key: an added account gets a private merged copy of the settings, and
+a session that moves gets private copies of both. It removes them afterwards.
 
 Usage:
   harness-switch <cli> [args...]          run the CLI on the best account
