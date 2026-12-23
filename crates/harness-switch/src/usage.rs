@@ -297,6 +297,48 @@ mod tests {
     }
 
     #[test]
+    fn a_week_with_another_reset_takes_only_the_model_weeks_that_end_with_the_old_one_along() {
+        const DAY: i64 = 86_400;
+        let recorded = || {
+            usage_with(
+                &[
+                    ("five_hour", window(0.9, NOW + 3_600)),
+                    ("seven_day", window(0.99, NOW + 2 * DAY)),
+                    ("seven_day_fable", window(0.12, NOW + 2 * DAY)),
+                    ("seven_day_opus", window(1.0, NOW + 5 * DAY)),
+                ],
+                None,
+            )
+        };
+        let kept = |name: &str, resets_at: i64, now: i64| {
+            let update = UsageUpdate {
+                windows: [(name.to_owned(), window(0.17, resets_at))].into(),
+                blocked_until: None,
+            };
+            let windows = apply(recorded(), update, now).windows;
+            let models = windows.into_iter().filter(|(_, old)| old.used != 0.17);
+            models.map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept("seven_day", NOW + 5 * DAY, NOW),
+            ["five_hour", "seven_day_opus"],
+            "a week that still runs cannot get another reset"
+        );
+        let models = ["five_hour", "seven_day_fable", "seven_day_opus"];
+        assert_eq!(kept("seven_day", NOW + 2 * DAY, NOW), models, "same week");
+        assert_eq!(
+            kept("seven_day", NOW + 9 * DAY, NOW + 2 * DAY),
+            models,
+            "the next week"
+        );
+        assert_eq!(
+            kept("five_hour", NOW + 7_200, NOW),
+            ["seven_day", "seven_day_fable", "seven_day_opus"],
+            "a reading that does not name the week"
+        );
+    }
+
+    #[test]
     fn apply_rejected_update_blocks_the_account() {
         let update = UsageUpdate {
             windows: BTreeMap::new(),

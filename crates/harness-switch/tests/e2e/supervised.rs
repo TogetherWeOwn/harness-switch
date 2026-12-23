@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use harness_switch::sessions::Sessions;
-use harness_switch::usage::AccountId;
+use harness_switch::usage::{AccountId, Window};
 use serde_json::Value;
 
 use crate::sandbox::{
@@ -1611,6 +1611,145 @@ fn a_usage_answer_behind_the_limit_is_a_reading_of_the_account_that_gave_it() {
     let week_of = |account| sandbox.usage_of(account).windows.get("seven_day").copied();
     assert_eq!(week_of("acctA").map(|week| week.resets_at), Some(FAR));
     assert_eq!(week_of("acctB"), None);
+}
+
+/// An answer Claude Code cached in the config folder, which every account shares, while another account ran.
+fn cache_usage(sandbox: &Sandbox, answer: &str) {
+    let config = sandbox.home.join(".claude");
+    std::fs::create_dir_all(&config).expect("config folder");
+    std::fs::write(config.join("usage-cache"), answer).expect("usage cache");
+}
+
+/// `acctA`'s week is nearly used up, and it has a Fable week.
+fn cached_from_a() -> String {
+    line_of(USAGE).replace("80.3", "98.6").replace("81", "99")
+}
+
+fn week_event(used: f64, resets_at: i64) -> String {
+    format!(
+        r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":{resets_at},"rateLimitType":"seven_day","utilization":{used}}},"session_id":"{SESSION}"}}"#
+    )
+}
+
+fn ask_usage(host: &mut Host, id: &str) -> Value {
+    host.send(&get_usage().replace("u1", id));
+    let id = format!(r#""request_id":"{id}""#);
+    host.read_until("the usage answer", |line| line.contains(&id));
+    parsed(host.seen.last().expect("the answer"))
+}
+
+fn windows_of(limits: &Value) -> Value {
+    let named = [
+        "five_hour",
+        "seven_day",
+        "seven_day_opus",
+        "seven_day_sonnet",
+    ];
+    let named = named.map(|name| limits[name]["utilization"].clone());
+    let rows = |list: &str, key: &str| -> Vec<Value> {
+        let rows = limits[list].as_array().expect("rows").iter();
+        rows.map(|row| row[key].clone()).collect()
+    };
+    serde_json::json!([
+        named,
+        rows("limits", "percent"),
+        rows("model_scoped", "utilization")
+    ])
+}
+
+#[test]
+fn cached_usage_of_another_account_is_neither_recorded_nor_shown() {
+    let sandbox = Sandbox::new("usage-cached");
+    sandbox.write_config(&["acctB", "acctA"]);
+    cache_usage(&sandbox, &cached_from_a());
+    sandbox.set_script("acctB", &[week_event(0.17, FAR + 86_400)]);
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+
+    let before = ask_usage(&mut host, "before");
+    assert_eq!(
+        sandbox.usage_of("acctB").windows,
+        [].into(),
+        "the answer names no account, so it is no reading"
+    );
+    host.send(&user_message("Reply with just: ok"));
+    host.read_until_type("rate_limit_event");
+    let after = ask_usage(&mut host, "after");
+    host.finish();
+    let week = Window::new(0.17, FAR + 86_400);
+    assert_eq!(
+        sandbox.usage_of("acctB").windows,
+        [("seven_day".to_owned(), week)].into()
+    );
+    assert_eq!(sandbox.usage_of("acctA").windows, [].into());
+
+    let none = Value::Null;
+    let limits = |answer: &Value| answer["response"]["response"]["rate_limits"].clone();
+    assert_eq!(
+        windows_of(&limits(&before)),
+        serde_json::json!([[none, none, none, none], [], []])
+    );
+    assert_eq!(
+        windows_of(&limits(&after)),
+        serde_json::json!([[none, 17, none, none], [17], []])
+    );
+    for mut answer in [before, after] {
+        let limits = answer["response"]["response"]["rate_limits"].take();
+        for of_one_account in ["extra_usage", "spend", "seven_day_breakdown"] {
+            assert_eq!(limits[of_one_account], none, "{of_one_account}");
+        }
+        let mut cached = parsed(&cached_from_a());
+        cached["response"]["response"]["rate_limits"] = none.clone();
+        cached["response"]["request_id"] = answer["response"]["request_id"].clone();
+        assert_eq!(answer, cached, "the rest of the answer is Claude Code's");
+    }
+}
+
+#[test]
+fn a_usage_answer_without_limits_shows_the_recorded_pool() {
+    let unknown = r#"{"type":"control_response","response":{"subtype":"success","request_id":"u1","response":{"session":{"total_cost_usd":0},"subscription_type":null,"rate_limits_available":false,"rate_limits":null,"behaviors":null}}}"#;
+    let sandbox = Sandbox::new("usage-null");
+    sandbox.write_config(&["acctA", "acctB"]);
+    cache_usage(&sandbox, unknown);
+    assert_eq!(usage_on(&sandbox, "acctB"), unknown, "nothing to show");
+
+    sandbox.seed("acctA", &[("seven_day", 0.51, FAR)], None);
+    let of_b = [("seven_day", 0.17, FAR + 60), ("seven_day_fable", 0.4, FAR)];
+    sandbox.seed("acctB", &of_b, None);
+    let mut answer = parsed(&usage_on(&sandbox, "acctB"));
+    let body = &mut answer["response"]["response"];
+    let limits = body["rate_limits"].take();
+    let none = Value::Null;
+    assert_eq!(
+        windows_of(&limits),
+        serde_json::json!([[none, 34, none, none], [34, 40], [40]])
+    );
+    assert_eq!(unix(&limits["seven_day"]["resets_at"]), FAR);
+    assert_eq!(body["rate_limits_available"].take(), true);
+    let mut rest = parsed(unknown);
+    rest["response"]["response"]["rate_limits_available"].take();
+    assert_eq!(answer, rest);
+}
+
+/// The one account there is signs in from the config folder itself, as Claude Code does without harness-switch.
+#[test]
+fn a_usage_answer_with_no_other_account_is_the_clis_own() {
+    let sandbox = Sandbox::new("usage-alone");
+    let binary = crate::sandbox::fake_exe();
+    sandbox.write_raw_config(&format!("[claude]\nbinary = '{}'\n", binary.display()));
+    cache_usage(&sandbox, &line_of(USAGE));
+    sandbox.seed("default", &[("seven_day", 0.5, FAR)], None);
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    ask_usage(&mut host, "u1");
+    assert_eq!(host.seen.last(), Some(&line_of(USAGE)));
+    host.finish();
+    let week = sandbox.usage_of("default").windows["seven_day"];
+    assert_eq!(week.used, 0.5, "still no reading");
 }
 
 #[test]
