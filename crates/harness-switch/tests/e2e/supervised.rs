@@ -316,6 +316,37 @@ fn of_the_starts_at_one_moment_one_tests_an_unpaid_account_and_moves_once() {
     assert!(until > harness_switch::clock::now() + 7_100, "{until}");
 }
 
+/// Claude Code can answer from what another account cached, so an answer proves neither a sign-in nor a payment.
+#[test]
+fn a_usage_answer_brings_back_neither_a_signed_out_nor_an_unpaid_account() {
+    let sandbox = Sandbox::new("usage-answer-signed-out");
+    sandbox.write_config(&["acctA"]);
+    let (id, now) = (AccountId::new("acctA"), harness_switch::clock::now());
+    sandbox.store().unpaid(&id, now).expect("unpaid");
+    sandbox.store().sign_out(&id, now).expect("sign out");
+    let before = sandbox.usage_of("acctA");
+    assert!(before.unpaid.is_some() && before.signed_out_at.is_some());
+    cache_usage(&sandbox, &line_of(USAGE));
+    usage_on(&sandbox, "acctA");
+    assert_eq!(sandbox.usage_of("acctA"), before);
+}
+
+/// An unpaid account that is also signed out waits on after the sign-in, and one start tests it then.
+#[test]
+fn a_new_sign_in_leaves_the_wait_of_an_unpaid_account_as_it_was() {
+    let sandbox = after_the_wait("billing-signed-out");
+    let (id, now) = (AccountId::new("acctA"), harness_switch::clock::now());
+    sandbox.store().sign_out(&id, now).expect("sign out");
+    assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+
+    sandbox.store().sign_in(&id, now).expect("sign in");
+    assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+    let log = sandbox.decision_log();
+    assert_eq!(log.matches(" unpaid account=acctA ").count(), 2, "{log}");
+    let unpaid = sandbox.usage_of("acctA").unpaid.expect("still unpaid");
+    assert_eq!(unpaid.wait, 7_200);
+}
+
 /// A 403 for a conversation from another organization has another code. That account can serve other conversations.
 #[test]
 fn only_an_unpaid_error_result_switches_accounts() {
