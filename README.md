@@ -153,10 +153,11 @@ cordon = true                     # no new sessions; sessions already here stay
 **A start counts from its first prompt.** Apps also start a CLI only to read usage, models or commands, and close it again. Such a status check takes no place in storm control and primes nothing. Until a start has its first prompt, it counts for at most 15 seconds and only while it runs, so several chats that start at once still spread out before any of them has sent anything. A start that waits longer counts again from its first prompt. The first prompt is:
 
 - for Claude Code with stream-json input, the first user message;
+- for a `codex app-server` that its app talks to over stdin, the first `turn/start` or `review/start`;
 - for `agy acp`, the first `session/prompt`. After a switch, a session counts on its new account from its next prompt there;
 - for a run with its prompt in the arguments (`claude -p`, `codex exec`, `agy -p`), the start itself. `agy usage --json` has none.
 
-Any other start counts as soon as it starts, because harness-switch does not see its prompts. That is every start that passes straight through, such as the interactive UI, `claude auth status` or `codex login status`, and also `codex app-server` and `agy` with `--input-format stream-json`.
+Any other start counts as soon as it starts, because harness-switch does not see its prompts. That is every start that passes straight through, such as the interactive UI, `claude auth status` or `codex login status`, and also `agy` with `--input-format stream-json` and a `codex app-server` that listens on a socket.
 
 **Priming starts an idle short window early.** It applies to Claude Code only. A five-hour window starts counting at an account's first request, not when the last one ended. An account that sits unused keeps its window stopped, so when the ranking finally reaches it, its five hours only begin then. With `prime_idle_windows` on, which is the default, the next new session goes to one idle account instead, so its countdown starts now and its usage comes back sooner. The session stays there for `sticky_seconds` like any other; later new sessions follow the strategy again. It repeats after each reset, and only while real sessions start. harness-switch never sends a request of its own. The rules:
 
