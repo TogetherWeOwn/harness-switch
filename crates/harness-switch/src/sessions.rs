@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::clock;
+use crate::store::Store;
 use crate::usage::AccountId;
 
 pub const STORM_WINDOW: i64 = 60;
@@ -63,6 +64,8 @@ pub struct Sessions {
 pub struct Picking<'a> {
     /// Per account: sessions started in the last [`STORM_WINDOW`].
     pub recent_starts: BTreeMap<AccountId, u32>,
+    /// Per account: until when a start there without a prompt counts.
+    pub pending_until: BTreeMap<AccountId, i64>,
     sessions: &'a Sessions,
     /// `None` when the lock could not be taken: the pick still happens.
     _lock: Option<fs::File>,
@@ -71,6 +74,7 @@ pub struct Picking<'a> {
 /// The start of one CLI process. It is pending until [`Start::prompted`]. Dropped before that, it never was.
 pub struct Start {
     sessions: Sessions,
+    store: Store,
     /// What the names of its markers have in common.
     id: String,
     account: AccountId,
@@ -165,6 +169,7 @@ impl Sessions {
             .ok();
         Picking {
             recent_starts: self.recent_starts(now),
+            pending_until: self.pending_until(now),
             sessions: self,
             _lock: lock,
         }
@@ -189,6 +194,15 @@ impl Sessions {
             *counts.entry(account).or_insert(0) += 1;
         }
         counts
+    }
+
+    fn pending_until(&self, now: i64) -> BTreeMap<AccountId, i64> {
+        let mut latest = BTreeMap::new();
+        for start in self.pending(now) {
+            let until = latest.entry(start.account).or_insert(0);
+            *until = start.at.saturating_add(PENDING_WINDOW).max(*until);
+        }
+        latest
     }
 
     /// The account of each start that counts now, by the start's id. A start that gets its prompt meanwhile has a marker of
@@ -444,7 +458,7 @@ fn marked(marker: &Path) -> Option<(i64, String)> {
 
 impl Picking<'_> {
     /// Records a start on `account`, which `primes` it or not. It is pending so far.
-    pub fn start(&self, account: &AccountId, primes: bool, now: i64) -> Start {
+    pub fn start(&self, store: &Store, account: &AccountId, primes: bool, now: i64) -> Start {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.subsec_nanos());
@@ -452,6 +466,7 @@ impl Picking<'_> {
         let marker = self.sessions.mark_pending(&id, account, primes, now);
         Start {
             sessions: self.sessions.clone(),
+            store: store.clone(),
             id,
             account: account.clone(),
             at: now,
@@ -467,7 +482,7 @@ fn not_recorded(error: &io::Error) {
 }
 
 impl Start {
-    /// The CLI got a prompt. The first one makes the start count from now on, and keeps its prime.
+    /// The CLI got a prompt. The first one makes the start count from now on, keeps its prime and tests an unpaid account.
     pub fn prompted(&mut self, now: i64) {
         if std::mem::replace(&mut self.prompted, true) {
             return;
@@ -479,6 +494,10 @@ impl Start {
             && let Err(error) = self.sessions.claim_prime(&self.account, self.at)
         {
             eprintln!("harness-switch: cannot record the priming pick: {error}");
+        }
+        // Before the pending marker goes, so that a pick sees one of them.
+        if let Err(error) = self.store.test_unpaid(&self.account, now) {
+            eprintln!("harness-switch: cannot record the test of an unpaid account: {error}");
         }
         self.unmark();
     }
@@ -596,13 +615,17 @@ mod tests {
         assert!(!sessions.dir.exists());
     }
 
+    fn store(sessions: &Sessions) -> Store {
+        Store::new(&sessions.dir, "claude")
+    }
+
     #[test]
     fn starts_count_for_a_minute_and_sessions_for_the_period_asked() {
         let sessions = scratch("counts");
         let a = AccountId::new("a");
         sessions.bind(S1, &a, 1_000).expect("bind");
         let start = |now| {
-            let mut start = sessions.pick(now).start(&a, false, now);
+            let mut start = sessions.pick(now).start(&store(&sessions), &a, false, now);
             start.prompted(now);
         };
         start(1_000);
@@ -658,7 +681,9 @@ mod tests {
             let starts = sessions.recent_starts(now);
             starts.get(&a).copied().unwrap_or(0)
         };
-        let mut start = sessions.pick(6_000).start(&a, true, 6_000);
+        let mut start = sessions
+            .pick(6_000)
+            .start(&store(&sessions), &a, true, 6_000);
         assert_eq!(counted(6_014), 1);
         assert_eq!(sessions.primes(6_014).accounts, [(a.clone(), 6_000)].into());
         assert!(!sessions.primes(6_014).slot_free);
@@ -676,7 +701,9 @@ mod tests {
     fn a_start_counts_once_for_its_account_while_its_prompt_is_being_recorded() {
         let sessions = scratch("recording");
         let a = AccountId::new("a");
-        let start = sessions.pick(6_000).start(&a, false, 6_000);
+        let start = sessions
+            .pick(6_000)
+            .start(&store(&sessions), &a, false, 6_000);
         let counted = || sessions.recent_starts(6_001)[&a];
         for written in ["", "a"] {
             sessions
@@ -690,7 +717,9 @@ mod tests {
     fn the_marker_a_killed_wrapper_left_counts_nothing_and_is_removed() {
         let sessions = scratch("left-behind");
         let a = AccountId::new("a");
-        let mut start = sessions.pick(6_000).start(&a, true, 6_000);
+        let mut start = sessions
+            .pick(6_000)
+            .start(&store(&sessions), &a, true, 6_000);
         let (path, file) = start.marker.take().expect("a marker");
         drop(file);
         assert_eq!(sessions.recent_starts(6_001).get(&a), None);

@@ -581,26 +581,18 @@ const PARSE_MARKERS: [&[u8]; 4] = [
     b"control_",
 ];
 
-fn billing_suspension(event: &serde_json::Value) -> bool {
-    if event["api_error_status"] != 403 {
-        return false;
-    }
-    let past_due = |text: &serde_json::Value| {
-        text.as_str().is_some_and(|text| {
-            text.contains("Claude Code can't use your Claude subscription, usually because a payment is past due")
-        })
-    };
-    match event["type"].as_str() {
-        Some("assistant") if event["is_api_error_message"] != false => event["message"]["content"]
-            .as_array()
-            .is_some_and(|blocks| {
-                blocks
-                    .iter()
-                    .any(|block| block["type"] == "text" && past_due(&block["text"]))
-            }),
-        Some("result") if event["is_error"] == true => past_due(&event["result"]),
-        _ => false,
-    }
+/// The codes Claude Code gives a 403 that it words as a plan that has ended or a payment that is past due. Any other 403,
+/// such as one for a conversation from another organization, has other codes.
+const UNPAID: &str = "oauth_org_not_allowed";
+const UNPAID_RESULT: &str = "oauth_not_allowed_for_organization";
+
+fn unpaid(event: &serde_json::Value) -> bool {
+    event["api_error_status"] == 403
+        && match event["type"].as_str() {
+            Some("assistant") => event["error"] == UNPAID,
+            Some("result") => event["is_error"] == true && event["api_error_code"] == UNPAID_RESULT,
+            _ => false,
+        }
 }
 
 fn session_of(id: Option<&str>) -> Option<String> {
@@ -609,9 +601,11 @@ fn session_of(id: Option<&str>) -> Option<String> {
 }
 
 fn classify(line: &[u8]) -> Signal {
-    if contains(line, b"payment is past due")
+    if [UNPAID, UNPAID_RESULT]
+        .iter()
+        .any(|code| contains(line, code.as_bytes()))
         && let Ok(event) = serde_json::from_slice(line)
-        && billing_suspension(&event)
+        && unpaid(&event)
     {
         return Signal::BillingSuspended {
             turn_end: event["type"] == "result",

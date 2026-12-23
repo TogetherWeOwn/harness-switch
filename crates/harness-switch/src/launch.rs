@@ -19,6 +19,19 @@ use crate::{accounts, observe, private, proc, refresh, supervise};
 /// go on, such as for a missing conversation, has ended by now, and closing the terminal ends a good one with an error.
 const SETTLED: Duration = Duration::from_secs(60);
 
+/// The usage a pick goes by. A start that has yet to get a prompt may still test an unpaid account, so that one stays blocked
+/// for the others until then.
+pub fn usages(setup: &CliSetup, store: &Store, picking: &Picking<'_>) -> Vec<(AccountId, Usage)> {
+    let mut usages = store.load_all(&setup.accounts);
+    for (id, usage) in &mut usages {
+        if usage.unpaid.is_some() {
+            let pending = picking.pending_until.get(id).copied();
+            usage.blocked_until = usage.blocked_until.max(pending);
+        }
+    }
+    usages
+}
+
 /// The ranking's view of every account: its usage, options and recent starts.
 pub fn candidates<'a>(
     setup: &'a CliSetup,
@@ -50,8 +63,14 @@ pub struct Picked<'a> {
 
 impl<'a> Picked<'a> {
     /// `primes` says whether the start is to begin the account's idle short window.
-    pub fn new(picking: &Picking<'_>, account: &'a Account, primes: bool, now: i64) -> Self {
-        let start = picking.start(&account.id, primes, now);
+    pub fn new(
+        picking: &Picking<'_>,
+        store: &Store,
+        account: &'a Account,
+        primes: bool,
+        now: i64,
+    ) -> Self {
+        let start = picking.start(store, &account.id, primes, now);
         Self {
             account,
             start,
@@ -125,7 +144,7 @@ fn choose<'a>(
     now: i64,
 ) -> Option<Picked<'a>> {
     let picking = sessions.pick(now);
-    let usages = store.load_all(&setup.accounts);
+    let usages = usages(setup, store, &picking);
     let cands = candidates(setup, &usages, &picking.recent_starts);
     let best = rank::pick(&cands, &setup.rules, model, now, &[]).cloned();
     let label = session.unwrap_or("-");
@@ -161,7 +180,7 @@ fn choose<'a>(
                 );
                 return Some(Picked {
                     home,
-                    ..Picked::new(&picking, account, false, now)
+                    ..Picked::new(&picking, store, account, false, now)
                 });
             }
         },
@@ -182,7 +201,7 @@ fn choose<'a>(
             );
             return Some(Picked {
                 home,
-                ..Picked::new(&picking, account, true, now)
+                ..Picked::new(&picking, store, account, true, now)
             });
         }
     }
@@ -220,7 +239,7 @@ fn choose<'a>(
     );
     Some(Picked {
         home,
-        ..Picked::new(&picking, account, false, now)
+        ..Picked::new(&picking, store, account, false, now)
     })
 }
 
@@ -273,6 +292,9 @@ pub fn launch(
         return ran.unwrap_or_else(|error| cannot_start(setup, &error));
     }
     refresh::stale(adapter, setup, store);
+    let mut setup = setup.clone();
+    setup.rules.needs_week_room = adapter.needs_week_room(&args);
+    let setup = &setup;
     let model = adapter::model_arg(&args);
     let Some(mut picked) = choose(
         setup,
@@ -722,5 +744,31 @@ mod tests {
             "next minute: the other idle account, not `idle` again"
         );
         assert_eq!(world.start(None, Priming::On, NOW + 120), "busy");
+    }
+
+    #[test]
+    fn a_start_holds_the_test_of_an_unpaid_account_while_it_may_get_a_prompt_and_from_that_prompt()
+    {
+        let world = world("unpaid-test", false);
+        let busy = AccountId::new("busy");
+        let due = world.store.unpaid(&busy, NOW).expect("unpaid");
+        let opened = |now| {
+            let (setup, store, sessions) = (&world.setup, &world.store, &world.sessions);
+            choose(setup, store, sessions, None, None, Priming::Off, now).expect("a pick")
+        };
+        let name = |picked: &Picked<'_>| picked.account.id.to_string();
+        assert_eq!(name(&opened(due - 1)), "idle");
+
+        let check = opened(due);
+        assert_eq!(name(&check), "busy");
+        assert_eq!(name(&opened(due + 1)), "idle");
+        drop(check);
+        let mut late = opened(due + 2);
+        assert_eq!(name(&late), "busy", "the first one had no prompt");
+        assert_eq!(name(&opened(due + 16)), "idle");
+        assert_eq!(name(&opened(due + 17)), "busy", "it has waited too long");
+        late.start.prompted(due + 60);
+        assert_eq!(name(&opened(due + 179)), "idle");
+        assert_eq!(name(&opened(due + 180)), "busy", "it has told nothing");
     }
 }
