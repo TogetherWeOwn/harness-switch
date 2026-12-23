@@ -181,6 +181,11 @@ fn codex_exec_json(name: &str, dir: &Path) -> i32 {
     0
 }
 
+fn usage_answer(name: &str, dir: &Path, subtype: &str) -> Option<String> {
+    let line = fs::read_to_string(dir.join(format!("{name}.usage"))).ok();
+    line.filter(|_| subtype == "get_usage")
+}
+
 fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
     let session = flag_value(args, "--session-id")
         .or_else(|| flag_value(args, "--resume"))
@@ -227,12 +232,9 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 }
                 _ => {}
             }
-            let usage = fs::read_to_string(dir.join(format!("{name}.usage")));
-            let answer = match usage {
-                Ok(usage) if subtype == "get_usage" => usage,
-                _ => serde_json::json!({"type": "control_response", "response": response})
-                    .to_string(),
-            };
+            let answer = usage_answer(name, dir, subtype).unwrap_or_else(|| {
+                serde_json::json!({"type": "control_response", "response": response}).to_string()
+            });
             for _ in 0..copies {
                 emit(&answer);
             }
@@ -272,7 +274,9 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     let next = serde_json::from_str::<serde_json::Value>(&next).unwrap_or_default();
                     let receipt = serde_json::json!({"type": "control_response", "response": {
                         "subtype": "success", "request_id": next["request_id"], "response": {}}});
-                    let receipt = receipt.to_string();
+                    let subtype = next["request"]["subtype"].as_str().unwrap_or_default();
+                    let receipt =
+                        usage_answer(name, dir, subtype).unwrap_or_else(|| receipt.to_string());
                     let mut lines = vec![REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT];
                     lines.insert(if behavior == "confirming" { 0 } else { 3 }, &receipt);
                     for line in lines {

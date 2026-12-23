@@ -75,6 +75,16 @@ impl<'a> Line<'a> {
         }
     }
 
+    /// Adds the JSON `values` at the end of the array `list`.
+    pub fn append(&mut self, list: &RawValue, values: &[String]) {
+        if !values.is_empty() && list.get().starts_with('[') {
+            let end = self.span(list.get()).end - 1;
+            let comma = if items(list).is_empty() { "" } else { "," };
+            self.edits
+                .push((end..end, format!("{comma}{}", values.join(","))));
+        }
+    }
+
     /// Puts the JSON `value` in place of `raw`.
     pub fn replace(&mut self, raw: &RawValue, value: String) {
         self.edits.push((self.span(raw.get()), value));
@@ -146,9 +156,10 @@ mod tests {
         line.replace_within(field(b, "s").expect("s"), "3pm", "4pm");
         let t = field(items(field(line.root, "a").expect("a"))[1], "t");
         line.set_string(t, "2099-12-31T19:00:00Z", |old| old == "x");
+        line.append(field(line.root, "a").expect("a"), &["2".to_owned()]);
         assert_eq!(
             String::from_utf8(line.finish().expect("changed")).expect("utf-8"),
-            r#"{"b": {"n":26,"f":0.1235,"s":"a\u00b7b at 4pm"} ,"a":[1, {"t":"2099-12-31T19:00:00Z"}]}"#
+            r#"{"b": {"n":26,"f":0.1235,"s":"a\u00b7b at 4pm"} ,"a":[1, {"t":"2099-12-31T19:00:00Z"},2]}"#
         );
     }
 

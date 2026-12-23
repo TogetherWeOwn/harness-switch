@@ -1435,6 +1435,27 @@ fn the_usage_answer_is_the_same_on_every_account() {
 }
 
 #[test]
+fn a_usage_answer_behind_the_limit_is_a_reading_of_the_account_that_gave_it() {
+    let sandbox = Sandbox::new("usage-behind-limit");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "interrupted");
+    std::fs::write(sandbox.fake_dir.join("acctA.usage"), USAGE).expect("usage");
+    let mut host = start(&sandbox);
+    host.send(&get_usage());
+    host.read_until_type("result");
+    let (lines, _) = host.finish();
+
+    let is_answer = |line: &&String| line.contains(r#""request_id":"u1""#);
+    let answers: Vec<_> = lines.iter().filter(is_answer).collect();
+    assert_eq!(answers.len(), 1, "{lines:#?}");
+    assert_eq!(rate_limits(answers[0])["seven_day"]["utilization"], 81);
+    assert_eq!(result_text(&lines), "ok from acctB");
+    let week_of = |account| sandbox.usage_of(account).windows.get("seven_day").copied();
+    assert_eq!(week_of("acctA").map(|week| week.resets_at), Some(FAR));
+    assert_eq!(week_of("acctB"), None);
+}
+
+#[test]
 fn a_session_that_never_hits_a_limit_is_forwarded_untouched() {
     let sandbox = Sandbox::new("no-limit");
     sandbox.write_config(&["acctA", "acctB"]);
