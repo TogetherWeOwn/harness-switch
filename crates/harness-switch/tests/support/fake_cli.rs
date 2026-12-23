@@ -11,7 +11,8 @@
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `early` (limited before
 //! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
 //! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
-//! `<name>.left`), `stuck` (the same, but at `initialize`), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
+//! `<name>.left`), `stuck` (the same, but at `initialize`), `working` (says so and works on for ten seconds, with a lock on
+//! `$FAKE_DIR/<name>.working` while it lives), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
 //! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation;
 //! `refusing` refuses every permission mode, every MCP server and the request `open`; `repeating` gives each of its answers
 //! twice until its first turn; `asking` asks the host something before it answers
@@ -274,6 +275,7 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     emit(RESULT_LIMIT);
                 }
                 "partway" => stop_at_limit(name, &mut input),
+                "working" => work(name, dir),
                 "interrupted" | "confirming" => {
                     let next = input.by_ref().lines().next();
                     let next = next.and_then(Result::ok).unwrap_or_default();
@@ -310,6 +312,14 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// Works on for ten seconds whatever happens to its stdout, and holds a lock on `<name>.working` as long as it lives.
+fn work(name: &str, dir: &Path) {
+    let alive = fs::File::create(dir.join(format!("{name}.working")));
+    let _held = alive.map(|file| file.lock().map(|()| file));
+    emit("working");
+    std::thread::sleep(std::time::Duration::from_secs(10));
 }
 
 /// Hits the limit with only the start of its further input read, and leaves a process behind that holds the rest.

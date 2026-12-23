@@ -1517,6 +1517,20 @@ fn a_print_run_that_hits_the_limit_ends_with_it_and_the_next_one_uses_another_ac
     assert_eq!(result_text(&lines), "ok from acctB");
 }
 
+#[cfg(unix)]
+#[test]
+fn killing_a_print_run_kills_its_cli() {
+    let sandbox = Sandbox::new("print-killed");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "working");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["claude", "-p", "hi", "--output-format", "stream-json"]);
+    let mut host = Host::start(command);
+    host.read_until("the CLI at work", |line| line == "working");
+    host.kill_wrapper();
+    assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
+}
+
 #[test]
 fn supervised_exit_code_is_the_childs() {
     let sandbox = Sandbox::new("exit-code");
