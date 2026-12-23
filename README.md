@@ -123,7 +123,7 @@ A short throttle or an overloaded error never moves a session: only a spent usag
 
 1. `priority`, lowest first;
 2. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. When every account is over it, this step is skipped;
-3. storm control: an account that took `storm_starts_per_minute` starts (new, resumed or switched sessions) in the last minute goes behind the others, so a burst of sessions moved off a spent account spreads out instead of landing on one fresh account at once. Starts at the same moment take turns to pick, so each one counts the others;
+3. storm control: an account that took `storm_starts_per_minute` starts (new, resumed or switched sessions) in the last minute goes behind the others, so a burst of sessions moved off a spent account spreads out instead of landing on one fresh account at once. Starts at the same moment take turns to pick, so each one counts the others. [Only a start with a prompt counts](#what-counts-as-a-start) for longer than a moment;
 4. the `strategy`:
    - `drain-soonest` (default): earliest deadline first. The deadline is the weekly reset, or `ends_at` when that comes first. Weekly usage that would expire unspent is spent first. Accounts with no weekly reading come after known ones.
    - `most-headroom`: the most usage left on the tightest window.
@@ -148,12 +148,23 @@ ends_at = 2026-12-20              # a cancelled plan's last day (date or date-ti
 cordon = true                     # no new sessions; sessions already here stay
 ```
 
+<a id="what-counts-as-a-start"></a>
+
+**A start counts from its first prompt.** Apps also start a CLI only to read usage, models or commands, and close it again. Such a status check takes no place in storm control and primes nothing. Until a start has its first prompt, it counts for at most 15 seconds and only while it runs, so several chats that start at once still spread out before any of them has sent anything. A start that waits longer counts again from its first prompt. The first prompt is:
+
+- for Claude Code with stream-json input, the first user message;
+- for `agy acp`, the first `session/prompt`. After a switch, a session counts on its new account from its next prompt there;
+- for a run with its prompt in the arguments (`claude -p`, `codex exec`, `agy -p`), the start itself. `agy usage --json` has none.
+
+Any other start counts as soon as it starts, because harness-switch does not see its prompts. That is every start that passes straight through, such as the interactive UI, `claude auth status` or `codex login status`, and also `codex app-server` and `agy` with `--input-format stream-json`.
+
 **Priming starts an idle short window early.** It applies to Claude Code only. A five-hour window starts counting at an account's first request, not when the last one ended. An account that sits unused keeps its window stopped, so when the ranking finally reaches it, its five hours only begin then. With `prime_idle_windows` on, which is the default, the next new session goes to one idle account instead, so its countdown starts now and its usage comes back sooner. The session stays there for `sticky_seconds` like any other; later new sessions follow the strategy again. It repeats after each reset, and only while real sessions start. harness-switch never sends a request of its own. The rules:
 
 - Only a new session primes, or one idle for longer than `sticky_seconds`, logged as `reason=cache-cold`. A session with a warm prompt cache never moves for it. A start with `--continue`, `--resume` without a session id, or `--fork-session` primes only when harness-switch knows its cache is cold.
 - Only stream-json sessions prime, because only their usage lines show that the window started. A version check, the updater, an interactive start or `-p` with text output never primes.
 - An account is idle when the CLI's own readings say so. It never ran through harness-switch, or its short window reset and no reading came in since. Use outside stream-json sessions sends no reading, so such an account can look idle while its window runs. When Claude Code reports only the weekly window, as it does past the weekly warning, the short window counts as unknown and is not primed.
 - Blocked, disabled, cordoned and ended accounts, accounts below the top `priority`, and accounts whose weekly window is 90% used or more are never primed.
+- Only a session that [gets a prompt](#what-counts-as-a-start) keeps its priming pick. When the CLI ends without one, the pick is free for the next session, logged as `prime-released account=<name> reason=no-prompt`.
 - One priming pick per clock minute, and each account at most once an hour, so a burst of new sessions does not all land on idle accounts.
 
 Each pick, stay, priming pick and switch is one line in `<state folder>/claude.log` with the reason, the account's headroom and deadline, and, for a stay, what a new session would have got (`best-new=`). A priming pick reads `prime account=<name> reason=new ... instead-of=<the strategy's pick>`. `harness-switch status` shows each account's rank, deadline, bound sessions and short-window state, which is `running`, `idle` or `unknown` (as for a Codex account whose plan has no 5-hour window), with the minute of its last priming pick within the hour. It marks the account a new stream-json session would prime.
