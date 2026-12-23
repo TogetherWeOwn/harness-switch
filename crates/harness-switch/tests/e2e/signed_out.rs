@@ -310,6 +310,35 @@ fn a_signed_out_antigravity_account_stays_out_while_its_quota_cannot_be_read() {
     assert_eq!(status_of(&sandbox, "acctA")["rank"], 1);
 }
 
+/// It was signed in with the CLI itself, and a session shows that before the next check is due.
+#[test]
+fn a_usage_reading_brings_a_signed_out_account_back_at_once() {
+    let codex = ["codex", "app-server"];
+    let warning = include_str!("../fixtures/rate_limit_warning.json");
+    let update = include_str!("../fixtures/codex_rate_limits_updated.json");
+    let full = include_str!("../fixtures/codex_rate_limits_response_weekly_only.json");
+    for (cli, args, reading) in [
+        ("claude", &[][..], warning),
+        ("codex", &codex[..], update),
+        ("codex", &codex[..], full),
+    ] {
+        let sandbox = sandbox(cli);
+        // With no account signed in, a start runs on the first one.
+        for account in ["acctA", "acctB"] {
+            let id = AccountId::new(account);
+            let marked = sandbox.store().sign_out(&id, harness_switch::clock::now());
+            assert!(marked.expect("sign out"));
+        }
+        sandbox.set_script("acctA", &[reading.trim_end().to_owned()]);
+        start(&sandbox, args);
+        let account = status_of(&sandbox, "acctA");
+        assert_eq!(account["signed_out_since"], Value::Null, "{cli}: {reading}");
+        assert_eq!(account["rank"], 1, "{cli}: {reading}");
+        let log = sandbox.decision_log();
+        assert_eq!(log.matches(" signed-in account=acctA").count(), 1, "{log}");
+    }
+}
+
 #[test]
 fn account_add_brings_a_signed_out_account_back_at_once() {
     for &(cli, args) in STARTS {
