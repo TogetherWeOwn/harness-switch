@@ -53,6 +53,7 @@ pub static ADAPTER: Adapter = Adapter {
     account_free,
     supervise,
     session_id_arg,
+    prompts: |_| None,
     classify,
     rewrite,
     switching: None,

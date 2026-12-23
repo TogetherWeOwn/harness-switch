@@ -23,7 +23,7 @@ use std::time::Duration;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching};
+use crate::adapter::{Adapter, Cancels, HomeVia, IsPrompt, Opens, Replay, Signal, Switching};
 use crate::rewrite::{LazyView, Line, entries, field, items, string, string_field};
 use crate::usage::{UsageUpdate, Window};
 use crate::{clock, proc};
@@ -44,6 +44,7 @@ pub static ADAPTER: Adapter = Adapter {
     account_free,
     supervise,
     session_id_arg,
+    prompts,
     classify,
     rewrite,
     switching: Some(Switching {
@@ -282,6 +283,17 @@ fn supervise(args: &[OsString]) -> bool {
             flag_value(args, "--output-format"),
             Some("json" | "stream-json")
         )
+}
+
+/// A print run has its prompt in its arguments. `agy usage` never has one.
+fn prompts(args: &[OsString]) -> Option<IsPrompt> {
+    if is_acp(args) {
+        Some(|line| matches!(replay(line), Replay::Prompt { .. }))
+    } else if args.first().is_some_and(|arg| arg == "usage") {
+        Some(|_| false)
+    } else {
+        None
+    }
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
