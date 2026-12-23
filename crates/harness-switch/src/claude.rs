@@ -44,11 +44,11 @@ pub static ADAPTER: Adapter = Adapter {
     classify,
     rewrite,
     switching: Some(Switching {
-        moves,
+        moves: |_| true,
         continues,
         forks: |args| args.iter().any(|arg| arg == "--fork-session"),
         resume_args,
-        // `moves` takes only starts with `--input-format stream-json`.
+        // `supervise` takes only starts with `--input-format stream-json`.
         driven: |_| true,
         continue_line: Some(continue_line),
         replay,
@@ -228,19 +228,9 @@ fn flag_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a OsStr> {
     None
 }
 
-fn is_stream_json(args: &[OsString], flag: &str) -> bool {
-    flag_value(args, flag) == Some(OsStr::new("stream-json"))
-}
-
-/// Claude Code ignores both formats outside print mode, where its stdout has to stay the terminal.
 fn supervise(args: &[OsString]) -> bool {
-    let prints = args.iter().any(|arg| arg == "-p" || arg == "--print");
-    is_stream_json(args, "--output-format") && (prints || moves(args))
-}
-
-/// Without a stream of input the prompt is in the arguments, and another account would run it again.
-fn moves(args: &[OsString]) -> bool {
-    is_stream_json(args, "--input-format")
+    let is_stream_json = |flag| flag_value(args, flag) == Some(OsStr::new("stream-json"));
+    is_stream_json("--output-format") && is_stream_json("--input-format")
 }
 
 /// Where the host's start cut the conversation. A move carries on from its end instead.
@@ -1128,25 +1118,15 @@ mod tests {
     }
 
     #[test]
-    fn supervises_stream_json_output_and_moves_only_with_stream_json_input() {
+    fn supervises_only_stream_json_in_and_out() {
         let both = args(&[
             "--output-format",
             "stream-json",
             "--verbose",
             "--input-format=stream-json",
         ]);
-        assert!(supervise(&both) && moves(&both));
-        for print in ["-p", "--print"] {
-            let output_only = args(&[print, "hello", "--output-format=stream-json"]);
-            assert!(supervise(&output_only) && !moves(&output_only));
-        }
+        assert!(supervise(&both));
         assert!(!supervise(&args(&["--output-format", "stream-json"])));
-        assert!(!supervise(&args(&[
-            "-p",
-            "hello",
-            "--output-format",
-            "json"
-        ])));
         assert!(!supervise(&args(&["-p", "hello"])));
         assert!(!supervise(&args(&[])));
     }
