@@ -1468,11 +1468,17 @@ fn a_session_that_never_hits_a_limit_is_forwarded_untouched() {
     assert!(sandbox.fake_note("acctB.args").is_empty());
 }
 
-/// What a print run without `--input-format stream-json` prints, and its exit code.
-fn print_run(sandbox: &Sandbox) -> (Vec<String>, Option<i32>) {
+/// A print run without `--input-format stream-json`.
+fn print_command(sandbox: &Sandbox) -> std::process::Command {
     let mut command = sandbox.wrapper(&[]);
     command.args(["claude", "-p", "hi", "--output-format", "stream-json"]);
-    let output = command.arg("--verbose").output().expect("run");
+    command.stdout(std::process::Stdio::piped());
+    command
+}
+
+/// What a print run prints, and its exit code.
+fn print_run(sandbox: &Sandbox) -> (Vec<String>, Option<i32>) {
+    let output = print_command(sandbox).output().expect("run");
     let stdout = String::from_utf8(output.stdout).expect("utf-8");
     (
         stdout.lines().map(str::to_owned).collect(),
@@ -1523,12 +1529,31 @@ fn killing_a_print_run_kills_its_cli() {
     let sandbox = Sandbox::new("print-killed");
     sandbox.write_config(&["acctA"]);
     sandbox.set_behavior("acctA", "working");
-    let mut command = sandbox.wrapper(&[]);
-    command.args(["claude", "-p", "hi", "--output-format", "stream-json"]);
-    let mut host = Host::start(command);
+    let mut host = Host::start(print_command(&sandbox));
     host.read_until("the CLI at work", |line| line == "working");
     host.kill_wrapper();
     assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_print_run_ends_by_the_signal_that_ended_its_cli() {
+    use std::os::unix::process::ExitStatusExt;
+    let sandbox = Sandbox::new("print-signal");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "die");
+    let output = print_command(&sandbox).output().expect("run");
+    assert_eq!(output.status.signal(), Some(15));
+}
+
+#[test]
+fn a_print_run_whose_stdout_is_closed_early_still_ends_as_its_cli_does() {
+    let sandbox = Sandbox::new("print-closed");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "exit3");
+    let mut run = print_command(&sandbox).spawn().expect("run");
+    drop(run.stdout.take());
+    assert_eq!(run.wait().expect("wait").code(), Some(3));
 }
 
 #[test]

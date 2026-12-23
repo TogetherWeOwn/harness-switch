@@ -71,13 +71,15 @@ fn disable(store: &Store, account: &Account, now: i64) {
     );
 }
 
-/// Starts the CLI on `account` and returns the exit code to use.
+/// Starts the CLI on `account` and returns the exit code to use. With `stand_in`, the caller can treat this process as
+/// the CLI's own.
 pub fn run(
     adapter: &Adapter,
     setup: &CliSetup,
     store: &Store,
     args: &[OsString],
     account: &Account,
+    stand_in: Option<proc::StandIn>,
 ) -> i32 {
     let mut command = match adapter.command(&setup.binary, &account.home, args) {
         Ok(command) => command,
@@ -86,7 +88,11 @@ pub fn run(
             return 1;
         }
     };
-    let mut child = match command.stdout(Stdio::piped()).spawn() {
+    let started = match &stand_in {
+        Some(stand_in) => stand_in.spawn(&mut command),
+        None => command.stdout(Stdio::piped()).spawn(),
+    };
+    let mut child = match started {
         Ok(child) => child,
         Err(error) => {
             eprintln!(
@@ -100,7 +106,9 @@ pub fn run(
         proc::terminate(&mut child);
         return 1;
     };
-    proc::forward_signals(Arc::new(AtomicU32::new(child.id())));
+    if stand_in.is_none() {
+        proc::forward_signals(Arc::new(AtomicU32::new(child.id())));
+    }
 
     let model = crate::adapter::model_arg(args);
     let mut reader = BufReader::new(stdout);
@@ -116,11 +124,25 @@ pub fn run(
             (adapter.rewrite)(&line, &|| store.view(setup, &account.id, model.as_deref()));
         let shown = rewritten.as_deref().unwrap_or(&line);
         if out.write_all(shown).and_then(|()| out.flush()).is_err() {
+            if stand_in.is_some() {
+                break;
+            }
             proc::terminate(&mut child);
             return 1;
         }
     }
-    child.wait().map_or(1, proc::exit_code)
+    // A CLI that still writes finds its stdout closed, as it would without this process between.
+    drop(reader);
+    let Ok(status) = child.wait() else {
+        return 1;
+    };
+    match stand_in {
+        Some(stand_in) => {
+            crate::private::remove_all();
+            stand_in.end_as(status)
+        }
+        None => proc::exit_code(status),
+    }
 }
 
 #[cfg(test)]

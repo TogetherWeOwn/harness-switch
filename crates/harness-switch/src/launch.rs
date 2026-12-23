@@ -6,11 +6,12 @@ use std::process::Command;
 use crate::adapter::{self, Adapter, Switching};
 use crate::clock;
 use crate::config::{Account, CliSetup};
+use crate::proc::StandIn;
 use crate::rank::{self, Candidate, Closed};
 use crate::sessions::{Census, Picking, Primes, Sessions};
 use crate::store::Store;
 use crate::usage::{AccountId, Usage};
-use crate::{accounts, observe, refresh, supervise};
+use crate::{accounts, claude, observe, refresh, supervise};
 
 /// The ranking's view of every account: its usage, options and recent starts.
 pub fn candidates<'a>(
@@ -288,8 +289,12 @@ pub fn launch(
     {
         eprintln!("harness-switch: cannot record the session: {error}");
     }
-    if supervised {
-        return observe::run(adapter, setup, store, &args, account);
+    if supervised && adapter.name != claude::ADAPTER.name {
+        return observe::run(adapter, setup, store, &args, account, None);
+    }
+    // Without a stand-in, a killed run would leave Claude Code at work. Then its output goes unread instead.
+    if supervised && let Ok(stand_in) = StandIn::start() {
+        return observe::run(adapter, setup, store, &args, account, Some(stand_in));
     }
     passthrough(adapter, setup, account, &args)
 }

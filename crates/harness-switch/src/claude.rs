@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -234,8 +235,14 @@ fn is_stream_json(args: &[OsString], flag: &str) -> bool {
 
 /// Claude Code ignores both formats outside print mode, where its stdout has to stay the terminal.
 fn supervise(args: &[OsString]) -> bool {
-    let prints = args.iter().any(|arg| arg == "-p" || arg == "--print");
-    is_stream_json(args, "--output-format") && (prints || moves(args))
+    is_stream_json(args, "--output-format")
+        && (moves(args) || prints(args, io::stdout().is_terminal()))
+}
+
+/// Claude Code also prints when its stdout is no terminal. `-c` is the only other short flag that takes no value.
+fn prints(args: &[OsString], to_terminal: bool) -> bool {
+    let flags = ["-p", "--print", "-cp", "-pc"];
+    !to_terminal || args.iter().any(|arg| flags.iter().any(|flag| arg == flag))
 }
 
 /// Without a stream of input the prompt is in the arguments, and another account would run it again.
@@ -1136,11 +1143,13 @@ mod tests {
             "--input-format=stream-json",
         ]);
         assert!(supervise(&both) && moves(&both));
-        for print in ["-p", "--print"] {
+        for print in ["-p", "--print", "-cp"] {
             let output_only = args(&[print, "hello", "--output-format=stream-json"]);
             assert!(supervise(&output_only) && !moves(&output_only));
+            assert!(prints(&output_only, true));
         }
-        assert!(!supervise(&args(&["--output-format", "stream-json"])));
+        let no_flag = args(&["hello", "--output-format=stream-json"]);
+        assert!(prints(&no_flag, false) && !prints(&no_flag, true));
         assert!(!supervise(&args(&[
             "-p",
             "hello",
