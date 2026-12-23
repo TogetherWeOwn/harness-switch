@@ -300,7 +300,9 @@ Config file (TOML; every key is optional):
   sticky_seconds = 3600        a session stays on its account this long
                                after its last activity; 0 re-picks always
   new_session_max_used = 0.95  new sessions avoid an account whose 5-hour
-                               window is this full (0 to 1; 1 = off)
+                               window is this full (0 to 1; 1 = off); the
+                               weekly one too when the session cannot move
+                               (Codex, and Antigravity except agy acp)
   storm_starts_per_minute = 4  an account that took this many starts in a
                                minute goes behind the others of its priority
                                for new ones (0 = off); an app's status check,

@@ -7,7 +7,7 @@ use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch;
 use crate::rewrite::View;
-use crate::usage::{self, AccountId, Usage, UsageUpdate};
+use crate::usage::{self, AccountId, Unpaid, Usage, UsageUpdate};
 
 /// An account without a network fails every start, and must not be checked before each.
 const DOUBT_AFTER: i64 = 60;
@@ -16,6 +16,7 @@ const DOUBT_AFTER: i64 = 60;
 ///
 /// Each account has its own file, so concurrent wrappers never write the same path for different accounts.
 /// Files are replaced by rename, so a reader never sees a half-written file.
+#[derive(Clone)]
 pub struct Store {
     cli: String,
     dir: PathBuf,
@@ -90,6 +91,18 @@ impl Store {
         Ok(())
     }
 
+    pub fn replace(
+        &self,
+        id: &AccountId,
+        full: UsageUpdate,
+        confirmed_usable: bool,
+        now: i64,
+    ) -> io::Result<()> {
+        self.change(id, |usage| {
+            usage::replace(usage, full, confirmed_usable, now)
+        })
+    }
+
     /// Makes the next start check the account's usage, as after a sign-in, which may have put another account behind
     /// the home. The old windows and any limit hold until that check.
     pub fn expire(&self, id: &AccountId) -> io::Result<()> {
@@ -143,6 +156,50 @@ impl Store {
             signed_out_at: None,
             updated_at: 0,
             ..usage
+        })
+    }
+
+    /// As [`Self::update`], for an answer about usage. An unpaid account may give one too, so it stays unpaid.
+    pub fn update_answered(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
+        self.change(id, |usage| match usage.unpaid {
+            None => usage::apply(usage, update, now),
+            unpaid => Usage {
+                blocked_until: usage.blocked_until,
+                unpaid,
+                ..usage::apply(usage, update, now)
+            },
+        })
+    }
+
+    /// Keeps starts off an account that is not paid for, and returns until when.
+    pub fn unpaid(&self, id: &AccountId, now: i64) -> io::Result<i64> {
+        let mut until = now;
+        self.change(id, |usage| {
+            let unpaid = Unpaid::again(usage.unpaid, now);
+            until = unpaid.until;
+            Usage {
+                blocked_until: Some(until),
+                unpaid: Some(unpaid),
+                updated_at: now,
+                ..usage
+            }
+        })?;
+        Ok(until)
+    }
+
+    /// Notes a prompt for the account. Once the wait of an unpaid one is over, that prompt tests it, and other starts stay
+    /// away for [`usage::TEST_SECONDS`] unless it can tell sooner.
+    pub fn test_unpaid(&self, id: &AccountId, now: i64) -> io::Result<()> {
+        let due = |usage: &Usage| usage.unpaid.is_some_and(|unpaid| unpaid.until <= now);
+        if !due(&self.load(id)) {
+            return Ok(());
+        }
+        self.change(id, |usage| match due(&usage) {
+            true => Usage {
+                blocked_until: Some(now + usage::TEST_SECONDS),
+                ..usage
+            },
+            false => usage,
         })
     }
 
@@ -289,6 +346,7 @@ mod tests {
                 disabled_at: Some(10),
                 signed_out_at: None,
                 doubted_at: None,
+                unpaid: None,
                 updated_at: 0,
                 disabled_by_user: true,
             }
@@ -388,6 +446,34 @@ mod tests {
 
         store.sign_out(&a, 166).expect("sign out");
         assert_eq!(doubt(1_000), 166);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_answer_about_usage_leaves_an_unpaid_account_unpaid_and_a_turn_does_not() {
+        let dir = std::env::temp_dir().join(format!("hs-store-unpaid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (store, a) = (Store::new(&dir, "claude"), AccountId::new("a"));
+        let reading = || UsageUpdate {
+            windows: [("five_hour".to_owned(), Window::new(0.5, 9_999))].into(),
+            blocked_until: None,
+        };
+        let until = store.unpaid(&a, 100).expect("unpaid");
+        assert_eq!(store.unpaid(&a, 160).expect("same wait"), until);
+        store.update_answered(&a, reading(), 170).expect("answer");
+        let usage = store.load(&a);
+        assert_eq!((usage.windows.len(), usage.blocked_until), (1, Some(until)));
+        assert!(usage.unpaid.is_some());
+
+        store.test_unpaid(&a, until - 1).expect("during the wait");
+        assert_eq!(store.load(&a).blocked_until, Some(until));
+        store.test_unpaid(&a, until).expect("after it");
+        let test_ends = until + crate::usage::TEST_SECONDS;
+        assert_eq!(store.load(&a).blocked_until, Some(test_ends));
+
+        store.update(&a, reading(), until + 1).expect("turn");
+        let usage = store.load(&a);
+        assert_eq!((usage.unpaid, usage.blocked_until), (None, None));
         let _ = fs::remove_dir_all(&dir);
     }
 }

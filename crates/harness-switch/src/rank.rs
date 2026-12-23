@@ -1,8 +1,8 @@
 //! Which account a session should start on. Pure: no I/O.
 //!
-//! Every strategy first leaves out accounts that are blocked, disabled, signed out, cordoned or already tried, then orders the rest
-//! by `priority` (lowest first), by whether the account's short window still has room for a new session, by whether a
-//! burst of sessions just started there, and only then by the strategy's own key.
+//! Every strategy first leaves out accounts that are blocked, disabled, signed out, cordoned or already tried, then orders the
+//! rest by `priority` (lowest first), by whether the account still has room for a new session, by whether a burst of
+//! sessions just started there, and only then by the strategy's own key.
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +38,8 @@ pub struct Rules {
     pub strategy: Strategy,
     /// A new session avoids an account whose short window is used this much or more, unless every account is.
     pub new_session_max_used: f64,
+    /// The weekly windows count for `new_session_max_used` too.
+    pub needs_week_room: bool,
     /// After this many sessions start on one account within a minute, the next ones prefer another account
     /// of the same priority. 0 turns this off.
     pub storm_starts_per_minute: u32,
@@ -49,6 +51,7 @@ impl Default for Rules {
         Self {
             strategy: Strategy::DrainSoonest,
             new_session_max_used: 0.95,
+            needs_week_room: false,
             storm_starts_per_minute: 4,
             prime_idle_windows: true,
         }
@@ -83,8 +86,7 @@ pub fn kind(name: &str, minutes: Option<i64>) -> &str {
     }
 }
 
-/// Whether a kind of window is a weekly one. Thirty days count too: what is unspent at the reset is lost, as with a week,
-/// and as a short window it would keep new sessions off a nearly full account for days, not hours.
+/// Whether a kind of window is a weekly one. Thirty days count too, so they set the deadline as a week does.
 fn is_weekly(kind: &str) -> bool {
     kind.starts_with("seven_day") || kind == "thirty_day"
 }
@@ -132,9 +134,14 @@ pub fn headroom(usage: &Usage, model: Option<&str>, now: i64) -> Option<f64> {
     Some(1.0 - used)
 }
 
-fn short_used(usage: &Usage, model: Option<&str>, now: i64) -> f64 {
+fn used_against_new_session_max(
+    usage: &Usage,
+    rules: &Rules,
+    model: Option<&str>,
+    now: i64,
+) -> f64 {
     live(usage, model, now)
-        .filter(|(name, _)| !is_weekly(name))
+        .filter(|(name, _)| rules.needs_week_room || !is_weekly(name))
         .map(|(_, window)| window.used.clamp(0.0, 1.0))
         .fold(0.0, f64::max)
 }
@@ -239,8 +246,10 @@ pub fn order(cands: &[Candidate<'_>], rules: &Rules, model: Option<&str>, now: i
     let storm = rules.storm_starts_per_minute;
     ranked.sort_by(|&(a, room_a), &(b, room_b)| {
         let (ca, cb) = (&cands[a], &cands[b]);
-        let full =
-            |cand: &Candidate<'_>| short_used(cand.usage, model, now) >= rules.new_session_max_used;
+        let full = |cand: &Candidate<'_>| {
+            used_against_new_session_max(cand.usage, rules, model, now)
+                >= rules.new_session_max_used
+        };
         let busy = |cand: &Candidate<'_>| storm > 0 && cand.recent_starts >= storm;
         let due = |cand: &Candidate<'_>| {
             deadline(cand.usage, model, cand.ends_at, now).unwrap_or(i64::MAX)

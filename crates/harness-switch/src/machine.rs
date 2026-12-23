@@ -111,6 +111,7 @@ impl Machine {
                     Step::Hold
                 }
                 Signal::LimitReached { .. }
+                | Signal::BillingSuspended { .. }
                 | Signal::ModelLimitReached { .. }
                 | Signal::SignedOut { .. }
                 | Signal::Disabled { .. } => Step::Switch {
@@ -127,6 +128,7 @@ impl Machine {
                         Step::Hold
                     }
                     Signal::LimitReached { .. }
+                    | Signal::BillingSuspended { .. }
                     | Signal::ModelLimitReached { .. }
                     | Signal::SignedOut { .. }
                     | Signal::Disabled { .. } => Step::Switch {
