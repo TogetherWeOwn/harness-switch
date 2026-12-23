@@ -1305,6 +1305,55 @@ fn rate_limit_events_show_the_pool_across_accounts() {
     assert_eq!(sandbox.usage_of("acctA").windows["five_hour"].used, 0.2);
 }
 
+/// What a print run without `--input-format stream-json` prints, and its exit code.
+fn print_run(sandbox: &Sandbox) -> (Vec<String>, Option<i32>) {
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["claude", "-p", "hi", "--output-format", "stream-json"]);
+    let output = command.arg("--verbose").output().expect("run");
+    let stdout = String::from_utf8(output.stdout).expect("utf-8");
+    (
+        stdout.lines().map(str::to_owned).collect(),
+        output.status.code(),
+    )
+}
+
+#[test]
+fn a_print_run_with_stream_json_output_shows_the_pool_and_is_a_reading() {
+    let sandbox = Sandbox::new("print-usage");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.seed("acctA", &[("seven_day", 0.1, FAR)], None);
+    sandbox.seed("acctB", &[("seven_day", 0.8, FAR + 3_600)], None);
+    let event = |used: f64| {
+        format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":{FAR},"rateLimitType":"seven_day","utilization":{used}}},"session_id":"{SESSION}"}}"#
+        )
+    };
+    let result = r#"{"type":"result","subtype":"success","result":"caf\u00e9"}"#.to_owned();
+    sandbox.set_script("acctA", &[event(0.4), result.clone()]);
+    let (lines, code) = print_run(&sandbox);
+
+    assert_eq!(code, Some(0));
+    assert_eq!(lines[1..], [event(0.6), result]);
+    assert_eq!(sandbox.usage_of("acctA").windows["seven_day"].used, 0.4);
+}
+
+#[test]
+fn a_print_run_that_hits_the_limit_ends_with_it_and_the_next_one_uses_another_account() {
+    let sandbox = Sandbox::new("print-limited");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "limited");
+    let (lines, _) = print_run(&sandbox);
+    assert_eq!(
+        lines[1..],
+        [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of)
+    );
+    assert!(sandbox.fake_note("acctB.args").is_empty(), "no second run");
+    assert!(sandbox.usage_of("acctA").blocked_until.is_some());
+
+    let (lines, _) = print_run(&sandbox);
+    assert_eq!(result_text(&lines), "ok from acctB");
+}
+
 #[test]
 fn a_session_that_never_hits_a_limit_is_forwarded_untouched() {
     let sandbox = Sandbox::new("no-limit");
