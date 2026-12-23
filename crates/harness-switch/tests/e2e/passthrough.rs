@@ -118,6 +118,64 @@ fn ties_go_to_the_first_configured_account() {
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=acctA"));
 }
 
+/// The account `cli` starts on with `args`, and the one `status` ranks first, when the soonest week, on acctA, is this used.
+fn picks(cli: &'static str, args: &[&str], used: [f64; 2]) -> [String; 2] {
+    let sandbox = Sandbox::for_cli("room-in-the-week", cli);
+    sandbox.write_config(&["acctA", "acctB"]);
+    let now = harness_switch::clock::now();
+    for (account, used, days) in [("acctA", used[0], 1), ("acctB", used[1], 6)] {
+        sandbox.seed(account, &[("seven_day", used, now + days * DAY)], None);
+    }
+    let run = |args: &[&str]| {
+        let mut command = sandbox.wrapper(&[]);
+        command.args(args).stdin(std::process::Stdio::null());
+        command.output().expect("run wrapper").stdout
+    };
+    let status: serde_json::Value =
+        serde_json::from_slice(&run(&["status", cli, "--json"])).expect("status JSON");
+    let first = status["clis"][0]["next"]["account"].as_str();
+    run(&[&[cli], args].concat());
+    let log = sandbox.decision_log();
+    let started = log.split("pick account=").nth(1).expect("a pick");
+    [started.split(' ').next(), first].map(|name| name.unwrap_or_default().to_owned())
+}
+
+#[test]
+fn a_new_session_that_cannot_move_avoids_an_account_whose_week_is_nearly_used_up() {
+    let stream = ["--input-format", "stream-json", "--output-format"];
+    let stream = [&stream[..], &["stream-json"]].concat();
+    let mut starts = vec![
+        ("codex", vec!["app-server"], "acctB", "acctB"),
+        ("codex", vec!["exec", "--json", "hi"], "acctB", "acctB"),
+        ("codex", vec![], "acctB", "acctB"),
+        ("claude", stream.clone(), "acctA", "acctA"),
+        ("claude", vec!["-p", "hi"], "acctA", "acctA"),
+    ];
+    // Elsewhere Antigravity takes only one account. `status` ranks for `agy acp`, the start that can move.
+    if cfg!(target_os = "linux") {
+        starts.extend([
+            ("antigravity", vec!["acp"], "acctA", "acctA"),
+            ("antigravity", vec!["-p", "hi"], "acctB", "acctA"),
+            ("antigravity", stream, "acctB", "acctA"),
+            ("antigravity", vec![], "acctB", "acctA"),
+        ]);
+    }
+    for (cli, args, started, first) in starts {
+        assert_eq!(
+            picks(cli, &args, [0.99, 0.5]),
+            [started, first],
+            "{cli} {args:?}"
+        );
+    }
+    for (why, used) in [
+        ("the week still has room", [0.94, 0.5]),
+        ("every week is nearly used up", [0.99, 0.96]),
+    ] {
+        let picks = picks("codex", &["app-server"], used);
+        assert_eq!(picks, ["acctA", "acctA"], "{why}");
+    }
+}
+
 #[test]
 fn unknown_cli_exits_2_with_one_line_on_stderr() {
     let sandbox = Sandbox::new("unknown-cli");
