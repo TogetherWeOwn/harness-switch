@@ -287,7 +287,7 @@ pub fn launch(
         sessions.bind_or_warn(session, &account.id);
     }
     if supervised {
-        return observe::run(adapter, setup, store, sessions, &args, account);
+        return observe::run(adapter, setup, store, sessions, &args, picked);
     }
     passthrough(adapter, setup, account, &args)
 }
