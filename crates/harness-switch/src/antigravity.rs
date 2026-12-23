@@ -23,7 +23,9 @@ use std::time::Duration;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, Cancels, Check, HomeVia, Opens, Replay, SignIn, Signal, Switching};
+use crate::adapter::{
+    Adapter, Cancels, Check, HomeVia, IsPrompt, Opens, Replay, SignIn, Signal, Switching,
+};
 use crate::proc::Output;
 use crate::rewrite::{LazyView, Line, entries, field, items, string, string_field};
 use crate::usage::{UsageUpdate, Window};
@@ -34,7 +36,8 @@ pub static ADAPTER: Adapter = Adapter {
     program: "agy",
     home: HomeVia::Custom(point_at_home),
     // Documented in the agy changelog: an API key or Application Default Credentials replace the account's sign-in.
-    route_env: &["GEMINI_API_KEY", "AGY_ADC_AUTH"],
+    // `CLOUD_CODE_URL` is not documented: agy 1.6.3 sends the sign-in to the address in it.
+    route_env: &["GEMINI_API_KEY", "AGY_ADC_AUTH", "CLOUD_CODE_URL"],
     home_env: None,
     builtin_home: default_home,
     shared_dirs: &["conversations", "brain"],
@@ -44,6 +47,7 @@ pub static ADAPTER: Adapter = Adapter {
     account_free,
     supervise,
     session_id_arg,
+    prompts,
     classify,
     rewrite,
     switching: Some(Switching {
@@ -303,6 +307,17 @@ fn supervise(args: &[OsString]) -> bool {
             flag_value(args, "--output-format"),
             Some("json" | "stream-json")
         )
+}
+
+/// A print run has its prompt in its arguments. `agy usage` never has one.
+fn prompts(args: &[OsString]) -> Option<IsPrompt> {
+    if is_acp(args) {
+        Some(|line| matches!(replay(line), Replay::Prompt { .. }))
+    } else if args.first().is_some_and(|arg| arg == "usage") {
+        Some(|_| false)
+    } else {
+        None
+    }
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {

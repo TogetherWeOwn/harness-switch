@@ -251,6 +251,9 @@ pub enum SignIn {
     Unknown,
 }
 
+/// Tells a prompt from the other lines the host sends on stdin.
+pub type IsPrompt = fn(&[u8]) -> bool;
+
 /// How a CLI is pointed at an account home.
 pub enum HomeVia {
     /// The CLI reads its home from this environment variable.
@@ -285,6 +288,9 @@ pub struct Adapter {
     pub supervise: fn(&[OsString]) -> bool,
     /// The id of the session a start goes on with, when its arguments name one.
     pub session_id_arg: fn(&[OsString]) -> Option<String>,
+    /// How to see the prompts of a supervised start on its stdin. `None` when they are not there or cannot be told: then
+    /// the start counts as one itself.
+    pub prompts: fn(&[OsString]) -> Option<IsPrompt>,
     pub classify: fn(&[u8]) -> Signal,
     /// Fills a stdout line's usage numbers and reset times with the pool's, keeping the CLI's own shape. `None` keeps
     /// the line as it is.

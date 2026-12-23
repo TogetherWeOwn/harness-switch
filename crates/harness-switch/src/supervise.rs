@@ -9,17 +9,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::adapter::{
-    Adapter, Cancels, Opens, Replay, Signal, Switching, UNANSWERED, UNSENT, model_arg,
+    Adapter, Cancels, IsPrompt, Opens, Replay, Signal, Switching, UNANSWERED, UNSENT, model_arg,
 };
 use crate::clock;
-use crate::config::{Account, CliSetup};
+use crate::config::CliSetup;
 use crate::ids::Ids;
-use crate::launch;
+use crate::launch::{self, Picked};
 use crate::machine::{Before, Machine, Replayed, Step};
 use crate::observe;
 use crate::proc::{self, Input};
 use crate::rank;
-use crate::sessions::{self, Sessions};
+use crate::sessions::{self, Sessions, Start};
 use crate::store::Store;
 use crate::usage::{AccountId, UsageUpdate};
 
@@ -208,6 +208,9 @@ impl HostLine {
 struct Link {
     /// The current CLI's stdin, until that CLI has everything or takes no more.
     input: Option<Arc<Input>>,
+    /// The current CLI's start, which its first prompt makes count.
+    start: Option<Start>,
+    is_prompt: IsPrompt,
     /// The lines the current CLI gets before the host's next one. The replay log has them.
     replaying: VecDeque<HostLine>,
     /// The line that starts its turn, if there is one, until it has answered its setup. Up to then it gets nothing that could
@@ -313,6 +316,8 @@ impl Link {
     fn new(input: Option<Arc<Input>>) -> Self {
         Self {
             input,
+            start: None,
+            is_prompt: |_| false,
             replaying: VecDeque::new(),
             after_setup: None,
             next: None,
@@ -457,6 +462,12 @@ impl Link {
         let id = next.replay.request_id();
         self.replay.owed.extend(id.map(str::to_owned));
         input.write(&next.bytes[last..])?;
+        if let Some(start) = &mut self.start
+            && start.pending()
+            && (self.is_prompt)(&next.bytes)
+        {
+            start.prompted(clock::now());
+        }
         self.next = None;
         self.sent = 0;
         Ok(())
@@ -741,8 +752,12 @@ pub fn run(
     store: &Store,
     sessions: &Sessions,
     args: Vec<OsString>,
-    first: &Account,
+    first: Picked<'_>,
 ) -> i32 {
+    let Picked {
+        account: first,
+        start,
+    } = first;
     let command = adapter
         .command(&setup.binary, &first.home, &args)
         .map_err(io::Error::other);
@@ -756,8 +771,11 @@ pub fn run(
             return 127;
         }
     };
+    let mut link = Link::new(Some(spawned.stdin));
+    link.start = Some(start);
+    link.is_prompt = (adapter.prompts)(&args).unwrap_or(link.is_prompt);
     let shared = Arc::new(Shared {
-        link: Mutex::new(Link::new(Some(spawned.stdin))),
+        link: Mutex::new(link),
         changed: Condvar::new(),
         pid: Arc::new(AtomicU32::new(spawned.child.id())),
     });
@@ -786,7 +804,14 @@ pub fn run(
         leaving: false,
         signalled,
     };
-    supervisor.pump_stdout(BufReader::new(spawned.stdout))
+    let code = supervisor.pump_stdout(BufReader::new(spawned.stdout));
+    // The threads keep the link, so the start of a CLI that is gone has to end here.
+    let start = lock(&supervisor.shared.link).start.take();
+    if let Some(account) = start.as_ref().and_then(Start::unused_prime) {
+        let entry = format!("prime-released account={account} reason=no-prompt");
+        store.log(clock::now(), &entry);
+    }
+    code
 }
 
 impl<'a> Supervisor<'a> {
@@ -1395,23 +1420,26 @@ impl<'a> Supervisor<'a> {
             let Some(next) = self.reserve(now, model.as_deref()) else {
                 break None;
             };
-            self.tried.push(next.id.clone());
+            self.tried.push(next.account.id.clone());
             match self
                 .adapter
-                .command(&self.setup.binary, &next.home, &resumed)
+                .command(&self.setup.binary, &next.account.home, &resumed)
             {
-                Ok(command) => break Some((next.id.clone(), command)),
+                Ok(command) => break Some((next, command)),
                 Err(error) => {
                     self.store.log(
                         now,
-                        &format!("switch-skipped account={} reason=cannot-start", next.id),
+                        &format!(
+                            "switch-skipped account={} reason=cannot-start",
+                            next.account.id
+                        ),
                     );
                     // The host can keep this text too, so only the log names the account.
                     eprintln!("harness-switch: cannot move to another account: {error}");
                 }
             }
         };
-        let Some((next_id, command)) = ready else {
+        let Some((next, command)) = ready else {
             self.store.log(now, "no-account-left");
             let free_at = self
                 .store
@@ -1427,6 +1455,7 @@ impl<'a> Supervisor<'a> {
             );
             return None;
         };
+        let next_id = next.account.id.clone();
         self.store.log(
             now,
             &format!(
@@ -1493,6 +1522,7 @@ impl<'a> Supervisor<'a> {
         let continue_line = self.switching.continue_line;
         link.after_setup = Some(continue_line.map_or_else(Vec::new, |line| line(&session)));
         link.input = Some(spawned.stdin);
+        link.start = Some(next.start);
         drop(link);
         shared.changed.notify_all();
 
@@ -1522,18 +1552,14 @@ impl<'a> Supervisor<'a> {
 
     /// The best account this turn has not tried, with its start recorded under the pick lock, so switches and launches
     /// that pick at once see each other.
-    fn reserve(&self, now: i64, model: Option<&str>) -> Option<&'a Account> {
+    fn reserve(&self, now: i64, model: Option<&str>) -> Option<Picked<'a>> {
         let picking = self.sessions.pick(now, self.setup.sticky_seconds);
         let usages = self.store.load_all(&self.setup.accounts);
         let cands = launch::candidates(self.setup, &usages, &picking.census);
         let next = rank::pick(&cands, &self.setup.rules, model, now, &self.tried)?;
-        if let Err(error) = picking.started(next, now) {
-            eprintln!("harness-switch: cannot record the session start: {error}");
-        }
-        self.setup
-            .accounts
-            .iter()
-            .find(|account| &account.id == next)
+        let mut accounts = self.setup.accounts.iter();
+        let account = accounts.find(|account| &account.id == next)?;
+        Some(Picked::new(&picking, account, false, now))
     }
 }
 

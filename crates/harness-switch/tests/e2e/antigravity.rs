@@ -95,6 +95,33 @@ fn launch_refreshes_usage_through_agy_and_starts_on_the_account_with_room() {
     assert!(sandbox.decision_log().contains("pick account=acctB"));
 }
 
+/// `agy` sends the account's sign-in to the address in this variable.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_inherited_cloud_code_address_does_not_reach_an_added_account() {
+    let sandbox = sandbox("agy-route");
+    for args in [
+        &["-p", "hi"] as &[&str],
+        &["usage", "--json"],
+        &["acp", "--gemini-dir", "profile"],
+    ] {
+        let output = sandbox
+            .wrapper(&[])
+            .env("CLOUD_CODE_URL", "http://127.0.0.1:9")
+            .stdin(Stdio::null())
+            .arg("antigravity")
+            .args(args)
+            .output()
+            .expect("run wrapper");
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(
+            sandbox.fake_note("acctA.env"),
+            "DBUS_SESSION_BUS_ADDRESS=disabled:",
+            "{args:?}"
+        );
+    }
+}
+
 const CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
 #[cfg(target_os = "linux")]
 const LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";

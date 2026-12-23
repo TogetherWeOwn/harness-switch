@@ -26,11 +26,12 @@
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
-//! every byte it writes to stdout in `<name>.out`. While `busy`, `exec --json` has named its session and does not end.
+//! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
+//! `exec --json` has named its session and does not end.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
 //! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
-//! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`.
+//! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`, with a line `CLOUD_CODE_URL` when that is set.
 //! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
 //! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
 
@@ -134,7 +135,18 @@ fn put_line(name: &str, dir: &Path, line: &str) {
 
 fn codex_app_server(name: &str, dir: &Path) -> i32 {
     let behavior = behavior_of(name, dir);
-    for line in io::stdin().lock().lines().map_while(Result::ok) {
+    let mut input = io::stdin().lock();
+    let mut raw = Vec::new();
+    while matches!(input.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(format!("{name}.raw")))
+        {
+            let _ = file.write_all(&raw);
+        }
+        let line = String::from_utf8_lossy(&std::mem::take(&mut raw)).into_owned();
+        let line = line.trim_end_matches(['\n', '\r']).to_owned();
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
         match request["method"].as_str() {
@@ -162,6 +174,11 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                 };
                 put_line(name, dir, &answer.to_string());
             }
+            Some("account/rateLimits/read") => put_line(
+                name,
+                dir,
+                &serde_json::json!({"id": request["id"], "result": {"rateLimits": {}}}).to_string(),
+            ),
             Some("turn/start") => {
                 let failure = match behavior.as_str() {
                     "signed-out" => Some((
@@ -828,9 +845,10 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
 /// model has written. All but `ok` read their input to the end first.
 fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
     let bus = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+    let route = env::var_os("CLOUD_CODE_URL").map_or("", |_| "\nCLOUD_CODE_URL");
     let _ = fs::write(
         dir.join(format!("{name}.env")),
-        format!("DBUS_SESSION_BUS_ADDRESS={bus}"),
+        format!("DBUS_SESSION_BUS_ADDRESS={bus}{route}"),
     );
     let behavior = behavior_of(name, dir);
     // agy reads its log flag before the subcommand only.
