@@ -369,6 +369,7 @@ fn classify_acp(line: &[u8]) -> Signal {
         refused: error.is_some(),
         ends_turn: result.is_some_and(|result| string_field(result, "stopReason").is_some()),
         left_out: Vec::new(),
+        usage: None,
     }
 }
 
@@ -834,6 +835,7 @@ mod tests {
                 refused: true,
                 ends_turn: false,
                 left_out: Vec::new(),
+                usage: None,
             }
         );
         let said = RESULT_PROSE.replace(
@@ -1089,6 +1091,7 @@ mod tests {
             refused,
             ends_turn,
             left_out: Vec::new(),
+            usage: None,
         };
         assert_eq!(
             classify(

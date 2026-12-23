@@ -19,6 +19,7 @@
 //! limit once SIGTERM comes. Every behavior refuses a control request or ACP method named
 //! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
+//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
@@ -180,6 +181,11 @@ fn codex_exec_json(name: &str, dir: &Path) -> i32 {
     0
 }
 
+fn usage_answer(name: &str, dir: &Path, subtype: &str) -> Option<String> {
+    let line = fs::read_to_string(dir.join(format!("{name}.usage"))).ok();
+    line.filter(|_| subtype == "get_usage")
+}
+
 fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
     let session = flag_value(args, "--session-id")
         .or_else(|| flag_value(args, "--resume"))
@@ -226,9 +232,11 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 }
                 _ => {}
             }
-            let answer = serde_json::json!({"type": "control_response", "response": response});
+            let answer = usage_answer(name, dir, subtype).unwrap_or_else(|| {
+                serde_json::json!({"type": "control_response", "response": response}).to_string()
+            });
             for _ in 0..copies {
-                emit(&answer.to_string());
+                emit(&answer);
             }
         } else if line.contains(r#""type":"user""#) {
             copies = 1;
@@ -266,7 +274,9 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     let next = serde_json::from_str::<serde_json::Value>(&next).unwrap_or_default();
                     let receipt = serde_json::json!({"type": "control_response", "response": {
                         "subtype": "success", "request_id": next["request_id"], "response": {}}});
-                    let receipt = receipt.to_string();
+                    let subtype = next["request"]["subtype"].as_str().unwrap_or_default();
+                    let receipt =
+                        usage_answer(name, dir, subtype).unwrap_or_else(|| receipt.to_string());
                     let mut lines = vec![REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT];
                     lines.insert(if behavior == "confirming" { 0 } else { 3 }, &receipt);
                     for line in lines {

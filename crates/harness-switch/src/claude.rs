@@ -10,6 +10,7 @@ use serde_json::value::RawValue;
 
 use crate::adapter::{Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching, named_model};
 use crate::clock::{self, MONTHS};
+use crate::plan_usage;
 use crate::proc;
 use crate::rank;
 use crate::rewrite::{
@@ -498,6 +499,15 @@ struct WindowInfo {
     status: Option<String>,
 }
 
+/// An event does not name the model whose weekly window `seven_day_overage_included` is. `get_usage` does, and Fable is
+/// the only one it lists there.
+fn stored_name(event_name: &str) -> &str {
+    match event_name {
+        "seven_day_overage_included" => "seven_day_fable",
+        name => name,
+    }
+}
+
 fn is_rejected(status: &Option<String>) -> bool {
     status.as_deref() == Some("rejected")
 }
@@ -516,7 +526,7 @@ impl RateLimitInfo {
             .filter_map(|(name, info)| {
                 let window =
                     window_of(info.utilization, info.resets_at, is_rejected(&info.status))?;
-                Some((name.clone(), window))
+                Some((stored_name(name).to_owned(), window))
             })
             .collect();
         if windows.is_empty()
@@ -524,7 +534,7 @@ impl RateLimitInfo {
             && let Some(window) =
                 window_of(self.utilization, self.resets_at, is_rejected(&self.status))
         {
-            windows.insert(name.clone(), window);
+            windows.insert(stored_name(name).to_owned(), window);
         }
         windows
     }
@@ -636,15 +646,17 @@ fn classify(line: &[u8]) -> Signal {
         "control_response" => parsed
             .response
             .and_then(|response| {
-                let servers = response
-                    .response
-                    .and_then(|body| serde_json::from_str::<McpServers>(body.get()).ok());
+                let body = response.response;
+                let usage = body.as_deref().and_then(plan_usage::reading);
+                let servers =
+                    body.and_then(|body| serde_json::from_str::<McpServers>(body.get()).ok());
                 Some(Signal::Response {
                     id: response.request_id?,
                     session: None,
                     refused: response.subtype.as_deref() == Some("error"),
                     ends_turn: false,
                     left_out: servers.map(McpServers::left_out).unwrap_or_default(),
+                    usage,
                 })
             })
             .unwrap_or(Signal::Pass),
@@ -690,6 +702,7 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
                 | Signal::Rejected(_)
                 | Signal::LimitReached { .. }
                 | Signal::ModelLimitReached { .. }
+                | Signal::Response { usage: Some(_), .. }
         )
     {
         return None;
@@ -718,6 +731,10 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
             let shown = view.own.blocked_until.or_else(free_at);
             retime(&mut line, field(root, "result")?, shown, &view);
         }
+        Some("control_response") => {
+            let body = field(root, "response").and_then(|r| field(r, "response"))?;
+            plan_usage::pool(&mut line, body, &view);
+        }
         _ => {}
     }
     line.finish()
@@ -729,7 +746,7 @@ fn pool_info(line: &mut Line, info: &RawValue, view: &View) {
             if let Some(until) = view.pool.all_out_until {
                 line.set_integer(field(part, "resetsAt"), until);
             }
-        } else if let Some(pooled) = view.pool.windows.get(name) {
+        } else if let Some(pooled) = view.pool.windows.get(stored_name(name)) {
             line.set_fraction(field(part, "utilization"), pooled.used);
             line.set_integer(field(part, "resetsAt"), pooled.resets_at);
         }
@@ -946,6 +963,7 @@ mod tests {
             refused,
             ends_turn: false,
             left_out: Vec::new(),
+            usage: None,
         };
         assert_eq!(
             classify(INITIALIZE_RESPONSE.as_bytes()),

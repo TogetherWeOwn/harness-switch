@@ -19,6 +19,7 @@ pub(crate) mod launch;
 pub(crate) mod machine;
 pub(crate) mod observe;
 pub mod paths;
+mod plan_usage;
 pub(crate) mod private;
 pub(crate) mod proc;
 pub(crate) mod rank;
