@@ -1305,6 +1305,19 @@ fn rate_limit_events_show_the_pool_across_accounts() {
     assert_eq!(sandbox.usage_of("acctA").windows["five_hour"].used, 0.2);
 }
 
+#[test]
+fn a_session_that_never_hits_a_limit_is_forwarded_untouched() {
+    let sandbox = Sandbox::new("no-limit");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    let (lines, status) = host.finish();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(count_type(&lines, "control_response"), 1);
+    assert_eq!(result_text(&lines), "ok from acctA");
+    assert!(sandbox.fake_note("acctB.args").is_empty());
+}
+
 /// What a print run without `--input-format stream-json` prints, and its exit code.
 fn print_run(sandbox: &Sandbox) -> (Vec<String>, Option<i32>) {
     let mut command = sandbox.wrapper(&[]);
@@ -1352,19 +1365,6 @@ fn a_print_run_that_hits_the_limit_ends_with_it_and_the_next_one_uses_another_ac
 
     let (lines, _) = print_run(&sandbox);
     assert_eq!(result_text(&lines), "ok from acctB");
-}
-
-#[test]
-fn a_session_that_never_hits_a_limit_is_forwarded_untouched() {
-    let sandbox = Sandbox::new("no-limit");
-    sandbox.write_config(&["acctA", "acctB"]);
-    let mut host = start(&sandbox);
-    host.read_until_type("result");
-    let (lines, status) = host.finish();
-    assert_eq!(status.code(), Some(0));
-    assert_eq!(count_type(&lines, "control_response"), 1);
-    assert_eq!(result_text(&lines), "ok from acctA");
-    assert!(sandbox.fake_note("acctB.args").is_empty());
 }
 
 #[test]
