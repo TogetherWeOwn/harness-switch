@@ -254,8 +254,7 @@ fn moves(args: &[OsString]) -> bool {
 }
 
 fn prompts(args: &[OsString]) -> Option<IsPrompt> {
-    let on_stdin = flag_value(args, "--input-format") == Some(OsStr::new("stream-json"));
-    on_stdin.then_some(|line| replay(line) == Replay::Turn)
+    is_stream_json(args, "--input-format").then_some(|line| replay(line) == Replay::Turn)
 }
 
 /// Where the host's start cut the conversation. A move carries on from its end instead.
