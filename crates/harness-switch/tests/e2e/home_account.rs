@@ -150,6 +150,15 @@ impl Resume {
             .iter()
             .any(|arg| *arg == "--json" || arg.ends_with("json"))
     }
+
+    /// The ways its CLI fails without a sign-in, or for want of a network. The text output has them all as `failing`.
+    fn sign_in_failures(&self) -> &'static [&'static str] {
+        match self.cli {
+            _ if !self.printed_as_json() => &[],
+            "claude" => &["signed-out", "revoked", "unauthorized"],
+            _ => &["signed-out", "revoked", "offline"],
+        }
+    }
 }
 
 struct Chat {
@@ -220,7 +229,7 @@ impl Chat {
 
     fn notes(&self) -> [(&'static str, PathBuf); 3] {
         ["acctA", "acctB", "acctC"]
-            .map(|name| (name, self.sandbox.fake_dir.join(format!("{name}.args"))))
+            .map(|name| (name, self.sandbox.fake_dir.join(format!("{name}.ran"))))
     }
 
     /// The account a start with `session` runs on.
@@ -288,6 +297,7 @@ fn an_account_that_cannot_serve_an_idle_chat_releases_it_and_the_next_one_become
             ("blocked", "", "account-spent"),
             ("full", "", "account-spent"),
             ("disabled", "", "account-disabled"),
+            ("signed-out", "", "account-signed-out"),
             ("ended", ended, "account-ended"),
             ("ended-cordoned", ended_and_cordoned, "account-ended"),
         ] {
@@ -301,6 +311,7 @@ fn an_account_that_cannot_serve_an_idle_chat_releases_it_and_the_next_one_become
                 }
                 "full" => chat.uses("acctA", 1.0, 6 * DAY),
                 "disabled" => assert!(!store.set_disabled_by_user(&a, true).expect("disable")),
+                "signed-out" => sign_out(&chat, "acctA"),
                 _ => {}
             }
             assert_eq!(chat.resumes_on(), "acctB", "{} {why}", resume.name);
@@ -394,6 +405,12 @@ fn a_is_out(resume: &'static Resume, test: &str) -> Chat {
     chat
 }
 
+fn sign_out(chat: &Chat, account: &str) {
+    let store = chat.sandbox.store();
+    let marked = store.sign_out(&AccountId::new(account), clock::now());
+    assert!(marked.expect("sign out"));
+}
+
 /// `acctA` has room again. A new chat would still start on `acctB`.
 fn a_reopens(chat: &Chat) {
     let a = AccountId::new("acctA");
@@ -415,35 +432,130 @@ fn a_start_that_fails_on_another_account_leaves_the_chat_at_home() {
         if resume.printed_as_json() {
             failures.extend(["limited", "silent"]);
         }
-        if resume.name == CLAUDE_STREAM.name {
-            failures.push("signed-out");
-        }
+        failures.extend(resume.sign_in_failures());
         for failure in failures {
-            let case = format!("{} {failure}", resume.name);
-            let chat = a_is_out(resume, &format!("home-{failure}"));
-            chat.sandbox.set_behavior("acctB", failure);
-            if failure == "signed-out" {
-                chat.sandbox
-                    .set_script("acctB", &SIGNED_OUT.map(str::to_owned));
-            }
-            for _ in 0..2 {
-                let _ = std::fs::remove_file(chat.sandbox.store().file(&AccountId::new("acctB")));
-                assert_eq!(chat.resumes_on(), "acctB", "{case}");
+            for a_is in ["full", "signed-out"] {
+                let case = format!("{} {failure}, acctA is {a_is}", resume.name);
+                let chat = Chat::on_a(resume, &format!("home-{failure}"), 5 * HOUR, "");
+                match a_is {
+                    "full" => chat.uses("acctA", 1.0, 6 * DAY),
+                    _ => sign_out(&chat, "acctA"),
+                }
+                chat.sandbox.set_behavior("acctB", failure);
+                for _ in 0..2 {
+                    let b = chat.sandbox.store().file(&AccountId::new("acctB"));
+                    let _ = std::fs::remove_file(b);
+                    chat.uses("acctB", 0.1, 2 * DAY);
+                    assert_eq!(chat.resumes_on(), "acctB", "{case}");
+                    assert_eq!(chat.home(), "acctA", "{case}");
+                }
+
+                a_reopens(&chat);
+                assert_eq!(chat.resumes_on(), "acctA", "{case}");
                 assert_eq!(chat.home(), "acctA", "{case}");
             }
-
-            a_reopens(&chat);
-            assert_eq!(chat.resumes_on(), "acctA", "{case}");
-            assert_eq!(chat.home(), "acctA", "{case}");
         }
     }
 }
 
-/// How Claude Code tells of a missing sign-in: an assistant line of its own and a result that is an error.
-const SIGNED_OUT: [&str; 2] = [
-    r#"{"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Not logged in · Please run /login"}]},"error":"authentication_failed","is_api_error_message":true}"#,
-    r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}"#,
-];
+/// Nothing but a sign-in brings `acctA` back, and `acctB` is full. A start on either only shows a message.
+#[test]
+fn a_chat_whose_home_is_signed_out_starts_there_until_another_account_answers() {
+    for resume in resumes() {
+        let chat = Chat::on_a(resume, "home-signed-out", 5 * HOUR, "");
+        sign_out(&chat, "acctA");
+        chat.sandbox.set_behavior("acctA", "signed-out");
+        chat.sandbox.set_behavior("acctB", "limited");
+        for _ in 0..2 {
+            chat.uses("acctB", 1.0, HOUR);
+            assert_eq!(chat.resumes_on(), "acctA", "{}", resume.name);
+            assert_eq!(chat.home(), "acctA", "{}", resume.name);
+        }
+        let log = chat.sandbox.decision_log();
+        let why = |line: &str| {
+            line.contains("pick account=acctA reason=account-signed-out ")
+                && line.contains(" signed-out-since=")
+        };
+        assert_eq!(log.lines().filter(|line| why(line)).count(), 2, "{log}");
+        chat.uses("acctB", 1.0, HOUR);
+        assert_eq!(chat.new_chat_starts_on(), "acctB", "{}", resume.name);
+
+        let store = chat.sandbox.store();
+        std::fs::remove_file(store.file(&AccountId::new("acctB"))).expect("forget the limit");
+        chat.uses("acctB", 0.1, 2 * DAY);
+        chat.sandbox.set_behavior("acctB", "ok");
+        assert_eq!(chat.resumes_on(), "acctB", "{}", resume.name);
+        assert_eq!(chat.home(), "acctB", "{}", resume.name);
+    }
+}
+
+/// At 95 percent an account takes no new session while another one has room. A chat that lives there goes on.
+#[test]
+fn a_chat_idle_for_over_an_hour_returns_to_an_account_at_95_percent() {
+    for resume in resumes() {
+        let chat = Chat::on_a(resume, "home-95", HOUR + 60, "");
+        let a_and_b_have_room = || {
+            for account in ["acctA", "acctB"] {
+                let file = chat.sandbox.store().file(&AccountId::new(account));
+                let _ = std::fs::remove_file(file);
+            }
+            // `acctA` would come first by its deadline.
+            let (soon, later) = (clock::now() + 4 * HOUR, clock::now() + DAY);
+            let windows = [("five_hour", 0.95, soon), ("seven_day", 0.95, later)];
+            chat.sandbox.seed("acctA", &windows, None);
+            chat.uses("acctB", 0.1, 2 * DAY);
+        };
+        let resumes_after_over_an_hour = || {
+            chat.last_ran_on(&chat.home(), HOUR + 60);
+            chat.resumes_on()
+        };
+        a_and_b_have_room();
+        assert_eq!(chat.new_chat_starts_on(), "acctB", "{}", resume.name);
+        assert_eq!(resumes_after_over_an_hour(), "acctA", "{}", resume.name);
+
+        chat.uses("acctA", 1.0, 6 * DAY);
+        chat.sandbox.set_behavior("acctB", "failing");
+        assert_eq!(resumes_after_over_an_hour(), "acctB", "{}", resume.name);
+        chat.sandbox.set_behavior("acctB", "ok");
+        a_and_b_have_room();
+        assert_eq!(resumes_after_over_an_hour(), "acctA", "{}", resume.name);
+
+        chat.uses("acctA", 1.0, 6 * DAY);
+        assert_eq!(resumes_after_over_an_hour(), "acctB", "{}", resume.name);
+        a_and_b_have_room();
+        assert_eq!(resumes_after_over_an_hour(), "acctB", "{}", resume.name);
+    }
+}
+
+/// Of the CLIs whose start names the chat, only Claude Code's stream can move while it runs.
+#[test]
+fn a_chat_that_has_to_move_while_it_runs_changes_its_home_once_the_next_account_answers() {
+    for leaves in ["limited", "signed-out", "revoked"] {
+        for (next, home) in [
+            ("ok", "acctB"),
+            ("limited", "acctA"),
+            ("signed-out", "acctA"),
+            ("revoked", "acctA"),
+            ("unauthorized", "acctA"),
+            ("failing", "acctA"),
+            ("silent", "acctA"),
+        ] {
+            let case = format!("{leaves}, then {next}");
+            let chat = Chat::on_a(&CLAUDE_STREAM, "home-in-run", 5 * HOUR, "");
+            chat.sandbox.set_behavior("acctA", leaves);
+            chat.sandbox.set_behavior("acctB", next);
+            let output = chat.begin(SESSION).wait_with_output().expect("output");
+            let ran = chat.notes().map(|(_, note)| note.exists());
+            assert_eq!(ran, [true, true, false], "{case}: {output:?}");
+            assert_eq!(chat.home(), home, "{case}");
+
+            chat.sandbox.set_behavior("acctA", "ok");
+            chat.sandbox.set_behavior("acctB", "ok");
+            a_reopens(&chat);
+            assert_eq!(chat.resumes_on(), home, "{case}");
+        }
+    }
+}
 
 #[test]
 fn a_cli_that_cannot_be_started_moves_no_chat_and_records_no_new_one() {

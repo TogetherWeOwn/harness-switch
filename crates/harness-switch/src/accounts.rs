@@ -151,8 +151,8 @@ pub fn add(adapter: &Adapter, paths: &Paths, binary: &Path, name: &str) -> Resul
     Ok(proc::exit_code(status))
 }
 
-/// One line per account: `<name>\t<home>`, then `\tdisabled` when the user took it out with `account disable`,
-/// `\tprovider-disabled` when its provider did, or both, comma-separated.
+/// One line per account: `<name>\t<home>`, then after a tab, comma-separated, `disabled` when the user took it out with
+/// `account disable`, `provider-disabled` when its provider did and `signed-out` when its sign-in is gone.
 pub fn list(setup: &CliSetup, store: &Store) -> String {
     setup
         .accounts
@@ -162,6 +162,7 @@ pub fn list(setup: &CliSetup, store: &Store) -> String {
             let flags: Vec<_> = [
                 (usage.disabled_by_user, "disabled"),
                 (usage.disabled_at.is_some(), "provider-disabled"),
+                (usage.signed_out_at.is_some(), "signed-out"),
             ]
             .into_iter()
             .filter_map(|(on, flag)| on.then_some(flag))

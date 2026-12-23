@@ -1,8 +1,8 @@
 //! Which account a session should start on. Pure: no I/O.
 //!
-//! Every strategy first leaves out accounts that are blocked, disabled, cordoned or already tried, then orders the rest
-//! by `priority` (lowest first), by whether the account still has room for a new session, by whether a burst of sessions
-//! just started there, and only then by the strategy's own key.
+//! Every strategy first leaves out accounts that are blocked, disabled, signed out, cordoned or already tried, then orders the
+//! rest by `priority` (lowest first), by whether the account still has room for a new session, by whether a burst of
+//! sessions just started there, and only then by the strategy's own key.
 
 use serde::{Deserialize, Serialize};
 
@@ -117,10 +117,13 @@ fn live<'u>(
 }
 
 fn is_out(usage: &Usage, now: i64) -> bool {
-    usage.disabled() || usage.blocked_until.is_some_and(|until| until > now)
+    usage.disabled()
+        || usage.signed_out_at.is_some()
+        || usage.blocked_until.is_some_and(|until| until > now)
 }
 
-/// Remaining fraction of the tightest window that limits `model`, or `None` while the account is blocked or disabled.
+/// Remaining fraction of the tightest window that limits `model`, or `None` while the account is blocked, disabled or
+/// signed out.
 pub fn headroom(usage: &Usage, model: Option<&str>, now: i64) -> Option<f64> {
     if is_out(usage, now) {
         return None;
@@ -220,7 +223,8 @@ pub fn free_at(usage: &Usage, model: Option<&str>, now: i64) -> Option<i64> {
     block.max(full)
 }
 
-/// When no account a new session may use has room: the one that frees up first, and when. Ties go by config order.
+/// When no account a new session may use has room: the one that frees up first, and when. Ties go by config order. A
+/// signed-out one comes last, so its CLI's own error shows only when no account is signed in.
 pub fn soonest_free(
     cands: &[Candidate<'_>],
     model: Option<&str>,
@@ -231,11 +235,11 @@ pub fn soonest_free(
         .enumerate()
         .filter(|(_, cand)| takes_new_sessions(cand, now))
         .map(|(index, cand)| (index, free_at(cand.usage, model, now).unwrap_or(now)))
-        .min_by_key(|&(index, at)| (at, index))
+        .min_by_key(|&(index, at)| (cands[index].usage.signed_out_at.is_some(), at, index))
 }
 
-/// Indices of the accounts a new session may start on, best first. Blocked, disabled, cordoned and ended accounts are
-/// left out.
+/// Indices of the accounts a new session may start on, best first. Blocked, disabled, signed-out, cordoned and ended
+/// accounts are left out.
 pub fn order(cands: &[Candidate<'_>], rules: &Rules, model: Option<&str>, now: i64) -> Vec<usize> {
     let mut ranked: Vec<(usize, f64)> = cands
         .iter()

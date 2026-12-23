@@ -9,6 +9,9 @@ use crate::launch;
 use crate::rewrite::View;
 use crate::usage::{self, AccountId, Unpaid, Usage, UsageUpdate};
 
+/// An account without a network fails every start, and must not be checked before each.
+const DOUBT_AFTER: i64 = 60;
+
 /// Per-account usage files plus the decision log for one CLI.
 ///
 /// Each account has its own file, so concurrent wrappers never write the same path for different accounts.
@@ -67,7 +70,25 @@ impl Store {
     }
 
     pub fn update(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
-        self.change(id, |usage| usage::apply(usage, update, now))
+        self.change_signed_in(id, now, |usage| usage::apply(usage, update, now))
+    }
+
+    /// A change that takes the mark off a signed-out account, which the log tells.
+    fn change_signed_in(
+        &self,
+        id: &AccountId,
+        now: i64,
+        edit: impl FnOnce(Usage) -> Usage,
+    ) -> io::Result<()> {
+        let mut was_signed_out = false;
+        self.change(id, |usage| {
+            was_signed_out = usage.signed_out_at.is_some();
+            edit(usage)
+        })?;
+        if was_signed_out {
+            self.log(now, &format!("signed-in account={id}"));
+        }
+        Ok(())
     }
 
     pub fn replace(
@@ -77,7 +98,7 @@ impl Store {
         confirmed_usable: bool,
         now: i64,
     ) -> io::Result<()> {
-        self.change(id, |usage| {
+        self.change_signed_in(id, now, |usage| {
             usage::replace(usage, full, confirmed_usable, now)
         })
     }
@@ -91,9 +112,56 @@ impl Store {
         })
     }
 
+    /// As [`Self::expire`], at most once in [`DOUBT_AFTER`] seconds. Only an earlier doubt counts, because a sign-in can be
+    /// lost right after a reading. A signed-out account is not in doubt.
+    pub fn doubt(&self, id: &AccountId, now: i64) -> io::Result<()> {
+        self.change(id, |usage| {
+            let just_doubted = usage.doubted_at.is_some_and(|at| now - at < DOUBT_AFTER);
+            if just_doubted || usage.signed_out_at.is_some() {
+                return usage;
+            }
+            Usage {
+                doubted_at: Some(now),
+                updated_at: 0,
+                ..usage
+            }
+        })
+    }
+
+    /// Notes that a check of the account told nothing new, so the next one waits as after a reading.
+    pub fn checked(&self, id: &AccountId, now: i64) -> io::Result<()> {
+        self.change(id, |usage| Usage {
+            updated_at: now,
+            ..usage
+        })
+    }
+
+    /// Returns whether the account counted as signed in before.
+    pub fn sign_out(&self, id: &AccountId, now: i64) -> io::Result<bool> {
+        let mut was_signed_in = false;
+        self.change(id, |usage| {
+            was_signed_in = usage.signed_out_at.is_none();
+            Usage {
+                signed_out_at: usage.signed_out_at.or(Some(now)),
+                updated_at: now,
+                ..usage
+            }
+        })?;
+        Ok(was_signed_in)
+    }
+
+    /// As [`Self::expire`], for an account that is signed in for all anyone knows.
+    pub fn sign_in(&self, id: &AccountId, now: i64) -> io::Result<()> {
+        self.change_signed_in(id, now, |usage| Usage {
+            signed_out_at: None,
+            updated_at: 0,
+            ..usage
+        })
+    }
+
     /// As [`Self::update`], for an answer about usage. An unpaid account may give one too, so it stays unpaid.
     pub fn update_answered(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
-        self.change(id, |usage| match usage.unpaid {
+        self.change_signed_in(id, now, |usage| match usage.unpaid {
             None => usage::apply(usage, update, now),
             unpaid => Usage {
                 blocked_until: usage.blocked_until,
@@ -276,6 +344,8 @@ mod tests {
                 windows: limit.windows,
                 blocked_until: limit.blocked_until,
                 disabled_at: Some(10),
+                signed_out_at: None,
+                doubted_at: None,
                 unpaid: None,
                 updated_at: 0,
                 disabled_by_user: true,
@@ -333,6 +403,50 @@ mod tests {
             text,
             "1970-01-01T00:00:00Z pick account=a headroom=1.00\n1970-01-01T00:00:00Z no-account-left\n"
         );
+    }
+
+    #[test]
+    fn a_signed_out_account_keeps_its_first_time_until_a_reading_or_a_sign_in() {
+        let dir = std::env::temp_dir().join(format!("hs-store-signed-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (store, a) = (Store::new(&dir, "claude"), AccountId::new("a"));
+        let since = || store.load(&a).signed_out_at;
+        assert!(store.sign_out(&a, 10).expect("sign out"));
+        assert!(!store.sign_out(&a, 20).expect("again"));
+        store.checked(&a, 30).expect("check");
+        assert_eq!((since(), store.load(&a).updated_at), (Some(10), 30));
+        store
+            .update(&a, UsageUpdate::default(), 40)
+            .expect("reading");
+        assert_eq!(since(), None);
+        store.sign_out(&a, 50).expect("sign out");
+        store.sign_in(&a, 60).expect("sign in");
+        assert_eq!((since(), store.load(&a).updated_at), (None, 0));
+        let log = fs::read_to_string(dir.join("claude.log")).expect("log");
+        assert_eq!(log.matches("signed-in account=a").count(), 2, "{log}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_doubt_leads_to_one_check_a_minute_whatever_the_check_says() {
+        let dir = std::env::temp_dir().join(format!("hs-store-doubt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (store, a) = (Store::new(&dir, "antigravity"), AccountId::new("a"));
+        let doubt = |now| {
+            store.doubt(&a, now).expect("doubt");
+            store.load(&a).updated_at
+        };
+        let read = |now| store.update(&a, UsageUpdate::default(), now).expect("read");
+        read(100);
+        assert_eq!(doubt(105), 0);
+        read(106);
+        assert_eq!(doubt(164), 106);
+        store.checked(&a, 164).expect("check");
+        assert_eq!(doubt(165), 0);
+
+        store.sign_out(&a, 166).expect("sign out");
+        assert_eq!(doubt(1_000), 166);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

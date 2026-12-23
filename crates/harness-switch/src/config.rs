@@ -243,7 +243,7 @@ pub fn resolve(
             .unwrap_or(defaults.storm_starts_per_minute),
         // Only a CLI whose own sessions report usage and stay on their account can show that a primed window started.
         prime_idle_windows: adapter.switching.is_some()
-            && adapter.usage_args.is_none()
+            && !adapter.check.reports_usage
             && section
                 .and_then(|s| s.prime_idle_windows)
                 .unwrap_or(defaults.prime_idle_windows),

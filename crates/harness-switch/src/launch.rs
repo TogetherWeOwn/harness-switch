@@ -157,6 +157,7 @@ fn choose<'a>(
             None => "account-gone",
             Some(index) if usages[index].1.disabled() => "account-disabled",
             Some(index) if rank::ended(setup.accounts[index].ends_at, now) => "account-ended",
+            Some(index) if usages[index].1.signed_out_at.is_some() => "account-signed-out",
             Some(index) if !rank::can_continue(&usages[index].1, model, now) => "account-spent",
             Some(index) => {
                 let account = &setup.accounts[index];
@@ -205,14 +206,14 @@ fn choose<'a>(
             });
         }
     }
-    // With no account free, a start only makes the CLI show its own limit message. That is no reason to move a session, so
-    // it starts at home. A new one starts on the account that frees up first.
-    let (id, free_at) = match best {
+    // With no account free, a start only makes the CLI show its own limit or sign-in message. That is no reason to move a
+    // session, so it starts at home. A new one starts on the account that frees up first.
+    let (id, why) = match best {
         Some(id) => (id, String::new()),
         None => {
             store.log(now, "no-account-left");
             let home = binding
-                .filter(|_| reason == "account-spent")
+                .filter(|_| ["account-spent", "account-signed-out"].contains(&reason))
                 .and_then(|home| cands.iter().position(|cand| cand.id == &home.account));
             let (index, at) = match home {
                 Some(index) => (
@@ -221,17 +222,18 @@ fn choose<'a>(
                 ),
                 None => rank::soonest_free(&cands, model, now)?,
             };
-            (
-                cands[index].id.clone(),
-                format!(" free-at={}", clock::rfc3339(at)),
-            )
+            let why = match cands[index].usage.signed_out_at {
+                Some(since) => format!(" signed-out-since={}", clock::rfc3339(since)),
+                None => format!(" free-at={}", clock::rfc3339(at)),
+            };
+            (cands[index].id.clone(), why)
         }
     };
     let account = setup.accounts.iter().find(|account| account.id == id)?;
     store.log(
         now,
         &format!(
-            "pick account={} reason={reason} strategy={} session={label} {}{free_at}",
+            "pick account={} reason={reason} strategy={} session={label} {}{why}",
             account.id,
             setup.rules.strategy.name(),
             facts(setup, &usages, &account.id, model, now),

@@ -447,7 +447,7 @@ fn a_failed_check_after_a_sign_in_while_disabled_keeps_the_limit_and_is_not_repe
     let sandbox = signed_in_pair("agy-add-enable-failed");
     sandbox.seed("acctA", &[], Some(FAR_RESET));
     run(&sandbox, &["account", "disable", "antigravity", "acctA"]);
-    sandbox.set_behavior("acctA", "signed-out");
+    sandbox.set_behavior("acctA", "offline");
     run(&sandbox, &["account", "add", "antigravity", "acctA"]);
     run(&sandbox, &["account", "enable", "antigravity", "acctA"]);
 
@@ -465,7 +465,7 @@ fn a_failed_check_after_a_sign_in_while_disabled_keeps_the_limit_and_is_not_repe
 fn a_failed_check_with_no_known_limit_leaves_the_last_reading_until_the_next_check() {
     let sandbox = signed_in_pair("agy-add-enable-failed-open");
     run(&sandbox, &["account", "disable", "antigravity", "acctA"]);
-    sandbox.set_behavior("acctA", "signed-out");
+    sandbox.set_behavior("acctA", "offline");
     run(&sandbox, &["account", "add", "antigravity", "acctA"]);
     run(&sandbox, &["account", "enable", "antigravity", "acctA"]);
     assert_eq!(start(&sandbox), "acct=acctA");
@@ -1430,10 +1430,11 @@ fn an_earlier_acp_session_changes_its_account_only_with_an_answer_to_its_prompt(
 #[cfg(target_os = "linux")]
 #[test]
 fn an_acp_session_that_only_opens_on_another_account_stays_at_home() {
-    let signed_out = ["1 ok", "2 Authentication required"];
+    let lost_later = ["1 ok", "2 Authentication required"];
     for (case, prompts, script, home) in [
         ("no prompt", false, None, "acctA"),
-        ("signed out", true, Some(&signed_out), "acctA"),
+        ("signed out from the start", true, None, "acctA"),
+        ("signed out later", true, Some(&lost_later), "acctA"),
         ("an answer", true, None, "acctB"),
     ] {
         let sandbox = sandbox("agy-acp-away");
@@ -1451,6 +1452,9 @@ fn an_acp_session_that_only_opens_on_another_account_stays_at_home() {
         sandbox.seed("acctA", &[], Some(FAR_RESET));
         if let Some(lines) = script {
             self::script(&sandbox, "acctB", lines);
+        }
+        if case == "signed out from the start" {
+            sandbox.set_behavior("acctB", "signed-out");
         }
         let mut command = sandbox.wrapper(&[]);
         command.args(["agy", "acp"]);

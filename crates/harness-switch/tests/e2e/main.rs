@@ -6,5 +6,6 @@ mod home_account;
 mod isolation;
 mod passthrough;
 mod sandbox;
+mod signed_out;
 mod starts;
 mod supervised;

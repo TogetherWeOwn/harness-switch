@@ -316,6 +316,40 @@ fn of_the_starts_at_one_moment_one_tests_an_unpaid_account_and_moves_once() {
     assert!(until > harness_switch::clock::now() + 7_100, "{until}");
 }
 
+#[test]
+fn a_usage_answer_brings_a_signed_out_account_back_and_leaves_an_unpaid_one_waiting() {
+    let sandbox = Sandbox::new("usage-answer-signed-out");
+    sandbox.write_config(&["acctA"]);
+    let (id, now) = (AccountId::new("acctA"), harness_switch::clock::now());
+    let until = sandbox.store().unpaid(&id, now).expect("unpaid");
+    sandbox.store().sign_out(&id, now).expect("sign out");
+    let unpaid = sandbox.usage_of("acctA").unpaid;
+    assert!(unpaid.is_some());
+    std::fs::write(sandbox.fake_dir.join("acctA.usage"), USAGE).expect("usage");
+    usage_on(&sandbox, "acctA");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(usage.signed_out_at, None);
+    assert_eq!((usage.unpaid, usage.blocked_until), (unpaid, Some(until)));
+    let log = sandbox.decision_log();
+    assert_eq!(log.matches(" signed-in account=acctA").count(), 1, "{log}");
+}
+
+/// An unpaid account that is also signed out waits on after the sign-in, and one start tests it then.
+#[test]
+fn a_new_sign_in_leaves_the_wait_of_an_unpaid_account_as_it_was() {
+    let sandbox = after_the_wait("billing-signed-out");
+    let (id, now) = (AccountId::new("acctA"), harness_switch::clock::now());
+    sandbox.store().sign_out(&id, now).expect("sign out");
+    assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+
+    sandbox.store().sign_in(&id, now).expect("sign in");
+    assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+    let log = sandbox.decision_log();
+    assert_eq!(log.matches(" unpaid account=acctA ").count(), 2, "{log}");
+    let unpaid = sandbox.usage_of("acctA").unpaid.expect("still unpaid");
+    assert_eq!(unpaid.wait, 7_200);
+}
+
 /// A 403 for a conversation from another organization has another code. That account can serve other conversations.
 #[test]
 fn only_an_unpaid_error_result_switches_accounts() {

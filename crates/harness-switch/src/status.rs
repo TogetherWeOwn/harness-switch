@@ -51,6 +51,8 @@ pub struct AccountReport {
     pub deadline: Option<String>,
     pub blocked_until: Option<String>,
     pub disabled_since: Option<String>,
+    /// When its CLI was first seen without a sign-in that works: no new or resumed session runs here meanwhile.
+    pub signed_out_since: Option<String>,
     /// Taken out of rotation with `account disable`: no new or resumed session runs here.
     pub disabled: bool,
     /// Sessions seen here within `sticky_seconds`.
@@ -142,6 +144,7 @@ pub fn report(
                 .filter(|&until| until > now)
                 .map(clock::rfc3339),
             disabled_since: usage.disabled_at.map(clock::rfc3339),
+            signed_out_since: usage.signed_out_at.map(clock::rfc3339),
             disabled: usage.disabled_by_user,
             sessions: active.get(id).copied().unwrap_or(0),
             options: options(account),
@@ -268,6 +271,7 @@ pub fn table(report: &Report) -> String {
             match (&account.disabled_since, account.headroom_percent) {
                 (Some(_), _) => "provider-disabled".to_owned(),
                 (None, _) if account.disabled => "disabled".to_owned(),
+                (None, _) if account.signed_out_since.is_some() => "signed out".to_owned(),
                 (None, Some(room)) => format!("{room:.0}%"),
                 (None, None) => "blocked".to_owned(),
             },

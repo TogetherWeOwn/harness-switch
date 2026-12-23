@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::proc::Output;
 use crate::rewrite::LazyView;
 use crate::usage::{UsageUpdate, Window};
 use crate::{antigravity, claude, codex};
@@ -39,6 +40,12 @@ pub enum Signal {
         session: Option<String>,
         request_id: Option<String>,
     },
+    /// The CLI has no sign-in, or one that its provider took back for good.
+    SignedOut {
+        session: Option<String>,
+    },
+    /// The CLI cannot sign in, which can be for want of a network.
+    Unauthenticated,
     SessionId(String),
     /// The answer to a host request.
     Response {
@@ -47,6 +54,8 @@ pub enum Signal {
         session: Option<String>,
         /// Whether the CLI refused the request.
         refused: bool,
+        /// Whether it did so because it cannot sign in, as in [`Signal::Unauthenticated`].
+        unauthenticated: bool,
         /// Whether it says how a turn ended, as only the answer to a prompt does.
         ends_turn: bool,
         /// The MCP servers the CLI would not take, though it took the request.
@@ -240,6 +249,26 @@ pub const UNANSWERED: &str = "harness-switch: the CLI stopped before it answered
 pub const UNSENT: &str =
     "harness-switch: the CLI stopped before it got this request, so this request did not run.";
 
+/// A run of the CLI that asks about an account and starts no session there.
+pub struct Check {
+    pub args: &'static [&'static str],
+    /// What the CLI reads. It gets no more until it has answered, and an empty text means no stdin.
+    pub stdin: &'static str,
+    /// Whether its stdout reports usage, for a CLI whose sessions do not. Such a check runs on every account, any other only
+    /// on one that is signed out.
+    pub reports_usage: bool,
+    /// `None` until the output has the answer.
+    pub sign_in: fn(&Output) -> Option<SignIn>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignIn {
+    Works,
+    Gone,
+    /// The CLI cannot tell, as without a network.
+    Unknown,
+}
+
 /// Tells a prompt from the other lines the host sends on stdin.
 pub type IsPrompt = fn(&[u8]) -> bool;
 
@@ -291,8 +320,7 @@ pub struct Adapter {
     pub rewrite: fn(&[u8], &LazyView) -> Option<Vec<u8>>,
     /// `None` means the CLI only picks its account at launch: its stream is observed, never switched.
     pub switching: Option<Switching>,
-    /// The CLI's own usage command, for a CLI whose sessions do not report usage. Its output goes through `classify`.
-    pub usage_args: Option<&'static [&'static str]>,
+    pub check: Check,
 }
 
 impl Adapter {
