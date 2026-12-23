@@ -499,8 +499,8 @@ fn agy_conversations(home: &Path) -> i32 {
 /// fails, with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
 /// error, such as quota). With `partway` it streams an update before the quota error. `limited` never answers the ids
 /// `open` and `open too`, and fails `session/list` with the quota error too. With a script it shows those lines for a
-/// prompt and stops without an answer; `closing` does so once it has answered the id `open`, and `leaving` once the next
-/// line is there too, which it never looks at. `repeating` shows them for a prompt, and again once the next line is there,
+/// prompt and stops without an answer; `closing` does so once it has answered the id `open` and has the start of the next line,
+/// and `leaving` once the whole line is there, which it never looks at. `repeating` shows them for a prompt, and again once the next line is there,
 /// which it never looks at either. `stuck` answers nothing.
 /// `asking` answers `authenticate` once the host has filled in a form about it, or fails it once the host cancels
 /// either.
@@ -700,6 +700,8 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
         if id == "open" && ["closing", "leaving"].contains(&behavior_of(name, dir).as_str()) {
             if behavior_of(name, dir) == "leaving" {
                 let _ = input.read_line(&mut String::new());
+            } else {
+                let _ = input.read_exact(&mut [0; 9]);
             }
             if let Some(code) = stop() {
                 return code;
@@ -709,6 +711,8 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
     0
 }
 
+/// In print mode `limited` ends with the quota error before the model has written anything, and so does `acting`, which has
+/// worked on the prompt all the same and only notes that in `<account>.acts`. `partway` ends so once the model has written.
 fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
     let bus = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
     let _ = fs::write(
@@ -740,7 +744,10 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
                     r#"{{"event":"init","conversation_id":"{conversation}"}}"#
                 ));
             }
-            if behavior == "limited" {
+            if behavior == "acting" {
+                append(&dir.join(format!("{name}.acts")), "the prompt");
+            }
+            if ["limited", "acting"].contains(&behavior.as_str()) {
                 emit(AGY_RESULT_LIMIT);
                 return 1;
             }
