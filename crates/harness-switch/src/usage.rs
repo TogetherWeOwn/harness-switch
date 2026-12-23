@@ -7,7 +7,8 @@
 //! provider disabled also has `"disabled_at":<when it was seen>`, which only `harness-switch account restore` clears. An
 //! account the user took out of rotation has `"disabled_by_user":true`, which only `harness-switch account enable`
 //! clears. No reading or reset clears either. An account whose sign-in is gone has `"signed_out_at":<when it was seen>`,
-//! which a reading, a check that finds it signed in and `harness-switch account add` clear.
+//! which a reading, a check that finds it signed in and `harness-switch account add` clear. `"doubted_at"` is when a
+//! session last failed without saying whether the sign-in is gone. It only limits how often that leads to a check.
 
 use std::collections::BTreeMap;
 
@@ -65,6 +66,8 @@ pub struct Usage {
     pub disabled_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signed_out_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doubted_at: Option<i64>,
     /// 0 when no reading or check has come in since the account was last signed in.
     pub updated_at: i64,
     /// Set by `account disable`, cleared only by `account enable`. No session starts or resumes here meanwhile.

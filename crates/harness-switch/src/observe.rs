@@ -91,15 +91,10 @@ fn sign_out(store: &Store, account: &Account, now: i64) {
     }
 }
 
-/// A CLI that fails for want of a network does so on every start, and must not be checked before each.
-const DOUBT_AFTER: i64 = 60;
-
-/// Has the next start check the account, unless one just did.
+/// For a session that failed for want of a sign-in or of a network, which its CLI does not tell apart. The next start's
+/// check does.
 pub fn doubt(store: &Store, account: &Account, now: i64) {
-    if now - store.load(&account.id).updated_at < DOUBT_AFTER {
-        return;
-    }
-    if let Err(error) = store.expire(&account.id) {
+    if let Err(error) = store.doubt(&account.id, now) {
         eprintln!("harness-switch: cannot record the failed sign-in: {error}");
     }
 }

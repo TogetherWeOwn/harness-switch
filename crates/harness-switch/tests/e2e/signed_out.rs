@@ -293,6 +293,23 @@ fn a_signed_out_account_is_asked_every_ten_minutes_and_comes_back_by_itself() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_signed_out_antigravity_account_stays_out_while_its_quota_cannot_be_read() {
+    let sandbox = sandbox("antigravity");
+    sandbox.set_behavior("acctA", "signed-out");
+    aged(&sandbox, "acctA", 700);
+    status_of(&sandbox, "acctA");
+    sandbox.set_behavior("acctA", "offline");
+    for _ in 0..2 {
+        aged(&sandbox, "acctA", 700);
+        let account = status_of(&sandbox, "acctA");
+        assert!(account["signed_out_since"].is_string());
+    }
+    run(&sandbox, &["account", "add", "antigravity", "acctA"], "");
+    assert_eq!(status_of(&sandbox, "acctA")["rank"], 1);
+}
+
 #[test]
 fn account_add_brings_a_signed_out_account_back_at_once() {
     for &(cli, args) in STARTS {
