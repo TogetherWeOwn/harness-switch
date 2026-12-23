@@ -82,12 +82,17 @@ fn start(sandbox: &Sandbox, args: &[&str]) -> String {
 
 /// Dates the account's latest reading or check `seconds` back.
 fn aged(sandbox: &Sandbox, account: &str, seconds: i64) {
+    dated(sandbox, account, "updated_at", seconds);
+}
+
+/// Dates `field` of the account's record `seconds` back, if it has a record.
+fn dated(sandbox: &Sandbox, account: &str, field: &str, seconds: i64) {
     let file = sandbox.store().file(&AccountId::new(account));
     let Ok(record) = fs::read(&file) else {
         return;
     };
     let mut record: Value = serde_json::from_slice(&record).expect("json");
-    record["updated_at"] = (harness_switch::clock::now() - seconds).into();
+    record[field] = (harness_switch::clock::now() - seconds).into();
     fs::write(&file, record.to_string()).expect("write record");
 }
 
@@ -186,6 +191,53 @@ fn an_old_reading_of_a_signed_out_antigravity_account_sends_no_session_there() {
             let output = start(&sandbox, args);
             assert!(output.contains("ok from acctB"), "{behavior}: {output}");
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_antigravity_sign_in_lost_right_after_a_reading_costs_one_start() {
+    for (_, args) in STARTS.iter().filter(|(cli, _)| *cli == "antigravity") {
+        for behavior in ["signed-out", "revoked"] {
+            let case = format!("{args:?} {behavior}");
+            let sandbox = sandbox("antigravity");
+            aged(&sandbox, "acctA", 5);
+            sandbox.set_behavior("acctA", behavior);
+            let before = checks(&sandbox, "acctA");
+            let first = start(&sandbox, args);
+            assert!(!first.contains("ok from"), "{case}: {first}");
+            for _ in 0..3 {
+                let output = start(&sandbox, args);
+                assert!(output.contains("ok from acctB"), "{case}: {output}");
+            }
+            assert_eq!(checks(&sandbox, "acctA"), before + 1, "{case}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_offline_antigravity_account_is_checked_once_a_minute_and_stays_in() {
+    for (_, args) in STARTS.iter().filter(|(cli, _)| *cli == "antigravity") {
+        let sandbox = sandbox("antigravity");
+        sandbox.write_raw_config(&format!(
+            "[antigravity]\nbinary = '{}'\ndefault_account = false\nstrategy = 'fill-first'\nstorm_starts_per_minute = 0\n",
+            fake_exe().display()
+        ));
+        aged(&sandbox, "acctA", 5);
+        sandbox.set_behavior("acctA", "offline");
+        let before = checks(&sandbox, "acctA");
+        for minute in 1..=2 {
+            for _ in 0..4 {
+                let output = start(&sandbox, args);
+                assert!(!output.contains("ok from"), "{args:?}: {output}");
+            }
+            assert_eq!(checks(&sandbox, "acctA"), before + minute, "{args:?}");
+            dated(&sandbox, "acctA", "doubted_at", 61);
+        }
+        let account = status_of(&sandbox, "acctA");
+        assert_eq!(account["signed_out_since"], Value::Null, "{args:?}");
+        assert_eq!(account["rank"], 1, "{args:?}");
     }
 }
 
