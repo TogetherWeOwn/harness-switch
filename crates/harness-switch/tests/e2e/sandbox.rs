@@ -194,6 +194,7 @@ impl Sandbox {
             .env_remove("FAKE_CLAUDE_VERSION")
             .env_remove("FAKE_VERSION_GATE")
             .env_remove("CODEX_HOME")
+            .env_remove("CLOUD_CODE_URL")
             .env_remove("FAKE_EXIT")
             .env_remove("FAKE_LOGIN_EXIT")
             .env_remove("FAKE_IGNORE_APP_DATA_DIR")
