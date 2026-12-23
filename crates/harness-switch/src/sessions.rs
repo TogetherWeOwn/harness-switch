@@ -421,9 +421,10 @@ impl Home {
     }
 
     /// The session runs on `account`, which has `served` it or not. That refreshes the home, makes `account` the home of a
-    /// session without one, and moves the session there once `account` has served it. A session that another run has moved
-    /// meanwhile stays where that one took it. A file that cannot be written costs at most a move to another account, so the
-    /// CLI goes on.
+    /// session without one, and moves the session there once `account` has served it. A session that is on a third account by
+    /// now, because another run took it there, stays there. Only the accounts are compared, so one that went to a third account
+    /// and is back on the home known here moves all the same. A file that cannot be written costs at most a move to another
+    /// account, so the CLI goes on.
     pub fn ran_on(&mut self, account: &AccountId, served: bool) {
         if self.is_not(account) && !served {
             return;

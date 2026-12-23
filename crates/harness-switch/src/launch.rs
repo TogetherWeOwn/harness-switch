@@ -343,7 +343,7 @@ pub fn launch(
 }
 
 /// Nothing here reads what the CLI prints. At home the start itself records the session. Away from home its end has to say
-/// whether the account served it, so the wrapper stays for that one start.
+/// whether the account served it, so the wrapper stays for that one start. It stays for one with a private file too.
 fn passthrough(
     adapter: &Adapter,
     setup: &CliSetup,
@@ -386,8 +386,8 @@ fn cannot_start(setup: &CliSetup, error: &io::Error) -> i32 {
     127
 }
 
-/// Runs the CLI as a child and ends as it did. A session `away` from home moves to `account` when the CLI ends well or, if
-/// it `settles`, once it has lasted.
+/// Runs the CLI as a child and ends as it did, for a start `away` from the session's home or one with a private file to
+/// remove. A session `away` from home moves to `account` when the CLI ends well or, if it `settles`, once it has lasted.
 fn run_and_wait(
     command: &mut Command,
     account: &Account,
