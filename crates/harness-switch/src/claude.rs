@@ -648,17 +648,15 @@ fn classify(line: &[u8]) -> Signal {
         "control_response" => parsed
             .response
             .and_then(|response| {
-                let body = response.response;
-                let usage = body.as_deref().and_then(plan_usage::reading);
-                let servers =
-                    body.and_then(|body| serde_json::from_str::<McpServers>(body.get()).ok());
+                let servers = response
+                    .response
+                    .and_then(|body| serde_json::from_str::<McpServers>(body.get()).ok());
                 Some(Signal::Response {
                     id: response.request_id?,
                     session: None,
                     refused: response.subtype.as_deref() == Some("error"),
                     ends_turn: false,
                     left_out: servers.map(McpServers::left_out).unwrap_or_default(),
-                    usage,
                 })
             })
             .unwrap_or(Signal::Pass),
@@ -704,13 +702,18 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
                 | Signal::Rejected(_)
                 | Signal::LimitReached { .. }
                 | Signal::ModelLimitReached { .. }
-                | Signal::Response { usage: Some(_), .. }
+                | Signal::Response { .. }
         )
     {
         return None;
     }
     let mut line = Line::new(bytes)?;
     let root = line.root;
+    if string_field(root, "type").as_deref() == Some("control_response") {
+        let body = field(root, "response").and_then(|r| field(r, "response"))?;
+        plan_usage::pool(&mut line, body, view);
+        return line.finish();
+    }
     let view = view();
     match string_field(root, "type").as_deref() {
         Some("rate_limit_event") => pool_info(&mut line, field(root, "rate_limit_info")?, &view),
@@ -732,10 +735,6 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
             let free_at = || rank::free_at(&view.own, view.model.as_deref(), view.now);
             let shown = view.own.blocked_until.or_else(free_at);
             retime(&mut line, field(root, "result")?, shown, &view);
-        }
-        Some("control_response") => {
-            let body = field(root, "response").and_then(|r| field(r, "response"))?;
-            plan_usage::pool(&mut line, body, &view);
         }
         _ => {}
     }
@@ -965,7 +964,6 @@ mod tests {
             refused,
             ends_turn: false,
             left_out: Vec::new(),
-            usage: None,
         };
         assert_eq!(
             classify(INITIALIZE_RESPONSE.as_bytes()),
@@ -1212,6 +1210,7 @@ mod tests {
                 blocked_until: Some(SHOWN),
                 ..Default::default()
             },
+            alone: false,
             model: None,
             now: NOW,
         }

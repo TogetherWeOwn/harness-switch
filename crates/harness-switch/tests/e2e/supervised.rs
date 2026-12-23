@@ -1534,27 +1534,21 @@ fn the_usage_answer_and_the_usage_event_show_the_same_pool() {
     command.args(sandbox.stream_args());
     let mut host = Host::start(command);
     host.send(&line_of(INITIALIZE));
-    host.send(&get_usage());
-    host.read_until("the usage answer", |line| {
-        line.contains(r#""request_id":"u1""#)
-    });
-    let answered = rate_limits(host.seen.last().expect("the answer"));
+    let before = ask_usage(&mut host, "before");
     let own = sandbox.usage_of("acctA").windows["seven_day"];
     host.send(&user_message("Reply with just: ok"));
     host.read_until_type("rate_limit_event");
     let event = parsed(host.seen.last().expect("the event"));
+    let after = ask_usage(&mut host, "after");
     let (lines, _) = host.finish();
 
-    assert_eq!(
-        (own.used, own.resets_at),
-        (0.8, FAR),
-        "the answer is a reading"
-    );
-    let week = &answered["seven_day"];
+    let week = |answer: &Value| answer["response"]["response"]["rate_limits"]["seven_day"].clone();
+    assert_eq!(own.used, 0.7, "the answer is no reading");
+    assert_eq!(week(&before)["utilization"], 45, "{lines:#?}");
     let shown = &event["rate_limit_info"];
     assert_eq!(shown["utilization"], 0.5, "{lines:#?}");
-    assert_eq!(week["utilization"], 50, "{lines:#?}");
-    assert_eq!(unix(&week["resets_at"]), FAR);
+    assert_eq!(week(&after)["utilization"], 50, "{lines:#?}");
+    assert_eq!(unix(&week(&after)["resets_at"]), FAR);
     assert_eq!(shown["resetsAt"], FAR);
 }
 
@@ -1565,12 +1559,15 @@ fn the_usage_answer_is_the_same_on_every_account() {
     std::fs::write(sandbox.fake_dir.join("acctA.usage"), USAGE).expect("usage");
     std::fs::write(sandbox.fake_dir.join("acctB.usage"), other_usage()).expect("usage");
 
-    let alone = usage_on(&sandbox, "acctA");
-    assert_eq!(
-        alone,
-        line_of(USAGE),
-        "one known account: the CLI's own line"
-    );
+    let of_a = [("seven_day", 0.8, FAR), ("seven_day_fable", 0.12, FAR)];
+    sandbox.seed("acctA", &of_a, None);
+    let later = FAR + 86_400;
+    let of_b = [
+        ("five_hour", 0.6, FAR - 14_400),
+        ("seven_day", 0.2, later),
+        ("seven_day_fable", 0.32, later),
+    ];
+    sandbox.seed("acctB", &of_b, None);
     let on_b = rate_limits(&usage_on(&sandbox, "acctB"));
     let on_a = rate_limits(&usage_on(&sandbox, "acctA"));
     let hosts_read = |limits: &Value| {
@@ -1593,7 +1590,7 @@ fn the_usage_answer_is_the_same_on_every_account() {
 }
 
 #[test]
-fn a_usage_answer_behind_the_limit_is_a_reading_of_the_account_that_gave_it() {
+fn a_usage_answer_behind_the_limit_reaches_the_host_once_and_is_no_reading() {
     let sandbox = Sandbox::new("usage-behind-limit");
     sandbox.write_config(&["acctA", "acctB"]);
     sandbox.set_behavior("acctA", "interrupted");
@@ -1606,11 +1603,12 @@ fn a_usage_answer_behind_the_limit_is_a_reading_of_the_account_that_gave_it() {
     let is_answer = |line: &&String| line.contains(r#""request_id":"u1""#);
     let answers: Vec<_> = lines.iter().filter(is_answer).collect();
     assert_eq!(answers.len(), 1, "{lines:#?}");
-    assert_eq!(rate_limits(answers[0])["seven_day"]["utilization"], 81);
+    let limits = rate_limits(answers[0]);
+    assert_eq!(windows_of(&limits)[1], serde_json::json!([]), "no reading");
     assert_eq!(result_text(&lines), "ok from acctB");
-    let week_of = |account| sandbox.usage_of(account).windows.get("seven_day").copied();
-    assert_eq!(week_of("acctA").map(|week| week.resets_at), Some(FAR));
-    assert_eq!(week_of("acctB"), None);
+    let limit = [("seven_day".to_owned(), Window::new(1.0, 1_796_968_800))];
+    assert_eq!(sandbox.usage_of("acctA").windows, limit.into());
+    assert_eq!(sandbox.usage_of("acctB").windows, [].into());
 }
 
 /// An answer Claude Code cached in the config folder, which every account shares, while another account ran.

@@ -133,8 +133,26 @@ pub struct UsageUpdate {
     pub blocked_until: Option<i64>,
 }
 
+/// The reset of the recorded week when `update` proves that the week was another account's, as from before another sign-in.
+/// A week keeps its reset while it runs, so one account cannot report two.
+fn wrong_week(
+    recorded: &BTreeMap<String, Window>,
+    update: &BTreeMap<String, Window>,
+    now: i64,
+) -> Option<i64> {
+    let old = recorded.get("seven_day")?.resets_at;
+    let new = update.get("seven_day")?.resets_at;
+    (old > now && (old - new).abs() > SAME_RESET).then_some(old)
+}
+
 pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     let mut windows = usage.windows;
+    // An event need not name a model's week, so one it leaves out stays. One that ends with a wrong week is as wrong.
+    if let Some(week) = wrong_week(&windows, &update.windows, now) {
+        windows.retain(|name, old| {
+            rank::family(name).is_none() || (old.resets_at - week).abs() > SAME_RESET
+        });
+    }
     // Codex may report a window under another name than before, as when a plan loses its 5-hour window.
     windows.retain(|name, old| {
         let kind = rank::kind(name, old.minutes);
