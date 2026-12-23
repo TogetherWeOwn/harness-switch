@@ -17,6 +17,14 @@
 //! - `codex-rs/utils/home-dir/src/lib.rs` and `codex-rs/rollout/src/lib.rs`: `CODEX_HOME`,
 //!   default `~/.codex`, and the `sessions` directory.
 //!
+//! Which of these are complete comes from tag `rust-v0.179.0`:
+//! - The answer to `account/rateLimits/read` is. `backend-client/src/client.rs` builds it from one backend reply and merges
+//!   nothing, and `tui/src/chatwidget/rate_limits.rs` lets "full account reads replace the display". Its
+//!   `ordinaryUsageAllowed` is the backend's own word on whether the account can be used, null when it is not known
+//!   (`app-server/src/request_processors/account_processor.rs`).
+//! - `account/rateLimits/updated` is not. `v2/account.rs` calls it a "sparse rolling rate-limit update" to merge into the
+//!   last read, and `codex-api/src/rate_limits.rs` makes one with neither window when a reply has no such headers.
+//!
 //! What Codex reads from `CODEX_HOME` comes from tag `rust-v0.177.3`: `login/src/auth/storage.rs` (the sign-in file, and a
 //! keyring key hashed from the home path), `config/src/plugin_edit.rs` and `core/src/config/edit.rs` (writes follow a
 //! symlinked `config.toml`), `codex-home/src/instructions/mod.rs` (`AGENTS.md`, `AGENTS.override.md`), the user layer's
@@ -230,7 +238,7 @@ fn classify(line: &[u8]) -> Signal {
             app_server_error(&value["params"]["error"])
         }
         // A response to `account/rateLimits/read` has no method and no type.
-        (None, None) => snapshot_signal(&value["result"]["rateLimits"]),
+        (None, None) => full_reading(&value["result"]),
         (None, Some("thread.started")) => value["thread_id"]
             .as_str()
             .map_or(Signal::Pass, |id| Signal::SessionId(id.to_owned())),
@@ -298,6 +306,23 @@ fn snapshot_signal(snapshot: &Value) -> Signal {
     }
 }
 
+/// The answer to `account/rateLimits/read` names every window the account has. One without any window says nothing, because
+/// Codex also prints that when its backend left the limits out.
+fn full_reading(result: &Value) -> Signal {
+    let signal = snapshot_signal(&result["rateLimits"]);
+    let limited = matches!(signal, Signal::Rejected(_));
+    match signal {
+        Signal::Usage(update) | Signal::Rejected(update) if !update.windows.is_empty() => {
+            Signal::FullUsage {
+                update,
+                limited,
+                confirmed_usable: result["ordinaryUsageAllowed"] == true,
+            }
+        }
+        other => other,
+    }
+}
+
 fn app_server_error(error: &Value) -> Signal {
     let message = error["message"].as_str().unwrap_or_default();
     if error["codexErrorInfo"] == "usageLimitExceeded" && !is_per_model_limit(message) {
@@ -327,7 +352,10 @@ fn exec_error(message: Option<&str>) -> Signal {
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     if !matches!(
         classify(bytes),
-        Signal::Usage(_) | Signal::Rejected(_) | Signal::LimitReached { .. }
+        Signal::Usage(_)
+            | Signal::Rejected(_)
+            | Signal::FullUsage { .. }
+            | Signal::LimitReached { .. }
     ) {
         return None;
     }
@@ -539,10 +567,28 @@ mod tests {
     }
 
     #[test]
-    fn read_response_carries_the_same_snapshot() {
+    fn read_response_carries_the_same_snapshot_as_the_full_usage() {
         assert_eq!(
             classify(READ_RESPONSE.as_bytes()),
-            Signal::Usage(expected_windows(0.42, 0.61))
+            Signal::FullUsage {
+                update: expected_windows(0.42, 0.61),
+                limited: false,
+                confirmed_usable: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_read_response_that_names_no_window_is_no_full_usage() {
+        let mut answer: Value = serde_json::from_str(READ_RESPONSE).expect("fixture");
+        for window in ["primary", "secondary"] {
+            answer["result"]["rateLimits"][window] = Value::Null;
+        }
+        assert_eq!(classify(answer.to_string().as_bytes()), Signal::Pass);
+        answer["result"]["rateLimits"]["rateLimitReachedType"] = "rate_limit_reached".into();
+        assert_eq!(
+            classify(answer.to_string().as_bytes()),
+            Signal::Rejected(UsageUpdate::default())
         );
     }
 
