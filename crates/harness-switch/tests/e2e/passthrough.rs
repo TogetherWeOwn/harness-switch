@@ -30,7 +30,7 @@ fn seed(
             .iter()
             .map(|&(name, used, resets_in)| {
                 let resets_at = now + resets_in;
-                (name.to_owned(), Window { used, resets_at })
+                (name.to_owned(), Window::new(used, resets_at))
             })
             .collect(),
         blocked_until: blocked_until.map(|wait| now + wait),
@@ -251,14 +251,7 @@ fn status_lists_accounts_and_marks_the_next_one() {
         .update(
             &harness_switch::usage::AccountId::new("acctA"),
             UsageUpdate {
-                windows: [(
-                    "five_hour".to_owned(),
-                    Window {
-                        used: 0.6,
-                        resets_at: now + 5000,
-                    },
-                )]
-                .into(),
+                windows: [("five_hour".to_owned(), Window::new(0.6, now + 5000))].into(),
                 blocked_until: None,
             },
             now,
@@ -318,20 +311,20 @@ fn help_and_version_answer_without_a_cli() {
 
 #[test]
 fn the_updater_runs_with_the_callers_own_config_and_picks_no_account() {
-    let sandbox = Sandbox::new("update");
-    sandbox.write_config(&["acctA", "acctB"]);
-    let output = sandbox
-        .wrapper(&[])
-        .env("CLAUDE_CONFIG_DIR", sandbox.root.join("callers"))
-        .args(["claude", "update"])
-        .output()
-        .expect("run wrapper");
-    assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=callers\n"));
-    assert!(
-        sandbox.decision_log().is_empty(),
-        "{}",
-        sandbox.decision_log()
-    );
+    for (cli, home) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
+        let sandbox = Sandbox::for_cli("update", cli);
+        sandbox.write_config(&["acctA", "acctB"]);
+        let output = sandbox
+            .wrapper(&[])
+            .env(home, sandbox.root.join("callers"))
+            .args([cli, "update"])
+            .output()
+            .expect("run wrapper");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.starts_with("acct=callers\n"), "{cli}: {stdout}");
+        let log = sandbox.decision_log();
+        assert!(log.is_empty(), "{cli}: {log}");
+    }
 }
 
 #[test]

@@ -34,7 +34,8 @@ use serde_json::value::RawValue;
 
 use crate::adapter::{Adapter, HomeVia, Signal};
 use crate::clock::{self, MONTHS};
-use crate::rewrite::{LazyView, Line, View, field, string, string_field};
+use crate::rank;
+use crate::rewrite::{LazyView, Line, View, field, number_field, string, string_field};
 use crate::sessions::is_session_id;
 use crate::usage::{UsageUpdate, Window};
 
@@ -76,7 +77,7 @@ const CALLER_CONFIG: &[&str] = &[
 fn account_free(args: &[OsString]) -> bool {
     matches!(
         args.first().and_then(|arg| arg.to_str()),
-        Some("--version" | "-V")
+        Some("update" | "--version" | "-V")
     )
 }
 
@@ -225,6 +226,7 @@ struct Snapshot {
 struct WindowInfo {
     used_percent: Option<f64>,
     resets_at: Option<i64>,
+    window_duration_mins: Option<i64>,
 }
 
 impl WindowInfo {
@@ -232,6 +234,7 @@ impl WindowInfo {
         Some(Window {
             used: (self.used_percent? / 100.0).clamp(0.0, 1.0),
             resets_at: self.resets_at?,
+            minutes: self.window_duration_mins,
         })
     }
 }
@@ -344,7 +347,11 @@ fn pool_snapshot(line: &mut Line, snapshot: Option<&RawValue>, view: &View) {
         return;
     }
     for name in ["primary", "secondary"] {
-        if let (Some(window), Some(pooled)) = (field(snapshot, name), view.pool.windows.get(name)) {
+        let Some(window) = field(snapshot, name) else {
+            continue;
+        };
+        let kind = rank::kind(name, number_field(window, "windowDurationMins"));
+        if let Some(pooled) = view.pool.windows.get(kind) {
             line.set_integer(
                 field(window, "usedPercent"),
                 (pooled.used * 100.0).round() as i64,
@@ -472,14 +479,23 @@ mod tests {
     }
 
     fn window(used: f64, resets_at: i64) -> Window {
-        Window { used, resets_at }
+        Window::new(used, resets_at)
+    }
+
+    fn lasting(minutes: i64, window: Window) -> Window {
+        Window {
+            minutes: Some(minutes),
+            ..window
+        }
     }
 
     fn expected_windows(primary: f64, secondary: f64) -> UsageUpdate {
+        let short = lasting(300, window(primary, 4_102_444_800));
+        let week = lasting(10_080, window(secondary, 4_103_049_600));
         UsageUpdate {
             windows: [
-                ("primary".to_owned(), window(primary, 4_102_444_800)),
-                ("secondary".to_owned(), window(secondary, 4_103_049_600)),
+                ("primary".to_owned(), short),
+                ("secondary".to_owned(), week),
             ]
             .into(),
             blocked_until: None,
@@ -521,7 +537,7 @@ mod tests {
         assert_eq!(
             classify(line),
             Signal::Usage(UsageUpdate {
-                windows: [("primary".to_owned(), window(1.0, 9))].into(),
+                windows: [("primary".to_owned(), lasting(300, window(1.0, 9)))].into(),
                 blocked_until: None
             })
         );
@@ -676,8 +692,8 @@ mod tests {
         let pool = || {
             view_of(
                 &[
-                    ("primary", window(0.26, 4_102_440_000)),
-                    ("secondary", window(0.41, 4_103_049_600)),
+                    ("five_hour", window(0.26, 4_102_440_000)),
+                    ("seven_day", window(0.41, 4_103_049_600)),
                 ],
                 None,
                 &[],

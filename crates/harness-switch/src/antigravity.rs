@@ -697,10 +697,7 @@ fn usage_signal(groups: &Value) -> Signal {
         ) else {
             continue;
         };
-        let window = Window {
-            used: (1.0 - remaining).clamp(0.0, 1.0),
-            resets_at,
-        };
+        let window = Window::new((1.0 - remaining).clamp(0.0, 1.0), resets_at);
         let fuller = windows.get(name).is_none_or(|seen| window.used > seen.used);
         if fuller {
             windows.insert(name.to_owned(), window);
@@ -740,20 +737,8 @@ mod tests {
     fn windows(five_hour: f64, seven_day: f64) -> UsageUpdate {
         UsageUpdate {
             windows: [
-                (
-                    "five_hour".to_owned(),
-                    Window {
-                        used: five_hour,
-                        resets_at: FAR_RESET,
-                    },
-                ),
-                (
-                    "seven_day".to_owned(),
-                    Window {
-                        used: seven_day,
-                        resets_at: FAR_WEEK,
-                    },
-                ),
+                ("five_hour".to_owned(), Window::new(five_hour, FAR_RESET)),
+                ("seven_day".to_owned(), Window::new(seven_day, FAR_WEEK)),
             ]
             .into(),
             blocked_until: None,
@@ -1190,20 +1175,8 @@ mod tests {
         let pool = || crate::rewrite::View {
             pool: crate::usage::Pool {
                 windows: [
-                    (
-                        "five_hour".to_owned(),
-                        Window {
-                            used: 0.66,
-                            resets_at: early,
-                        },
-                    ),
-                    (
-                        "seven_day".to_owned(),
-                        Window {
-                            used: 0.61,
-                            resets_at: FAR_WEEK,
-                        },
-                    ),
+                    ("five_hour".to_owned(), Window::new(0.66, early)),
+                    ("seven_day".to_owned(), Window::new(0.61, FAR_WEEK)),
                 ]
                 .into(),
                 all_out_until: None,

@@ -100,7 +100,7 @@ mod tests {
         Usage {
             windows: windows
                 .iter()
-                .map(|&(name, used, resets_at)| (name.to_owned(), Window { used, resets_at }))
+                .map(|&(name, used, resets_at)| (name.to_owned(), Window::new(used, resets_at)))
                 .collect(),
             ..Usage::default()
         }
@@ -194,7 +194,8 @@ mod tests {
 
     #[test]
     fn codex_windows_are_percentages_with_unix_resets() {
-        let usage = usage(&[("primary", 0.73, 500), ("secondary", 1.4, 900)]);
+        let mut usage = usage(&[("primary", 0.73, 500), ("secondary", 1.4, 900)]);
+        usage.windows.get_mut("primary").expect("primary").minutes = Some(10_080);
         let body = usage_body("codex", &usage, 100).expect("codex body");
         assert_eq!(
             body,
