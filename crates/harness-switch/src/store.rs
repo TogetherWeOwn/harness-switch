@@ -69,6 +69,18 @@ impl Store {
         self.change(id, |usage| usage::apply(usage, update, now))
     }
 
+    pub fn replace(
+        &self,
+        id: &AccountId,
+        full: UsageUpdate,
+        confirmed_usable: bool,
+        now: i64,
+    ) -> io::Result<()> {
+        self.change(id, |usage| {
+            usage::replace(usage, full, confirmed_usable, now)
+        })
+    }
+
     /// Makes the next start check the account's usage, as after a sign-in, which may have put another account behind
     /// the home. The old windows and any limit hold until that check.
     pub fn expire(&self, id: &AccountId) -> io::Result<()> {

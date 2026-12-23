@@ -12,6 +12,12 @@ pub enum Signal {
     Pass,
     Usage(UsageUpdate),
     Rejected(UsageUpdate),
+    /// Every window the account has now. One recorded earlier that is not among them is gone.
+    FullUsage {
+        update: UsageUpdate,
+        limited: bool,
+        confirmed_usable: bool,
+    },
     BillingSuspended {
         session: Option<String>,
         turn_end: bool,
