@@ -845,7 +845,7 @@ const NEW: &str = "session/new";
 
 /// `acctA` accepts requests 1 to 3, the third for a model. It leaves 4 open and answers 5, a `method`, with the quota
 /// error. Each account in `later` has a script from the end of its setup on. If the first has two lines, the host cancels 5
-/// in between. The host closes its input right after its last line and gets `end` as the replies to 4 and 5, in that order,
+/// in between. The host closes its input right after its last line and gets the replies to 4 and 5 in the order of `end`,
 /// also when it uses the ids of 1 and 3 again for them. Only a `code` of 1 tells of a move that failed.
 #[cfg(target_os = "linux")]
 fn check_replies(method: &str, later: &[&[&str]], end: [&str; 2], code: i32) {
