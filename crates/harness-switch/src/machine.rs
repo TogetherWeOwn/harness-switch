@@ -111,6 +111,7 @@ impl Machine {
                     Step::Hold
                 }
                 Signal::LimitReached { .. }
+                | Signal::BillingSuspended { .. }
                 | Signal::ModelLimitReached { .. }
                 | Signal::Disabled { .. } => Step::Switch {
                     held: vec![line],
@@ -126,6 +127,7 @@ impl Machine {
                         Step::Hold
                     }
                     Signal::LimitReached { .. }
+                    | Signal::BillingSuspended { .. }
                     | Signal::ModelLimitReached { .. }
                     | Signal::Disabled { .. } => Step::Switch {
                         held,

@@ -108,7 +108,21 @@ fn limit_on_the_first_account_moves_the_session_to_the_second() {
     assert_eq!(binding.account.as_str(), "acctB");
 }
 
+/// Both wordings, and the lines around them, as Claude Code 2.1.356 prints them.
 const PAST_DUE: &str = "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at <billing page>";
+const PLAN_ENDED: &str = "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at <billing page>";
+
+fn unpaid(text: &str) -> [String; 2] {
+    let codes = r#""api_error_status":403,"api_error_code":"oauth_not_allowed_for_organization","api_error_type":"permission_error""#;
+    [
+        format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{text}"}}]}},"error":"oauth_org_not_allowed","is_api_error_message":true,{codes}}}"#
+        ),
+        format!(
+            r#"{{"duration_api_ms":0,"is_error":true,"subtype":"success",{codes},"result":"{text}","type":"result"}}"#
+        ),
+    ]
+}
 
 fn billing_turn(sandbox: &Sandbox) -> Vec<String> {
     let mut host = start(sandbox);
@@ -118,66 +132,210 @@ fn billing_turn(sandbox: &Sandbox) -> Vec<String> {
     lines
 }
 
-#[test]
-fn billing_suspension_moves_the_session_and_expires_without_a_probe() {
-    let sandbox = Sandbox::new("billing");
-    sandbox.write_config(&["acctA", "acctB"]);
-    let assistant = format!(
-        r#"{{"type":"assistant","is_api_error_message":true,"api_error_status":403,"message":{{"content":[{{"type":"text","text":"{PAST_DUE}"}}]}}}}"#
-    );
-    let result = format!(
-        r#"{{"type":"result","is_error":true,"api_error_status":403,"result":"{PAST_DUE}"}}"#
-    );
-    let errors = [assistant, result];
-    sandbox.set_script("acctA", &errors);
-    let before = harness_switch::clock::now();
-    let lines = billing_turn(&sandbox);
-    assert_eq!(result_text(&lines), "ok from acctB");
-    assert!(!lines.iter().any(|line| line.contains(PAST_DUE)));
-    assert!(sandbox.fake_note("acctB.args").contains("--resume"));
-    let until = sandbox.usage_of("acctA").blocked_until.expect("cooldown");
-    let now = harness_switch::clock::now();
-    assert!((before + 3600..=now + 3600).contains(&until));
-
-    // Another session is still bound to A. Even after payment it must skip A until expiry.
-    let sessions = Sessions::new(&sandbox.state, "claude");
-    let a = harness_switch::usage::AccountId::new("acctA");
-    let paid = r#"{"type":"result","is_error":false,"result":"paid"}"#;
-    sandbox.set_script("acctA", &[paid.to_owned()]);
-    sessions.bind(SESSION, &a, now).expect("bind A");
-    assert_eq!(result_text(&billing_turn(&sandbox)), "ok from acctB");
-    sandbox.seed("acctA", &[], Some(now - 1));
-    sessions.bind(SESSION, &a, now).expect("bind A");
-    assert_eq!(result_text(&billing_turn(&sandbox)), "paid");
-
-    // If payment fails again and B is unavailable, surface the original pair once.
-    sandbox.seed("acctB", &[], Some(FAR));
-    sandbox.set_script("acctA", &errors);
-    let lines = billing_turn(&sandbox);
-    assert!(lines.ends_with(&errors));
-    assert_eq!(sandbox.decision_log().matches("no-account-left").count(), 1);
-    assert!(
-        sandbox
-            .usage_of("acctA")
-            .blocked_until
-            .is_some_and(|end| end > now)
-    );
+/// Starts a session that last ran on `acctA` and says which account answered.
+fn billing_turn_of_acct_a(sandbox: &Sandbox) -> String {
+    Sessions::new(&sandbox.state, "claude")
+        .bind(
+            SESSION,
+            &AccountId::new("acctA"),
+            harness_switch::clock::now(),
+        )
+        .expect("bind A");
+    result_text(&billing_turn(sandbox))
 }
 
 #[test]
-fn only_a_past_due_error_result_switches_accounts() {
-    for (status, error, text, expected) in [
-        (403, true, "Permission denied", "Permission denied"),
-        (403, false, PAST_DUE, PAST_DUE),
-        (500, true, PAST_DUE, PAST_DUE),
-        (403, true, PAST_DUE, "ok from acctB"),
+fn billing_suspension_moves_the_session_and_expires_without_a_probe() {
+    for text in [PAST_DUE, PLAN_ENDED] {
+        let sandbox = Sandbox::new("billing");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let errors = unpaid(text);
+        sandbox.set_script("acctA", &errors);
+        let before = harness_switch::clock::now();
+        let lines = billing_turn(&sandbox);
+        assert_eq!(result_text(&lines), "ok from acctB");
+        assert!(!lines.iter().any(|line| line.contains(text)));
+        assert!(sandbox.fake_note("acctB.args").contains("--resume"));
+        let until = sandbox.usage_of("acctA").blocked_until.expect("cooldown");
+        let now = harness_switch::clock::now();
+        assert!((before + 3600..=now + 3600).contains(&until));
+
+        // Another session is still bound to A. Even after payment it must skip A until expiry.
+        let paid = r#"{"type":"result","is_error":false,"result":"paid"}"#;
+        sandbox.set_script("acctA", &[paid.to_owned()]);
+        assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+        end_wait(&sandbox);
+        assert_eq!(billing_turn_of_acct_a(&sandbox), "paid");
+
+        // If payment fails again and B is unavailable, surface the original pair once.
+        end_wait(&sandbox);
+        sandbox.seed("acctB", &[], Some(FAR));
+        sandbox.set_script("acctA", &errors);
+        let lines = billing_turn(&sandbox);
+        assert!(lines.ends_with(&errors));
+        assert_eq!(sandbox.decision_log().matches("no-account-left").count(), 1);
+        assert!(
+            sandbox
+                .usage_of("acctA")
+                .blocked_until
+                .is_some_and(|end| end > now)
+        );
+    }
+}
+
+/// Lets the time pass until `acctA` can be picked again.
+fn end_wait(sandbox: &Sandbox) {
+    let file = sandbox.store().file(&AccountId::new("acctA"));
+    let state = std::fs::read_to_string(&file).expect("state");
+    let past = harness_switch::clock::now() - 1;
+    let mut state: Value = serde_json::from_str(&state).expect("json");
+    state["blocked_until"] = past.into();
+    if state["unpaid"].is_object() {
+        state["unpaid"]["until"] = past.into();
+    }
+    std::fs::write(&file, state.to_string()).expect("write state");
+}
+
+#[test]
+fn one_start_tests_an_unpaid_account_and_the_wait_grows_while_it_fails() {
+    let sandbox = Sandbox::new("billing-retry");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_script("acctA", &unpaid(PAST_DUE));
+    for hours in [1, 2, 4, 4] {
+        let before = harness_switch::clock::now();
+        assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+        let until = sandbox.usage_of("acctA").blocked_until.expect("a wait");
+        let now = harness_switch::clock::now();
+        let wait = hours * 3600;
+        assert!(
+            (before + wait..=now + wait).contains(&until),
+            "{hours} h: {}",
+            until - now
+        );
+        end_wait(&sandbox);
+    }
+
+    // The test has said nothing yet, so the next start stays away.
+    let paid = r#"{"type":"result","is_error":false,"result":"paid"}"#.to_owned();
+    sandbox.set_script("acctA", std::slice::from_ref(&paid));
+    assert_eq!(billing_turn_of_acct_a(&sandbox), "paid");
+    assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+
+    // Claude Code reports usage only for an account that can serve.
+    end_wait(&sandbox);
+    let usage = line_of(include_str!("../fixtures/rate_limit_warning.json"));
+    sandbox.set_script("acctA", &[usage, paid]);
+    for _ in 0..2 {
+        assert_eq!(billing_turn_of_acct_a(&sandbox), "paid");
+    }
+    sandbox.set_script("acctA", &unpaid(PAST_DUE));
+    let before = harness_switch::clock::now();
+    assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+    let until = sandbox.usage_of("acctA").blocked_until.expect("a wait");
+    assert!(until <= harness_switch::clock::now() + 3600 && until >= before + 3600);
+}
+
+/// `acctA` has waited as an unpaid account and is the first pick again. Storm control sends no start away from it.
+fn after_the_wait(name: &str) -> Sandbox {
+    let sandbox = Sandbox::new(name);
+    sandbox.write_config(&["acctA", "acctB"]);
+    let config = std::fs::read_to_string(&sandbox.config).expect("config");
+    let options =
+        "strategy = 'fill-first'\nprime_idle_windows = false\nstorm_starts_per_minute = 0\n";
+    sandbox.write_raw_config(&format!("{config}{options}"));
+    sandbox.set_script("acctA", &unpaid(PLAN_ENDED));
+    assert_eq!(result_text(&billing_turn(&sandbox)), "ok from acctB");
+    end_wait(&sandbox);
+    sandbox
+}
+
+/// Starts Claude Code as an app does to read usage, models or commands. A prompt can still follow.
+fn open(sandbox: &Sandbox) -> Host {
+    let mut command = sandbox.wrapper(&[]);
+    let args = sandbox.stream_args().into_iter();
+    command.args(args.filter(|arg| !arg.starts_with("--session-id")));
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.read_until_type("control_response");
+    host
+}
+
+fn ask(mut host: Host) -> Vec<String> {
+    host.send(&user_message("hi"));
+    host.read_until_type("result");
+    host.finish().0
+}
+
+#[test]
+fn a_status_check_leaves_the_test_of_an_unpaid_account_to_the_next_chat() {
+    let sandbox = after_the_wait("billing-status-check");
+    let paid = r#"{"type":"result","is_error":false,"result":"paid"}"#;
+    sandbox.set_script("acctA", &[paid.to_owned()]);
+    for _ in 0..2 {
+        let check = open(&sandbox);
+        assert_eq!(result_text(&ask(open(&sandbox))), "ok from acctB");
+        check.finish();
+    }
+    assert_eq!(result_text(&ask(open(&sandbox))), "paid");
+    assert_eq!(result_text(&ask(open(&sandbox))), "ok from acctB");
+}
+
+#[test]
+fn of_the_starts_at_one_moment_one_tests_an_unpaid_account_and_moves_once() {
+    let sandbox = after_the_wait("billing-burst");
+    let earlier = sandbox.decision_log().len();
+    let gate = std::sync::Barrier::new(4);
+    let turns: Vec<_> = std::thread::scope(|scope| {
+        let chats: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    gate.wait();
+                    let host = open(&sandbox);
+                    // Every one has picked before any has a prompt.
+                    gate.wait();
+                    ask(host)
+                })
+            })
+            .collect();
+        let chats = chats.into_iter();
+        chats.map(|chat| chat.join().expect("a chat")).collect()
+    });
+    for lines in turns {
+        assert_eq!(result_text(&lines), "ok from acctB");
+        assert_eq!(count_type(&lines, "result"), 1, "{lines:#?}");
+    }
+    let log = sandbox.decision_log().split_off(earlier);
+    for once in [
+        " pick account=acctA ",
+        " unpaid account=acctA ",
+        " switch from=acctA to=acctB ",
+    ] {
+        assert_eq!(log.matches(once).count(), 1, "{once}: {log}");
+    }
+    let until = sandbox.usage_of("acctA").blocked_until.expect("a wait");
+    assert!(until > harness_switch::clock::now() + 7_100, "{until}");
+}
+
+/// A 403 for a conversation from another organization has another code. That account can serve other conversations.
+#[test]
+fn only_an_unpaid_error_result_switches_accounts() {
+    let unpaid = "oauth_not_allowed_for_organization";
+    for (status, error, code, expected) in [
+        (403, true, "another_code", PLAN_ENDED),
+        (403, false, unpaid, PLAN_ENDED),
+        (500, true, unpaid, PLAN_ENDED),
+        (403, true, unpaid, "ok from acctB"),
     ] {
         let sandbox = Sandbox::new("billing-result");
         sandbox.write_config(&["acctA", "acctB"]);
         sandbox.set_script("acctA", &[format!(
-            r#"{{"type":"result","is_error":{error},"api_error_status":{status},"result":"{text}"}}"#
+            r#"{{"type":"result","is_error":{error},"api_error_status":{status},"api_error_code":"{code}","result":"{PLAN_ENDED}"}}"#
         )]);
-        assert_eq!(result_text(&billing_turn(&sandbox)), expected);
+        assert_eq!(
+            result_text(&billing_turn(&sandbox)),
+            expected,
+            "{status} {code}"
+        );
         assert_eq!(
             sandbox.usage_of("acctA").blocked_until.is_some(),
             expected == "ok from acctB"

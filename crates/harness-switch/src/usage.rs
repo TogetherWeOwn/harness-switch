@@ -6,7 +6,8 @@
 //! has `"minutes"`; [`Usage::with_codex_lengths`] adds it to Codex records from before it was kept. An account its
 //! provider disabled also has `"disabled_at":<when it was seen>`, which only `harness-switch account restore` clears. An
 //! account the user took out of rotation has `"disabled_by_user":true`, which only `harness-switch account enable`
-//! clears. No reading or reset clears either.
+//! clears. No reading or reset clears either. An account whose plan has ended or whose payment is past due has
+//! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports usage or a limit.
 
 use std::collections::BTreeMap;
 
@@ -62,11 +63,43 @@ pub struct Usage {
     pub blocked_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unpaid: Option<Unpaid>,
     /// 0 when no reading or check has come in since the account was last signed in.
     pub updated_at: i64,
     /// Set by `account disable`, cleared only by `account enable`. No session starts or resumes here meanwhile.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub disabled_by_user: bool,
+}
+
+/// The wait of an account whose plan has ended or whose payment is past due. Nothing says when it is paid for, so after the
+/// wait one start tests it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unpaid {
+    /// In seconds.
+    pub wait: i64,
+    pub until: i64,
+}
+
+const FIRST_WAIT: i64 = 3600;
+/// Also how long an account can stay unused after it is paid for.
+const LONGEST_WAIT: i64 = 4 * 3600;
+/// How long a start that tests an unpaid account keeps the others away. Claude Code reports usage with its first answer.
+pub const TEST_SECONDS: i64 = 120;
+
+impl Unpaid {
+    /// The wait after one more failure, twice the last one. A failure during a wait is another session's, not a new test.
+    pub fn again(last: Option<Self>, now: i64) -> Self {
+        let wait = match last {
+            Some(last) if now < last.until => return last,
+            Some(last) => (2 * last.wait).min(LONGEST_WAIT),
+            None => FIRST_WAIT,
+        };
+        Self {
+            wait,
+            until: now + wait,
+        }
+    }
 }
 
 impl Usage {
@@ -111,12 +144,16 @@ pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
             .any(|(name, new)| rank::kind(name, new.minutes) == kind)
     });
     windows.extend(update.windows);
-    let blocked_until = update
-        .blocked_until
-        .or_else(|| usage.blocked_until.filter(|&until| until > now));
+    let blocked_until = update.blocked_until.or_else(|| {
+        usage
+            .blocked_until
+            .filter(|&until| until > now && usage.unpaid.is_none())
+    });
     Usage {
         windows,
         blocked_until,
+        // Claude Code reports usage in a turn, and a limit, only for an account that is paid for.
+        unpaid: None,
         updated_at: now,
         ..usage
     }
