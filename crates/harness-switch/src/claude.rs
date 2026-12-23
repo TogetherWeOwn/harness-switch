@@ -9,7 +9,9 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching, named_model};
+use crate::adapter::{
+    Adapter, Cancels, HomeVia, IsPrompt, Opens, Replay, Signal, Switching, named_model,
+};
 use crate::clock::{self, MONTHS};
 use crate::plan_usage;
 use crate::proc;
@@ -42,6 +44,7 @@ pub static ADAPTER: Adapter = Adapter {
     account_free,
     supervise,
     session_id_arg,
+    prompts,
     classify,
     rewrite,
     switching: Some(Switching {
@@ -248,6 +251,11 @@ fn prints(args: &[OsString], to_terminal: bool) -> bool {
 /// Without a stream of input the prompt is in the arguments, and another account would run it again.
 fn moves(args: &[OsString]) -> bool {
     is_stream_json(args, "--input-format")
+}
+
+fn prompts(args: &[OsString]) -> Option<IsPrompt> {
+    let on_stdin = flag_value(args, "--input-format") == Some(OsStr::new("stream-json"));
+    on_stdin.then_some(|line| replay(line) == Replay::Turn)
 }
 
 /// Where the host's start cut the conversation. A move carries on from its end instead.
