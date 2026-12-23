@@ -1,0 +1,265 @@
+//! An account whose sign-in is gone. The stub prints what the real CLIs print then.
+
+use std::fs;
+use std::io::Write;
+use std::process::Stdio;
+
+use harness_switch::sessions::Sessions;
+use harness_switch::usage::AccountId;
+use serde_json::Value;
+
+use crate::sandbox::{SESSION, Sandbox, fake_exe, user_message};
+
+/// One way to start a session on each CLI. An added Antigravity account runs on Linux only.
+const STARTS: &[(&str, &[&str])] = &[
+    ("claude", &[]),
+    ("codex", &["codex", "exec", "--json", "hi"]),
+    ("codex", &["codex", "app-server"]),
+    #[cfg(target_os = "linux")]
+    (
+        "antigravity",
+        &["antigravity", "-p", "hi", "--output-format", "json"],
+    ),
+    #[cfg(target_os = "linux")]
+    ("antigravity", &["antigravity", "acp"]),
+];
+
+fn sandbox(cli: &'static str) -> Sandbox {
+    let sandbox = Sandbox::for_cli("signed-out", cli);
+    sandbox.write_raw_config(&format!(
+        "[{cli}]\nbinary = '{}'\ndefault_account = false\nstrategy = 'fill-first'\n",
+        fake_exe().display()
+    ));
+    for account in ["acctA", "acctB"] {
+        run(&sandbox, &["account", "add", cli, account], "");
+        aged(&sandbox, account, 120);
+    }
+    sandbox
+}
+
+/// Everything the wrapper says, on stdout and stderr.
+fn run(sandbox: &Sandbox, args: &[&str], input: &str) -> String {
+    let mut wrapper = sandbox
+        .wrapper(&[])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run wrapper");
+    let mut stdin = wrapper.stdin.take().expect("stdin");
+    // A CLI that has ended already takes no more input.
+    let _ = stdin.write_all(input.as_bytes());
+    drop(stdin);
+    let output = wrapper.wait_with_output().expect("output");
+    String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned()
+}
+
+/// Starts a session that last ran on `acctA`, where the CLI has such a thing.
+fn start(sandbox: &Sandbox, args: &[&str]) -> String {
+    let stream = sandbox.stream_args();
+    let stream: Vec<_> = stream.iter().map(String::as_str).collect();
+    let (args, input) = match args {
+        [] => {
+            Sessions::new(&sandbox.state, "claude")
+                .bind(
+                    SESSION,
+                    &AccountId::new("acctA"),
+                    harness_switch::clock::now(),
+                )
+                .expect("bind");
+            (&stream[..], user_message("hi"))
+        }
+        [_, "app-server"] => (args, r#"{"id":2,"method":"turn/start","params":{}}"#.into()),
+        [_, "acp"] => (args, [
+            r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"5f4f5ae2-9519-40ca-add4-f76886ed463d"}}"#,
+        ].join("\n")),
+        _ => (args, String::new()),
+    };
+    run(sandbox, args, &format!("{input}\n"))
+}
+
+/// Dates the account's latest reading or check `seconds` back.
+fn aged(sandbox: &Sandbox, account: &str, seconds: i64) {
+    let file = sandbox.store().file(&AccountId::new(account));
+    let Ok(record) = fs::read(&file) else {
+        return;
+    };
+    let mut record: Value = serde_json::from_slice(&record).expect("json");
+    record["updated_at"] = (harness_switch::clock::now() - seconds).into();
+    fs::write(&file, record.to_string()).expect("write record");
+}
+
+fn checks(sandbox: &Sandbox, account: &str) -> usize {
+    sandbox
+        .fake_note(&format!("{account}.checks"))
+        .lines()
+        .count()
+}
+
+fn status_of(sandbox: &Sandbox, account: &str) -> Value {
+    let file = sandbox.root.join("status.json");
+    let status = sandbox
+        .wrapper(&[])
+        .args(["status", sandbox.cli, "--json"])
+        .stdout(fs::File::create(&file).expect("file"))
+        .status()
+        .expect("status");
+    assert!(status.success());
+    let report: Value = serde_json::from_slice(&fs::read(&file).expect("read")).expect("json");
+    let accounts = report["clis"][0]["accounts"].as_array().expect("accounts");
+    let found = accounts.iter().find(|entry| entry["account"] == account);
+    found.expect("the account").clone()
+}
+
+#[test]
+fn a_signed_out_claude_account_is_left_out_and_status_says_so() {
+    is_left_out("claude");
+}
+
+#[test]
+fn a_signed_out_codex_account_is_left_out_and_status_says_so() {
+    is_left_out("codex");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_signed_out_antigravity_account_is_left_out_and_status_says_so() {
+    is_left_out("antigravity");
+}
+
+/// Once a start finds `acctA` signed out, the next one uses another account.
+fn is_left_out(cli: &'static str) {
+    for &(_, args) in STARTS.iter().filter(|(of, _)| *of == cli) {
+        for behavior in ["signed-out", "revoked"] {
+            let case = format!("{cli} {args:?} {behavior}");
+            let sandbox = sandbox(cli);
+            assert_eq!(
+                status_of(&sandbox, "acctA")["signed_out_since"],
+                Value::Null
+            );
+            sandbox.set_behavior("acctA", behavior);
+            let first = start(&sandbox, args);
+            // Only Claude Code can move the session whose turn failed.
+            assert_eq!(
+                first.contains("ok from acctB"),
+                cli == "claude",
+                "{case}: {first}"
+            );
+            let second = start(&sandbox, args);
+            assert!(second.contains("ok from acctB"), "{case}: {second}");
+
+            let account = status_of(&sandbox, "acctA");
+            assert!(account["signed_out_since"].is_string(), "{case}");
+            assert_eq!(account["rank"], Value::Null, "{case}");
+            assert_eq!(status_of(&sandbox, "acctB")["rank"], 1, "{case}");
+            let table = run(&sandbox, &["status", cli], "");
+            assert!(table.contains("signed out"), "{case}: {table}");
+            let hint = format!("harness-switch account add {cli} acctA");
+            assert!(table.contains(&hint), "{case}: {table}");
+            assert!(run(&sandbox, &["account", "list", cli], "").contains("\tsigned-out\n"));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_old_reading_of_a_signed_out_antigravity_account_sends_no_session_there() {
+    for behavior in ["signed-out", "revoked"] {
+        let sandbox = sandbox("antigravity");
+        sandbox.set_behavior("acctA", behavior);
+        aged(&sandbox, "acctA", 700);
+        for (_, args) in STARTS.iter().filter(|(cli, _)| *cli == "antigravity") {
+            let output = start(&sandbox, args);
+            assert!(output.contains("ok from acctB"), "{behavior}: {output}");
+        }
+    }
+}
+
+#[test]
+fn no_network_and_a_401_that_can_pass_take_no_account_out() {
+    for &(cli, args) in STARTS {
+        let behavior = if cli == "claude" {
+            "unauthorized"
+        } else {
+            "offline"
+        };
+        let sandbox = sandbox(cli);
+        sandbox.set_behavior("acctA", behavior);
+        for age in [120, 700] {
+            aged(&sandbox, "acctA", age);
+            let output = start(&sandbox, args);
+            assert!(!output.contains("ok from"), "{cli} {args:?}: {output}");
+        }
+        let account = status_of(&sandbox, "acctA");
+        assert_eq!(account["signed_out_since"], Value::Null, "{cli} {args:?}");
+        assert_eq!(account["rank"], 1, "{cli} {args:?}");
+    }
+}
+
+#[test]
+fn a_signed_out_account_is_asked_every_ten_minutes_and_comes_back_by_itself() {
+    for &(cli, args) in STARTS {
+        for behavior in ["signed-out", "revoked"] {
+            let case = format!("{cli} {args:?} {behavior}");
+            let sandbox = sandbox(cli);
+            sandbox.set_behavior("acctA", behavior);
+            start(&sandbox, args);
+            start(&sandbox, args);
+
+            aged(&sandbox, "acctA", 700);
+            let before = checks(&sandbox, "acctA");
+            for _ in 0..2 {
+                let output = start(&sandbox, args);
+                assert!(output.contains("ok from acctB"), "{case}: {output}");
+            }
+            assert_eq!(checks(&sandbox, "acctA"), before + 1, "{case}");
+
+            // It was signed in with the CLI itself.
+            sandbox.set_behavior("acctA", "ok");
+            aged(&sandbox, "acctA", 700);
+            let output = start(&sandbox, args);
+            assert!(output.contains("ok from acctA"), "{case}: {output}");
+            assert_eq!(
+                status_of(&sandbox, "acctA")["signed_out_since"],
+                Value::Null
+            );
+        }
+    }
+}
+
+#[test]
+fn account_add_brings_a_signed_out_account_back_at_once() {
+    for &(cli, args) in STARTS {
+        let sandbox = sandbox(cli);
+        sandbox.set_behavior("acctA", "signed-out");
+        start(&sandbox, args);
+        start(&sandbox, args);
+        sandbox.set_behavior("acctA", "ok");
+        run(&sandbox, &["account", "add", cli, "acctA"], "");
+        let output = start(&sandbox, args);
+        assert!(output.contains("ok from acctA"), "{cli} {args:?}: {output}");
+    }
+}
+
+#[test]
+fn with_every_account_signed_out_the_host_gets_the_clis_own_error() {
+    for &(cli, args) in STARTS {
+        let sandbox = sandbox(cli);
+        for account in ["acctA", "acctB"] {
+            sandbox.set_behavior(account, "signed-out");
+        }
+        let own = match args {
+            [] => "Not logged in · Please run /login",
+            ["codex", "exec", ..] => "Error: Not logged in. Run `codex login`",
+            ["codex", ..] => "401 Unauthorized: Missing bearer",
+            [_, "acp"] => r#""message":"Authentication required""#,
+            _ => "authentication failed or timed out",
+        };
+        for _ in 0..3 {
+            let output = start(&sandbox, args);
+            assert!(output.contains(own), "{cli} {args:?}: {output}");
+        }
+    }
+}

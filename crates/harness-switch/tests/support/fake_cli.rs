@@ -20,6 +20,9 @@
 //! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
 //! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`.
+//! What a CLI prints when it cannot sign in was captured from Claude Code 2.1.356, codex 0.179.0 and agy 1.6.3 with
+//! empty or placeholder sign-ins: `signed-out` has none, `revoked` has one its provider took back, `unauthorized` gets a
+//! 401 that can pass, and `offline` has no network. `auth status`, Codex's `account/read` and `agy usage` say so too.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
@@ -47,9 +50,21 @@ const CODEX_ERROR_LIMIT: &str = include_str!("../fixtures/codex_error_usage_limi
 const CODEX_EXEC_ERROR: &str = include_str!("../fixtures/codex_exec_error.json");
 const CODEX_EXEC_FAILED: &str = include_str!("../fixtures/codex_exec_turn_failed.json");
 const CODEX_THREAD: &str = "01a2a402-0000-7000-8000-000000000001";
+const NO_CREDENTIAL: &str = include_str!("../fixtures/claude_no_credential.jsonl");
+const LOGIN_EXPIRED: &str = include_str!("../fixtures/claude_login_expired.jsonl");
+const UNAUTHORIZED: &str = include_str!("../fixtures/claude_unauthorized.jsonl");
+const CODEX_REVOKED: &str = "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.";
+const CODEX_NO_CREDENTIAL: &str = "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.example.com/v1/responses";
+const CODEX_OFFLINE: &str = "workspace routing discovery failed";
+const AGY_NO_LOGIN: &str =
+    "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.";
+const AGY_LOG_TOKEN: &str = "I1223 17:55:32.982661     326 keyring.go:60] keyringAuth: loaded token, expiry=2020-01-01 00:00:00 +0000 UTC expired=true";
+const AGY_LOG_REVOKED: &str = r#"I1223 17:55:32.998481     326 keyring.go:73] keyringAuth: saved token invalid: oauth2: "invalid_grant" "Token has been expired or revoked.""#;
+const AGY_LOG_OFFLINE: &str = "W1223 17:55:32.309247     353 keyring.go:71] keyringAuth: token validation failed due to network error (token may still be valid)";
 const AGY_USAGE: &str = include_str!("../fixtures/antigravity_usage.json");
 const AGY_RESULT_LIMIT: &str = include_str!("../fixtures/antigravity_result_limit.json");
 const AGY_RESULT_DISABLED: &str = include_str!("../fixtures/antigravity_result_disabled.json");
+const AGY_RESULT_NO_LOGIN: &str = r#"{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out","num_turns":0}"#;
 const AGY_LIMIT: &str = "You have exhausted your quota on this model.";
 const AGY_FLAG: &str = "--app_data_dir=";
 const AGY_CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
@@ -129,8 +144,40 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                 &serde_json::json!({"id": request["id"], "result": {"userAgent": "fake"}})
                     .to_string(),
             ),
+            Some("account/read") => {
+                append(&dir.join(format!("{name}.checks")), "account/read");
+                let error = match behavior.as_str() {
+                    "revoked" => Some(CODEX_REVOKED),
+                    "offline" => Some(CODEX_OFFLINE),
+                    _ => None,
+                };
+                let account = (behavior != "signed-out").then(|| {
+                    serde_json::json!({"type": "chatgpt", "email": "nobody@example.com", "planType": "plus"})
+                });
+                let answer = match error {
+                    Some(message) => serde_json::json!({
+                        "error": {"code": -32603, "message": message}, "id": request["id"]}),
+                    None => serde_json::json!({
+                        "id": request["id"], "result": {"account": account, "requiresOpenaiAuth": true}}),
+                };
+                put_line(name, dir, &answer.to_string());
+            }
             Some("turn/start") => {
-                if let Some(script) = script_of(name, dir) {
+                let failure = match behavior.as_str() {
+                    "signed-out" => Some((
+                        CODEX_NO_CREDENTIAL,
+                        serde_json::json!({"httpConnectionFailed": {"httpStatusCode": 401}}),
+                    )),
+                    "revoked" => Some((CODEX_REVOKED, "unauthorized".into())),
+                    "offline" => Some((CODEX_OFFLINE, "other".into())),
+                    _ => None,
+                };
+                if let Some((message, info)) = failure {
+                    let error = serde_json::json!({"method": "error", "params": {
+                        "error": {"message": message, "codexErrorInfo": info},
+                        "willRetry": false, "threadId": "t", "turnId": "u"}});
+                    put_line(name, dir, &error.to_string());
+                } else if let Some(script) = script_of(name, dir) {
                     script.lines().for_each(|line| put_line(name, dir, line));
                 } else if behavior == "limited" {
                     put_line(name, dir, CODEX_UPDATED);
@@ -159,12 +206,30 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
 }
 
 fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
+    let failure = match behavior_of(name, dir).as_str() {
+        "signed-out" => {
+            eprintln!("Error: Not logged in. Run `codex login` or set CODEX_API_KEY.");
+            return 1;
+        }
+        "revoked" => Some(CODEX_REVOKED),
+        "offline" => Some(CODEX_OFFLINE),
+        _ => None,
+    };
     let thread = flag_value(args, "resume").unwrap_or_else(|| CODEX_THREAD.to_owned());
     put_line(
         name,
         dir,
         &format!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#),
     );
+    if let Some(message) = failure {
+        for line in [
+            serde_json::json!({"type": "error", "message": message}),
+            serde_json::json!({"type": "turn.failed", "error": {"message": message}}),
+        ] {
+            put_line(name, dir, &line.to_string());
+        }
+        return 1;
+    }
     let started = std::time::Instant::now();
     while behavior_of(name, dir) == "busy" && started.elapsed().as_secs() < 30 {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -301,6 +366,9 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     emit(RESULT_LIMIT);
                     return 1;
                 }
+                "signed-out" => emit(NO_CREDENTIAL),
+                "revoked" => emit(LOGIN_EXPIRED),
+                "unauthorized" => emit(UNAUTHORIZED),
                 "exit3" => {
                     finish_ok(name, &session);
                     return 3;
@@ -460,6 +528,18 @@ fn plain(name: &str) -> i32 {
         .ok()
         .and_then(|code| code.parse().ok())
         .unwrap_or(0)
+}
+
+/// Whether the CLI still has a sign-in of its own. It keeps one that only the network or a passing 401 holds back.
+fn has_sign_in(name: &str, dir: &Path) -> bool {
+    !["signed-out", "revoked"].contains(&behavior_of(name, dir).as_str())
+}
+
+fn auth_status(name: &str, dir: &Path) -> i32 {
+    append(&dir.join(format!("{name}.checks")), "auth status");
+    let signed_in = has_sign_in(name, dir);
+    println!("{{\n  \"loggedIn\": {signed_in},\n  \"authMethod\": \"none\"\n}}");
+    i32::from(!signed_in)
 }
 
 fn login(dir: &Path, home: &Path, args: &[String]) -> i32 {
@@ -638,6 +718,18 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
             );
         };
         let behavior = behavior_of(name, dir);
+        if ["signed-out", "revoked", "offline"].contains(&behavior.as_str())
+            && request["method"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("session/"))
+        {
+            emit(
+                &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+                    "code": -32000, "message": "Authentication required"}})
+                .to_string(),
+            );
+            continue;
+        }
         if behavior == "deaf" {
             match request["method"].as_str() {
                 Some("session/prompt") if cancelled => {
@@ -741,12 +833,28 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
         format!("DBUS_SESSION_BUS_ADDRESS={bus}"),
     );
     let behavior = behavior_of(name, dir);
+    // agy reads its log flag before the subcommand only.
+    let logs = args
+        .first()
+        .is_some_and(|arg| arg == "--log-file=/dev/stderr");
+    let args = &args[usize::from(logs)..];
+    if args.first().is_some_and(|arg| arg == "usage") {
+        append(&dir.join(format!("{name}.checks")), "usage");
+    }
     match args.first().map(String::as_str) {
         None => login(dir, home, args),
         Some("conversations") => agy_conversations(home),
         Some("acp") => agy_acp(name, dir),
-        Some("usage") if behavior == "signed-out" => {
-            eprintln!("Error: Please sign in to view account usage.");
+        Some("usage") if ["signed-out", "revoked", "offline"].contains(&behavior.as_str()) => {
+            if logs {
+                let lines: &[&str] = match behavior.as_str() {
+                    "revoked" => &[AGY_LOG_TOKEN, AGY_LOG_REVOKED],
+                    "offline" => &[AGY_LOG_TOKEN, AGY_LOG_OFFLINE],
+                    _ => &[],
+                };
+                lines.iter().for_each(|line| eprintln!("{line}"));
+            }
+            eprintln!("{AGY_NO_LOGIN}");
             1
         }
         Some("usage") if behavior == "spent" => {
@@ -783,6 +891,10 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             }
             if behavior == "disabled" {
                 emit(AGY_RESULT_DISABLED);
+                return 1;
+            }
+            if ["signed-out", "revoked", "offline"].contains(&behavior.as_str()) {
+                emit(AGY_RESULT_NO_LOGIN);
                 return 1;
             }
             emit(&format!(
@@ -866,7 +978,9 @@ fn main() {
             );
         }
     }
-    let code = if matches!(first, Some("auth" | "login")) {
+    let code = if first == Some("auth") && args.get(1).is_some_and(|arg| arg == "status") {
+        auth_status(&name, &dir)
+    } else if matches!(first, Some("auth" | "login")) {
         login(&dir, &home, &args)
     } else if is_codex && first == Some("app-server") {
         codex_app_server(&name, &dir)

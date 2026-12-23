@@ -420,7 +420,7 @@ fn a_failed_check_after_a_sign_in_while_disabled_keeps_the_limit_and_is_not_repe
     let sandbox = signed_in_pair("agy-add-enable-failed");
     sandbox.seed("acctA", &[], Some(FAR_RESET));
     run(&sandbox, &["account", "disable", "antigravity", "acctA"]);
-    sandbox.set_behavior("acctA", "signed-out");
+    sandbox.set_behavior("acctA", "offline");
     run(&sandbox, &["account", "add", "antigravity", "acctA"]);
     run(&sandbox, &["account", "enable", "antigravity", "acctA"]);
 
@@ -438,7 +438,7 @@ fn a_failed_check_after_a_sign_in_while_disabled_keeps_the_limit_and_is_not_repe
 fn a_failed_check_with_no_known_limit_leaves_the_last_reading_until_the_next_check() {
     let sandbox = signed_in_pair("agy-add-enable-failed-open");
     run(&sandbox, &["account", "disable", "antigravity", "acctA"]);
-    sandbox.set_behavior("acctA", "signed-out");
+    sandbox.set_behavior("acctA", "offline");
     run(&sandbox, &["account", "add", "antigravity", "acctA"]);
     run(&sandbox, &["account", "enable", "antigravity", "acctA"]);
     assert_eq!(start(&sandbox), "acct=acctA");

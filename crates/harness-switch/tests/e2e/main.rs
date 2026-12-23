@@ -5,4 +5,5 @@ mod codex;
 mod isolation;
 mod passthrough;
 mod sandbox;
+mod signed_out;
 mod supervised;
