@@ -167,7 +167,7 @@ fn killing_an_exec_json_run_kills_its_cli() {
     assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
 }
 
-/// Its stdin comes through the wrapper, so it ends too. A Codex in the middle of a turn does not look there.
+/// Its stdin comes through the wrapper, so it ends too. Codex 0.179.0 then ends by itself, but this CLI does not look.
 #[cfg(unix)]
 #[test]
 fn killing_an_app_server_in_a_turn_kills_its_cli() {
