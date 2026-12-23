@@ -24,6 +24,15 @@ use crate::usage::{self, Usage, UsageUpdate};
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
     let (mut update, reported) = match signal {
         Signal::Usage(update) => return Some(update),
+        Signal::FullUsage {
+            mut update,
+            limited,
+            ..
+        } => {
+            update.blocked_until =
+                limited.then(|| usage::block_end(&update.windows, update.blocked_until, now));
+            return Some(update);
+        }
         Signal::Rejected(update) => {
             let reported = update.blocked_until;
             (update, reported)
@@ -49,6 +58,12 @@ pub fn record(store: &Store, account: &Account, signal: Signal) {
         disable(store, account, now);
         return;
     }
+    let full = match &signal {
+        Signal::FullUsage {
+            confirmed_usable, ..
+        } => Some(*confirmed_usable),
+        _ => None,
+    };
     let Some(update) = update_for(signal, &store.load(&account.id), now) else {
         return;
     };
@@ -58,7 +73,11 @@ pub fn record(store: &Store, account: &Account, signal: Signal) {
             &format!("limit account={} blocked-until={until}", account.id),
         );
     }
-    if let Err(error) = store.update(&account.id, update, now) {
+    let recorded = match full {
+        Some(confirmed_usable) => store.replace(&account.id, update, confirmed_usable, now),
+        None => store.update(&account.id, update, now),
+    };
+    if let Err(error) = recorded {
         eprintln!("harness-switch: cannot record usage: {error}");
     }
 }
