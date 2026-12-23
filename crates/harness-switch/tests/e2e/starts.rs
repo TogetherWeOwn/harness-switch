@@ -41,6 +41,21 @@ fn claude() -> Driven {
     }
 }
 
+fn codex() -> Driven {
+    Driven {
+        cli: "codex",
+        args: &["codex", "app-server"],
+        check: vec![
+            r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"t","version":"0"}}}"#
+                .to_owned(),
+            r#"{"id":"turn/start","method":"account/rateLimits/read"}"#.to_owned(),
+        ],
+        checked: r#""rateLimits""#,
+        prompt: r#"{"id":3,"method":"turn/start","params":{"threadId":"t","input":[]}}"#.to_owned(),
+        done: "turn/completed",
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn antigravity() -> Driven {
     let session = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
@@ -62,6 +77,7 @@ fn antigravity() -> Driven {
 fn driven() -> Vec<Driven> {
     vec![
         claude(),
+        codex(),
         #[cfg(target_os = "linux")]
         antigravity(),
     ]
@@ -204,6 +220,40 @@ fn a_start_whose_prompt_is_in_its_arguments_counts_at_once() {
         sandbox.write_config(&["acctA", "acctB"]);
         let output = sandbox.wrapper(&[]).args(args).output().expect("run");
         assert!(output.status.success(), "{args:?}");
+        assert_eq!(starts(&sandbox), [1, 0], "{args:?}");
+    }
+}
+
+/// A review is a turn of its own.
+#[test]
+fn a_codex_review_counts_as_a_prompt() {
+    let cli = codex();
+    let sandbox = cli.sandbox("review", 1);
+    let mut host = cli.open(&sandbox);
+    host.send(r#"{"id":3,"method":"review/start","params":{"threadId":"t"}}"#);
+    host.send(&cli.check[1]);
+    host.read_until("the answer after the review", |line| {
+        line.contains(cli.checked)
+    });
+    host.finish();
+    assert_eq!(starts(&sandbox), [1, 0]);
+}
+
+/// Then the host's requests come over the socket or go through another program, so nobody sees a prompt.
+#[test]
+fn a_codex_app_server_that_reads_no_requests_from_stdin_counts_at_once() {
+    for args in [
+        &["codex", "app-server", "--listen", "ws://127.0.0.1:0"][..],
+        &["codex", "app-server", "--listen=unix://"],
+        &["codex", "app-server", "proxy"],
+    ] {
+        let sandbox = codex().sandbox("no-stdin", 1);
+        let mut command = sandbox.wrapper(&[]);
+        let (_, status) = {
+            command.args(args);
+            Host::start(command).finish()
+        };
+        assert!(status.success(), "{args:?}");
         assert_eq!(starts(&sandbox), [1, 0], "{args:?}");
     }
 }
