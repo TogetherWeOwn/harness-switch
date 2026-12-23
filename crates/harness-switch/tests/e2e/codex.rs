@@ -106,6 +106,33 @@ fn app_server_gets_the_hosts_bytes_unchanged_before_and_after_the_first_prompt()
     );
 }
 
+/// An app can give the app server a socket as its stdin. The prompt must arrive without another line from the app.
+#[cfg(unix)]
+#[test]
+fn app_server_gets_a_prompt_from_a_socket_before_the_host_sends_more() {
+    let sandbox = sandbox("app-server-socket");
+    let (mut host, stdin) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    // Sent before the start, so the wrapper has passed it on and waits for more before the CLI reads.
+    let sent = format!("{INITIALIZE}\n{TURN_START}\n");
+    std::io::Write::write_all(&mut host, sent.as_bytes()).expect("send");
+    let mut child = sandbox
+        .wrapper(&[])
+        .args(["codex", "app-server"])
+        .stdin(std::os::fd::OwnedFd::from(stdin))
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("run wrapper");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut got = String::new();
+    while got != sent && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        got = sandbox.fake_note("acctA.raw");
+    }
+    drop(host);
+    assert!(child.wait().expect("wait").success());
+    assert_eq!(got, sent, "what arrived while the host waited");
+}
+
 #[test]
 fn app_server_limit_blocks_the_account_without_switching_and_the_next_launch_uses_another() {
     let sandbox = sandbox("app-server-limited");
