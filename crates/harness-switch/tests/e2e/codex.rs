@@ -497,8 +497,8 @@ fn the_length_codex_reports_decides_which_window_is_the_deadline() {
             "acctB",
         ),
         (
-            "a nearly full week is still spent before it resets",
-            ((96, WEEK, DAY), None),
+            "a well-used week is still spent before it resets",
+            ((90, WEEK, DAY), None),
             ((50, WEEK, 6 * DAY), None),
             "acctA",
         ),
@@ -516,7 +516,7 @@ fn the_length_codex_reports_decides_which_window_is_the_deadline() {
         ),
         (
             "a free plan's 30 days are lost at their reset too",
-            ((96, THIRTY_DAYS, DAY), None),
+            ((90, THIRTY_DAYS, DAY), None),
             ((10, WEEK, 6 * DAY), None),
             "acctA",
         ),
@@ -525,6 +525,19 @@ fn the_length_codex_reports_decides_which_window_is_the_deadline() {
         session_on(&sandbox, "acctA", answer(a.0, a.1));
         session_on(&sandbox, "acctB", answer(b.0, b.1));
         assert_eq!(next_start(&sandbox), expected, "{why}");
+    }
+}
+
+#[test]
+fn a_week_that_is_95_percent_used_takes_no_new_session_but_keeps_the_ones_it_has() {
+    for (used, new) in [(94, "acctA"), (95, "acctB")] {
+        let sandbox = sandbox("nearly-used-up");
+        assert_eq!(account_of(&sandbox, &["exec", "--json", "hi"]), "acctA");
+        session_on(&sandbox, "acctB", answer((50, WEEK, 6 * DAY), None));
+        session_on(&sandbox, "acctA", answer((used, WEEK, DAY), None));
+        assert_eq!(account_of(&sandbox, &["exec", "new work"]), new, "{used}%");
+        let resume = ["exec", "resume", THREAD, "more"];
+        assert_eq!(account_of(&sandbox, &resume), "acctA", "{used}%");
     }
 }
 
@@ -577,14 +590,14 @@ fn a_record_from_before_lengths_were_kept_counts_as_a_week_when_five_hours_canno
 #[test]
 fn the_next_reading_corrects_a_record_from_before_lengths_were_kept() {
     let sandbox = sandbox("old-record-corrected");
-    write_record_without_lengths(&sandbox, "acctA", 0.96, 2 * HOUR);
+    write_record_without_lengths(&sandbox, "acctA", 0.9, 2 * HOUR);
     write_record_without_lengths(&sandbox, "acctB", 0.5, 6 * DAY);
     assert_eq!(
         next_start(&sandbox),
         "acctB",
         "two hours fit in a 5-hour window"
     );
-    session_on(&sandbox, "acctA", answer((96, WEEK, 2 * HOUR), None));
+    session_on(&sandbox, "acctA", answer((90, WEEK, 2 * HOUR), None));
     assert_eq!(next_start(&sandbox), "acctA");
 }
 
