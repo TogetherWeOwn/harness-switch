@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::rewrite::LazyView;
-use crate::usage::UsageUpdate;
+use crate::usage::{UsageUpdate, Window};
 use crate::{antigravity, claude, codex};
 
 /// What one stdout line of a supervised CLI means to the switcher.
@@ -20,34 +20,160 @@ pub enum Signal {
         resets_at: Option<i64>,
         /// The session the limit stopped, when the limit line names it.
         session: Option<String>,
+        /// The host request it answers, when the limit line is such an answer.
+        request_id: Option<String>,
+    },
+    /// One model's own weekly window ran out. The account keeps serving the other models.
+    ModelLimitReached {
+        name: String,
+        window: Window,
+        session: Option<String>,
     },
     Disabled {
         session: Option<String>,
+        request_id: Option<String>,
     },
     SessionId(String),
-    /// The answer to a host request, and the session it names.
+    /// The answer to a host request.
     Response {
         id: String,
+        /// The session it names.
         session: Option<String>,
+        /// Whether the CLI refused the request.
+        refused: bool,
+        /// Whether it says how a turn ended, as only the answer to a prompt does.
+        ends_turn: bool,
+        /// The MCP servers the CLI would not take, though it took the request.
+        left_out: Vec<String>,
+    },
+    /// A question: a request of the CLI's own, which the host answers.
+    Asks {
+        id: String,
+        /// The host's request it is about, when it names one.
+        about: Option<String>,
+    },
+    /// The CLI cancels its question `id`.
+    Withdraws {
+        id: String,
+        /// Whether the question is over then. In ACP the host still has to answer it.
+        over: bool,
     },
     /// A turn finished: the session is active, so its account binding stays fresh.
     TurnEnd,
 }
 
+impl Signal {
+    /// The id of the host request the line answers.
+    pub fn answers(&self) -> Option<&str> {
+        match self {
+            Self::Response { id, .. } => Some(id),
+            Self::LimitReached { request_id, .. } | Self::Disabled { request_id, .. } => {
+                request_id.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the line can be the answer to a prompt. A refusal can answer any request.
+    pub fn can_answer_prompt(&self) -> bool {
+        !matches!(
+            self,
+            Self::Response {
+                refused: false,
+                ends_turn: false,
+                ..
+            }
+        )
+    }
+}
+
 /// Whether a stdin line must be replayed to a new child after a switch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Replay {
-    /// Setup the new child needs too. Only the latest line per `slot` is kept, in first-seen order, and the new
-    /// child's answer is not shown to the host, which already has one.
+    /// Setup the new child needs too, in the order the host sent it. A request the CLI accepts takes the place of the
+    /// earlier ones in its `slot`; one it refuses is dropped. The new child's answer is shown to the host only when it
+    /// has none yet.
     Keep {
         slot: String,
+        /// It adds to the earlier ones in its slot instead, so the new child needs them all.
+        merges: bool,
         request_id: String,
+        opens: Opens,
     },
-    /// A request the host still waits on. Sent again as it is until its answer reaches the host.
-    Pending {
+    /// A prompt. As with `Once`, no later child gets it.
+    Prompt {
         request_id: String,
+        /// The session it runs in.
+        session: Option<String>,
+    },
+    /// Any other request. No later child gets it, because running it twice could do harm.
+    Once {
+        request_id: String,
+        opens: Opens,
+        cancels: Option<Cancels>,
+        /// It only reads, so nobody has to check what it did.
+        reads: bool,
+    },
+    Cancel(Cancels),
+    /// A message that a turn answers, in a CLI whose host never names a turn.
+    Turn,
+    /// The host's answer to a question of the CLI's. A CLI may need it before it answers its setup.
+    Answer {
+        /// The question's id, when it names one.
+        id: Option<String>,
     },
     No,
+}
+
+/// What a line of the host cancels.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cancels {
+    /// The open request with this id.
+    Request(String),
+    /// Every prompt of this session so far.
+    Session(String),
+    /// The turn that runs, in a CLI whose host never names it.
+    Turn,
+}
+
+/// Which session a request opens once the CLI accepts it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Opens {
+    Nothing,
+    Session(String),
+    /// Only the answer names it.
+    Unnamed,
+}
+
+impl Opens {
+    /// The session, given the one the answer names. A name in the answer to any other request opens nothing.
+    pub fn session(&self, named: Option<String>) -> Option<String> {
+        match self {
+            Self::Nothing => None,
+            Self::Session(session) => named.or_else(|| Some(session.clone())),
+            Self::Unnamed => named,
+        }
+    }
+}
+
+impl Replay {
+    pub fn cancels(&self) -> Option<&Cancels> {
+        match self {
+            Self::Cancel(cancels) => Some(cancels),
+            Self::Once { cancels, .. } => cancels.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The id the CLI's answer will have.
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::Keep { request_id, .. }
+            | Self::Prompt { request_id, .. }
+            | Self::Once { request_id, .. } => Some(request_id),
+            Self::Cancel(_) | Self::Turn | Self::Answer { .. } | Self::No => None,
+        }
+    }
 }
 
 /// What a CLI needs to provide for harness-switch to move a running session to another account.
@@ -57,12 +183,43 @@ pub struct Switching {
     pub session_id_arg: fn(&[OsString]) -> Option<String>,
     /// Whether a start continues an earlier conversation, with or without naming its session id.
     pub continues: fn(&[OsString]) -> bool,
+    /// Whether a start runs on a copy of the session it names, so only the CLI's own lines name the one that runs.
+    pub forks: fn(&[OsString]) -> bool,
     pub resume_args: fn(&[OsString], &str) -> Vec<OsString>,
-    pub continue_line: fn(&str) -> Vec<u8>,
+    /// Whether the host drives this start with requests on stdin. If not, its work is in its arguments, which the next child
+    /// would run again, and stdin is data.
+    pub driven: fn(&[OsString]) -> bool,
+    /// The message that carries on a turn whose limit names no request. `None` when nothing does, so it ends there.
+    pub continue_line: Option<fn(&str) -> Vec<u8>>,
     pub replay: fn(&[u8]) -> Replay,
-    /// A kept line as the new child gets it, given the session it moves.
+    /// Makes an id from a number, of the same kind as the id it replaces.
+    pub new_id: fn(&str, u32) -> String,
+    /// A request, its answer or its cancellation with this request id. `None` when it has that id or cannot have it.
+    pub with_id: fn(&[u8], &str) -> Option<Vec<u8>>,
+    /// A question of the CLI's with this id for the host's request it is about. `None` as for `with_id`.
+    pub with_about: fn(&[u8], &str) -> Option<Vec<u8>>,
+    /// The answer to the CLI's question with this id when the host cannot be asked.
+    pub dismissed: fn(&str) -> Vec<u8>,
+    /// Tells the host that nobody waits for its answer to the question with this id any more.
+    pub withdrawn: fn(&str) -> Vec<u8>,
+    /// A kept line the old child had accepted as the new child gets it, given the session it moves.
     pub reopen: fn(&[u8], &str) -> Vec<u8>,
+    /// The session's model after a kept line, given the one before it. `None` is the CLI's own default, which depends on
+    /// the account, so it could be any model.
+    pub chosen_model: fn(&[u8], Option<String>) -> Option<String>,
+    /// The error the host gets for the request with this id when no child is left to answer it, with this text.
+    pub unanswered: fn(&str, &str) -> Vec<u8>,
+    /// The answer to the request with this id when the host cancelled it and no child will answer it. The flag tells a
+    /// prompt from any other request.
+    pub cancelled: fn(&str, bool) -> Vec<u8>,
 }
+
+/// What such an error says of a request a child got.
+pub const UNANSWERED: &str = "harness-switch: the CLI stopped before it answered this request. It may have run, so check \
+                              its outcome before you repeat it.";
+/// What it says of one that no child got.
+pub const UNSENT: &str =
+    "harness-switch: the CLI stopped before it got this request, so this request did not run.";
 
 /// How a CLI is pointed at an account home.
 pub enum HomeVia {
@@ -137,15 +294,20 @@ impl Adapter {
     }
 }
 
+/// `default` stands for the CLI's own default model, as no name at all does.
+pub fn named_model(name: &str) -> Option<String> {
+    (name != "default").then(|| name.to_owned())
+}
+
 /// The model a launch asks for (`--model x`, `--model=x` or `-m x`), used to rank by that model's own bucket.
 pub fn model_arg(args: &[OsString]) -> Option<String> {
     let mut iter = args.iter().filter_map(|arg| arg.to_str());
     while let Some(arg) = iter.next() {
         if arg == "--model" || arg == "-m" {
-            return iter.next().map(str::to_owned);
+            return iter.next().and_then(named_model);
         }
         if let Some(value) = arg.strip_prefix("--model=") {
-            return Some(value.to_owned());
+            return named_model(value);
         }
     }
     None
@@ -178,6 +340,7 @@ mod tests {
         );
         assert_eq!(model_arg(&args(&["-m", "gpt"])).as_deref(), Some("gpt"));
         assert_eq!(model_arg(&args(&["-p", "hi"])), None);
+        assert_eq!(model_arg(&args(&["--model", "default"])), None);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! The Antigravity CLI (`agy`) adapter. Every account shares `conversations` and `brain`, so when an account runs out
-//! of quota, the conversation reruns on the next account with `--conversation <id>`.
+//! of quota, the conversation goes on on the next one. A prompt that `agy` had never runs again there.
 //!
 //! `agy` has no documented way to use another home folder. Until google-antigravity/antigravity-cli#155 ships one,
 //! [`point_at_home`] uses the undocumented `--app_data_dir` flag, and checks before every start that `agy` still
@@ -21,9 +21,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::Value;
+use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching};
-use crate::rewrite::{LazyView, Line, field, items, string_field};
+use crate::adapter::{Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching};
+use crate::rewrite::{LazyView, Line, entries, field, items, string, string_field};
 use crate::usage::{UsageUpdate, Window};
 use crate::{clock, proc};
 
@@ -47,10 +48,23 @@ pub static ADAPTER: Adapter = Adapter {
         moves,
         session_id_arg,
         continues,
-        resume_args,
-        continue_line,
+        forks: |_| false,
+        // Only `agy acp` moves, and the host's own requests open its session there.
+        resume_args: |args, _| args.to_vec(),
+        // In print mode the prompt is an argument.
+        driven: is_acp,
+        continue_line: None,
         replay,
+        new_id,
+        with_id,
+        with_about,
+        dismissed,
+        withdrawn,
         reopen,
+        // Its windows are not per model, so the model never changes the ranking.
+        chosen_model: |_, model| model,
+        unanswered,
+        cancelled,
     }),
     usage_args: Some(&["usage", "--json"]),
 };
@@ -289,43 +303,79 @@ const SESSION_PREFIXES: [&[u8]; 3] = [
     br#"{"conversation_id""#,
 ];
 
-fn conversation(value: &Value) -> Option<String> {
-    value["conversation_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
+fn session_of(id: &Value) -> Option<String> {
+    id.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
+fn conversation(value: &Value) -> Option<String> {
+    session_of(&value["conversation_id"])
+}
+
+/// A request id as `replay` and `classify` compare it. A null id tells no request from another.
+fn id_text(id: &RawValue) -> Option<String> {
+    let id: Value = serde_json::from_str(id.get()).ok()?;
+    (!id.is_null()).then(|| id.to_string())
+}
+
+fn session_in(params: Option<&&RawValue>) -> Option<String> {
+    string_field(params?, "sessionId").filter(|id| !id.is_empty())
+}
+
+/// Reads the members one by one, as `replay` does. A line that `Value` cannot hold, such as text with half a surrogate
+/// pair, is still about a request.
 fn classify_acp(line: &[u8]) -> Signal {
-    let Ok(value) = serde_json::from_slice::<Value>(line) else {
+    let Some(line) = Line::new(line) else {
         return Signal::Pass;
     };
-    let Some(id) = value
-        .get("id")
-        .filter(|id| !id.is_null() && value.get("method").is_none())
-    else {
+    let message = entries(line.root);
+    let id = message.get("id").and_then(|id| id_text(id));
+    if let Some(method) = message.get("method") {
+        let method = string(method);
+        let named = || id_text(field(message.get("params")?, "requestId")?);
+        return match (id, method.as_deref()) {
+            (Some(id), Some(method)) => Signal::Asks {
+                id,
+                about: (method == FORM).then(named).flatten(),
+            },
+            (None, Some(CANCEL)) => {
+                named().map_or(Signal::Pass, |id| Signal::Withdraws { id, over: false })
+            }
+            _ => Signal::Pass,
+        };
+    }
+    let Some(id) = id else {
         return Signal::Pass;
     };
-    let error = value.get("error").map(Value::to_string).unwrap_or_default();
-    if error.contains(LIMIT_MESSAGE) {
+    // Only an error may have this member. A CLI that sets it to null reports none.
+    let error = message.get("error").map(|error| error.get());
+    let error = error.filter(|error| *error != "null");
+    if error.is_some_and(|error| error.contains(LIMIT_MESSAGE)) {
         return Signal::LimitReached {
             resets_at: None,
             session: None,
+            request_id: Some(id),
         };
     }
-    if error.contains(DISABLED_MESSAGE) {
-        return Signal::Disabled { session: None };
+    if error.is_some_and(|error| error.contains(DISABLED_MESSAGE)) {
+        return Signal::Disabled {
+            session: None,
+            request_id: Some(id),
+        };
     }
+    let result = message.get("result");
     Signal::Response {
-        id: id.to_string(),
-        session: value["result"]["sessionId"].as_str().map(str::to_owned),
+        id,
+        session: session_in(result),
+        refused: error.is_some(),
+        ends_turn: result.is_some_and(|result| string_field(result, "stopReason").is_some()),
+        left_out: Vec::new(),
     }
 }
 
 fn classify(line: &[u8]) -> Signal {
-    // Notifications and agy's own requests open with their method; only answers are read.
     if contains(line, br#""jsonrpc""#) {
-        return if line.starts_with(br#"{"jsonrpc":"2.0","method""#) {
+        // Most lines are updates of a session, which need no parsing.
+        return if line.starts_with(br#"{"jsonrpc":"2.0","method":"session/update""#) {
             Signal::Pass
         } else {
             classify_acp(line)
@@ -359,11 +409,13 @@ fn classify(line: &[u8]) -> Signal {
         return Signal::LimitReached {
             resets_at: None,
             session: conversation(result),
+            request_id: None,
         };
     }
     if failed_with(DISABLED_MESSAGE) {
         return Signal::Disabled {
             session: conversation(result),
+            request_id: None,
         };
     }
     conversation(result)
@@ -383,29 +435,21 @@ fn flag_name(arg: &str) -> Option<(&str, Option<&str>)> {
 const CONVERSATION_FLAGS: [&str; 3] = ["conversation", "resume", "r"];
 const CONTINUE_FLAGS: [&str; 2] = ["continue", "c"];
 
-fn strip_conversation_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
-    let mut rest = Vec::new();
+fn session_id_arg(args: &[OsString]) -> Option<String> {
     let mut session = None;
     let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
-        match arg.to_str().and_then(flag_name) {
-            Some((name, value)) if CONVERSATION_FLAGS.contains(&name) => {
-                let value = value.map(str::to_owned).or_else(|| {
-                    iter.next_if(|next| !next.to_str().is_some_and(|n| n.starts_with('-')))
-                        .and_then(|next| next.to_str())
-                        .map(str::to_owned)
-                });
-                session = value.or(session);
-            }
-            Some((name, _)) if CONTINUE_FLAGS.contains(&name) => {}
-            _ => rest.push(arg.clone()),
+        if let Some((name, value)) = arg.to_str().and_then(flag_name)
+            && CONVERSATION_FLAGS.contains(&name)
+        {
+            let value = value.or_else(|| {
+                iter.next_if(|next| !next.to_str().is_some_and(|n| n.starts_with('-')))
+                    .and_then(|next| next.to_str())
+            });
+            session = value.map(str::to_owned).or(session);
         }
     }
-    (rest, session)
-}
-
-fn session_id_arg(args: &[OsString]) -> Option<String> {
-    strip_conversation_flags(args).1
+    session
 }
 
 fn continues(args: &[OsString]) -> bool {
@@ -414,50 +458,132 @@ fn continues(args: &[OsString]) -> bool {
         .any(|(name, _)| CONVERSATION_FLAGS.contains(&name) || CONTINUE_FLAGS.contains(&name))
 }
 
-fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
-    if is_acp(args) {
-        return args.to_vec();
-    }
-    let mut resumed = strip_conversation_flags(args).0;
-    resumed.push("--conversation".into());
-    resumed.push(session_id.into());
-    resumed
-}
-
-/// A prompt given as an argument reruns with the resumed start. With `--input-format stream-json` the host sends its
-/// turns on stdin, and which one the limit stopped is unknown, so that start is only observed.
+/// With `--input-format stream-json` the host sends its turns on stdin, and which one the limit stopped is unknown, so that
+/// start is only observed.
 fn moves(args: &[OsString]) -> bool {
     flag_value(args, "--input-format") != Some("stream-json")
 }
 
-fn continue_line(_session_id: &str) -> Vec<u8> {
-    Vec::new()
-}
-
 fn replay(line: &[u8]) -> Replay {
-    if !contains(line, br#""method""#) {
-        return Replay::No;
-    }
-    let Ok(value) = serde_json::from_slice::<Value>(line) else {
+    let Some(line) = Line::new(line) else {
         return Replay::No;
     };
-    let (Some(method), Some(id)) = (
-        value["method"].as_str(),
-        value.get("id").filter(|id| !id.is_null()),
-    ) else {
-        return Replay::No;
+    let message = entries(line.root);
+    let method = message.get("method").and_then(|method| string(method));
+    let params = message.get("params");
+    let Some(id) = message.get("id").and_then(|id| id_text(id)) else {
+        let cancels = match method.as_deref() {
+            Some(CANCEL) => params
+                .and_then(|params| id_text(field(params, "requestId")?))
+                .map(Cancels::Request),
+            Some("session/cancel") => session_in(params).map(Cancels::Session),
+            _ => None,
+        };
+        return cancels.map_or(Replay::No, Replay::Cancel);
     };
-    let request_id = id.to_string();
+    let Some(method) = method.as_deref() else {
+        return Replay::Answer { id: Some(id) };
+    };
+    let request_id = id;
+    let names = session_in(params);
     let slot = match method {
-        "session/prompt" => return Replay::Pending { request_id },
+        "session/prompt" => {
+            return Replay::Prompt {
+                request_id,
+                session: names,
+            };
+        }
         "initialize" | "authenticate" | "session/set_mode" | "session/set_model" => {
             method.to_owned()
         }
         "session/new" | "session/load" | "session/resume" => "session".to_owned(),
-        "session/set_config_option" => format!("{method}:{}", value["params"]["configId"]),
-        _ => return Replay::No,
+        "session/set_config_option" => {
+            let option = params.and_then(|params| field(params, "configId"));
+            format!("{method}:{}", option.map_or("", RawValue::get))
+        }
+        _ => {
+            let forks = method == "session/fork";
+            let opens = if forks {
+                Opens::Unnamed
+            } else {
+                Opens::Nothing
+            };
+            // ACP has it cancel the work of the session, as `session/cancel` does.
+            let closed = names.filter(|_| method == "session/close");
+            return Replay::Once {
+                request_id,
+                opens,
+                cancels: closed.map(Cancels::Session),
+                reads: method == "session/list",
+            };
+        }
     };
-    Replay::Keep { slot, request_id }
+    // `session/load` and `session/resume` name the session they open, and their answers do not. With `session/new` it
+    // is the other way round.
+    let opens = match names {
+        _ if slot != "session" => Opens::Nothing,
+        Some(session) => Opens::Session(session),
+        None => Opens::Unnamed,
+    };
+    Replay::Keep {
+        slot,
+        merges: false,
+        request_id,
+        opens,
+    }
+}
+
+/// The one notification that names a request. Either side sends it, to cancel a request of its own.
+const CANCEL: &str = "$/cancel_request";
+
+/// The one request of the CLI that names a request of the host, unless it is about a session.
+const FORM: &str = "elicitation/create";
+
+/// ACP takes a number or a string. A CLI that so far got only one kind from this host keeps getting that. The numbers
+/// fit in 32 bits and are far above what a host counts up to.
+fn new_id(id: &str, number: u32) -> String {
+    if id.starts_with('"') {
+        format!(r#""harness-switch-{number}""#)
+    } else {
+        (2_000_000_000 + number).to_string()
+    }
+}
+
+fn with_id(line: &[u8], id: &str) -> Option<Vec<u8>> {
+    let mut line = Line::new(line)?;
+    let message = entries(line.root);
+    let method = message.get("method").and_then(|method| string(method));
+    let old = if method.as_deref() == Some(CANCEL) {
+        field(message.get("params")?, "requestId")?
+    } else {
+        message.get("id")?
+    };
+    replace_id(&mut line, old, id);
+    line.finish()
+}
+
+fn with_about(line: &[u8], id: &str) -> Option<Vec<u8>> {
+    let mut line = Line::new(line)?;
+    let old = field(field(line.root, "params")?, "requestId")?;
+    replace_id(&mut line, old, id);
+    line.finish()
+}
+
+fn replace_id(line: &mut Line, old: &RawValue, id: &str) {
+    if id_text(old).as_deref() != Some(id) {
+        line.replace(old, id.to_owned());
+    }
+}
+
+/// Only a form is about a request. `decline` would say that the user chose.
+fn dismissed(id: &str) -> Vec<u8> {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"action\":\"cancel\"}}}}\n")
+        .into_bytes()
+}
+
+fn withdrawn(id: &str) -> Vec<u8> {
+    let params = format!(r#"{{"requestId":{id}}}"#);
+    format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{CANCEL}\",\"params\":{params}}}\n").into_bytes()
 }
 
 /// The session's opening request becomes `session/resume` of that session: the new account picks it up from the
@@ -480,6 +606,23 @@ fn reopen(line: &[u8], session: &str) -> Vec<u8> {
     let mut reopened = value.to_string().into_bytes();
     reopened.push(b'\n');
     reopened
+}
+
+fn unanswered(id: &str, error: &str) -> Vec<u8> {
+    let message = Value::from(error);
+    let error = format!(r#"{{"code":-32603,"message":{message}}}"#);
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{error}}}\n").into_bytes()
+}
+
+/// ACP wants a prompt that was cancelled, in whatever way, to end with this stop reason. A host may show an error to the
+/// user.
+fn cancelled(id: &str, prompt: bool) -> Vec<u8> {
+    let outcome = if prompt {
+        r#""result":{"stopReason":"cancelled"}"#
+    } else {
+        r#""error":{"code":-32800,"message":"Request cancelled"}"#
+    };
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},{outcome}}}\n").into_bytes()
 }
 
 /// The window a Gemini bucket counts toward, which gates `agy`'s default models. Other buckets are not ranked on.
@@ -652,6 +795,7 @@ mod tests {
         let limit = || Signal::LimitReached {
             resets_at: None,
             session: Some(CONVERSATION.to_owned()),
+            request_id: None,
         };
         assert_eq!(classify(RESULT_LIMIT.as_bytes()), limit());
         let bare =
@@ -678,11 +822,18 @@ mod tests {
         assert_eq!(
             classify(disabled.as_bytes()),
             Signal::Disabled {
-                session: Some(CONVERSATION.to_owned())
+                session: Some(CONVERSATION.to_owned()),
+                request_id: None,
             }
         );
         let acp = br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service."}}"#;
-        assert_eq!(classify(acp), Signal::Disabled { session: None });
+        assert_eq!(
+            classify(acp),
+            Signal::Disabled {
+                session: None,
+                request_id: Some("3".to_owned()),
+            }
+        );
 
         let other = disabled.replace(DISABLED_MESSAGE, "The caller does not have permission");
         assert_eq!(
@@ -694,7 +845,10 @@ mod tests {
             classify(other_acp),
             Signal::Response {
                 id: "3".to_owned(),
-                session: None
+                session: None,
+                refused: true,
+                ends_turn: false,
+                left_out: Vec::new(),
             }
         );
         let said = RESULT_PROSE.replace(
@@ -712,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn a_resumed_start_keeps_the_prompt_and_names_only_the_stopped_conversation() {
+    fn a_start_names_its_last_conversation() {
         let original = args(&[
             "-p",
             "hi",
@@ -726,17 +880,6 @@ mod tests {
         ]);
         assert!(continues(&original));
         assert_eq!(session_id_arg(&original).as_deref(), Some("older"));
-        assert_eq!(
-            resume_args(&original, CONVERSATION),
-            args(&[
-                "-p",
-                "hi",
-                "--output-format",
-                "stream-json",
-                "--conversation",
-                CONVERSATION
-            ])
-        );
         assert!(!continues(&args(&["-p", "hi"])));
         assert!(moves(&original));
         assert!(!moves(&args(&[
@@ -778,45 +921,90 @@ mod tests {
     #[test]
     fn acp_keeps_its_setup_and_running_prompts_and_reopens_the_session() {
         let line = |text: &str| text.as_bytes().to_vec();
-        let keep = |slot: &str, id: &str| Replay::Keep {
+        let keep = |slot: &str, id: &str, opens: Opens| Replay::Keep {
             slot: slot.to_owned(),
+            merges: false,
             request_id: id.to_owned(),
+            opens,
         };
         assert_eq!(
             replay(&line(
                 r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#
             )),
-            keep("initialize", "0")
+            keep("initialize", "0", Opens::Nothing)
         );
         assert_eq!(
             replay(&line(
                 r#"{"jsonrpc":"2.0","id":"n","method":"session/new","params":{"cwd":"/w"}}"#
             )),
-            keep("session", r#""n""#)
+            keep("session", r#""n""#, Opens::Unnamed)
         );
         assert_eq!(
             replay(&line(
-                r#"{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"configId":"model"}}"#
+                r#"{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s"}}"#
             )),
-            keep(r#"session/set_config_option:"model""#, "4")
+            keep("session", "2", Opens::Session("s".to_owned()))
         );
         assert_eq!(
             replay(&line(
-                r#"{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{}}"#
+                r#"{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"s","configId":"model"}}"#
             )),
-            Replay::Pending {
-                request_id: "5".to_owned()
+            keep(r#"session/set_config_option:"model""#, "4", Opens::Nothing)
+        );
+        assert_eq!(
+            replay(&line(
+                r#"{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"s"}}"#
+            )),
+            Replay::Prompt {
+                request_id: "5".to_owned(),
+                session: Some("s".to_owned()),
             }
         );
         assert_eq!(
             replay(&line(
-                r#"{"jsonrpc":"2.0","method":"session/cancel","params":{}}"#
+                r#"{"jsonrpc":"2.0","id":6,"method":"session/list","params":{}}"#
             )),
-            Replay::No
+            Replay::Once {
+                request_id: "6".to_owned(),
+                opens: Opens::Nothing,
+                cancels: None,
+                reads: true,
+            }
         );
+        for (cancel, replayed) in [
+            (
+                r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"n"}}"#,
+                Replay::Cancel(Cancels::Request(r#""n""#.to_owned())),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}"#,
+                Replay::Cancel(Cancels::Session("s".to_owned())),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":8,"method":"session/close","params":{"sessionId":"s"}}"#,
+                Replay::Once {
+                    request_id: "8".to_owned(),
+                    opens: Opens::Nothing,
+                    cancels: Some(Cancels::Session("s".to_owned())),
+                    reads: false,
+                },
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":null}}"#,
+                Replay::No,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"session/cancel","params":{}}"#,
+                Replay::No,
+            ),
+        ] {
+            assert_eq!(replay(&line(cancel)), replayed);
+        }
         assert_eq!(
             replay(&line(r#"{"jsonrpc":"2.0","id":9,"result":{"outcome":{}}}"#)),
-            Replay::No
+            Replay::Answer {
+                id: Some("9".into())
+            }
         );
 
         let reopened = reopen(
@@ -831,14 +1019,91 @@ mod tests {
         assert!(reopened.ends_with(b"\n"));
         let init = br#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#;
         assert_eq!(reopen(init, CONVERSATION), init.to_vec());
-        assert_eq!(resume_args(&args(&["acp"]), CONVERSATION), args(&["acp"]));
+    }
+
+    #[test]
+    fn a_new_acp_id_replaces_only_the_id_of_the_request() {
+        for (line, renamed) in [
+            (
+                r#"{"id": 9 ,"method":"session/prompt","params":{"id":9,"sessionId":"s"}}"#,
+                r#"{"id": 2000000001 ,"method":"session/prompt","params":{"id":9,"sessionId":"s"}}"#,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":9,"result":{"stopReason":"end_turn"}}"#,
+                r#"{"jsonrpc":"2.0","id":2000000001,"result":{"stopReason":"end_turn"}}"#,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":9}}"#,
+                r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":2000000001}}"#,
+            ),
+        ] {
+            let changed = with_id(line.as_bytes(), &new_id("9", 1)).expect("an id");
+            assert_eq!(String::from_utf8(changed).expect("utf-8"), renamed);
+        }
+        assert_eq!(new_id(r#""9""#, 1), r#""harness-switch-1""#);
+        let cancel = br#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"n"}}"#;
+        // From the CLI, a cancellation names a question of its own.
+        let id = r#""n""#.to_owned();
+        let over = false;
+        assert_eq!(classify(cancel), Signal::Withdraws { id, over });
+    }
+
+    #[test]
+    fn an_acp_answer_with_half_a_surrogate_pair_still_has_its_id() {
+        let answer = br#"{"jsonrpc":"2.0","id":9,"result":{"text":"\ud800"}}"#;
+        let id = Some("9".to_owned());
+        assert_eq!(replay(answer), Replay::Answer { id });
+        assert_eq!(classify(answer).answers(), Some("9"));
+    }
+
+    #[test]
+    fn an_acp_question_keeps_its_own_id_apart_from_the_request_it_is_about() {
+        let asks = |about: Option<&str>| Signal::Asks {
+            id: "9".to_owned(),
+            about: about.map(str::to_owned),
+        };
+        for (question, about) in [
+            (
+                r#"{"jsonrpc":"2.0","id":9,"method":"elicitation/create","params":{"requestId":"n"}}"#,
+                Some(r#""n""#),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"elicitation/create","params":{"requestId":"n"},"id":9}"#,
+                Some(r#""n""#),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":9,"method":"elicitation/create","params":{"requestId":null}}"#,
+                None,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":9,"method":"elicitation/create","params":{"sessionId":"s"}}"#,
+                None,
+            ),
+            // The id inside `mcp/message` is a request of another protocol. Half a surrogate pair is no reason to miss
+            // a question.
+            (
+                r#"{"jsonrpc":"2.0","id":9,"method":"mcp/message","params":{"requestId":"n","text":"\ud800"}}"#,
+                None,
+            ),
+        ] {
+            assert_eq!(classify(question.as_bytes()), asks(about), "{question}");
+        }
+        let form = br#"{"id":9,"method":"elicitation/create","params":{"requestId":9,"_meta":{"requestId":9}}}"#;
+        assert_eq!(with_about(form, "9"), None);
+        assert_eq!(
+            with_about(form, "7").as_deref(),
+            Some(&br#"{"id":9,"method":"elicitation/create","params":{"requestId":7,"_meta":{"requestId":9}}}"#[..])
+        );
     }
 
     #[test]
     fn acp_answers_name_their_request_and_the_quota_error_is_a_limit() {
-        let response = |id: &str, session: Option<&str>| Signal::Response {
+        let response = |id: &str, session: Option<&str>, refused, ends_turn| Signal::Response {
             id: id.to_owned(),
             session: session.map(str::to_owned),
+            refused,
+            ends_turn,
+            left_out: Vec::new(),
         };
         assert_eq!(
             classify(
@@ -847,11 +1112,11 @@ mod tests {
                 )
                 .as_bytes()
             ),
-            response(r#""n""#, Some(CONVERSATION))
+            response(r#""n""#, Some(CONVERSATION), false, false)
         );
         assert_eq!(
             classify(br#"{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":3}"#),
-            response("3", None)
+            response("3", None, false, true)
         );
         assert_eq!(
             classify(
@@ -859,17 +1124,20 @@ mod tests {
             ),
             Signal::LimitReached {
                 resets_at: None,
-                session: None
+                session: None,
+                request_id: Some("3".to_owned()),
             }
         );
         assert_eq!(
             classify(br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"Session not found"}}"#),
-            response("3", None)
+            response("3", None, true, false)
+        );
+        assert_eq!(
+            classify(br#"{"jsonrpc":"2.0","id":3,"result":{},"error":null}"#),
+            response("3", None, false, false)
         );
         let prose = br#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"content":{"text":"You have exhausted your quota on this model."}}}}"#;
         assert_eq!(classify(prose), Signal::Pass);
-        let asks = br#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{}}"#;
-        assert_eq!(classify(asks), Signal::Pass);
     }
 
     #[test]
@@ -941,6 +1209,7 @@ mod tests {
                 all_out_until: None,
             },
             own: Default::default(),
+            model: None,
             now: 0,
         };
         let rewritten = rewrite(USAGE.as_bytes(), &pool).expect("changed");

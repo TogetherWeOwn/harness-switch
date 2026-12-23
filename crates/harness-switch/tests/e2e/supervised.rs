@@ -1,4 +1,7 @@
+use std::path::PathBuf;
+
 use harness_switch::sessions::Sessions;
+use harness_switch::usage::AccountId;
 use serde_json::Value;
 
 use crate::sandbox::{
@@ -201,6 +204,880 @@ fn a_host_line_sent_after_a_switch_reaches_the_new_account() {
     );
 }
 
+fn control_request(id: &str, request: &Value) -> String {
+    serde_json::json!({"type": "control_request", "request_id": id, "request": request}).to_string()
+}
+
+fn owner(sandbox: &Sandbox) -> String {
+    let binding = Sessions::new(&sandbox.state, "claude").get(SESSION);
+    binding.expect("session bound").account.to_string()
+}
+
+fn comes_true(test: impl Fn() -> bool) -> bool {
+    (0..1000).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        test()
+    })
+}
+
+/// Starts a session on the user's own account, sends `history`, and returns once a limit has the switch to `acctB`
+/// under way, right after the lines in `shown`. The first start on an added account asks the CLI for its version, so the
+/// switch waits until the returned file exists.
+fn held_switch(sandbox: &Sandbox, history: &[String], shown: &[String]) -> (Host, PathBuf) {
+    let own = sandbox.home.join(".claude");
+    sandbox.write_config(&[own.to_str().expect("utf-8"), "acctB"]);
+    let limit = [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of);
+    sandbox.set_script(".claude", &[shown, &limit].concat());
+    let gate = sandbox.root.join("version");
+    let mut command = sandbox.wrapper(&[]);
+    command
+        .args(sandbox.stream_args())
+        .env("FAKE_VERSION_GATE", &gate);
+    let mut host = Host::start(command);
+    for request in history {
+        host.send(request);
+        host.read_until_type("control_response");
+    }
+    host.send(&user_message("Reply with just: ok"));
+    assert!(
+        comes_true(|| gate.with_extension("asked").exists()),
+        "{}",
+        sandbox.decision_log()
+    );
+    (host, gate.with_extension("open"))
+}
+
+#[test]
+fn a_host_line_sent_during_a_switch_reaches_the_new_account() {
+    let sandbox = Sandbox::new("during-switch");
+    let (mut host, open) = held_switch(&sandbox, &[], &[]);
+    let late = user_message("Reply with just: late");
+    host.send(&late);
+    std::fs::write(open, "").expect("let the switch go on");
+    host.read_until_type("result");
+    host.read_until_type("result");
+    host.finish();
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    assert_eq!(b_stdin.lines().last(), Some(late.as_str()), "{b_stdin}");
+    assert!(!sandbox.fake_note(".claude.stdin").contains(&late));
+}
+
+#[test]
+fn a_host_line_the_old_cli_has_only_the_start_of_goes_to_the_new_account_once() {
+    fn mode(id: &str, note: &str) -> String {
+        let mode =
+            serde_json::json!({"subtype": "set_permission_mode", "mode": "plan", "note": note});
+        control_request(id, &mode)
+    }
+    fn large_mode(note: &str) -> String {
+        mode("large", note)
+    }
+    fn large_interrupt(note: &str) -> String {
+        control_request(
+            "large",
+            &serde_json::json!({"subtype": "interrupt", "note": note}),
+        )
+    }
+    // One byte more than the old CLI reads at once and its pipe then holds, so only the last byte is missing.
+    let length = if cfg!(windows) { 12288 } else { 8192 } + 65536 + 1;
+    for line in [
+        user_message as fn(&str) -> String,
+        large_mode,
+        large_interrupt,
+    ] {
+        let large = line(&"x".repeat(length - 1 - line("").len()));
+        let after = mode("after", "");
+        let sandbox = Sandbox::new("partway");
+        sandbox.write_config(&["acctA", "acctB"]);
+        sandbox.set_behavior("acctA", "partway");
+        let mut host = start(&sandbox);
+        assert!(comes_true(|| {
+            sandbox.fake_note("acctA.stdin").lines().count() == 2
+        }));
+        host.send(&large);
+        host.send(&after);
+        // A process the old CLI left behind still holds its stdin, and nothing waits for it.
+        host.read_until("the answer to `after`", |line| line.contains(r#""after""#));
+        let b_stdin = sandbox.fake_note("acctB.stdin");
+        let sent: Vec<_> = b_stdin
+            .lines()
+            .filter(|line| *line == large || *line == after)
+            .map(str::len)
+            .collect();
+        assert_eq!(sent, [large.len(), after.len()]);
+
+        std::fs::write(sandbox.fake_dir.join("drain"), "").expect("let the process read");
+        let left = sandbox.fake_dir.join("acctA.left");
+        assert!(comes_true(|| left.exists()), "the old stdin is still open");
+        assert!(!sandbox.fake_note("acctA.left").contains('\n'));
+        let (lines, status) = host.finish();
+        assert_eq!(status.code(), Some(0));
+        let answers = lines
+            .iter()
+            .filter(|line| type_of(line) == "control_response");
+        let expected = if large.contains(r#""large""#) { 3 } else { 2 };
+        assert_eq!(answers.count(), expected, "{lines:#?}");
+    }
+}
+
+/// Windows reports each write from a thread of its own, so a CLI can act on a line before the wrapper knows that it has it.
+#[test]
+fn a_line_whose_write_is_reported_late_reaches_no_second_account() {
+    // The line in question is the message itself, or a request that comes while its turn runs.
+    for request in [None, Some("rewind_files"), Some("interrupt")] {
+        let sandbox = Sandbox::new("late-report");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let behavior = request.map_or("limited", |_| "interrupted");
+        sandbox.set_behavior("acctA", behavior);
+        let held = sandbox.root.join("held");
+        let hold = || std::fs::write(&held, "").expect("hold the next report back");
+        let errors = sandbox.root.join("stderr");
+        let mut command = sandbox.wrapper(&[]);
+        command
+            .args(sandbox.stream_args())
+            .env("HARNESS_SWITCH_TEST_HELD_REPORT", &held)
+            .stderr(std::fs::File::create(&errors).expect("stderr file"));
+        let mut host = Host::start(command);
+        let message = user_message("Reply with just: ok");
+        if request.is_none() {
+            hold();
+        }
+        host.send(&message);
+        if let Some(subtype) = request {
+            assert!(comes_true(|| {
+                sandbox.fake_note("acctA.stdin").contains(&message)
+            }));
+            hold();
+            let request = serde_json::json!({"subtype": subtype});
+            host.send(&control_request("second", &request));
+        }
+        host.read_until_type("result");
+        std::fs::remove_file(&held).expect("let the reports go on");
+        let (lines, status) = host.finish();
+
+        assert_eq!(status.code(), Some(0));
+        let b_stdin = sandbox.fake_note("acctB.stdin");
+        let sent: Vec<_> = b_stdin
+            .lines()
+            .map(|line| parsed(line)["message"]["content"].clone())
+            .collect();
+        // The host stopped that turn, so it goes on nowhere.
+        let expected: &[_] = match request {
+            Some("interrupt") => &[],
+            _ => &["continue"],
+        };
+        assert_eq!(sent, expected, "{request:?}: {b_stdin}");
+        assert_eq!(count_type(&lines, "result"), 1, "{lines:#?}");
+        let answers = count_type(&lines, "control_response");
+        assert_eq!(answers, usize::from(request.is_some()), "{lines:#?}");
+        // A request gets an answer of its own. Only stderr can tell of a message.
+        let stderr = std::fs::read_to_string(&errors).expect("stderr");
+        let told = stderr.contains("check its outcome before you repeat it");
+        assert_eq!(told, cfg!(windows) && request.is_none(), "{stderr}");
+        assert!(!stderr.contains("acct"), "{stderr}");
+    }
+}
+
+/// The id is 1,000 digits long and comes back in the answer, so 300 requests overfill the pipes both ways.
+fn long_settings(ids: std::ops::Range<usize>) -> Vec<String> {
+    let high =
+        serde_json::json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "high"}});
+    ids.map(|id| control_request(&format!("{id:01000}"), &high))
+        .collect()
+}
+
+#[test]
+fn a_replay_cut_off_by_a_second_switch_ends_no_line_in_the_old_pipe() {
+    let sandbox = Sandbox::new("cut-replay");
+    sandbox.write_config(&["acctA", "acctB", "acctC"]);
+    sandbox.set_behavior("acctA", "limited");
+    sandbox.set_behavior("acctB", "stuck");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    // It is longer than the old pipe holds, and its end is near enough to be in a write that waits at the second switch.
+    let note = "x".repeat(96 << 10);
+    let long = serde_json::json!({"subtype": "set_permission_mode", "mode": "plan", "note": note});
+    let long = control_request("long", &long);
+    let mut setup = vec![line_of(INITIALIZE), long.clone()];
+    setup.extend(long_settings(0..1));
+    for request in &setup {
+        host.send(request);
+        host.read_until_type("control_response");
+    }
+    host.send(&user_message("Reply with just: ok"));
+    // A process that acctB left behind still holds its stdin, and nothing waits for it.
+    host.read_until_type("result");
+    assert_eq!(result_text(&host.seen), "ok from acctC");
+    let c_stdin = sandbox.fake_note("acctC.stdin");
+    let lines: Vec<_> = c_stdin.lines().collect();
+    assert_eq!(lines[..setup.len()], setup);
+    assert_eq!(lines.len(), setup.len() + 1);
+
+    std::fs::write(sandbox.fake_dir.join("drain"), "").expect("let the process read");
+    let left = sandbox.fake_dir.join("acctB.left");
+    assert!(comes_true(|| left.exists()), "the old stdin is still open");
+    let left = sandbox.fake_note("acctB.left");
+    // So the old pipe has a part of that one line, whatever it holds, and nothing ended the line later.
+    assert!(!left.is_empty() && long.contains(&left), "{}", left.len());
+    let (lines, status) = host.finish();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(count_type(&lines, "control_response"), setup.len());
+}
+
+#[test]
+fn a_switch_and_the_host_can_each_send_more_than_the_pipes_hold() {
+    let sandbox = Sandbox::new("long-replay");
+    let (mut host, open) = held_switch(&sandbox, &long_settings(0..300), &[]);
+    let mut late = long_settings(300..600);
+    late.push(user_message("late"));
+    host.send_all_and_close(late);
+    std::fs::write(open, "").expect("let the switch go on");
+    host.read_until_type("result");
+    host.read_until_type("result");
+    let (lines, status) = host.wait();
+
+    assert_eq!(status.code(), Some(0));
+    let id = |id: &Value| id.as_str().and_then(|id| id.parse::<usize>().ok());
+    let answered: Vec<_> = lines
+        .iter()
+        .filter(|line| type_of(line) == "control_response")
+        .map(|line| id(&parsed(line)["response"]["request_id"]))
+        .collect();
+    assert_eq!(answered, (0..600).map(Some).collect::<Vec<_>>());
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    let (requests, turns): (Vec<_>, Vec<_>) = b_stdin
+        .lines()
+        .map(parsed)
+        .enumerate()
+        .partition(|(_, line)| line["type"] == "control_request");
+    let requests: Vec<_> = requests
+        .iter()
+        .map(|(_, line)| id(&line["request_id"]))
+        .collect();
+    assert_eq!(requests, (0..600).map(Some).collect::<Vec<_>>());
+    let turns: Vec<_> = turns
+        .iter()
+        .map(|(at, line)| (*at, line["message"]["content"].as_str()))
+        .collect();
+    assert_eq!(turns, [(300, Some("continue")), (601, Some("late"))]);
+}
+
+#[test]
+fn requests_open_at_a_switch_are_answered_by_the_new_account() {
+    let sandbox = Sandbox::new("open-request");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "limited");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    // The old account answers only the second one.
+    for id in ["open-1", "answered", "open-2"] {
+        let mode = serde_json::json!({"subtype": "set_permission_mode", "mode": "plan"});
+        host.send(&control_request(id, &mode));
+    }
+    host.send(&user_message("Reply with just: ok"));
+    host.read_until_type("result");
+    let (lines, _) = host.finish();
+    let answered: Vec<_> = lines
+        .iter()
+        .filter(|line| type_of(line) == "control_response")
+        .map(|line| parsed(line)["response"]["request_id"].clone())
+        .collect();
+    assert_eq!(
+        answered,
+        ["zm3zhbwdpx", "answered", "open-1", "open-2"],
+        "{lines:#?}"
+    );
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    let replayed: Vec<_> = b_stdin
+        .lines()
+        .map(|line| parsed(line)["request_id"].clone())
+        .collect();
+    assert_eq!(
+        replayed,
+        [
+            "zm3zhbwdpx".into(),
+            "open-1".into(),
+            "answered".into(),
+            "open-2".into(),
+            Value::Null
+        ],
+        "{b_stdin}"
+    );
+}
+
+#[test]
+fn an_ordinary_request_open_at_a_switch_gets_one_error_and_runs_on_no_other_account() {
+    for (next, code) in [("ok", 0), ("missing", 1)] {
+        let sandbox = Sandbox::new("open-ordinary");
+        sandbox.write_config(&["acctA", "acctB"]);
+        sandbox.set_behavior("acctA", "limited");
+        sandbox.set_behavior("acctB", next);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args());
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.read_until_type("control_response");
+        let interrupt = control_request("open", &serde_json::json!({"subtype": "interrupt"}));
+        host.send(&interrupt);
+        host.send(&user_message("Reply with just: ok"));
+        host.read_until_type("control_response");
+        let (lines, status) = host.finish();
+
+        assert_eq!(status.code(), Some(code), "{lines:#?}");
+        let answers: Vec<_> = lines
+            .iter()
+            .filter(|line| type_of(line) == "control_response")
+            .collect();
+        assert_eq!(answers.len(), 2, "{lines:#?}");
+        let answer = &parsed(answers[1])["response"];
+        assert_eq!(answer["request_id"], "open");
+        assert_eq!(answer["subtype"], "error");
+        assert!(sandbox.fake_note("acctA.stdin").contains(&interrupt));
+        assert!(!sandbox.fake_note("acctB.stdin").contains("interrupt"));
+    }
+}
+
+#[test]
+fn a_turn_the_host_interrupts_goes_on_on_no_other_account() {
+    for behavior in ["interrupted", "confirming"] {
+        let sandbox = Sandbox::new(behavior);
+        sandbox.write_config(&["acctA", "acctB"]);
+        sandbox.set_behavior("acctA", behavior);
+        let mut host = start(&sandbox);
+        host.read_until_type("system");
+        let interrupt = serde_json::json!({"subtype": "interrupt"});
+        host.send(&control_request("stop", &interrupt));
+        let (lines, status) = host.finish();
+
+        assert!(status.success(), "{lines:#?}");
+        let end = result_text(&[line_of(RESULT_LIMIT)]);
+        assert_eq!(result_text(&lines), end, "{behavior}: {lines:#?}");
+        assert_eq!(count_type(&lines, "result"), 1, "{lines:#?}");
+        let answers = lines.iter().map(|line| parsed(line)["response"].clone());
+        let answers: Vec<_> = answers.filter(|a| a["request_id"] == "stop").collect();
+        assert_eq!(answers.len(), 1, "{lines:#?}");
+        assert_eq!(answers[0]["subtype"], "success");
+        assert_eq!(sandbox.fake_note("acctB.stdin"), "");
+    }
+}
+
+#[test]
+fn the_host_gets_each_answer_once_from_an_account_that_repeats_its_answers() {
+    let sandbox = Sandbox::new("repeated-answers");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "limited");
+    sandbox.set_behavior("acctB", "repeating");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.read_until_type("control_response");
+    // The host may use an id again once it has the answer.
+    let again = |settings: Value| {
+        let request = serde_json::json!({"subtype": "apply_flag_settings", "settings": settings});
+        control_request("again", &request)
+    };
+    for settings in [
+        serde_json::json!({"effortLevel": "low"}),
+        serde_json::json!({"language": "english"}),
+    ] {
+        host.send(&again(settings));
+        host.read_until_type("control_response");
+    }
+    // The old account never answers this one.
+    let mode = serde_json::json!({"subtype": "set_permission_mode", "mode": "plan"});
+    host.send(&control_request("open", &mode));
+    host.send(&user_message("Reply with just: ok"));
+    host.read_until_type("result");
+    host.send(&again(serde_json::json!({"effortLevel": "high"})));
+    host.read_until_type("control_response");
+    let (lines, _) = host.finish();
+
+    let answered: Vec<_> = lines
+        .iter()
+        .filter(|line| type_of(line) == "control_response")
+        .map(|line| parsed(line)["response"]["request_id"].clone())
+        .collect();
+    assert_eq!(
+        answered,
+        ["zm3zhbwdpx", "again", "again", "open", "again"],
+        "{lines:#?}"
+    );
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    let requests: Vec<_> = b_stdin
+        .lines()
+        .map(|line| parsed(line)["request"]["subtype"].clone())
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            "initialize".into(),
+            "apply_flag_settings".into(),
+            "apply_flag_settings".into(),
+            "set_permission_mode".into(),
+            Value::Null,
+            "apply_flag_settings".into()
+        ],
+        "{b_stdin}"
+    );
+}
+
+#[test]
+fn an_unrelated_request_with_a_used_id_changes_no_setting() {
+    // Every account that is `refusing` leaves the MCP server out.
+    for (setting, behavior) in [
+        (
+            serde_json::json!({"subtype": "set_permission_mode", "mode": "plan"}),
+            "ok",
+        ),
+        (
+            serde_json::json!({"subtype": "set_model", "model": "sonnet"}),
+            "ok",
+        ),
+        (
+            serde_json::json!({"subtype": "mcp_set_servers", "servers": {"docs": {}}}),
+            "refusing",
+        ),
+    ] {
+        // The CLI refuses the first one and accepts the second one.
+        for unrelated in ["unknown", "interrupt"] {
+            let sandbox = Sandbox::new("used-id");
+            let accounts = ["acctA", "acctB", "acctC"];
+            sandbox.write_config(&accounts);
+            let limit = [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of);
+            sandbox.set_script("acctA", &limit);
+            for account in accounts {
+                sandbox.set_behavior(account, behavior);
+            }
+            let mut command = sandbox.wrapper(&[]);
+            command.args(sandbox.stream_args());
+            let mut host = Host::start(command);
+            let setting = control_request("used", &setting);
+            for request in [&line_of(INITIALIZE), &setting] {
+                host.send(request);
+                host.read_until_type("control_response");
+            }
+            host.send(&user_message("one"));
+            host.read_until_type("result");
+            host.send(&control_request(
+                "used",
+                &serde_json::json!({"subtype": unrelated}),
+            ));
+            host.read_until_type("control_response");
+            sandbox.set_script("acctB", &limit);
+            host.send(&user_message("two"));
+            host.read_until_type("result");
+            let (lines, status) = host.finish();
+
+            assert_eq!(status.code(), Some(0), "{lines:#?}");
+            assert_eq!(result_text(&lines), "ok from acctC");
+            assert_eq!(count_type(&lines, "control_response"), 3, "{lines:#?}");
+            let c_stdin = sandbox.fake_note("acctC.stdin");
+            let requests: Vec<_> = c_stdin
+                .lines()
+                .filter(|line| type_of(line) == "control_request")
+                .collect();
+            assert_eq!(requests, [line_of(INITIALIZE), setting]);
+            assert_eq!(owner(&sandbox), "acctC");
+        }
+    }
+}
+
+#[test]
+fn an_account_one_model_used_up_takes_the_session_back_for_another_model() {
+    let sandbox = Sandbox::new("model-limit");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let limited = |window: &str| {
+        [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(|line| {
+            line_of(line)
+                .replace("seven_day", window)
+                .replace("1796968800", &FAR.to_string())
+        })
+    };
+    sandbox.set_script("acctA", &limited("seven_day_opus"));
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    assert_eq!(result_text(&host.seen), "ok from acctB");
+
+    std::fs::remove_file(sandbox.fake_dir.join("acctA.script")).expect("lift the script");
+    sandbox.set_script("acctB", &limited("seven_day"));
+    let sonnet = serde_json::json!({"subtype": "set_model", "model": "sonnet"});
+    host.send(&control_request("model", &sonnet));
+    host.send(&user_message("Reply with just: two"));
+    host.read_until_type("result");
+    let (lines, _) = host.finish();
+    assert_eq!(result_text(&lines), "ok from acctA");
+}
+
+#[test]
+fn a_session_back_on_the_default_model_moves_to_an_account_open_to_every_model() {
+    let cases = [
+        (serde_json::json!({"subtype": "set_model"}), "acctC"),
+        (
+            serde_json::json!({"subtype": "apply_flag_settings", "settings": {"model": null}}),
+            "acctC",
+        ),
+        (
+            serde_json::json!({"subtype": "set_model", "model": "haiku"}),
+            "acctB",
+        ),
+    ];
+    for (request, expected) in cases {
+        // The old account answers only the second one before its limit.
+        for id in ["open", "answered"] {
+            let sandbox = Sandbox::new("default-model");
+            sandbox.write_config(&["acctA", "acctB", "acctC"]);
+            sandbox.set_behavior("acctA", "limited");
+            let used = |used| [("five_hour", used, FAR), ("seven_day", used, FAR)];
+            sandbox.seed("acctB", &used(0.1), None);
+            sandbox.seed("acctB", &[("seven_day_sonnet", 1.0, FAR)], None);
+            sandbox.seed("acctC", &used(0.6), None);
+            Sessions::new(&sandbox.state, "claude")
+                .bind(
+                    SESSION,
+                    &AccountId::new("acctA"),
+                    harness_switch::clock::now(),
+                )
+                .expect("bind");
+            let mut command = sandbox.wrapper(&[]);
+            command.args(sandbox.stream_args());
+            let mut host = Host::start(command);
+            host.send(&line_of(INITIALIZE));
+            host.send(&control_request(id, &request));
+            host.send(&user_message("Reply with just: ok"));
+            host.read_until_type("result");
+            let (lines, _) = host.finish();
+            assert_eq!(
+                result_text(&lines),
+                format!("ok from {expected}"),
+                "{id} {request}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_turn_runs_on_an_account_that_refuses_a_setting_the_old_one_took() {
+    for request in [
+        serde_json::json!({"subtype": "set_permission_mode", "mode": "plan"}),
+        serde_json::json!({"subtype": "mcp_set_servers", "servers": {"docs": {}}}),
+    ] {
+        let sandbox = Sandbox::new("refused-setting");
+        sandbox.write_config(&["acctA", "acctB"]);
+        sandbox.set_behavior("acctA", "limited");
+        sandbox.set_behavior("acctB", "refusing");
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args());
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.send(&control_request("setting", &request));
+        host.send(&user_message("Reply with just: ok"));
+        host.read_until("the limit", |line| line == line_of(ASSISTANT_LIMIT));
+        let (lines, status) = host.finish();
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(count_type(&lines, "control_response"), 2, "{lines:#?}");
+        assert_eq!(lines.last(), Some(&line_of(ASSISTANT_LIMIT)));
+        let b_stdin = sandbox.fake_note("acctB.stdin");
+        assert!(!b_stdin.contains(r#""type":"user""#), "{b_stdin}");
+        assert_eq!(owner(&sandbox), "acctA");
+    }
+}
+
+#[test]
+fn a_turn_runs_only_on_a_model_the_new_account_has_room_for() {
+    let model = |id: &str, model: Option<&str>| {
+        control_request(
+            id,
+            &serde_json::json!({"subtype": "set_model", "model": model}),
+        )
+    };
+    for before in [Some("opus"), None] {
+        for refuses in [false, true] {
+            let sandbox = Sandbox::new("open-model");
+            sandbox.write_config(&["acctA", "acctB", "acctC"]);
+            sandbox.set_behavior("acctA", "limited");
+            sandbox.set_behavior("acctB", if refuses { "refusing" } else { "ok" });
+            let used = |used| ("seven_day", used, FAR);
+            sandbox.seed("acctB", &[used(0.1), ("seven_day_opus", 1.0, FAR)], None);
+            sandbox.seed("acctC", &[used(0.6)], None);
+            let mut command = sandbox.wrapper(&[]);
+            command.args(sandbox.stream_args());
+            let mut host = Host::start(command);
+            host.send(&line_of(INITIALIZE));
+            host.send(&model("before", before));
+            // The old account never answers this one, so the new one decides which model the session is on.
+            host.send(&model("open", Some("sonnet")));
+            host.send(&user_message("Reply with just: ok"));
+            host.read_until("the limit or a result", |line| {
+                line == line_of(ASSISTANT_LIMIT) || type_of(line) == "result"
+            });
+            let (lines, status) = host.finish();
+            assert_eq!(count_type(&lines, "control_response"), 3, "{lines:#?}");
+            let b_stdin = sandbox.fake_note("acctB.stdin");
+            let turns = b_stdin.lines().filter(|line| type_of(line) == "user");
+            if refuses {
+                assert_eq!(lines.last(), Some(&line_of(ASSISTANT_LIMIT)));
+                assert_eq!((turns.count(), status.code()), (0, Some(1)));
+                assert_eq!(owner(&sandbox), "acctA");
+            } else {
+                assert_eq!(result_text(&lines), "ok from acctB");
+                assert_eq!((turns.count(), status.code()), (1, Some(0)));
+                assert_eq!(owner(&sandbox), "acctB");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_cli_gets_the_hosts_answers_before_anything_that_starts_a_turn() {
+    let sandbox = Sandbox::new("asks-first");
+    sandbox.set_behavior("acctB", "asking");
+    let (mut host, open) = held_switch(&sandbox, &[line_of(INITIALIZE)], &[]);
+    host.send(&user_message("Reply with just: late"));
+    std::fs::write(open, "").expect("let the switch go on");
+    host.read_until_type("control_request");
+    host.send(r#"{"type":"control_response","response":{"subtype":"success","request_id":"cli","response":{}}}"#);
+    host.read_until_type("result");
+    host.read_until_type("result");
+    host.finish();
+    let b_stdin = sandbox.fake_note("acctB.stdin");
+    let kinds: Vec<_> = b_stdin.lines().map(type_of).collect();
+    assert_eq!(
+        kinds,
+        ["control_request", "control_response", "user", "user"],
+        "{b_stdin}"
+    );
+}
+
+/// Claude Code asks for a permission.
+fn asks(id: &str) -> String {
+    let input = serde_json::json!({"file_path": "/work/note.txt"});
+    control_request(
+        id,
+        &serde_json::json!({"subtype": "can_use_tool", "tool_name": "Write", "input": input}),
+    )
+}
+
+fn decides(id: &str, behavior: &str) -> String {
+    let response = serde_json::json!({"behavior": behavior});
+    serde_json::json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": id, "response": response}})
+    .to_string()
+}
+
+fn cancels(id: &str) -> String {
+    serde_json::json!({"type": "control_cancel_request", "request_id": id}).to_string()
+}
+
+/// Reads up to the next question and returns the id the host has to answer it with.
+fn question(host: &mut Host) -> String {
+    host.read_until_type("control_request");
+    let asked = host.seen.last().map(|line| parsed(line));
+    let id = asked.map(|asked| asked["request_id"].clone());
+    id.as_ref()
+        .and_then(Value::as_str)
+        .expect("an id")
+        .to_owned()
+}
+
+/// Every line `account` got, with only the decision and its id for an answer to a question.
+fn received(sandbox: &Sandbox, account: &str) -> Vec<String> {
+    let stdin = sandbox.fake_note(&format!("{account}.stdin"));
+    let lines = stdin.lines().map(parsed).map(|line| {
+        let text = |value: &Value| value.as_str().unwrap_or("none").to_owned();
+        let answer = &line["response"];
+        match text(&line["type"]).as_str() {
+            "control_request" => text(&line["request"]["subtype"]),
+            "control_response" => {
+                let behavior = text(&answer["response"]["behavior"]);
+                format!("{behavior} {}", text(&answer["request_id"]))
+            }
+            kind => kind.to_owned(),
+        }
+    });
+    lines.collect()
+}
+
+/// The question that `acctB` shows proves that `acctA` has stopped, so its answer is late in every run.
+#[test]
+fn a_permission_answer_reaches_only_the_process_that_asked_and_only_once() {
+    let limit = [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of);
+    for (old, new) in [("old", "new"), ("same", "same")] {
+        for (stale, fresh) in [("allow", "deny"), ("deny", "allow")] {
+            for old_first in [true, false] {
+                let sandbox = Sandbox::new("late-permission");
+                sandbox.write_config(&["acctA", "acctB"]);
+                sandbox.set_script("acctA", &[&[asks(old)][..], &limit].concat());
+                sandbox.set_script("acctB", &[asks(new)]);
+                let mut host = start(&sandbox);
+                let [first, second] = [question(&mut host), question(&mut host)];
+                let mut answers = [decides(&first, stale), decides(&second, fresh)];
+                if !old_first {
+                    answers.reverse();
+                }
+                for answer in answers.iter().chain(&answers) {
+                    host.send(answer);
+                }
+                let (lines, status) = host.finish();
+
+                assert!(status.success(), "{lines:#?}");
+                let only = format!("{fresh} {new}");
+                assert_eq!(
+                    received(&sandbox, "acctB"),
+                    ["initialize", "user", only.as_str()],
+                    "{old} then {new}, the old one {stale}, first: {old_first}"
+                );
+                assert_eq!(received(&sandbox, "acctA"), ["initialize", "user"]);
+                assert_ne!(first, second);
+                let at = |line: &str| lines.iter().position(|l| parsed(l) == parsed(line));
+                let withdrawn = at(&cancels(&first));
+                assert!(withdrawn.is_some(), "{lines:#?}");
+                assert!(withdrawn < at(&asks(&second)), "{lines:#?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_permission_answer_sent_during_a_switch_reaches_no_other_account() {
+    let sandbox = Sandbox::new("permission-during-switch");
+    sandbox.set_script("acctB", &[asks("same")]);
+    let (mut host, open) = held_switch(&sandbox, &[], &[asks("same")]);
+    let first = question(&mut host);
+    host.send(&decides(&first, "allow"));
+    std::fs::write(open, "").expect("let the switch go on");
+    let second = question(&mut host);
+    host.send(&decides(&second, "deny"));
+    host.finish();
+
+    assert_eq!(received(&sandbox, "acctB"), ["user", "deny same"]);
+    assert_eq!(received(&sandbox, ".claude"), ["user"]);
+    assert_ne!(first, second);
+}
+
+#[test]
+fn an_answer_reaches_only_a_question_the_cli_still_waits_on() {
+    let interrupt = control_request("stop", &serde_json::json!({"subtype": "interrupt"}));
+    for (name, script, answers, expected) in [
+        (
+            "both open, the last one answered first",
+            vec![asks("a"), asks("b")],
+            [(1, "deny"), (0, "allow"), (1, "allow"), (0, "deny")],
+            &["deny b", "allow a"][..],
+        ),
+        (
+            "the first one cancelled, then another under its id",
+            vec![asks("a"), cancels("a"), asks("a")],
+            [(0, "allow"), (1, "deny"), (0, "allow"), (1, "allow")],
+            &["deny a"],
+        ),
+        (
+            "another under the id of one that got no answer",
+            vec![asks("a"), asks("a")],
+            [(0, "allow"), (0, "allow"), (1, "deny"), (1, "allow")],
+            &["deny a"],
+        ),
+        (
+            "both cancelled",
+            vec![asks("a"), asks("b"), cancels("b"), cancels("a")],
+            [(0, "allow"), (1, "allow"), (1, "deny"), (0, "deny")],
+            &[],
+        ),
+    ] {
+        let sandbox = Sandbox::new("open-question");
+        sandbox.write_config(&["acctA"]);
+        sandbox.set_script("acctA", &script);
+        let mut host = start(&sandbox);
+        let ids = [question(&mut host), question(&mut host)];
+        if script.last() == Some(&cancels("a")) {
+            host.read_until("the last cancellation", |line| {
+                parsed(line) == parsed(&cancels(&ids[0]))
+            });
+        }
+        host.send(&interrupt);
+        host.read_until_type("control_response");
+        for (at, behavior) in answers {
+            host.send(&decides(&ids[at], behavior));
+        }
+        host.finish();
+
+        let got = received(&sandbox, "acctA");
+        assert_eq!(got[..3], ["initialize", "user", "interrupt"], "{name}");
+        assert_eq!(got[3..], *expected, "{name}");
+        assert_ne!(ids[0], ids[1], "{name}");
+    }
+}
+
+#[test]
+fn a_session_stays_when_no_other_account_can_start() {
+    let sandbox = Sandbox::new("cannot-start");
+    let [first, next] = ["ExamplePersonA", "ExamplePersonB"];
+    sandbox.write_config(&[first, next]);
+    sandbox.set_script(
+        first,
+        &[REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of),
+    );
+    let settings = sandbox.root.join("settings.json");
+    std::fs::write(&settings, "{}").expect("settings");
+    let mut command = sandbox.wrapper(&[]);
+    let errors = std::fs::File::create(sandbox.fake_dir.join("stderr")).expect("stderr");
+    command
+        .args(sandbox.stream_args())
+        .arg("--settings")
+        .arg(&settings)
+        .stderr(errors);
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.read_until_type("control_response");
+    std::fs::remove_file(&settings).expect("remove settings");
+    host.send(&user_message("Reply with just: ok"));
+    host.read_until_type("result");
+    assert!(result_text(&host.seen).starts_with("You've hit your weekly limit"));
+
+    std::fs::remove_file(sandbox.fake_dir.join(format!("{first}.script"))).expect("lift the limit");
+    host.send(&user_message("Reply with just: two"));
+    host.read_until_type("result");
+    let (lines, status) = host.finish();
+    assert_eq!(result_text(&lines), format!("ok from {first}"));
+    assert_eq!(status.code(), Some(0));
+
+    let stderr = sandbox.fake_note("stderr");
+    assert!(
+        stderr.contains("`--settings` must be a JSON object, inline or in a readable file"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("ExamplePerson"), "{stderr}");
+    let log = sandbox.decision_log();
+    let skipped = format!("switch-skipped account={next} reason=cannot-start");
+    assert!(log.contains(&skipped), "{log}");
+}
+
+#[test]
+fn a_limit_on_a_fork_moves_the_fork_and_not_its_parent() {
+    let sandbox = Sandbox::new("fork");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "early");
+    let parent = "11111111-2222-4333-8444-555555555555";
+    let mut args = sandbox.stream_args();
+    args.retain(|arg| !arg.starts_with("--session-id"));
+    let mut command = sandbox.wrapper(&[]);
+    command
+        .args(args)
+        .args(["--resume", parent, "--fork-session"]);
+    let mut host = Host::start(command);
+    host.send(&user_message("Reply with just: ok"));
+    host.read_until_type("result");
+    host.finish();
+    let b_args = sandbox.fake_note("acctB.args");
+    assert!(
+        b_args.ends_with(&format!("--resume\n{SESSION}")),
+        "{b_args}"
+    );
+}
+
 #[test]
 fn a_later_turn_returns_to_an_account_whose_limit_lifted_and_never_cycles() {
     let sandbox = Sandbox::new("later-turn");
@@ -261,16 +1138,40 @@ fn a_resume_that_finds_no_conversation_ends_the_turn_with_the_limit() {
     sandbox.write_config(&["acctA", "acctB"]);
     sandbox.set_behavior("acctA", "limited");
     sandbox.set_behavior("acctB", "missing");
-    let mut host = start(&sandbox);
+    let mut command = sandbox.wrapper(&[]);
+    let errors = std::fs::File::create(sandbox.fake_dir.join("stderr")).expect("stderr");
+    command.args(sandbox.stream_args()).stderr(errors);
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.send(&user_message("Reply with just: ok"));
     host.read_until_type("assistant");
     let (lines, status) = host.finish();
     assert_eq!(status.code(), Some(1));
     assert!(lines.contains(&line_of(ASSISTANT_LIMIT)), "{lines:#?}");
+    // Claude Code never says how much of a turn it did before the limit.
+    let stderr = sandbox.fake_note("stderr");
+    assert!(
+        stderr.contains("check its outcome before you repeat it"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("send"), "{stderr}");
     let log = sandbox.decision_log();
     assert!(
         log.contains(&format!("resume-failed account=acctB session={SESSION}")),
         "{log}"
     );
+    assert_eq!(owner(&sandbox), "acctA");
+
+    // While acctA is out, the next start is on acctB too and finds no conversation either.
+    sandbox.seed("acctA", &[], Some(FAR));
+    let mut command = sandbox.wrapper(&[]);
+    let args = sandbox.stream_args();
+    command
+        .args(args.iter().filter(|arg| !arg.starts_with("--session-id")))
+        .args(["--resume", SESSION]);
+    let (_, status) = Host::start(command).finish();
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(owner(&sandbox), "acctA");
 }
 
 #[test]
@@ -453,6 +1354,22 @@ fn a_termination_signal_sent_to_the_wrapper_reaches_the_cli() {
     host.terminate_wrapper();
     let (_, status) = host.wait();
     assert_eq!(status.code(), Some(128 + 15));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_limit_after_a_termination_signal_starts_no_other_account() {
+    let sandbox = Sandbox::new("signal-limit");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "stopping");
+    let mut host = start(&sandbox);
+    host.read_until("the turn", |line| line.contains("ready"));
+    host.terminate_wrapper();
+    let (lines, status) = host.finish();
+
+    assert_eq!(status.code(), Some(1), "{lines:#?}");
+    assert_eq!(result_text(&lines), result_text(&[line_of(RESULT_LIMIT)]));
+    assert_eq!(sandbox.fake_note("acctB.stdin"), "");
 }
 
 #[test]

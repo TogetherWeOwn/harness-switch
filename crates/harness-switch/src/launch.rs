@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::adapter::{self, Adapter};
+use crate::adapter::{self, Adapter, Switching};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::rank::{self, Candidate, Closed};
@@ -131,7 +131,7 @@ fn choose<'a>(
                         facts(setup, &usages, &account.id, model, now),
                     ),
                 );
-                record(&picking, sessions, session, &account.id, now);
+                record(&picking, &account.id, now);
                 return Some(account);
             }
         },
@@ -157,7 +157,7 @@ fn choose<'a>(
                             facts(setup, &usages, &account.id, model, now),
                         ),
                     );
-                    record(&picking, sessions, session, &account.id, now);
+                    record(&picking, &account.id, now);
                     return Some(account);
                 }
                 Ok(false) => {}
@@ -187,24 +187,13 @@ fn choose<'a>(
             facts(setup, &usages, &account.id, model, now),
         ),
     );
-    record(&picking, sessions, session, &account.id, now);
+    record(&picking, &account.id, now);
     Some(account)
 }
 
-fn record(
-    picking: &Picking<'_>,
-    sessions: &Sessions,
-    session: Option<&str>,
-    account: &AccountId,
-    now: i64,
-) {
+fn record(picking: &Picking<'_>, account: &AccountId, now: i64) {
     if let Err(error) = picking.started(account, now) {
         eprintln!("harness-switch: cannot record the session start: {error}");
-    }
-    if let Some(session) = session
-        && let Err(error) = sessions.bind(session, account, now)
-    {
-        eprintln!("harness-switch: cannot record the session: {error}");
     }
 }
 
@@ -288,13 +277,19 @@ pub fn launch(
         return 1;
     };
     accounts::prepare(adapter, account);
-    if (adapter.supervise)(&args) {
-        return match adapter.switching.as_ref().filter(|s| (s.moves)(&args)) {
-            Some(switching) => {
-                supervise::run(adapter, switching, setup, store, sessions, args, account)
-            }
-            None => observe::run(adapter, setup, store, &args, account),
-        };
+    let supervised = (adapter.supervise)(&args);
+    let moves = |switching: &&Switching| supervised && (switching.moves)(&args);
+    if let Some(switching) = adapter.switching.as_ref().filter(moves) {
+        return supervise::run(adapter, switching, setup, store, sessions, args, account);
+    }
+    // Nothing here reads whether the CLI has the session, so the start itself binds it.
+    if let Some(session) = &session
+        && let Err(error) = sessions.bind(session, &account.id, clock::now())
+    {
+        eprintln!("harness-switch: cannot record the session: {error}");
+    }
+    if supervised {
+        return observe::run(adapter, setup, store, &args, account);
     }
     passthrough(adapter, setup, account, &args)
 }

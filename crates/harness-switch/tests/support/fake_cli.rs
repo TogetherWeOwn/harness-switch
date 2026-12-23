@@ -7,23 +7,35 @@
 //! from its environment or, as Claude Code applies it, from `settings.json` in its config folder. Like Claude Code, a
 //! stream-json turn appends its user line to
 //! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
-//! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `exit3` or `die`;
-//! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation. As
-//! Antigravity, `disabled` ends a print-mode turn with the 403 of an account its provider disabled.
-//! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude and `codex app-server`).
+//! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `early` (limited before
+//! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
+//! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
+//! `<name>.left`), `stuck` (the same, but at `initialize`), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
+//! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation;
+//! `refusing` refuses every permission mode, every MCP server and the request `open`; `repeating` gives each of its answers
+//! twice until its first turn; `asking` asks the host something before it answers
+//! `initialize` and takes the next line as the answer; `interrupted` leaves a turn open until the next line, an
+//! `interrupt`, hits its limit then and answers the request after that, `confirming` before that; `stopping` says `ready` in a turn and hits its
+//! limit once SIGTERM comes. Every behavior refuses a control request or ACP method named
+//! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
+//! account its provider disabled and `refusing` refuses to load or resume any session.
+//! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
+//! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out`.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
-//! `conversations list`, print mode and `acp`, and writes
+//! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
 //! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`.
+//! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
 //! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
 
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 const REJECTED: &str = include_str!("../fixtures/rate_limit_rejected.json");
 const ASSISTANT_LIMIT: &str = include_str!("../fixtures/assistant_limit.json");
@@ -36,13 +48,15 @@ const CODEX_EXEC_FAILED: &str = include_str!("../fixtures/codex_exec_turn_failed
 const AGY_USAGE: &str = include_str!("../fixtures/antigravity_usage.json");
 const AGY_RESULT_LIMIT: &str = include_str!("../fixtures/antigravity_result_limit.json");
 const AGY_RESULT_DISABLED: &str = include_str!("../fixtures/antigravity_result_disabled.json");
+const AGY_LIMIT: &str = "You have exhausted your quota on this model.";
 const AGY_FLAG: &str = "--app_data_dir=";
 const AGY_CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
+const AGY_LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
 
+/// Writes the line, or several, at once. So what stands behind a quota error is there when the wrapper reads the error.
 fn emit(line: &str) {
     let mut out = io::stdout().lock();
-    let _ = out.write_all(line.trim_end().as_bytes());
-    let _ = out.write_all(b"\n");
+    let _ = out.write_all(format!("{}\n", line.trim_end()).as_bytes());
     let _ = out.flush();
 }
 
@@ -175,17 +189,49 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         eprintln!("No conversation found with session ID: {session}");
         return 1;
     }
-    for line in io::stdin().lock().lines().map_while(Result::ok) {
+    let mut copies = if behavior == "repeating" { 2 } else { 1 };
+    let mut input = io::stdin().lock();
+    while let Some(Ok(line)) = input.by_ref().lines().next() {
         append(&dir.join(format!("{name}.stdin")), &line);
-        if line.contains(r#""subtype":"initialize""#) {
-            let request_id = serde_json::from_str::<serde_json::Value>(&line)
-                .ok()
-                .and_then(|value| value["request_id"].as_str().map(str::to_owned))
-                .unwrap_or_default();
-            emit(&format!(
-                r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{request_id}","response":{{}}}}}}"#
-            ));
+        let request = line.contains(r#""type":"control_request""#);
+        if request && (behavior != "limited" || !line.contains(r#""request_id":"open"#)) {
+            let value = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
+            let subtype = value["request"]["subtype"].as_str().unwrap_or_default();
+            let mut response = serde_json::json!({
+                "subtype": "success", "request_id": value["request_id"], "response": {}
+            });
+            match (behavior.as_str(), subtype) {
+                (behavior, kind)
+                    if kind == "unknown"
+                        || behavior == "refusing"
+                            && (kind == "set_permission_mode" || value["request_id"] == "open") =>
+                {
+                    response["subtype"] = "error".into();
+                    response["error"] = "refused".into();
+                }
+                ("refusing", "mcp_set_servers") => {
+                    response["response"] = serde_json::json!({
+                        "added": [], "removed": [],
+                        "errors": {"docs": "Blocked by enterprise policy (allowedMcpServers/deniedMcpServers)"}
+                    });
+                }
+                ("stuck", "initialize") => stop_at_limit(name, &mut input),
+                ("asking", "initialize") => {
+                    emit(
+                        r#"{"type":"control_request","request_id":"cli","request":{"subtype":"mcp_message","server_name":"host","message":{}}}"#,
+                    );
+                    if let Some(Ok(answer)) = input.by_ref().lines().next() {
+                        append(&dir.join(format!("{name}.stdin")), &answer);
+                    }
+                }
+                _ => {}
+            }
+            let answer = serde_json::json!({"type": "control_response", "response": response});
+            for _ in 0..copies {
+                emit(&answer.to_string());
+            }
         } else if line.contains(r#""type":"user""#) {
+            copies = 1;
             if let Some(config) = env::var_os("CLAUDE_CONFIG_DIR")
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from)
@@ -194,6 +240,11 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 let projects = config.join("projects");
                 let _ = fs::create_dir_all(&projects);
                 append(&projects.join(format!("{session}.jsonl")), &line);
+            }
+            if behavior == "early" {
+                emit(ASSISTANT_LIMIT);
+                emit(RESULT_LIMIT);
+                continue;
             }
             emit(&format!(
                 r#"{{"type":"system","subtype":"init","session_id":"{session}","model":"fake"}}"#
@@ -208,6 +259,28 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     emit(ASSISTANT_LIMIT);
                     emit(RESULT_LIMIT);
                 }
+                "partway" => stop_at_limit(name, &mut input),
+                "interrupted" | "confirming" => {
+                    let next = input.by_ref().lines().next();
+                    let next = next.and_then(Result::ok).unwrap_or_default();
+                    let next = serde_json::from_str::<serde_json::Value>(&next).unwrap_or_default();
+                    let receipt = serde_json::json!({"type": "control_response", "response": {
+                        "subtype": "success", "request_id": next["request_id"], "response": {}}});
+                    let receipt = receipt.to_string();
+                    let mut lines = vec![REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT];
+                    lines.insert(if behavior == "confirming" { 0 } else { 3 }, &receipt);
+                    for line in lines {
+                        emit(line);
+                    }
+                }
+                #[cfg(unix)]
+                "stopping" => {
+                    wait_for_sigterm();
+                    emit(REJECTED);
+                    emit(ASSISTANT_LIMIT);
+                    emit(RESULT_LIMIT);
+                    return 1;
+                }
                 "exit3" => {
                     finish_ok(name, &session);
                     return 3;
@@ -221,6 +294,38 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// Hits the limit with only the start of its further input read, and leaves a process behind that holds the rest.
+fn stop_at_limit(name: &str, input: &mut impl BufRead) -> ! {
+    let _ = input.fill_buf();
+    let _ = env::current_exe().and_then(|exe| {
+        Command::new(exe)
+            .env("FAKE_LEFT_BY", name)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    });
+    emit(REJECTED);
+    emit(ASSISTANT_LIMIT);
+    emit(RESULT_LIMIT);
+    loop {
+        std::thread::park();
+    }
+}
+
+fn left_behind(note: &Path, drain: &Path) {
+    for _ in 0..3000 {
+        if drain.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut rest = Vec::new();
+    let _ = io::stdin().lock().read_to_end(&mut rest);
+    let part = note.with_extension("part");
+    let _ = fs::write(&part, rest);
+    let _ = fs::rename(&part, note);
 }
 
 #[cfg(unix)]
@@ -291,6 +396,18 @@ fn settings_file_mode() -> Option<u32> {
     let at = args.iter().rposition(|arg| arg == "--settings")?;
     let mode = fs::metadata(args.get(at + 1)?).ok()?.permissions().mode();
     Some(mode & 0o777)
+}
+
+#[cfg(unix)]
+fn wait_for_sigterm() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let got = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&got));
+    emit(r#"{"type":"system","subtype":"ready"}"#);
+    while !got.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[cfg(unix)]
@@ -378,56 +495,225 @@ fn agy_conversations(home: &Path) -> i32 {
     0
 }
 
-/// `agy acp`: answers every request. A prompt streams one update, then ends the turn, or with `limited` or `disabled`
-/// fails with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
-/// error, such as quota).
+/// `agy acp`: answers every request. A prompt streams one update, then ends the turn. With `limited` or `disabled` it only
+/// fails, with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
+/// error, such as quota). With `partway` it streams an update before the quota error. `limited` never answers the ids
+/// `open` and `open too`, and fails `session/list` with the quota error too. With a script it shows those lines for a
+/// prompt and stops without an answer; `closing` does so once it has answered the id `open` and has the start of the next line,
+/// and `leaving` once the whole line is there, which it never looks at. `repeating` shows them for a prompt, and again once the next line is there,
+/// which it never looks at either. `stuck` answers nothing.
+/// `asking` answers `authenticate` once the host has filled in a form about it, or fails it once the host cancels
+/// either.
+/// `scripted` does only what its script says. Line n of the script is for when it has read n lines, and names the lines
+/// to answer and how, such as `4 ok, 3 refused`. `4 acts` does what line 4 asks, which it notes in `<account>.acts`, and
+/// shows that in an update. `4 acts unseen` shows nothing. `4 asks 43` shows a form about line 4 under the id 43, which
+/// `4 withdraws 43` takes back. `4 exits` ends the CLI.
+/// `deaf` leaves each prompt and `session/list` open until the host cancels or closes something. Then the last one fails with
+/// the quota error, which proves that the cancellation is there, and so does every later prompt.
+/// Only `session/new` answers with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
-    let behavior = behavior_of(name, dir);
-    for line in io::stdin().lock().lines().map_while(Result::ok) {
+    let mut input = io::stdin().lock();
+    let mut prompt = serde_json::Value::Null;
+    let mut cancelled = false;
+    let mut ids = Vec::new();
+    while let Some(Ok(line)) = input.by_ref().lines().next() {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
         let id = request["id"].clone();
+        ids.push(id.clone());
+        if behavior_of(name, dir) == "scripted" {
+            let script = script_of(name, dir).unwrap_or_default();
+            let answers = script.lines().nth(ids.len() - 1).unwrap_or_default();
+            let mut lines = Vec::new();
+            let mut exits = false;
+            for (number, how) in answers.split(", ").filter_map(|it| it.split_once(' ')) {
+                let id = &ids[number.parse::<usize>().expect("a line number") - 1];
+                if how == "exits" {
+                    exits = true;
+                    break;
+                }
+                if let Some(shown) = how.strip_prefix("acts") {
+                    append(&dir.join(format!("{name}.acts")), &id.to_string());
+                    if shown.is_empty() {
+                        lines.push(
+                            serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
+                            "params": {"sessionId": AGY_CONVERSATION, "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": "Added the line."}}}})
+                            .to_string(),
+                        );
+                    }
+                    continue;
+                }
+                if let Some(question) = how.strip_prefix("asks ") {
+                    lines.push(format!(
+                        r#"{{"jsonrpc":"2.0","method":"elicitation/create","params":{{"requestId":{id}}},"id":{question}}}"#
+                    ));
+                    continue;
+                }
+                if let Some(question) = how.strip_prefix("withdraws ") {
+                    lines.push(format!(
+                        r#"{{"jsonrpc":"2.0","method":"$/cancel_request","params":{{"requestId":{question}}}}}"#
+                    ));
+                    continue;
+                }
+                let message = if how == "quota" { AGY_LIMIT } else { how };
+                let (key, end) = match how {
+                    "ok" => ("result", serde_json::json!({})),
+                    "ended" => ("result", serde_json::json!({"stopReason": "end_turn"})),
+                    "opened" => ("result", serde_json::json!({"sessionId": AGY_LATER})),
+                    _ => (
+                        "error",
+                        serde_json::json!({"code": -32603, "message": message}),
+                    ),
+                };
+                lines.push(serde_json::json!({"jsonrpc": "2.0", "id": id, key: end}).to_string());
+            }
+            if !lines.is_empty() {
+                emit(&lines.join("\n"));
+            }
+            if exits {
+                return 0;
+            }
+            continue;
+        }
+        let unanswered = match behavior_of(name, dir).as_str() {
+            "stuck" => true,
+            "limited" => id == "open" || id == "open too",
+            _ => false,
+        };
+        if unanswered {
+            continue;
+        }
+        let stop = || {
+            emit(&script_of(name, dir)?);
+            Some(1)
+        };
+        if request["method"] == "session/prompt" && behavior_of(name, dir) == "repeating" {
+            stop();
+            let _ = input.read_line(&mut String::new());
+        }
+        if request["method"] == "session/prompt"
+            && let Some(code) = stop()
+        {
+            return code;
+        }
         let reply = |result: serde_json::Value| {
             emit(&serde_json::json!({"jsonrpc": "2.0", "result": result, "id": id}).to_string());
         };
+        let update = |session: &serde_json::Value, text: &str| {
+            emit(
+                &serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": session,
+                    "update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": format!("{text} from {name}")}}}})
+                .to_string(),
+            );
+        };
+        let fail = |message: &str| {
+            emit(
+                &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+                    "code": -32603, "message": message}})
+                .to_string(),
+            );
+        };
+        let behavior = behavior_of(name, dir);
+        if behavior == "deaf" {
+            match request["method"].as_str() {
+                Some("session/prompt") if cancelled => {
+                    fail(AGY_LIMIT);
+                    continue;
+                }
+                Some("session/prompt" | "session/list") => {
+                    prompt = id.clone();
+                    continue;
+                }
+                Some("$/cancel_request" | "session/cancel" | "session/close") => {
+                    cancelled = true;
+                    emit(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{prompt},"error":{{"code":-32603,"message":"{AGY_LIMIT}"}}}}"#
+                    ));
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match request["method"].as_str() {
             Some("session/new") => reply(serde_json::json!({"sessionId": AGY_CONVERSATION})),
-            Some("session/resume") => {
-                reply(serde_json::json!({"sessionId": request["params"]["sessionId"]}));
+            Some("session/load" | "session/resume")
+                if ![AGY_CONVERSATION, AGY_LATER]
+                    .iter()
+                    .any(|known| request["params"]["sessionId"] == *known)
+                    || behavior_of(name, dir) == "refusing" =>
+            {
+                emit(
+                    &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+                        "code": -32002, "message": "Session not found"}})
+                    .to_string(),
+                );
+            }
+            Some("session/list") if behavior_of(name, dir) == "limited" => fail(AGY_LIMIT),
+            Some("authenticate") if behavior_of(name, dir) == "asking" => {
+                // agy writes the method of a request before the id.
+                emit(&format!(
+                    r#"{{"jsonrpc":"2.0","method":"elicitation/create","params":{{"requestId":{id},"message":"Which workspace?"}},"id":43}}"#
+                ));
+                let mut line = String::new();
+                let _ = input.read_line(&mut line);
+                append(&dir.join(format!("{name}.stdin")), line.trim_end());
+                let next = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
+                if next["id"] == 43 && next["result"]["action"] == "accept" {
+                    reply(serde_json::json!({}));
+                } else if next["result"]["action"] == "cancel"
+                    || next["method"] == "$/cancel_request" && next["params"]["requestId"] == id
+                {
+                    fail("Request cancelled");
+                }
             }
             Some("session/prompt") => {
-                let error = match behavior.as_str() {
-                    "limited" => Some("You have exhausted your quota on this model."),
+                let error = match behavior_of(name, dir).as_str() {
+                    "limited" | "partway" => Some(AGY_LIMIT),
                     "disabled" => Some(
                         "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service.",
                     ),
                     _ => None,
                 };
-                let text = if error.is_some() { "partial" } else { "ok" };
-                emit(
-                    &serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {
-                        "sessionId": request["params"]["sessionId"],
-                        "update": {"sessionUpdate": "agent_message_chunk",
-                                   "content": {"type": "text", "text": format!("{text} from {name}")}}}})
-                    .to_string(),
-                );
+                let session = &request["params"]["sessionId"];
+                if behavior_of(name, dir) == "partway" {
+                    update(session, "partial");
+                }
                 if let Some(message) = error {
-                    emit(
-                        &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
-                        "code": -32603, "message": message}})
-                        .to_string(),
-                    );
+                    fail(message);
                 } else {
+                    update(session, "ok");
                     reply(serde_json::json!({"stopReason": "end_turn"}));
                 }
             }
+            Some("unknown") => emit(
+                &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+                    "code": -32601, "message": "Method not found"}})
+                .to_string(),
+            ),
             Some(_) if !id.is_null() => reply(serde_json::json!({})),
             _ => {}
+        }
+        if id == "open" && ["closing", "leaving"].contains(&behavior_of(name, dir).as_str()) {
+            if behavior_of(name, dir) == "leaving" {
+                let _ = input.read_line(&mut String::new());
+            } else {
+                let _ = input.read_exact(&mut [0; 9]);
+            }
+            if let Some(code) = stop() {
+                return code;
+            }
         }
     }
     0
 }
 
+/// In print mode `limited` ends with the quota error before the model has written anything, and so does `acting`, which has
+/// worked on the prompt all the same and only notes that in `<account>.acts`. `partway` has done so too and ends once the
+/// model has written. All but `ok` read their input to the end first.
 fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
     let bus = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
     let _ = fs::write(
@@ -452,6 +738,11 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             0
         }
         _ if args.iter().any(|arg| arg.contains("json")) => {
+            if behavior != "ok" {
+                let mut piped = Vec::new();
+                let _ = io::stdin().lock().read_to_end(&mut piped);
+                let _ = fs::write(dir.join(format!("{name}.stdin")), piped);
+            }
             let conversation =
                 flag_value(args, "--conversation").unwrap_or_else(|| AGY_CONVERSATION.to_owned());
             if args.iter().any(|arg| arg == "stream-json") {
@@ -459,8 +750,15 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
                     r#"{{"event":"init","conversation_id":"{conversation}"}}"#
                 ));
             }
-            if behavior == "limited" {
+            if ["acting", "partway"].contains(&behavior.as_str()) {
+                append(&dir.join(format!("{name}.acts")), "the prompt");
+            }
+            if ["limited", "acting"].contains(&behavior.as_str()) {
                 emit(AGY_RESULT_LIMIT);
+                return 1;
+            }
+            if behavior == "partway" {
+                emit(&AGY_RESULT_LIMIT.replace(r#""output_tokens":0"#, r#""output_tokens":3"#));
                 return 1;
             }
             if behavior == "disabled" {
@@ -491,6 +789,9 @@ fn main() {
         args.drain(..2.min(args.len()));
     }
     let dir = PathBuf::from(env::var_os("FAKE_DIR").unwrap_or_default());
+    if let Ok(name) = env::var("FAKE_LEFT_BY") {
+        return left_behind(&dir.join(format!("{name}.left")), &dir.join("drain"));
+    }
     let program = env::args_os().next().map(PathBuf::from).unwrap_or_default();
     let is_agy = program.file_stem().is_some_and(|stem| stem == "agy")
         || args.first().is_some_and(|arg| arg.starts_with(AGY_FLAG));
@@ -509,6 +810,12 @@ fn main() {
     let is_codex = codex_home.is_some();
     let first = args.first().map(String::as_str);
     if !is_codex && first == Some("--version") {
+        if let Some(gate) = env::var_os("FAKE_VERSION_GATE").map(PathBuf::from) {
+            let _ = fs::write(gate.with_extension("asked"), "");
+            while !gate.with_extension("open").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         let version = env::var("FAKE_CLAUDE_VERSION").unwrap_or_else(|_| "2.1.332".to_owned());
         println!("{version} (Claude Code)");
         std::process::exit(0);

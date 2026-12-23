@@ -1,5 +1,6 @@
 //! Fills a CLI's own JSON line with the pool's usage numbers and reset times, so the host sees every account
-//! together in the exact shape the CLI printed. Only the bytes of a value that changes are replaced.
+//! together in the exact shape the CLI printed, and gives a request or its answer another id. Only the bytes of a value
+//! that changes are replaced.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -12,6 +13,8 @@ use crate::usage::{Pool, Usage};
 pub struct View {
     pub pool: Pool,
     pub own: Usage,
+    /// The model the session works with, when known.
+    pub model: Option<String>,
     pub now: i64,
 }
 
@@ -70,6 +73,11 @@ impl<'a> Line<'a> {
         {
             self.edits.push((self.span(raw.get()), quoted));
         }
+    }
+
+    /// Puts the JSON `value` in place of `raw`.
+    pub fn replace(&mut self, raw: &RawValue, value: String) {
+        self.edits.push((self.span(raw.get()), value));
     }
 
     /// Replaces the first `old` inside the string value `raw` with `new`, leaving the rest of the string as written.

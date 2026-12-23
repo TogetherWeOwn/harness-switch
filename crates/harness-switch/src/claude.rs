@@ -8,9 +8,10 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, HomeVia, Replay, Signal, Switching};
+use crate::adapter::{Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching, named_model};
 use crate::clock::{self, MONTHS};
 use crate::proc;
+use crate::rank;
 use crate::rewrite::{
     LazyView, Line, View, entries, field, items, number_field, string, string_field,
 };
@@ -44,10 +45,23 @@ pub static ADAPTER: Adapter = Adapter {
         moves: |_| true,
         session_id_arg,
         continues,
+        forks: |args| args.iter().any(|arg| arg == "--fork-session"),
         resume_args,
-        continue_line,
+        // `supervise` takes only starts with `--input-format stream-json`.
+        driven: |_| true,
+        continue_line: Some(continue_line),
         replay,
+        new_id: |_, number| format!("harness-switch-{number}"),
+        with_id,
+        // Its questions name no request of the host.
+        with_about: |_, _| None,
+        dismissed: |_| Vec::new(),
+        withdrawn,
         reopen: |line, _| line.to_vec(),
+        chosen_model,
+        unanswered,
+        // `replay` names no request that one cancels.
+        cancelled: |_, _| Vec::new(),
     }),
     usage_args: None,
 };
@@ -218,6 +232,9 @@ fn supervise(args: &[OsString]) -> bool {
     is_stream_json("--output-format") && is_stream_json("--input-format")
 }
 
+/// Where the host's start cut the conversation. A move carries on from its end instead.
+const RESUME_POINT_FLAGS: [&str; 2] = ["--resume-session-at", "--resume-drops-turn"];
+
 /// Splits the session-selecting flags out of `args`. `--resume` also takes search text, so only a UUID counts as a session id.
 fn strip_session_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
     let mut rest = Vec::with_capacity(args.len());
@@ -235,6 +252,9 @@ fn strip_session_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
         };
         match text {
             "--continue" | "-c" | "--fork-session" => {}
+            flag if RESUME_POINT_FLAGS.contains(&flag) => {
+                iter.next();
+            }
             "--session-id" | "--resume" | "-r" => {
                 let value = iter.next_if(|next| !next.to_str().is_some_and(|n| n.starts_with('-')));
                 if let Some(value) = value.and_then(|v| v.to_str()) {
@@ -246,6 +266,9 @@ fn strip_session_flags(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
                 .or_else(|| text.strip_prefix("--resume="))
             {
                 Some(value) => remember(value),
+                None if text
+                    .split_once('=')
+                    .is_some_and(|(flag, _)| RESUME_POINT_FLAGS.contains(&flag)) => {}
                 None => rest.push(arg.clone()),
             },
         }
@@ -296,12 +319,27 @@ fn continue_line(session_id: &str) -> Vec<u8> {
     line
 }
 
-const REPLAY_SUBTYPES: [&str; 4] = [
-    "initialize",
-    "set_model",
-    "set_permission_mode",
-    "set_max_thinking_tokens",
-];
+fn with_id(line: &[u8], id: &str) -> Option<Vec<u8>> {
+    let mut line = Line::new(line)?;
+    let holder = field(line.root, "response").unwrap_or(line.root);
+    line.set_string(field(holder, "request_id"), id, |old| old == id);
+    line.finish()
+}
+
+fn withdrawn(id: &str) -> Vec<u8> {
+    let cancel = serde_json::json!({ "type": "control_cancel_request", "request_id": id });
+    format!("{cancel}\n").into_bytes()
+}
+
+fn unanswered(id: &str, error: &str) -> Vec<u8> {
+    let response = serde_json::json!({
+        "type": "control_response",
+        "response": { "subtype": "error", "request_id": id, "error": error },
+    });
+    let mut line = response.to_string().into_bytes();
+    line.push(b'\n');
+    line
+}
 
 #[derive(Deserialize)]
 struct ControlRequestLine {
@@ -313,27 +351,79 @@ struct ControlRequestLine {
 #[derive(Deserialize)]
 struct ControlRequestBody {
     subtype: String,
+    model: Option<String>,
+    #[serde(default)]
+    settings: serde_json::Value,
+}
+
+fn control_request(line: &[u8]) -> Option<(String, ControlRequestBody)> {
+    if !contains(line, b"control_request") {
+        return None;
+    }
+    let parsed: ControlRequestLine = serde_json::from_slice(line).ok()?;
+    if parsed.r#type != "control_request" {
+        return None;
+    }
+    parsed.request_id.zip(parsed.request)
 }
 
 fn replay(line: &[u8]) -> Replay {
-    if !contains(line, b"control_request") {
+    let Some(message) = Line::new(line).map(|line| entries(line.root)) else {
         return Replay::No;
+    };
+    let kind = message.get("type").and_then(|kind| string(kind));
+    let request = match kind.as_deref() {
+        Some("control_request") => control_request(line),
+        Some("control_response") => {
+            let response = message.get("response");
+            return Replay::Answer {
+                id: response.and_then(|response| string_field(response, "request_id")),
+            };
+        }
+        Some("user") => return Replay::Turn,
+        _ => None,
+    };
+    let Some((request_id, body)) = request else {
+        return Replay::No;
+    };
+    let merges = match body.subtype.as_str() {
+        "initialize"
+        | "set_model"
+        | "set_permission_mode"
+        | "set_max_thinking_tokens"
+        | "mcp_set_servers" => false,
+        "apply_flag_settings" => true,
+        other => {
+            return Replay::Once {
+                request_id,
+                opens: Opens::Nothing,
+                cancels: (other == "interrupt").then_some(Cancels::Turn),
+                reads: false,
+            };
+        }
+    };
+    Replay::Keep {
+        slot: body.subtype,
+        merges,
+        request_id,
+        opens: Opens::Nothing,
     }
-    let Ok(parsed) = serde_json::from_slice::<ControlRequestLine>(line) else {
-        return Replay::No;
-    };
-    let (Some(request_id), Some(body)) = (parsed.request_id, parsed.request) else {
-        return Replay::No;
-    };
-    let slot = REPLAY_SUBTYPES
-        .iter()
-        .find(|&&subtype| subtype == body.subtype);
-    match (parsed.r#type.as_str(), slot) {
-        ("control_request", Some(&slot)) => Replay::Keep {
-            slot: slot.to_owned(),
-            request_id,
-        },
-        _ => Replay::No,
+}
+
+/// Both requests can name a model. Without a name, or with `null` or `default`, Claude Code goes back to its own default
+/// model, not to the one it was started with. Settings that say nothing about the model leave it as it is.
+fn chosen_model(line: &[u8], before: Option<String>) -> Option<String> {
+    match control_request(line) {
+        Some((_, body)) if body.subtype == "set_model" => {
+            body.model.as_deref().and_then(named_model)
+        }
+        Some((_, body)) if body.subtype == "apply_flag_settings" => {
+            match body.settings.get("model") {
+                Some(model) => model.as_str().and_then(named_model),
+                None => before,
+            }
+        }
+        _ => before,
     }
 }
 
@@ -347,6 +437,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 struct StdoutLine {
     r#type: String,
     subtype: Option<String>,
+    request_id: Option<String>,
     session_id: Option<String>,
     rate_limit_info: Option<RateLimitInfo>,
     api_error: Option<String>,
@@ -361,7 +452,31 @@ struct ApiErrorParams {
 
 #[derive(Deserialize)]
 struct ControlResponseBody {
+    subtype: Option<String>,
     request_id: Option<String>,
+    response: Option<Box<RawValue>>,
+}
+
+/// The answer to `mcp_set_servers`.
+#[derive(Deserialize)]
+struct McpServers {
+    #[serde(default)]
+    added: Vec<String>,
+    errors: BTreeMap<String, String>,
+}
+
+impl McpServers {
+    /// A server that only failed to connect is set all the same, and `added` lists it. Claude Code documents the text
+    /// that opens the error of one a policy refused.
+    fn left_out(self) -> Vec<String> {
+        self.errors
+            .into_iter()
+            .filter(|(name, error)| {
+                !self.added.contains(name) || error.starts_with("Blocked by enterprise")
+            })
+            .map(|(name, _)| name)
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -426,13 +541,33 @@ impl RateLimitInfo {
                 .max()
         })
     }
+
+    /// The model's own window, when nothing else of the account ran out.
+    fn model_window(&self) -> Option<(String, Window)> {
+        let name = self.rate_limit_type.as_ref()?;
+        let account_too = self
+            .unified_windows
+            .iter()
+            .any(|(name, info)| is_rejected(&info.status) && rank::family(name).is_none());
+        if rank::family(name).is_none() || account_too {
+            return None;
+        }
+        let resets_at = self.blocked_until()?;
+        Some((
+            name.clone(),
+            Window {
+                used: 1.0,
+                resets_at,
+            },
+        ))
+    }
 }
 
 const PARSE_MARKERS: [&[u8]; 4] = [
     b"rate_limit",
     b"usage_limit_reached",
     br#""subtype":"init""#,
-    b"control_response",
+    b"control_",
 ];
 
 fn billing_suspension(event: &serde_json::Value) -> bool {
@@ -487,12 +622,21 @@ fn classify(line: &[u8]) -> Signal {
             .rate_limit_info
             .map_or(Signal::Pass, |info| classify_rate_limit(&info)),
         "assistant" if parsed.api_error.as_deref() == Some("usage_limit_reached") => {
-            Signal::LimitReached {
-                resets_at: parsed
-                    .api_error_params
-                    .and_then(|params| params.rate_limit_info)
-                    .and_then(|info| info.blocked_until()),
-                session: session_of(parsed.session_id.as_deref()),
+            let info = parsed
+                .api_error_params
+                .and_then(|params| params.rate_limit_info);
+            let session = session_of(parsed.session_id.as_deref());
+            match info.as_ref().and_then(RateLimitInfo::model_window) {
+                Some((name, window)) => Signal::ModelLimitReached {
+                    name,
+                    window,
+                    session,
+                },
+                None => Signal::LimitReached {
+                    resets_at: info.and_then(|info| info.blocked_until()),
+                    session,
+                    request_id: None,
+                },
             }
         }
         "system" if parsed.subtype.as_deref() == Some("init") => {
@@ -500,18 +644,41 @@ fn classify(line: &[u8]) -> Signal {
         }
         "control_response" => parsed
             .response
-            .and_then(|response| response.request_id)
-            .map_or(Signal::Pass, |id| Signal::Response { id, session: None }),
+            .and_then(|response| {
+                let servers = response
+                    .response
+                    .and_then(|body| serde_json::from_str::<McpServers>(body.get()).ok());
+                Some(Signal::Response {
+                    id: response.request_id?,
+                    session: None,
+                    refused: response.subtype.as_deref() == Some("error"),
+                    ends_turn: false,
+                    left_out: servers.map(McpServers::left_out).unwrap_or_default(),
+                })
+            })
+            .unwrap_or(Signal::Pass),
+        "control_request" => parsed
+            .request_id
+            .map_or(Signal::Pass, |id| Signal::Asks { id, about: None }),
+        "control_cancel_request" => parsed
+            .request_id
+            .map_or(Signal::Pass, |id| Signal::Withdraws { id, over: true }),
         _ => Signal::Pass,
     }
 }
 
 fn classify_rate_limit(info: &RateLimitInfo) -> Signal {
-    let windows = info.windows();
+    let mut windows = info.windows();
     if is_rejected(&info.status) {
+        let model_window = info.model_window();
+        let blocked_until = match model_window {
+            Some(_) => None,
+            None => info.blocked_until(),
+        };
+        windows.extend(model_window);
         return Signal::Rejected(UsageUpdate {
             windows,
-            blocked_until: info.blocked_until(),
+            blocked_until,
         });
     }
     if windows.is_empty() {
@@ -528,7 +695,10 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     if !limit_result
         && !matches!(
             classify(bytes),
-            Signal::Usage(_) | Signal::Rejected(_) | Signal::LimitReached { .. }
+            Signal::Usage(_)
+                | Signal::Rejected(_)
+                | Signal::LimitReached { .. }
+                | Signal::ModelLimitReached { .. }
         )
     {
         return None;
@@ -553,12 +723,9 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
             }
         }
         Some("result") if field(root, "is_error").map(RawValue::get) == Some("true") => {
-            retime(
-                &mut line,
-                field(root, "result")?,
-                view.own.blocked_until,
-                &view,
-            );
+            let free_at = || rank::free_at(&view.own, view.model.as_deref(), view.now);
+            let shown = view.own.blocked_until.or_else(free_at);
+            retime(&mut line, field(root, "result")?, shown, &view);
         }
         _ => {}
     }
@@ -740,10 +907,31 @@ mod tests {
         let limit = |session: Option<&str>| Signal::LimitReached {
             resets_at: Some(1_796_968_800),
             session: session.map(str::to_owned),
+            request_id: None,
         };
         assert_eq!(classify(ASSISTANT_LIMIT.as_bytes()), limit(Some(SESSION)));
         let invalid = ASSISTANT_LIMIT.replace(SESSION, "../not-a-session");
         assert_eq!(classify(invalid.as_bytes()), limit(None));
+    }
+
+    #[test]
+    fn a_model_limit_that_comes_with_an_account_limit_blocks_the_account() {
+        let model_only = ASSISTANT_LIMIT.replace("seven_day", "seven_day_opus");
+        assert!(matches!(
+            classify(model_only.as_bytes()),
+            Signal::ModelLimitReached { name, .. } if name == "seven_day_opus"
+        ));
+        let both = model_only.replace(
+            r#""unifiedWindows":{"#,
+            r#""unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":1796968800,"status":"rejected"},"#,
+        );
+        assert!(matches!(
+            classify(both.as_bytes()),
+            Signal::LimitReached {
+                resets_at: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -760,14 +948,78 @@ mod tests {
     }
 
     #[test]
-    fn control_response_yields_its_request_id() {
+    fn control_response_yields_its_request_id_and_what_was_refused() {
+        let response = |id: &str, refused| Signal::Response {
+            id: id.to_owned(),
+            session: None,
+            refused,
+            ends_turn: false,
+            left_out: Vec::new(),
+        };
         assert_eq!(
             classify(INITIALIZE_RESPONSE.as_bytes()),
-            Signal::Response {
-                id: "zm3zhbwdpx".to_owned(),
-                session: None
-            }
+            response("zm3zhbwdpx", false)
         );
+        let error = br#"{"type":"control_response","response":{"subtype":"error","request_id":"r2","error":"no"}}"#;
+        assert_eq!(classify(error), response("r2", true));
+        let servers = br#"{"type":"control_response","response":{"subtype":"success","request_id":"r3","response":{"added":["down","managed"],"removed":[],"errors":{"down":"connection refused","managed":"Blocked by enterprise managed policy","policy":"Blocked by enterprise policy"}}}}"#;
+        let Signal::Response { left_out, .. } = classify(servers) else {
+            panic!("not a response");
+        };
+        assert_eq!(left_out, ["managed", "policy"]);
+    }
+
+    #[test]
+    fn a_question_and_its_cancellation_have_an_id_and_so_does_the_answer() {
+        let id = || "q".to_owned();
+        let asks = br#"{"type":"control_request","request_id":"q","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"\ud800","request_id":"x"}}}"#;
+        let about = None;
+        assert_eq!(classify(asks), Signal::Asks { id: id(), about });
+        let cancels = withdrawn("q");
+        let over = true;
+        assert_eq!(classify(&cancels), Signal::Withdraws { id: id(), over });
+        let allows = br#"{"type":"control_response","response":{"subtype":"success","request_id":"q","response":{"behavior":"allow","updatedInput":{"command":"\ud800"}}}}"#;
+        assert_eq!(replay(allows), Replay::Answer { id: Some(id()) });
+        for (line, renamed) in [
+            (&asks[..], r#""request_id":"r","request":"#),
+            (&cancels, r#""request_id":"r""#),
+            (allows, r#""request_id":"r","response":"#),
+        ] {
+            let renamed_line = with_id(line, "r").expect("an id");
+            let renamed_line = String::from_utf8(renamed_line).expect("utf-8");
+            assert!(renamed_line.contains(renamed), "{renamed_line}");
+        }
+    }
+
+    #[test]
+    fn a_reset_goes_to_the_default_model_and_other_settings_keep_the_model() {
+        for (request, expected) in [
+            (r#"{"subtype":"set_model","model":"opus"}"#, Some("opus")),
+            (r#"{"subtype":"set_model","model":null}"#, None),
+            (r#"{"subtype":"set_model","model":"default"}"#, None),
+            (r#"{"subtype":"set_model"}"#, None),
+            (
+                r#"{"subtype":"apply_flag_settings","settings":{"model":"opus"}}"#,
+                Some("opus"),
+            ),
+            (
+                r#"{"subtype":"apply_flag_settings","settings":{"model":null}}"#,
+                None,
+            ),
+            (
+                r#"{"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}}"#,
+                Some("before"),
+            ),
+            (
+                r#"{"subtype":"initialize","settings":"any"}"#,
+                Some("before"),
+            ),
+        ] {
+            let line =
+                format!(r#"{{"type":"control_request","request_id":"r","request":{request}}}"#);
+            let model = chosen_model(line.as_bytes(), Some("before".to_owned()));
+            assert_eq!(model.as_deref(), expected, "{request}");
+        }
     }
 
     #[test]
@@ -796,12 +1048,26 @@ mod tests {
     }
 
     #[test]
+    fn a_new_id_replaces_only_the_id_of_the_request() {
+        for line in [
+            r#"{"type":"control_request","request_id":"a","request":{"subtype":"set_model","model":"a"}}"#,
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"a"}}"#,
+        ] {
+            let changed = with_id(line.as_bytes(), "b\"").expect("an id");
+            let expected = line.replace(r#""request_id":"a""#, r#""request_id":"b\"""#);
+            assert_eq!(String::from_utf8(changed).expect("utf-8"), expected);
+        }
+    }
+
+    #[test]
     fn replay_keeps_the_setup_requests_and_ignores_the_rest() {
         assert_eq!(
             replay(INITIALIZE_REQUEST.as_bytes()),
             Replay::Keep {
                 slot: "initialize".to_owned(),
-                request_id: "zm3zhbwdpx".to_owned()
+                merges: false,
+                request_id: "zm3zhbwdpx".to_owned(),
+                opens: Opens::Nothing,
             }
         );
         let set_model = br#"{"type":"control_request","request_id":"r2","request":{"subtype":"set_model","model":"x"}}"#;
@@ -809,14 +1075,37 @@ mod tests {
             replay(set_model),
             Replay::Keep {
                 slot: "set_model".to_owned(),
-                request_id: "r2".to_owned()
+                merges: false,
+                request_id: "r2".to_owned(),
+                opens: Opens::Nothing,
             }
         );
+        let settings = br#"{"type":"control_request","request_id":"r4","request":{"subtype":"apply_flag_settings","settings":{}}}"#;
+        assert!(matches!(
+            replay(settings),
+            Replay::Keep { merges: true, .. }
+        ));
+        let servers = br#"{"type":"control_request","request_id":"r6","request":{"subtype":"mcp_set_servers","servers":{}}}"#;
+        assert_ne!(replay(servers), Replay::No);
         let interrupt =
             br#"{"type":"control_request","request_id":"r3","request":{"subtype":"interrupt"}}"#;
-        assert_eq!(replay(interrupt), Replay::No);
-        let user = br#"{"type":"user","message":{"role":"user","content":"control_request"}}"#;
-        assert_eq!(replay(user), Replay::No);
+        assert_eq!(
+            replay(interrupt),
+            Replay::Once {
+                request_id: "r3".to_owned(),
+                opens: Opens::Nothing,
+                cancels: Some(Cancels::Turn),
+                reads: false,
+            }
+        );
+        let user = br#"{"type":"user","message":{"role":"user","content":"control_request, control_response"}}"#;
+        assert_eq!(replay(user), Replay::Turn);
+        assert_eq!(
+            replay(INITIALIZE_RESPONSE.as_bytes()),
+            Replay::Answer {
+                id: Some("zm3zhbwdpx".to_owned())
+            }
+        );
     }
 
     #[test]
@@ -849,6 +1138,9 @@ mod tests {
             "--resume",
             SESSION,
             &format!("--resume={SESSION}"),
+            "--resume-session-at",
+            SESSION,
+            &format!("--resume-drops-turn={SESSION}"),
         ]);
         let resumed = resume_args(&original, "new-session");
         assert_eq!(
@@ -909,6 +1201,7 @@ mod tests {
                 blocked_until: Some(SHOWN),
                 ..Default::default()
             },
+            model: None,
             now: NOW,
         }
     }
@@ -948,6 +1241,23 @@ mod tests {
         assert_eq!(
             shown(RESULT_LIMIT, &out),
             RESULT_LIMIT.replace("resets Dec 11, 6am", "resets Dec 10, 6:30pm")
+        );
+        let two_models_out = || {
+            let mut view = out();
+            view.own.blocked_until = None;
+            let resets = [
+                ("seven_day_opus", SHOWN + 4 * 86_400),
+                ("seven_day_sonnet", SHOWN),
+            ];
+            view.own.windows = resets
+                .map(|(name, at)| (name.to_owned(), window(1.0, at)))
+                .into();
+            view.model = Some("claude-sonnet-5-6".to_owned());
+            view
+        };
+        assert_eq!(
+            shown(RESULT_LIMIT, &two_models_out),
+            shown(RESULT_LIMIT, &out)
         );
         assert_eq!(shown(ASSISTANT_TEXT, &out), ASSISTANT_TEXT);
         assert_eq!(shown(SYSTEM_INIT, &out), SYSTEM_INIT);

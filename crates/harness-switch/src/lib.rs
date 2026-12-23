@@ -14,6 +14,7 @@ pub mod clock;
 pub(crate) mod codex;
 pub mod config;
 pub(crate) mod help;
+pub(crate) mod ids;
 pub(crate) mod launch;
 pub(crate) mod machine;
 pub(crate) mod observe;

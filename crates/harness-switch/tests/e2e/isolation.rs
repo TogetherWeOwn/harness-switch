@@ -94,12 +94,36 @@ fn run_agy_stream_json(sandbox: &Sandbox, prefix: &[OsString]) {
         .stdout(Stdio::null())
         .status()
         .expect("run wrapper under strace");
+    assert_eq!(status.code(), Some(1), "the fake CLI exits 1 on a limit");
+}
+
+fn run_agy_acp_switch(sandbox: &Sandbox, prefix: &[OsString]) {
+    let mut command = sandbox.wrapper(prefix);
+    command.args(["antigravity", "acp"]);
+    let mut host = Host::start(command);
+    // The first prompt ends with the limit.
+    for (id, method) in [
+        (1, "session/load"),
+        (2, "session/prompt"),
+        (3, "session/prompt"),
+    ] {
+        host.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"sessionId":"5f4f5ae2-9519-40ca-add4-f76886ed463d"}}}}"#
+        ));
+        let answer = format!(r#""id":{id}"#);
+        host.read_until("the answer", |line| line.contains(&answer));
+    }
+    let (lines, status) = host.finish();
     assert!(status.success());
+    assert!(
+        lines.iter().any(|line| line.contains("ok from acctB")),
+        "{lines:#?}"
+    );
 }
 
 type Scenario = fn(&Sandbox, &[OsString]);
 
-fn scenarios() -> [(&'static str, &'static str, Scenario); 7] {
+fn scenarios() -> [(&'static str, &'static str, Scenario); 8] {
     [
         ("passthrough", "claude", run_passthrough),
         ("switch", "claude", run_switch),
@@ -108,6 +132,7 @@ fn scenarios() -> [(&'static str, &'static str, Scenario); 7] {
         ("codex-app-server", "codex", run_codex_app_server),
         ("agy-passthrough", "antigravity", run_agy_passthrough),
         ("agy-stream-json", "antigravity", run_agy_stream_json),
+        ("agy-acp-switch", "antigravity", run_agy_acp_switch),
     ]
 }
 

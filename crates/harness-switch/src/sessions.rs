@@ -32,7 +32,7 @@ pub struct Binding {
     pub account: AccountId,
     /// When the session started on this account.
     pub bound_at: i64,
-    /// The session's latest activity: a launch, a usage reading or the end of a turn.
+    /// The session's latest activity there, such as a usage reading or the end of a turn.
     pub seen_at: i64,
 }
 
@@ -56,6 +56,11 @@ pub fn is_session_id(value: &str) -> bool {
             8 | 13 | 18 | 23 => c == '-',
             _ => c.is_ascii_hexdigit(),
         })
+}
+
+/// A session as messages and the log name it. An ACP host can use any text as an id, so only a real one is shown.
+pub fn shown(session: &str) -> &str {
+    if is_session_id(session) { session } else { "-" }
 }
 
 impl Sessions {

@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::{Duration, Instant};
 
 /// Exit code to report for a child that ended: its own code, or 128 plus the signal that killed it.
@@ -15,6 +15,10 @@ pub fn exit_code(status: ExitStatus) -> i32 {
 pub fn terminate(child: &mut Child) {
     imp::terminate(child);
 }
+
+/// The write end of a child's stdin, for one thread that writes. `write` takes what fits now and never waits for the
+/// child; `wait_for_room` waits a moment. Dropping it closes the child's stdin.
+pub use imp::Input;
 
 /// Runs `command` with no stdin and no stderr and returns its stdout, or `None` when it cannot start, fails to
 /// finish within `wait` (it is stopped then), or leaves its stdout open after it exits.
@@ -43,10 +47,10 @@ pub fn stdout_within(command: &mut Command, wait: Duration) -> Option<Vec<u8>> {
     rx.recv_timeout(Duration::from_secs(2)).ok()
 }
 
-/// Forwards termination signals to the process whose id is in `pid` (0 means none yet).
+/// Forwards termination signals to the process whose id is in `pid` (0 means none yet). The flag is true once one came.
 /// A no-op on Windows, where the child shares our console group.
-pub fn forward_signals(pid: Arc<AtomicU32>) {
-    imp::forward_signals(pid);
+pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
+    imp::forward_signals(pid)
 }
 
 /// Waits for a child that shares our terminal and returns its exit code. Ctrl-C already reaches the whole
@@ -57,12 +61,16 @@ pub fn wait_in_foreground(child: &mut Child) -> i32 {
 
 #[cfg(unix)]
 mod imp {
+    use std::io::{self, Write};
+    use std::os::fd::AsFd;
     use std::os::unix::process::ExitStatusExt;
-    use std::process::{Child, ExitStatus};
+    use std::process::{Child, ChildStdin, ExitStatus};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
 
@@ -101,6 +109,39 @@ mod imp {
         let _ = child.wait();
     }
 
+    pub struct Input(ChildStdin);
+
+    impl Input {
+        pub fn new(stdin: ChildStdin) -> io::Result<Self> {
+            // The flag belongs to this end of the pipe only, so the child still reads as before.
+            let flags = OFlag::from_bits_retain(fcntl(&stdin, FcntlArg::F_GETFL)?);
+            fcntl(&stdin, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+            Ok(Self(stdin))
+        }
+
+        pub fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+            (&self.0).write(bytes)
+        }
+
+        pub fn wait_for_room(&self) {
+            let moment = PollTimeout::try_from(POLL).unwrap_or(PollTimeout::ZERO);
+            let _ = poll(
+                &mut [PollFd::new(self.0.as_fd(), PollFlags::POLLOUT)],
+                moment,
+            );
+        }
+
+        /// Fails with `WouldBlock` while a write of one more byte might have to wait. None waits here.
+        pub fn room_for_one(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        /// Whether the write under way got through, or `None` while nobody can tell. There is none here.
+        pub fn landed(&self, _wait: Duration) -> Option<bool> {
+            Some(false)
+        }
+    }
+
     pub fn wait_in_foreground(child: &mut Child) -> i32 {
         let swallowed = Arc::new(AtomicBool::new(false));
         for signal in [Signal::SIGINT, Signal::SIGQUIT] {
@@ -113,8 +154,13 @@ mod imp {
         child.wait().map_or(1, exit_code)
     }
 
-    pub fn forward_signals(pid: Arc<AtomicU32>) {
+    pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
+        let came = Arc::new(AtomicBool::new(false));
+        for signal in FORWARDED {
+            let _ = signal_hook::flag::register(signal as i32, Arc::clone(&came));
+        }
         forward(pid, &FORWARDED);
+        came
     }
 
     fn forward(pid: Arc<AtomicU32>, signals: &[Signal]) {
@@ -146,9 +192,19 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
-    use std::process::{Child, ExitStatus};
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicU32;
+    use std::fs::File;
+    use std::io::{self, Write};
+    use std::os::windows::io::AsHandle;
+    use std::path::PathBuf;
+    use std::process::{Child, ChildStdin, ExitStatus};
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
+
+    const POLL: Duration = Duration::from_millis(20);
+    /// What a child's stdin pipe holds.
+    const PIPE: usize = 64 * 1024;
 
     pub fn exit_code(status: ExitStatus) -> i32 {
         status.code().unwrap_or(1)
@@ -159,7 +215,127 @@ mod imp {
         let _ = child.wait();
     }
 
-    pub fn forward_signals(_pid: Arc<AtomicU32>) {}
+    /// Windows has no write that gives up when the pipe is full, so each one waits on a thread of its own. When a process
+    /// the child left behind holds its stdin, a write under way ends only once that process reads on or exits.
+    pub struct Input {
+        jobs: Sender<Job>,
+        writes: Mutex<Writes>,
+    }
+
+    enum Job {
+        Write(Vec<u8>),
+        /// Waits until the child has read everything.
+        Drain,
+    }
+
+    struct Writes {
+        reports: Receiver<io::Result<usize>>,
+        under_way: bool,
+        report: Option<io::Result<usize>>,
+        /// At most how much of what was written the child has yet to read.
+        unread: usize,
+    }
+
+    impl Input {
+        pub fn new(mut stdin: ChildStdin) -> io::Result<Self> {
+            let (jobs, queue) = mpsc::channel();
+            let (reporter, reports) = mpsc::channel();
+            let pipe = File::from(stdin.as_handle().try_clone_to_owned()?);
+            std::thread::spawn(move || {
+                for job in queue {
+                    let held = held_by_a_test(&job);
+                    let report = match job {
+                        Job::Write(piece) => stdin.write_all(&piece).map(|()| piece.len()),
+                        Job::Drain => pipe.sync_data().map(|()| 0),
+                    };
+                    while held.as_ref().is_some_and(|held| held.exists()) {
+                        std::thread::sleep(POLL);
+                    }
+                    let _ = reporter.send(report);
+                }
+            });
+            Ok(Self {
+                jobs,
+                writes: Mutex::new(Writes {
+                    reports,
+                    under_way: false,
+                    report: None,
+                    unread: 0,
+                }),
+            })
+        }
+
+        fn writes(&self) -> MutexGuard<'_, Writes> {
+            self.writes.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Starts a job, or takes the report of the one under way once it has ended.
+        fn run(&self, writes: &mut Writes, job: impl FnOnce() -> Job) -> io::Result<usize> {
+            if !writes.under_way {
+                let sent = self.jobs.send(job());
+                sent.map_err(|_| io::ErrorKind::BrokenPipe)?;
+            }
+            let report = writes
+                .report
+                .take()
+                .or_else(|| writes.reports.try_recv().ok());
+            writes.under_way = report.is_none();
+            report.unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
+        }
+
+        /// Starts to write `bytes`, or says how much of them the write under way took once it has ended.
+        pub fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+            let mut writes = self.writes();
+            let piece = || Job::Write(bytes[..bytes.len().min(PIPE)].to_vec());
+            let written = self.run(&mut writes, piece)?;
+            writes.unread += written;
+            Ok(written)
+        }
+
+        /// Fails with `WouldBlock` while a write of one more byte might have to wait.
+        pub fn room_for_one(&self) -> io::Result<()> {
+            let mut writes = self.writes();
+            if writes.unread >= PIPE {
+                self.run(&mut writes, || Job::Drain)?;
+                writes.unread = 0;
+            }
+            Ok(())
+        }
+
+        pub fn wait_for_room(&self) {
+            let mut writes = self.writes();
+            if writes.under_way && writes.report.is_none() {
+                writes.report = writes.reports.recv_timeout(POLL).ok();
+            }
+        }
+
+        /// Whether the write under way got through, or `None` while nobody can tell. The child can have the bytes long
+        /// before their write reports that, so a report that is not there after `wait` proves nothing.
+        pub fn landed(&self, wait: Duration) -> Option<bool> {
+            let mut writes = self.writes();
+            if !writes.under_way || writes.unread >= PIPE {
+                return Some(false);
+            }
+            if writes.report.is_none() {
+                writes.report = writes.reports.recv_timeout(wait).ok();
+            }
+            writes.report.as_ref().map(io::Result::is_ok)
+        }
+    }
+
+    /// The file that holds back the report of this write of a line's last byte while it exists. Only the tests of a debug
+    /// build name one: nothing else makes a report late every time.
+    fn held_by_a_test(job: &Job) -> Option<PathBuf> {
+        if !cfg!(debug_assertions) || !matches!(job, Job::Write(piece) if piece.len() == 1) {
+            return None;
+        }
+        let held = std::env::var_os("HARNESS_SWITCH_TEST_HELD_REPORT")?;
+        Some(PathBuf::from(held)).filter(|held| held.exists())
+    }
+
+    pub fn forward_signals(_pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
+        Arc::default()
+    }
 
     /// Ctrl-C and Ctrl-Break reach every process on the console; the handler keeps this one alive for the child.
     pub fn wait_in_foreground(child: &mut Child) -> i32 {

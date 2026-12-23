@@ -5,6 +5,8 @@
 - **CLI home**: the per-account folder the official CLI keeps its own sign-in and state in. Harness Switch picks one and never looks inside it.
 - **Wrapper**: the `harness-switch` binary that picks an account and starts the harness CLI.
 - **Switch**: starting on another account because the current one hit its limit.
+- **May have run**: a CLI got the whole request, or nobody can tell whether it did, and has not answered it, or answered it with a limit. A prompt or a new session that may have run never goes to another account.
+- **Question**: a request that a harness CLI sends to the tool that started it, such as a form to fill in or a permission. Only the process that asked gets the answer.
 - **Usage API**: the `harness-switch-api` binary. It serves the usage the wrapper recorded, read-only and on loopback, in the shape CLIProxyAPI management clients expect.
 - **Binding**: which account a session last ran on. While it is fresh (`sticky_seconds`), the next start of that session uses the same account so its prompt cache is reused.
 - **Deadline**: when an account's unspent weekly usage is lost: its weekly reset, or its `ends_at` when that comes first. The `drain-soonest` strategy starts new sessions on the earliest deadline.
