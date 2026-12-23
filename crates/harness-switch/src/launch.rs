@@ -288,7 +288,7 @@ pub fn launch(
         sessions.bind_or_warn(session, &account.id);
     }
     if supervised && adapter.name != claude::ADAPTER.name {
-        return observe::run(adapter, setup, store, sessions, &args, account, None);
+        return observe::run(adapter, setup, store, sessions, &args, picked, None);
     }
     // Without a stand-in, a killed run would leave Claude Code at work. Then its output goes unread instead.
     if supervised && let Ok(stand_in) = StandIn::start() {
@@ -298,7 +298,7 @@ pub fn launch(
             store,
             sessions,
             &args,
-            account,
+            picked,
             Some(stand_in),
         );
     }

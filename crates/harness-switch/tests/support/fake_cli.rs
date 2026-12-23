@@ -25,7 +25,8 @@
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
-//! every byte it writes to stdout in `<name>.out`. While `busy`, `exec --json` has named its session and does not end.
+//! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
+//! `exec --json` has named its session and does not end.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
 //! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
@@ -121,7 +122,18 @@ fn put_line(name: &str, dir: &Path, line: &str) {
 
 fn codex_app_server(name: &str, dir: &Path) -> i32 {
     let behavior = behavior_of(name, dir);
-    for line in io::stdin().lock().lines().map_while(Result::ok) {
+    let mut input = io::stdin().lock();
+    let mut raw = Vec::new();
+    while matches!(input.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(format!("{name}.raw")))
+        {
+            let _ = file.write_all(&raw);
+        }
+        let line = String::from_utf8_lossy(&std::mem::take(&mut raw)).into_owned();
+        let line = line.trim_end_matches(['\n', '\r']).to_owned();
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
         match request["method"].as_str() {
@@ -130,6 +142,11 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                 dir,
                 &serde_json::json!({"id": request["id"], "result": {"userAgent": "fake"}})
                     .to_string(),
+            ),
+            Some("account/rateLimits/read") => put_line(
+                name,
+                dir,
+                &serde_json::json!({"id": request["id"], "result": {"rateLimits": {}}}).to_string(),
             ),
             Some("turn/start") => {
                 if let Some(script) = script_of(name, dir) {
