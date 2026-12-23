@@ -125,6 +125,23 @@ fn a_quota_error_reruns_the_conversation_on_the_next_account() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_quota_error_after_the_model_has_written_reruns_nothing() {
+    for format in ["stream-json", "json"] {
+        let sandbox = sandbox(&format!("agy-partway-{format}"));
+        sandbox.set_behavior("acctA", "partway");
+        let print = ["agy", "-p", "hi", "--output-format", format];
+        let output = run(&sandbox, &print);
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+        assert!(text(&output.stdout).contains("exhausted your quota"));
+        assert!(text(&output.stderr).contains(CHECK_OUTCOME), "{output:?}");
+        assert!(!sandbox.fake_note("acctB.args").contains("hi"));
+        // The account is known to be out, so the next start is on the other one.
+        assert!(text(&run(&sandbox, &print).stdout).contains("ok from acctB"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn with_every_account_out_the_run_stops_and_says_so_without_the_left_out_default() {
     let sandbox = Sandbox::for_cli("agy-all-out", "antigravity");
     let accounts = sandbox.data.join("accounts").join("antigravity");
@@ -678,10 +695,12 @@ fn a_refused_request_with_the_id_of_the_load_does_not_close_the_acp_session() {
     assert!(c_stdin.contains("session/resume"), "{c_stdin}");
 }
 
-/// How a reply ends the request: `ok`, `quota`, or `lost` when the wrapper says that no CLI is left to answer it.
+/// How a reply ends the request: `ok`, `quota`, or, when the wrapper says that no CLI is left to answer it, `unsent` if
+/// none got it and `lost` if it may have run.
 #[cfg(target_os = "linux")]
 fn replies(lines: &[String]) -> Vec<(serde_json::Value, &'static str)> {
     let kind = |line: &str| match line {
+        line if line.contains("so this request did not run") => "unsent",
         line if line.contains("harness-switch") => "lost",
         line if line.contains("exhausted your quota") => "quota",
         line if line.contains("error") => "refused",
@@ -765,9 +784,17 @@ fn an_ordinary_acp_request_gets_one_reply_and_runs_once_wherever_the_session_goe
 }
 
 #[cfg(target_os = "linux")]
+fn script(sandbox: &Sandbox, account: &str, lines: &[&str]) {
+    sandbox.set_behavior(account, "scripted");
+    sandbox.set_script(account, &[lines.join("\n")]);
+}
+
+#[cfg(target_os = "linux")]
 const MODE: &str = "session/set_mode";
 #[cfg(target_os = "linux")]
 const PROMPT: &str = "session/prompt";
+#[cfg(target_os = "linux")]
+const NEW: &str = "session/new";
 
 /// `acctA` accepts requests 1 to 3, the third for a model. It leaves 4 open and answers 5, a `method`, with the quota
 /// error. Each account in `later` has a script from the end of its setup on. If the first has two lines, the host cancels 5
@@ -778,15 +805,11 @@ fn check_replies(method: &str, later: &[&[&str]], end: [&str; 2], code: i32) {
     for ids in [[1, 2, 3, 4, 5], [1, 2, 3, 1, 3]] {
         let sandbox = sandbox("agy-acp-replies");
         sandbox.write_config(&["acctA", "acctB", "acctC"]);
-        let script = |account: &str, lines: &[&str]| {
-            sandbox.set_behavior(account, "scripted");
-            sandbox.set_script(account, &[lines.join("\n")]);
-        };
-        script("acctA", &["1 ok", "2 ok", "3 ok", "", "5 quota"]);
+        script(&sandbox, "acctA", &["1 ok", "2 ok", "3 ok", "", "5 quota"]);
         // A later account gets a prompt only after its setup.
         let setup = if method == PROMPT { 4 } else { 5 };
         for (account, lines) in ["acctB", "acctC"].into_iter().zip(later) {
-            script(account, &[&vec![""; setup - 1], *lines].concat());
+            script(&sandbox, account, &[&vec![""; setup - 1], *lines].concat());
         }
         let mut command = sandbox.wrapper(&[]);
         command.args(["agy", "acp"]);
@@ -865,6 +888,374 @@ fn a_limit_answers_an_acp_request_only_if_neither_later_account_did() {
     ] {
         check_replies(MODE, &[&[next], &[last]], end, code);
     }
+}
+
+/// One `agy acp` run in which both accounts are `scripted`.
+#[cfg(target_os = "linux")]
+struct Moved<'a> {
+    /// The host's requests, under the ids 1, 2 and so on. It waits for a reply to the one before a method with `then`.
+    host: &'a [&'a str],
+    acct_a: &'a [&'a str],
+    acct_b: &'a [&'a str],
+    /// The reply to each request, in the order they come.
+    replies: &'a [&'a str],
+    /// The requests each account did the work of.
+    acts: [&'a [u8]; 2],
+    /// The methods `acctB` gets.
+    b_gets: &'a [&'a str],
+    /// The account of the session afterwards.
+    owner: &'a str,
+    code: i32,
+    /// What stderr says. Nothing when empty.
+    says: &'a [&'a str],
+}
+
+#[cfg(target_os = "linux")]
+impl Moved<'_> {
+    fn check(&self) {
+        let sandbox = sandbox("agy-acp-moved");
+        script(&sandbox, "acctA", self.acct_a);
+        script(&sandbox, "acctB", self.acct_b);
+        let mut command = sandbox.wrapper(&[]);
+        let errors = fs::File::create(sandbox.fake_dir.join("stderr")).expect("stderr");
+        command.args(["agy", "acp"]).stderr(errors);
+        let mut host = Host::start(command);
+        for (before, method) in self.host.iter().enumerate() {
+            let method = match method.strip_prefix("then ") {
+                Some(method) => {
+                    host.read_until("the reply before", |line| id_of(line) == before);
+                    method
+                }
+                None => method,
+            };
+            let session = if method == NEW {
+                String::new()
+            } else {
+                format!(r#""sessionId":"{CONVERSATION}""#)
+            };
+            host.send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{},"method":"{method}","params":{{{session}}}}}"#,
+                before + 1
+            ));
+        }
+        let (lines, status) = host.finish();
+
+        let stderr = sandbox.fake_note("stderr");
+        let case = format!(
+            "{:?} {:?} {:?} {lines:#?} {stderr}",
+            self.host, self.acct_a, self.acct_b
+        );
+        let acts = ["acctA.acts", "acctB.acts"].map(|file| sandbox.fake_note(file));
+        assert_eq!(
+            acts,
+            self.acts
+                .map(|ids| ids.iter().map(|id| format!("{id}\n")).collect::<String>()),
+            "{case}"
+        );
+        let got = replies(&lines);
+        let got: Vec<_> = got.iter().map(|(id, how)| format!("{id} {how}")).collect();
+        assert_eq!(got, self.replies, "{case}");
+        let b_stdin = sandbox.fake_note("acctB.stdin");
+        let method = |line| {
+            let line = serde_json::from_str::<serde_json::Value>(line).expect("json");
+            line["method"].as_str().unwrap_or_default().to_owned()
+        };
+        assert_eq!(
+            b_stdin.lines().map(method).collect::<Vec<_>>(),
+            self.b_gets,
+            "{case}"
+        );
+        assert_eq!(
+            owner(&sandbox, CONVERSATION).as_deref(),
+            Some(self.owner),
+            "{case}"
+        );
+        assert_eq!(status.code(), Some(self.code), "{case}");
+        for part in self.says {
+            assert!(stderr.contains(part), "{part}: {case}");
+        }
+        assert_eq!(stderr.is_empty(), self.says.is_empty(), "{case}");
+        assert!(!stderr.contains("send"), "{case}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+const SETUP: [&str; 3] = ["initialize", "session/resume", "session/set_model"];
+#[cfg(target_os = "linux")]
+const CHECK_OUTCOME: &str = "may have run, so check its outcome before you repeat it.";
+
+/// Nothing here depends on time. A CLI does one line after the other, and the host waits where a line must not overtake a
+/// move.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_limit_moves_no_acp_request_that_may_have_run() {
+    // The limit names the change of mode, so it tells nothing of the prompt. The prompt may be done already, with its reply
+    // right behind, on its way or never there.
+    for (shown, last, end) in [
+        ("4 acts", "5 quota, 4 ended", "4 ok"),
+        ("4 acts unseen", "5 quota, 4 ended", "4 ok"),
+        ("4 acts", "5 quota", "4 lost"),
+        ("4 acts unseen", "5 quota", "4 lost"),
+        ("", "4 acts unseen, 5 quota, 4 ended", "4 ok"),
+    ] {
+        Moved {
+            host: &[
+                "initialize",
+                "session/load",
+                "session/set_model",
+                PROMPT,
+                MODE,
+            ],
+            acct_a: &["1 ok", "2 ok", "3 ok", shown, last],
+            acct_b: &["1 ok", "2 ok", "3 ok", "4 ok", "5 acts unseen, 5 ended"],
+            replies: &["1 ok", "2 ok", "3 ok", "5 quota", end],
+            acts: [&[4], &[]],
+            b_gets: &[],
+            owner: "acctA",
+            code: 0,
+            says: &[],
+        }
+        .check();
+    }
+    // The reply comes only with a later request.
+    Moved {
+        host: &[
+            "initialize",
+            "session/load",
+            PROMPT,
+            MODE,
+            "then session/list",
+        ],
+        acct_a: &["1 ok", "2 ok", "3 acts unseen", "4 quota", "3 ended, 5 ok"],
+        acct_b: &["1 ok", "2 ok", "3 ok", "4 acts unseen, 4 ended"],
+        replies: &["1 ok", "2 ok", "4 quota", "3 ok", "5 ok"],
+        acts: [&[3], &[]],
+        b_gets: &[],
+        owner: "acctA",
+        code: 0,
+        says: &[],
+    }
+    .check();
+    // The other prompt never began, but the first may have.
+    Moved {
+        host: &["initialize", "session/load", PROMPT, PROMPT],
+        acct_a: &["1 ok", "2 ok", "3 acts unseen", "4 quota, 3 ended"],
+        acct_b: &[
+            "1 ok",
+            "2 ok",
+            "3 acts unseen, 3 ended",
+            "4 acts unseen, 4 ended",
+        ],
+        replies: &["1 ok", "2 ok", "4 quota", "3 ok"],
+        acts: [&[3], &[]],
+        b_gets: &[],
+        owner: "acctA",
+        code: 0,
+        says: &[],
+    }
+    .check();
+    // The CLI keeps the new session it made.
+    Moved {
+        host: &["initialize", "session/load", NEW, MODE],
+        acct_a: &["1 ok", "2 ok", "3 acts unseen", "4 quota, 3 opened"],
+        acct_b: &["1 ok", "2 ok", "3 acts unseen, 3 opened", "4 ok"],
+        replies: &["1 ok", "2 ok", "4 quota", "3 ok"],
+        acts: [&[3], &[]],
+        b_gets: &[],
+        owner: "acctA",
+        code: 0,
+        says: &[],
+    }
+    .check();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_limit_that_ends_an_acp_prompt_moves_it_only_if_it_had_not_begun() {
+    // Nothing shows that it began.
+    Moved {
+        host: &["initialize", "session/load", "session/set_model", PROMPT],
+        acct_a: &["1 ok", "2 ok", "3 ok", "4 quota"],
+        acct_b: &["1 ok", "2 ok", "3 ok", "4 acts, 4 ended"],
+        replies: &["1 ok", "2 ok", "3 ok", "4 ok"],
+        acts: [&[], &[4]],
+        b_gets: &[&SETUP[..], &[PROMPT]].concat(),
+        owner: "acctB",
+        code: 0,
+        says: &[],
+    }
+    .check();
+    // It began, so only the next prompt moves.
+    Moved {
+        host: &[
+            "initialize",
+            "session/load",
+            "session/set_model",
+            PROMPT,
+            "then session/prompt",
+        ],
+        acct_a: &["1 ok", "2 ok", "3 ok", "4 acts, 4 quota", "5 quota"],
+        acct_b: &["1 ok", "2 ok", "3 ok", "4 acts, 4 ended"],
+        replies: &["1 ok", "2 ok", "3 ok", "4 quota", "5 ok"],
+        acts: [&[4], &[5]],
+        b_gets: &[&SETUP[..], &[PROMPT]].concat(),
+        owner: "acctB",
+        code: 0,
+        says: &["had begun", CHECK_OUTCOME],
+    }
+    .check();
+    // The next account got it and stops without a word.
+    Moved {
+        host: &["initialize", "session/load", "session/set_model", PROMPT],
+        acct_a: &["1 ok", "2 ok", "3 ok", "4 quota"],
+        acct_b: &["1 ok", "2 ok", "3 ok", "4 acts unseen, 4 exits"],
+        replies: &["1 ok", "2 ok", "3 ok", "4 lost"],
+        acts: [&[], &[4]],
+        b_gets: &[&SETUP[..], &[PROMPT]].concat(),
+        owner: "acctB",
+        code: 0,
+        says: &[CHECK_OUTCOME],
+    }
+    .check();
+}
+
+/// `acctA` hits its limit in the last request. `acctB` gets the setup and refuses the model.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_move_tells_what_ran_and_never_asks_for_a_retry() {
+    let all_answered = "Every request has its answer.";
+    let none_ran = "No open request ran.";
+    // Everything counts from the request 4 on, and for `acctB` from its line 3 on.
+    for (last, acct_a, acct_b, ends, acts, says) in [
+        (
+            &[PROMPT, MODE][..],
+            &["4 acts, 4 ended", "5 quota"][..],
+            &["", "4 ok, 3 refused"][..],
+            &["4 ok", "5 ok"][..],
+            [&[4][..], &[]],
+            all_answered,
+        ),
+        (
+            &[PROMPT, MODE],
+            &["4 acts, 4 ended", "5 quota"],
+            &["", "3 refused"],
+            &["4 ok", "5 quota"],
+            [&[4], &[]],
+            none_ran,
+        ),
+        (
+            &[NEW],
+            &["4 quota"],
+            &["", "4 acts, 4 opened, 3 refused"],
+            &["4 ok"],
+            [&[], &[4]],
+            all_answered,
+        ),
+        // The reply is behind the refusal.
+        (
+            &[NEW],
+            &["4 quota"],
+            &["", "4 acts, 3 refused, 4 opened"],
+            &["4 ok"],
+            [&[], &[4]],
+            all_answered,
+        ),
+        (
+            &[NEW],
+            &["4 quota"],
+            &["", "4 acts, 3 refused"],
+            &["4 lost"],
+            [&[], &[4]],
+            CHECK_OUTCOME,
+        ),
+        (
+            &[PROMPT],
+            &["4 quota"],
+            &["3 refused"],
+            &["4 quota"],
+            [&[], &[]],
+            none_ran,
+        ),
+        (
+            &["session/list"],
+            &["4 quota"],
+            &["3 refused"],
+            &["4 quota"],
+            [&[], &[]],
+            all_answered,
+        ),
+    ] {
+        let setup = ["1 ok", "2 ok", "3 ok"];
+        // A limit that answers a prompt or a list is no part of the setup.
+        let open = if acct_b.len() == 2 {
+            &last[last.len() - 1..]
+        } else {
+            &[]
+        };
+        Moved {
+            host: &[&["initialize", "session/load", "session/set_model"], last].concat(),
+            acct_a: &[&setup, acct_a].concat(),
+            acct_b: &[&setup[..2], acct_b].concat(),
+            replies: &[&setup, ends].concat(),
+            acts,
+            b_gets: &[&SETUP, open].concat(),
+            owner: "acctA",
+            code: 1,
+            says: &["refused session/set_model before it resumed session", says],
+        }
+        .check();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_finished_acp_request_keeps_its_answer_when_the_session_moves() {
+    Moved {
+        host: &["initialize", "session/load", "session/list", MODE],
+        acct_a: &["1 ok", "2 ok", "3 acts unseen", "4 quota, 3 ok"],
+        acct_b: &["1 ok", "2 ok", "3 ok"],
+        replies: &["1 ok", "2 ok", "3 ok", "4 ok"],
+        acts: [&[3], &[]],
+        b_gets: &["initialize", "session/resume", MODE],
+        owner: "acctB",
+        code: 0,
+        says: &[],
+    }
+    .check();
+}
+
+/// The host sends the prompt while `acctB` still sets up, as its question shows.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_acp_request_that_no_account_got_ends_with_an_error_that_says_so() {
+    let sandbox = sandbox("agy-acp-unsent");
+    script(&sandbox, "acctA", &["1 ok", "", "3 quota"]);
+    script(&sandbox, "acctB", &["", "2 asks 43", "1 refused"]);
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["agy", "acp"]);
+    let mut host = Host::start(command);
+    for (id, method) in [
+        (1, "session/load"),
+        (2, "authenticate"),
+        (3, "session/list"),
+    ] {
+        host.send(&about_the_session(&format!(
+            r#""id":{id},"method":"{method}""#
+        )));
+    }
+    host.read_until("the question", |line| id_of(line) == 43);
+    host.send(&prompt("4"));
+    host.send(ACCEPT);
+    let (lines, status) = host.finish();
+    assert_eq!(status.code(), Some(1), "{lines:#?}");
+    let expected = [
+        (1, "ok"),
+        (3, "quota"),
+        (43, "ok"),
+        (2, "lost"),
+        (4, "unsent"),
+    ];
+    assert_eq!(replies(&lines), expected.map(|(id, how)| (id.into(), how)));
 }
 
 /// `acctA` opens `CONVERSATION` and then `LATER`, and hits its limit in a prompt for the first. `acctB` takes over as
@@ -971,10 +1362,10 @@ fn an_earlier_acp_session_changes_its_account_only_with_an_answer_to_its_prompt(
 #[cfg(target_os = "linux")]
 #[test]
 fn an_answer_to_another_request_moves_no_acp_session_and_answers_no_prompt() {
-    // The host can use the id of an answered request again, here for the prompt. The repeat is dropped, so the new CLI
-    // stopped without a word on the turn and the host gets the limit that ended it.
+    // The host can use the id of an answered request again, here for the prompt. The repeat is dropped. The new CLI has the
+    // prompt in its pipe when it stops without a word on it, so the prompt may have run there.
     let repeat = Some(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
-    check_owner_after_a_move("a repeat", ("leaving", repeat), (1, "quota"), "acctA");
+    check_owner_after_a_move("a repeat", ("leaving", repeat), (1, "lost"), "acctA");
     let stray =
         format!(r#"{{"jsonrpc":"2.0","id":"cli","result":{{"sessionId":"{CONVERSATION}"}}}}"#);
     let next = ("leaving", Some(stray.as_str()));
@@ -1165,25 +1556,32 @@ fn a_form_about_an_acp_request_that_has_its_answer_never_reaches_the_host() {
     }
 }
 
-/// `acctA` asks the host in a prompt under the id `old` and hits its limit. `acctB` gets the prompt and asks under `new`.
-/// Returns the host with both questions open, and their ids there.
+/// `acctA` asks the host about a sign-in under the id `old` and hits its limit. `acctB` gets the sign-in again and asks
+/// under `new`. The next line ends both question and sign-in there. Returns the host with both questions open, and their
+/// ids there.
 #[cfg(target_os = "linux")]
 fn two_questions(sandbox: &Sandbox, old: &str, new: &str) -> (Host, [String; 2]) {
-    sandbox.set_behavior("acctA", &format!("consulting {old}"));
-    sandbox.set_behavior("acctB", &format!("consulting {new}"));
+    let asks = |id: &str| format!("2 asks {id}");
+    script(sandbox, "acctA", &["1 ok", &asks(old), "3 quota"]);
+    let end = format!("2 withdraws {new}, 2 ok");
+    script(sandbox, "acctB", &["1 ok", &asks(new), &end]);
     let mut command = sandbox.wrapper(&[]);
     command.args(["agy", "acp"]);
     let mut host = Host::start(command);
-    host.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"session/load","params":{{"sessionId":"{CONVERSATION}"}}}}"#
-    ));
-    host.send(&prompt("2"));
+    for (id, method) in [
+        (1, "session/load"),
+        (2, "authenticate"),
+        (3, "session/list"),
+    ] {
+        host.send(&about_the_session(&format!(
+            r#""id":{id},"method":"{method}""#
+        )));
+    }
     let question = |host: &mut Host| {
-        host.read_until("a question", |line| line.contains("request_permission"));
+        host.read_until("a question", |line| line.contains("elicitation/create"));
         id_of(host.seen.last().expect("question")).to_string()
     };
     let first = question(&mut host);
-    host.send(r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}"#);
     let second = question(&mut host);
     (host, [first, second])
 }
@@ -1193,7 +1591,7 @@ fn two_questions(sandbox: &Sandbox, old: &str, new: &str) -> (Host, [String; 2])
 fn an_answer_to_a_question_of_the_old_account_never_reaches_the_next_one() {
     let answer = |id: &str, choice: &str| {
         format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"outcome":{{"outcome":"selected","optionId":"{choice}"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"action":"accept","content":{{"choice":"{choice}"}}}}}}"#
         )
     };
     for (old, new) in [
@@ -1215,13 +1613,13 @@ fn an_answer_to_a_question_of_the_old_account_never_reaches_the_next_one() {
             let (lines, status) = host.finish();
 
             assert!(status.success(), "{lines:#?}");
-            let ends: Vec<_> = lines.iter().filter(|line| id_of(line) == 2).collect();
-            assert_eq!(ends.len(), 1, "{lines:#?}");
-            assert!(ends[0].contains("reject"), "{lines:#?}");
+            let ends = replies(&lines);
+            let ends = ends.iter().filter(|(id, _)| *id == 2);
+            assert_eq!(ends.collect::<Vec<_>>(), [&(2.into(), "ok")], "{lines:#?}");
             let b_stdin = sandbox.fake_note("acctB.stdin");
             let got: Vec<_> = b_stdin
                 .lines()
-                .filter(|line| line.contains("outcome"))
+                .filter(|line| line.contains("accept"))
                 .collect();
             assert_eq!(got, [answer(new, "reject")]);
             assert_ne!(first, second);
@@ -1238,8 +1636,6 @@ fn a_cancelled_acp_question_has_the_id_the_host_knows() {
     host.send(&cancel("2"));
     let (lines, _) = host.finish();
     assert!(lines.contains(&cancel(&second)), "{lines:#?}");
-    let end = lines.iter().find(|line| id_of(line) == 2);
-    assert!(end.is_some_and(|line| line.contains("Request cancelled")));
 }
 
 #[cfg(target_os = "linux")]
@@ -1326,16 +1722,16 @@ fn a_prompt_the_host_cancelled_never_runs_on_the_next_account() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cancellation_leaves_the_other_acp_prompt_to_the_next_account() {
-    for (cancelled, other) in [("2", "4"), ("4", "2")] {
+    for (cancelled, other, limit) in [("2", "4", "3 quota"), ("4", "2", "2 quota")] {
         let sandbox = sandbox("agy-acp-other-prompt");
-        sandbox.set_behavior("acctA", "deaf");
+        script(&sandbox, "acctA", &["1 ok", "", "", limit]);
+        script(&sandbox, "acctB", &["1 ok", "2 ended"]);
         let mut command = sandbox.wrapper(&[]);
         command.args(["agy", "acp"]);
         let mut host = Host::start(command);
         host.send(&about_the_session(r#""id":1,"method":"session/load""#));
         host.send(&prompt("2"));
         host.send(&prompt("4"));
-        host.send(r#"{"jsonrpc":"2.0","id":"list","method":"session/list","params":{}}"#);
         host.send(&cancel(cancelled));
         let (lines, status) = host.finish();
 
@@ -1380,8 +1776,6 @@ fn a_prompt_a_limit_already_answered_is_not_sent_again_on_a_later_switch() {
     host.send(
         r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#,
     );
-    // The old account never answers this one, so the new one has to.
-    host.send(&prompt("\"open\""));
     host.send(&prompt("2"));
     host.read_until("the limit's answer", |line| id_of(line) == 2);
     sandbox.seed("acctB", &[], Some(1));
@@ -1391,14 +1785,10 @@ fn a_prompt_a_limit_already_answered_is_not_sent_again_on_a_later_switch() {
 
     let mut answered: Vec<_> = lines.iter().map(|line| id_of(line)).collect();
     answered.retain(|id| !id.is_null());
-    assert_eq!(
-        answered,
-        [1.into(), 2.into(), "open".into(), serde_json::json!(3)],
-        "{lines:#?}"
-    );
+    assert_eq!(answered, [1, 2, 3], "{lines:#?}");
     let b_stdin = sandbox.fake_note("acctB.stdin");
     let prompts: Vec<_> = b_stdin.lines().filter(|l| l.contains("prompt")).collect();
-    assert_eq!(prompts, [prompt("\"open\""), prompt("3")]);
+    assert_eq!(prompts, [prompt("3")]);
     assert!(
         sandbox
             .decision_log()

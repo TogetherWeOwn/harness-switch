@@ -1067,11 +1067,23 @@ fn a_resume_that_finds_no_conversation_ends_the_turn_with_the_limit() {
     sandbox.write_config(&["acctA", "acctB"]);
     sandbox.set_behavior("acctA", "limited");
     sandbox.set_behavior("acctB", "missing");
-    let mut host = start(&sandbox);
+    let mut command = sandbox.wrapper(&[]);
+    let errors = std::fs::File::create(sandbox.fake_dir.join("stderr")).expect("stderr");
+    command.args(sandbox.stream_args()).stderr(errors);
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.send(&user_message("Reply with just: ok"));
     host.read_until_type("assistant");
     let (lines, status) = host.finish();
     assert_eq!(status.code(), Some(1));
     assert!(lines.contains(&line_of(ASSISTANT_LIMIT)), "{lines:#?}");
+    // Claude Code never says how much of a turn it did before the limit.
+    let stderr = sandbox.fake_note("stderr");
+    assert!(
+        stderr.contains("check its outcome before you repeat it"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("send"), "{stderr}");
     let log = sandbox.decision_log();
     assert!(
         log.contains(&format!("resume-failed account=acctB session={SESSION}")),

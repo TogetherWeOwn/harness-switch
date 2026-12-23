@@ -53,10 +53,10 @@ const AGY_FLAG: &str = "--app_data_dir=";
 const AGY_CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
 const AGY_LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
 
+/// Writes the line, or several, at once. So what stands behind a quota error is there when the wrapper reads the error.
 fn emit(line: &str) {
     let mut out = io::stdout().lock();
-    let _ = out.write_all(line.trim_end().as_bytes());
-    let _ = out.write_all(b"\n");
+    let _ = out.write_all(format!("{}\n", line.trim_end()).as_bytes());
     let _ = out.flush();
 }
 
@@ -495,18 +495,19 @@ fn agy_conversations(home: &Path) -> i32 {
     0
 }
 
-/// `agy acp`: answers every request. A prompt streams one update, then ends the turn, or with `limited` or `disabled`
-/// fails with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
-/// error, such as quota). `limited` never answers the ids `open` and `open too`, and fails `session/list` with the quota
-/// error too. With a script it shows those lines for a prompt and stops without an answer; `closing` does so once it has
-/// answered the id `open`, and `leaving` once the next line is there too, which it never looks at. `repeating` shows
-/// them for a prompt, and again once the next line is there, which it never looks at either. `stuck` answers nothing.
+/// `agy acp`: answers every request. A prompt streams one update, then ends the turn. With `limited` or `disabled` it only
+/// fails, with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
+/// error, such as quota). With `partway` it streams an update before the quota error. `limited` never answers the ids
+/// `open` and `open too`, and fails `session/list` with the quota error too. With a script it shows those lines for a
+/// prompt and stops without an answer; `closing` does so once it has answered the id `open`, and `leaving` once the next
+/// line is there too, which it never looks at. `repeating` shows them for a prompt, and again once the next line is there,
+/// which it never looks at either. `stuck` answers nothing.
 /// `asking` answers `authenticate` once the host has filled in a form about it, or fails it once the host cancels
 /// either.
-/// `scripted` answers only what its script says. Line n of the script is for when it has read n lines, and names the
-/// lines to answer and how, such as `4 ok, 3 refused`.
-/// `consulting <id>` asks for a permission under that id in every prompt, ends the prompt with the host's choice, and
-/// cancels both once the host cancels the prompt. It fails `session/list` with the quota error.
+/// `scripted` does only what its script says. Line n of the script is for when it has read n lines, and names the lines
+/// to answer and how, such as `4 ok, 3 refused`. `4 acts` does what line 4 asks, which it notes in `<account>.acts`, and
+/// shows that in an update. `4 acts unseen` shows nothing. `4 asks 43` shows a form about line 4 under the id 43, which
+/// `4 withdraws 43` takes back. `4 exits` ends the CLI.
 /// `deaf` leaves each prompt and `session/list` open until the host cancels or closes something. Then the last one fails with
 /// the quota error, which proves that the cancellation is there, and so does every later prompt.
 /// Only `session/new` answers with a session id, as in the ACP schema.
@@ -523,17 +524,56 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
         if behavior_of(name, dir) == "scripted" {
             let script = script_of(name, dir).unwrap_or_default();
             let answers = script.lines().nth(ids.len() - 1).unwrap_or_default();
+            let mut lines = Vec::new();
+            let mut exits = false;
             for (number, how) in answers.split(", ").filter_map(|it| it.split_once(' ')) {
                 let id = &ids[number.parse::<usize>().expect("a line number") - 1];
+                if how == "exits" {
+                    exits = true;
+                    break;
+                }
+                if let Some(shown) = how.strip_prefix("acts") {
+                    append(&dir.join(format!("{name}.acts")), &id.to_string());
+                    if shown.is_empty() {
+                        lines.push(
+                            serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
+                            "params": {"sessionId": AGY_CONVERSATION, "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": "Added the line."}}}})
+                            .to_string(),
+                        );
+                    }
+                    continue;
+                }
+                if let Some(question) = how.strip_prefix("asks ") {
+                    lines.push(format!(
+                        r#"{{"jsonrpc":"2.0","method":"elicitation/create","params":{{"requestId":{id}}},"id":{question}}}"#
+                    ));
+                    continue;
+                }
+                if let Some(question) = how.strip_prefix("withdraws ") {
+                    lines.push(format!(
+                        r#"{{"jsonrpc":"2.0","method":"$/cancel_request","params":{{"requestId":{question}}}}}"#
+                    ));
+                    continue;
+                }
                 let message = if how == "quota" { AGY_LIMIT } else { how };
                 let (key, end) = match how {
                     "ok" => ("result", serde_json::json!({})),
+                    "ended" => ("result", serde_json::json!({"stopReason": "end_turn"})),
+                    "opened" => ("result", serde_json::json!({"sessionId": AGY_LATER})),
                     _ => (
                         "error",
                         serde_json::json!({"code": -32603, "message": message}),
                     ),
                 };
-                emit(&serde_json::json!({"jsonrpc": "2.0", "id": id, key: end}).to_string());
+                lines.push(serde_json::json!({"jsonrpc": "2.0", "id": id, key: end}).to_string());
+            }
+            if !lines.is_empty() {
+                emit(&lines.join("\n"));
+            }
+            if exits {
+                return 0;
             }
             continue;
         }
@@ -578,40 +618,6 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
             );
         };
         let behavior = behavior_of(name, dir);
-        if let Some(question) = behavior.strip_prefix("consulting ") {
-            let question = serde_json::from_str::<serde_json::Value>(question).unwrap_or_default();
-            match request["method"].as_str() {
-                Some("session/prompt") => {
-                    prompt = id.clone();
-                    emit(&format!(
-                        r#"{{"jsonrpc":"2.0","method":"session/request_permission","params":{{"sessionId":"{AGY_CONVERSATION}"}},"id":{question}}}"#
-                    ));
-                    continue;
-                }
-                Some("$/cancel_request") if request["params"]["requestId"] == prompt => {
-                    emit(&format!(
-                        r#"{{"jsonrpc":"2.0","method":"$/cancel_request","params":{{"requestId":{question}}}}}"#
-                    ));
-                    emit(&format!(
-                        r#"{{"jsonrpc":"2.0","id":{prompt},"error":{{"code":-32800,"message":"Request cancelled"}}}}"#
-                    ));
-                    continue;
-                }
-                None if id == question => {
-                    let choice = &request["result"]["outcome"]["optionId"];
-                    let result = serde_json::json!({"stopReason": "end_turn", "_meta": choice});
-                    emit(&format!(
-                        r#"{{"jsonrpc":"2.0","id":{prompt},"result":{result}}}"#
-                    ));
-                    continue;
-                }
-                Some("session/list") => {
-                    fail(AGY_LIMIT);
-                    continue;
-                }
-                _ => {}
-            }
-        }
         if behavior == "deaf" {
             match request["method"].as_str() {
                 Some("session/prompt") if cancelled => {
@@ -666,17 +672,20 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
             }
             Some("session/prompt") => {
                 let error = match behavior_of(name, dir).as_str() {
-                    "limited" => Some(AGY_LIMIT),
+                    "limited" | "partway" => Some(AGY_LIMIT),
                     "disabled" => Some(
                         "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service.",
                     ),
                     _ => None,
                 };
-                let text = if error.is_some() { "partial" } else { "ok" };
-                update(&request["params"]["sessionId"], text);
+                let session = &request["params"]["sessionId"];
+                if behavior_of(name, dir) == "partway" {
+                    update(session, "partial");
+                }
                 if let Some(message) = error {
                     fail(message);
                 } else {
+                    update(session, "ok");
                     reply(serde_json::json!({"stopReason": "end_turn"}));
                 }
             }
@@ -733,6 +742,10 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             }
             if behavior == "limited" {
                 emit(AGY_RESULT_LIMIT);
+                return 1;
+            }
+            if behavior == "partway" {
+                emit(&AGY_RESULT_LIMIT.replace(r#""output_tokens":0"#, r#""output_tokens":12"#));
                 return 1;
             }
             if behavior == "disabled" {
