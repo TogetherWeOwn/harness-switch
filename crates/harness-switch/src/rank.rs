@@ -70,9 +70,23 @@ pub struct Candidate<'a> {
 /// Model families that have their own weekly bucket, as in `seven_day_opus`.
 const MODEL_FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 
-/// Whether a window name is a weekly one: Claude's `seven_day*`, Codex's `secondary`.
-pub fn is_weekly(name: &str) -> bool {
-    name.starts_with("seven_day") || name == "secondary"
+const DAY_MINUTES: i64 = 24 * 60;
+
+/// What kind of window this is, in the names Claude Code uses. Codex's `primary` and `secondary` say only where a window
+/// stands in its answer: `primary` is 5 hours, 7 days or 30 days long, depending on the plan. So its length decides.
+pub fn kind(name: &str, minutes: Option<i64>) -> &str {
+    match minutes {
+        None => name,
+        Some(minutes) if minutes <= DAY_MINUTES => "five_hour",
+        Some(minutes) if minutes <= 14 * DAY_MINUTES => "seven_day",
+        Some(_) => "thirty_day",
+    }
+}
+
+/// Whether a kind of window is a weekly one. Thirty days count too: what is unspent at the reset is lost, as with a week,
+/// and as a short window it would keep new sessions off a nearly full account for days, not hours.
+fn is_weekly(kind: &str) -> bool {
+    kind.starts_with("seven_day") || kind == "thirty_day"
 }
 
 /// The model family a window limits on its own, as `opus` for `seven_day_opus`.
@@ -96,8 +110,8 @@ fn live<'u>(
     usage
         .windows
         .iter()
-        .filter(move |(name, window)| window.resets_at > now && limits(name, model))
-        .map(|(name, window)| (name.as_str(), window))
+        .map(|(name, window)| (kind(name, window.minutes), window))
+        .filter(move |(kind, window)| window.resets_at > now && limits(kind, model))
 }
 
 fn is_out(usage: &Usage, now: i64) -> bool {
@@ -281,7 +295,7 @@ pub fn short_window(usage: &Usage, now: i64) -> ShortWindow {
     let last_reset = usage
         .windows
         .iter()
-        .filter(|(name, _)| !is_weekly(name))
+        .filter(|(name, window)| !is_weekly(kind(name, window.minutes)))
         .map(|(_, window)| window.resets_at)
         .max();
     match last_reset {
@@ -331,7 +345,7 @@ mod tests {
         Usage {
             windows: windows
                 .iter()
-                .map(|&(name, used, resets_at)| (name.to_owned(), Window { used, resets_at }))
+                .map(|&(name, used, resets_at)| (name.to_owned(), Window::new(used, resets_at)))
                 .collect(),
             blocked_until,
             ..Usage::default()
@@ -539,6 +553,20 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_window_is_what_its_length_says() {
+        for (minutes, expected) in [
+            (Some(300), "five_hour"),
+            (Some(1_440), "five_hour"),
+            (Some(10_079), "seven_day"),
+            (Some(10_080), "seven_day"),
+            (Some(43_200), "thirty_day"),
+            (None, "primary"),
+        ] {
+            assert_eq!(kind("primary", minutes), expected, "{minutes:?}");
+        }
+    }
+
+    #[test]
     fn excluded_accounts_are_skipped_and_full_ones_cannot_continue() {
         let pool = spread();
         let cands = pool.cands();
@@ -722,13 +750,9 @@ mod tests {
         let mut pool = priming_pool();
         pool.usages[2].blocked_until = Some(NOW + 60);
         assert_eq!(primed(&pool.cands(), &[]).as_deref(), Some("spare"));
-        pool.usages[1].windows.insert(
-            "seven_day".to_owned(),
-            Window {
-                used: 0.9,
-                resets_at: NOW + 6 * DAY,
-            },
-        );
+        pool.usages[1]
+            .windows
+            .insert("seven_day".to_owned(), Window::new(0.9, NOW + 6 * DAY));
         assert_eq!(
             primed(&pool.cands(), &[]),
             None,

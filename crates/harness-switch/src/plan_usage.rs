@@ -86,10 +86,10 @@ fn window(part: &RawValue) -> Option<Window> {
         none if none.get() == "null" => (used == 0.0).then(clock::now),
         text => clock::parse_rfc3339_utc(&string(text)?),
     }?;
-    Some(Window {
-        used: (used.round() / 100.0).clamp(0.0, 1.0),
+    Some(Window::new(
+        (used.round() / 100.0).clamp(0.0, 1.0),
         resets_at,
-    })
+    ))
 }
 
 /// From what percent on a row of `limits` is a warning or critical.
@@ -274,7 +274,7 @@ mod tests {
     const FAR: i64 = 4_102_444_800;
 
     fn at(used: f64, resets_at: i64) -> Window {
-        Window { used, resets_at }
+        Window::new(used, resets_at)
     }
 
     fn own(answer: &str) -> UsageUpdate {

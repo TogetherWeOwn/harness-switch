@@ -131,7 +131,7 @@ mod tests {
     const NOW: i64 = 1_000_000;
 
     fn window(used: f64, resets_at: i64) -> Window {
-        Window { used, resets_at }
+        Window::new(used, resets_at)
     }
 
     fn usage_with(windows: &[(&str, Window)]) -> Usage {
