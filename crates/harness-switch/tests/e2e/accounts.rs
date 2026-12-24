@@ -868,39 +868,43 @@ fn account_add_reports_enoexec_without_shell_fallback_and_preserves_path_and_obs
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Preserve bc56d2bc intentional /bin/sh fallback for default-account bare foreground and
-    // observed claude runs (e.g. Claude's npm placeholder message).
-    let obs_sb = Sandbox::new("preserve-sh-fallback");
+    // Default-account foreground and observed claude runs start the CLI with the C library's
+    // `execvp`. glibc's runs a file without a `#!` line through /bin/sh (e.g. Claude's npm
+    // placeholder message). musl's reports ENOEXEC and runs nothing.
+    let obs_sb = Sandbox::new("execvp-enoexec");
     write_exec(
         &obs_sb.bin.join("claude"),
         b"echo 'placeholder install help'\nexit 1\n",
         0o755,
     );
     let obs_path = format!("{}:/usr/bin:/bin", obs_sb.bin.display());
-    let fg = run_clean(
-        &obs_sb.home.join("fg"),
-        std::ffi::OsStr::new(&obs_path),
-        None,
-        &["claude", "-p", "hi"],
-    );
-    assert_eq!(fg.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&fg.stdout).contains("placeholder install help"),
-        "bare foreground claude -p should keep shell fallback: stdout={} stderr={}",
-        String::from_utf8_lossy(&fg.stdout),
-        String::from_utf8_lossy(&fg.stderr)
-    );
-    let obs = run_clean(
-        &obs_sb.home.join("obs"),
-        std::ffi::OsStr::new(&obs_path),
-        None,
-        &["claude", "-p", "hi", "--output-format", "stream-json"],
-    );
-    assert_eq!(obs.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&obs.stdout).contains("placeholder install help"),
-        "observed claude -p should keep shell fallback: stdout={} stderr={}",
-        String::from_utf8_lossy(&obs.stdout),
-        String::from_utf8_lossy(&obs.stderr)
-    );
+    let runs: [(&str, &[&str]); 2] = [
+        ("foreground", &["claude", "-p", "hi"]),
+        (
+            "observed",
+            &["claude", "-p", "hi", "--output-format", "stream-json"],
+        ),
+    ];
+    for (label, args) in runs {
+        let out = run_clean(
+            &obs_sb.home.join(label),
+            std::ffi::OsStr::new(&obs_path),
+            None,
+            args,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let shown = format!("{label} claude -p: stdout={stdout} stderr={stderr}");
+        if cfg!(target_env = "musl") {
+            assert_eq!(out.status.code(), Some(127), "{shown}");
+            assert!(stdout.is_empty(), "{shown}");
+            assert!(
+                stderr.contains("cannot start claude: Exec format error"),
+                "{shown}"
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{shown}");
+            assert!(stdout.contains("placeholder install help"), "{shown}");
+        }
+    }
 }
