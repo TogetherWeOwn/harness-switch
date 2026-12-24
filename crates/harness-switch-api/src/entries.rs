@@ -250,6 +250,22 @@ mod tests {
     }
 
     #[test]
+    fn antigravitys_claude_and_gpt_limits_become_signals_and_an_unused_one_has_no_reset() {
+        let usage = usage(
+            &[("five_hour_3p", 0.0, 0), ("seven_day_3p", 0.75, 300)],
+            None,
+        );
+        let signals = signals("antigravity", &usage, 100);
+        let expected = [
+            ("Antigravity-Quota-3p-5h-Remaining-Fraction", "1"),
+            ("Antigravity-Quota-3p-7d-Remaining-Fraction", "0.25"),
+            ("Antigravity-Quota-3p-7d-Reset", "300"),
+        ];
+        let expected = expected.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        assert_eq!(signals.into_iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
     fn only_unreset_windows_become_signals() {
         let usage = usage(&[("five_hour", 0.42, 200), ("seven_day", 0.9, 50)], None);
         let signals = signals("claude", &usage, 100);
