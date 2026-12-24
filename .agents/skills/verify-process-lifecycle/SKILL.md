@@ -14,16 +14,16 @@ A break in `NoForeignSignal` kills an unrelated process on the user's machine. A
 
 ## Coverage record
 
-- **Sync commit:** `8bd4f58` (update only after confirming that `formal/process-lifecycle/ProcessLifecycle.tla` matches the code at the new commit).
+- **Sync commit:** `ec68aed` (update only after confirming that `formal/process-lifecycle/ProcessLifecycle.tla` matches the code at the new commit).
 - **Covered files and symbols:**
-  - `crates/harness-switch/src/proc.rs`: `OwnedChild`, `SignalForwarder`, `StandIn`, `StdioConfig`, `ask`, `stdout_within`, `run_status`, `run_in_foreground`, `become_cli`, `keep_ended_children`.
+  - `crates/harness-switch/src/proc.rs`: `OwnedChild`, `SignalForwarder`, `StandIn`, `StdioConfig`, `ask`, `stdout_within`, `run_status`, `run_in_foreground`, `try_become_cli`, `keep_ended_children`.
   - `crates/harness-switch/src/observe.rs`: `run` (observed CLI startup, forwarding, and `child.wait()`).
   - `crates/harness-switch/src/supervise.rs`: `spawn`, `run`, `Supervisor::pump_stdout`, `Supervisor::switch` (switched CLI startup, stop, switch respawn, and exit).
   - `crates/harness-switch/src/launch.rs`: `run_and_wait`, Windows `run_in_place`.
   - `crates/harness-switch/src/refresh.rs`: `ask`.
   - `crates/harness-switch/src/claude/check_week.rs`: `exchange`.
   - `crates/harness-switch/src/accounts.rs`: `add`.
-  - `crates/harness-switch/src/app.rs`: `BECOME` early dispatch to `proc::become_cli`.
+  - `crates/harness-switch/src/app.rs`: `BECOME` early dispatch to `proc::try_become_cli`.
   - `crates/harness-switch/src/claude.rs` and `crates/harness-switch/src/antigravity.rs`: CLI launch helpers delegating to `proc`.
   - `crates/harness-switch/clippy.toml`, `crates/harness-switch/src/lib.rs`, `crates/harness-switch/src/main.rs`: `#![deny(clippy::disallowed_methods)]` banning raw `Command::{spawn,status,output}`, `Child::{id,kill,wait,try_wait,wait_with_output}`, `nix::sys::signal::{kill,killpg}`, and `rustix::process::{kill_process,kill_process_group}` outside `proc.rs`.
 
