@@ -239,6 +239,43 @@ fn a_codex_review_counts_as_a_prompt() {
     assert_eq!(starts(&sandbox), [1, 0]);
 }
 
+#[test]
+fn a_codex_goal_that_starts_no_turn_counts_no_start() {
+    let cli = codex();
+    let sandbox = cli.sandbox("goal-paused", 1);
+    let mut host = cli.open(&sandbox);
+    host.send(r#"{"id":3,"method":"thread/goal/get","params":{"threadId":"t"}}"#);
+    host.send(
+        r#"{"id":4,"method":"thread/goal/set","params":{"threadId":"t","objective":"o","status":"paused"}}"#,
+    );
+    host.read_until("the paused goal", |line| line.contains(r#""id":4"#));
+    host.finish();
+    assert_eq!(starts(&sandbox), [0, 0]);
+}
+
+/// Codex starts the turns of an active goal by itself, without a `turn/start` from the app.
+#[test]
+fn a_codex_goal_that_starts_turns_counts_once() {
+    for prompts_too in [false, true] {
+        let cli = codex();
+        let sandbox = cli.sandbox("goal", 1);
+        let mut chat = cli.open(&sandbox);
+        chat.send(
+            r#"{"id":3,"method":"thread/goal/set","params":{"threadId":"t","objective":"o"}}"#,
+        );
+        for _ in 0..2 {
+            chat.read_until("the end of the goal's turn", |line| line.contains(cli.done));
+        }
+        if prompts_too {
+            cli.prompt(&mut chat);
+        }
+        chat.finish();
+        assert_eq!(starts(&sandbox), [1, 0], "prompts too: {prompts_too}");
+        cli.check_status(&sandbox);
+        assert_eq!(logged(&sandbox, " pick account=acctB "), 1);
+    }
+}
+
 /// Then the host's requests come over the socket or go through another program, so nobody sees a prompt.
 #[test]
 fn a_codex_app_server_that_reads_no_requests_from_stdin_counts_at_once() {
