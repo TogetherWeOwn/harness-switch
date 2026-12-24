@@ -524,6 +524,14 @@ mod tests {
             with.push(flag.into());
             assert_eq!(priming(claude, &with), Priming::ColdOnly, "{flag}");
         }
+        for (print, expected) in [
+            ("-p", Priming::On),
+            ("-cp", Priming::ColdOnly),
+            ("-pc", Priming::ColdOnly),
+        ] {
+            let run = args(&[print, "hi", "--output-format", "stream-json"]);
+            assert_eq!(priming(claude, &run), expected, "{print}");
+        }
         assert_eq!(priming(claude, &args(&["-p", "hi"])), Priming::Off);
         assert_eq!(
             priming(&crate::codex::ADAPTER, &args(&["app-server"])),

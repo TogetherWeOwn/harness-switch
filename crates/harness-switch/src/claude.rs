@@ -330,7 +330,7 @@ fn continues(args: &[OsString]) -> bool {
         "-r",
     ];
     args.iter().filter_map(|arg| arg.to_str()).any(|arg| {
-        arg == "-c"
+        matches!(arg, "-c" | "-cp" | "-pc")
             || FLAGS.iter().any(|flag| {
                 arg == *flag
                     || arg
