@@ -665,6 +665,40 @@ fn the_pool_averages_windows_of_one_length_wherever_codex_puts_them() {
     assert_eq!(snapshot["secondary"]["usedPercent"], 30);
 }
 
+#[test]
+fn the_five_hour_window_is_full_when_the_account_with_room_in_it_has_no_week_left() {
+    let sandbox = sandbox("pool-full");
+    let spent_week = answer((0, FIVE_HOURS, HOUR), Some((100, WEEK, 2 * DAY)));
+    session_on(&sandbox, "acctA", spent_week);
+    let spent_hours = answer((100, FIVE_HOURS, 3 * HOUR), Some((0, WEEK, 5 * DAY)));
+    let seen = session_on(&sandbox, "acctB", spent_hours);
+    let frees_up = sandbox.usage_of("acctB").windows["primary"].resets_at;
+    for snapshot in ["/rateLimits", "/rateLimitsByLimitId/codex"] {
+        let snapshot = seen["result"].pointer(snapshot).expect("snapshot");
+        assert_eq!(snapshot["primary"]["usedPercent"], 100);
+        assert_eq!(snapshot["primary"]["resetsAt"], frees_up);
+        assert_eq!(snapshot["secondary"]["usedPercent"], 50);
+    }
+}
+
+#[test]
+fn a_free_plans_thirty_days_leave_the_paid_weeks_as_they_are() {
+    let sandbox = sandbox("pool-free-plan");
+    sandbox.write_config(&["acctA", "acctB", "free"]);
+    let shown = |used: i64| {
+        let seen = session_on(&sandbox, "acctB", answer((used, WEEK, DAY), None));
+        seen["result"]["rateLimits"]["primary"]["usedPercent"].clone()
+    };
+    session_on(&sandbox, "acctA", answer((25, WEEK, 6 * DAY), None));
+    assert_eq!(shown(99), 62, "without it");
+    session_on(&sandbox, "free", answer((0, THIRTY_DAYS, 20 * DAY), None));
+    assert_eq!(shown(99), 62, "with it");
+    session_on(&sandbox, "acctA", answer((76, WEEK, 6 * DAY), None));
+    assert_eq!(shown(45), 61);
+    session_on(&sandbox, "acctA", answer((100, WEEK, 6 * DAY), None));
+    assert_eq!(shown(100), 99, "the free account can still take work");
+}
+
 const ADDRESS: &str = "http://127.0.0.1:9/v1";
 
 /// One added account and a caller's `~/.codex/config.toml` with this text.

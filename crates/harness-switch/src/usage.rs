@@ -480,7 +480,6 @@ mod tests {
 
     #[test]
     fn a_week_with_another_reset_takes_only_the_model_weeks_that_end_with_the_old_one_along() {
-        const DAY: i64 = 86_400;
         let recorded = || {
             usage_with(
                 &[
@@ -579,9 +578,135 @@ mod tests {
         assert_eq!(pooled.all_out_until, None);
     }
 
+    const HOUR: i64 = 3_600;
+    const DAY: i64 = 24 * HOUR;
+
+    #[test]
+    fn a_full_week_fills_the_shorter_window_and_the_reset_is_when_an_account_can_work_again() {
+        let week_is_full = usage_with(
+            &[
+                ("five_hour", window(0.0, NOW + HOUR)),
+                ("seven_day", window(1.0, NOW + 2 * DAY)),
+            ],
+            None,
+        );
+        let with_five_hours = |used| {
+            usage_with(
+                &[
+                    ("five_hour", window(used, NOW + 3 * HOUR)),
+                    ("seven_day", window(0.0, NOW + 5 * DAY)),
+                ],
+                None,
+            )
+        };
+        let full = pooled(&[week_is_full.clone(), with_five_hours(1.0)]).windows;
+        assert_eq!(full["five_hour"], window(1.0, NOW + 3 * HOUR));
+        assert_eq!(full["seven_day"], window(0.5, NOW + 2 * DAY));
+        let open = pooled(&[week_is_full, with_five_hours(0.4)]).windows;
+        assert_eq!(open["five_hour"], window(0.7, NOW + 3 * HOUR));
+        assert_eq!(open["seven_day"], window(0.5, NOW + 2 * DAY));
+    }
+
+    #[test]
+    fn a_thirty_day_window_stays_out_of_the_weekly_average() {
+        let week = |used| usage_with(&[("seven_day", window(used, NOW + DAY))], None);
+        let free_plan = usage_with(&[("thirty_day", window(0.0, NOW + 20 * DAY))], None);
+        let shown = |usages: &[Usage]| pooled(usages).windows["seven_day"].used;
+        assert_eq!(shown(&[week(0.25), week(0.99)]), 0.62);
+        assert_eq!(shown(&[week(0.25), week(0.99), free_plan.clone()]), 0.62);
+        assert_eq!(shown(&[week(0.76), week(0.45), free_plan]), 0.605);
+    }
+
+    /// Every mix of three accounts in these states, against the ranking that picks the account of a start.
+    #[test]
+    fn a_window_is_full_exactly_when_no_account_can_take_the_work_it_limits() {
+        let states: Vec<Usage> = [
+            (vec![], None),
+            (vec![], Some(6 * HOUR)),
+            (
+                vec![("five_hour", 0.2, HOUR), ("seven_day", 0.3, DAY)],
+                None,
+            ),
+            (
+                vec![("five_hour", 1.0, HOUR), ("seven_day", 0.3, DAY)],
+                None,
+            ),
+            (
+                vec![("five_hour", 0.2, HOUR), ("seven_day", 1.0, DAY)],
+                None,
+            ),
+            (
+                vec![("five_hour", 1.0, HOUR), ("seven_day", 1.0, DAY)],
+                None,
+            ),
+            (vec![("five_hour", 0.2, -1), ("seven_day", 1.0, DAY)], None),
+            (
+                vec![("five_hour", 0.2, HOUR), ("seven_day", 0.97, DAY)],
+                Some(2 * HOUR),
+            ),
+            (vec![("seven_day", 0.996, 2 * DAY)], None),
+            (vec![("seven_day", 1.0, 2 * DAY)], None),
+            (vec![("thirty_day", 0.1, 9 * DAY)], None),
+            (vec![("thirty_day", 1.0, 9 * DAY)], None),
+            (
+                vec![
+                    ("five_hour", 0.2, HOUR),
+                    ("seven_day", 0.3, DAY),
+                    ("seven_day_opus", 1.0, DAY),
+                ],
+                None,
+            ),
+        ]
+        .into_iter()
+        .map(|(windows, blocked)| {
+            let windows: Vec<_> = windows
+                .into_iter()
+                .map(|(name, used, left)| (name, window(used, NOW + left)))
+                .collect();
+            usage_with(&windows, blocked.map(|left| NOW + left))
+        })
+        .collect();
+        let count = states.len();
+        for mix in 0..count.pow(3) {
+            let usages = [0, 1, 2].map(|place| states[mix / count.pow(place) % count].clone());
+            let shown = pooled(&usages).windows;
+            let check = |model: &str, line: &mut dyn Iterator<Item = &String>| {
+                let free: Option<Vec<_>> = usages
+                    .iter()
+                    .map(|usage| rank::free_at(usage, Some(model), NOW))
+                    .collect();
+                let out_until = free.and_then(|free| free.into_iter().min());
+                let resets: Vec<_> = line
+                    .filter_map(|name| shown.get(name))
+                    .filter(|window| (window.used * 100.0).round() >= 100.0)
+                    .map(|window| window.resets_at)
+                    .collect();
+                assert_eq!(
+                    !resets.is_empty(),
+                    out_until.is_some(),
+                    "{model}: {usages:#?}"
+                );
+                assert!(
+                    resets.iter().all(|&at| Some(at) == out_until),
+                    "{usages:#?}"
+                );
+            };
+            // A line has only the windows of the account it came from.
+            for own in usages.iter().filter(|usage| !usage.windows.is_empty()) {
+                let names = own.windows.keys();
+                check(
+                    "sonnet",
+                    &mut names.filter(|name| rank::family(name).is_none()),
+                );
+            }
+            if usages.iter().any(|usage| !usage.windows.is_empty()) {
+                check("opus", &mut shown.keys());
+            }
+        }
+    }
+
     #[test]
     fn a_codex_record_from_before_lengths_were_kept_gets_them() {
-        const DAY: i64 = 86_400;
         let (short, week) = (Some(300), Some(10_080));
         for (why, windows, expected) in [
             ("a week alone", vec![("primary", 6 * DAY)], vec![week]),

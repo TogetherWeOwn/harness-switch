@@ -1640,6 +1640,23 @@ fn the_usage_answer_is_the_same_on_every_account() {
 }
 
 #[test]
+fn the_usage_answer_is_full_when_no_account_can_take_work() {
+    let sandbox = Sandbox::new("usage-full");
+    sandbox.write_config(&["acctA", "acctB"]);
+    std::fs::write(sandbox.fake_dir.join("acctB.usage"), USAGE).expect("usage");
+    let spent_week = [("five_hour", 0.0, FAR - 14_400), ("seven_day", 1.0, FAR)];
+    sandbox.seed("acctA", &spent_week, None);
+    let first_free = FAR - 7_200;
+    let spent_hours = [("five_hour", 1.0, first_free), ("seven_day", 0.0, FAR)];
+    sandbox.seed("acctB", &spent_hours, None);
+
+    let limits = rate_limits(&usage_on(&sandbox, "acctB"));
+    assert_eq!(limits["five_hour"]["utilization"], 100);
+    assert_eq!(unix(&limits["five_hour"]["resets_at"]), first_free);
+    assert_eq!(limits["seven_day"]["utilization"], 50);
+}
+
+#[test]
 fn a_usage_answer_behind_the_limit_reaches_the_host_once_and_is_no_reading() {
     let sandbox = Sandbox::new("usage-behind-limit");
     sandbox.write_config(&["acctA", "acctB"]);
