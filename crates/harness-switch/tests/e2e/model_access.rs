@@ -3,6 +3,8 @@
 use std::fs;
 use std::process::{Output, Stdio};
 
+use harness_switch::clock;
+use harness_switch::sessions::Sessions;
 use harness_switch::usage::AccountId;
 
 use crate::sandbox::{Host, Sandbox};
@@ -204,6 +206,66 @@ fn a_resumed_chat_leaves_an_account_whose_plan_lacks_its_model() {
     assert!(resume("gemini-helium-low").contains("ok from acctA"));
     assert!(resume("gemini-4-neon-low").contains("ok from acctB"));
     assert!(resume("gemini-helium-low").contains("ok from acctB"));
+}
+
+/// The chat last ran on `acctA`, five hours ago.
+fn lives_on_a(sandbox: &Sandbox) {
+    let sessions = Sessions::new(&sandbox.state, sandbox.cli);
+    sessions
+        .bind(
+            CONVERSATION,
+            &AccountId::new("acctA"),
+            clock::now() - 5 * 3_600,
+        )
+        .expect("bind");
+}
+
+/// A list can fail, and one from Codex with an API key never counts. That is no proof that the account lacks the model.
+#[test]
+fn a_resumed_chat_stays_on_an_account_that_has_not_listed_its_models() {
+    let agy_pool = sandbox(
+        "models-stay-agy",
+        "antigravity",
+        &[("acctA", None), ("acctB", Some(LARGE))],
+    );
+    let codex_pool = sandbox(
+        "models-stay-codex",
+        "codex",
+        &[("acctA", None), ("acctB", Some(CODEX_LARGE))],
+    );
+    let resume_agy = [
+        "--conversation",
+        CONVERSATION,
+        "--model",
+        "gemini-4-neon-low",
+    ];
+    let resume_codex = ["-m", "gpt-6.3-astra", "resume", CONVERSATION];
+    lives_on_a(&agy_pool);
+    lives_on_a(&codex_pool);
+    for _ in 0..2 {
+        let answer = agy(&agy_pool, &resume_agy);
+        assert!(answer.contains("ok from acctA"), "{answer}");
+        let answer = codex(&codex_pool, &resume_codex);
+        assert!(answer.contains("ok from acctA"), "{answer}");
+    }
+}
+
+#[test]
+fn a_chat_that_only_sees_the_limit_of_the_account_with_its_model_keeps_its_home() {
+    let plans = [("acctA", Some(SMALL)), ("acctB", Some(LARGE))];
+    let sandbox = sandbox("models-limit-home", "antigravity", &plans);
+    lives_on_a(&sandbox);
+    sandbox.set_behavior("acctB", "limited");
+    let resume = |model| {
+        agy(
+            &sandbox,
+            &["--conversation", CONVERSATION, "--model", model],
+        )
+    };
+    let answer = resume("gemini-4-neon-low");
+    assert!(answer.contains("exhausted your quota"), "{answer}");
+    let answer = resume("gemini-helium-low");
+    assert!(answer.contains("ok from acctA"), "{answer}");
 }
 
 fn acp(sandbox: &Sandbox) -> Host {
