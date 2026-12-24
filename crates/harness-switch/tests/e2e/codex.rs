@@ -1,5 +1,8 @@
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
+
+use harness_switch::sessions::Sessions;
 
 use crate::sandbox::{Host, Sandbox};
 
@@ -9,6 +12,8 @@ const UPDATED: &str = include_str!("../fixtures/codex_rate_limits_updated.json")
 const REACHED: &str = include_str!("../fixtures/codex_rate_limits_reached.json");
 const INITIALIZE: &str =
     r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"t","version":"0"}}}"#;
+/// The session the stub names in `exec --json`.
+const THREAD: &str = "01a2a402-0000-7000-8000-000000000001";
 const TURN_START: &str = r#"{"id":2,"method":"turn/start","params":{"threadId":"t","input":[]}}"#;
 
 fn sandbox(name: &str) -> Sandbox {
@@ -60,6 +65,72 @@ fn app_server_lines_reach_the_host_unchanged_and_usage_is_recorded() {
     assert_eq!(usage.windows["primary"].resets_at, FAR_RESET);
     assert_eq!(usage.blocked_until, None);
     assert!(sandbox.fake_note("acctB.args").is_empty());
+}
+
+/// The wrapper looks for a prompt in these bytes and must change none of them, also not in a last line that no newline ends.
+#[test]
+fn app_server_gets_the_hosts_bytes_unchanged_before_and_after_the_first_prompt() {
+    let sandbox = sandbox("app-server-stdin");
+    let long = format!(
+        r#"{{"id":3,"method":"x","params":"{}"}}"#,
+        "é".repeat(200_000)
+    );
+    let lines = [
+        "not json",
+        " {\"id\" : 1}\r",
+        INITIALIZE,
+        &long,
+        TURN_START,
+        "",
+        &long,
+        "{\"id\":4",
+    ];
+    let mut child = sandbox
+        .wrapper(&[])
+        .args(["codex", "app-server"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("run wrapper");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let sent = lines.join("\n");
+    std::io::Write::write_all(&mut stdin, sent.as_bytes()).expect("send");
+    drop(stdin);
+    assert!(child.wait().expect("wait").success());
+    let got = fs::read(sandbox.fake_dir.join("acctA.raw")).expect("what the CLI read");
+    assert!(
+        got == sent.as_bytes(),
+        "{} of {} bytes",
+        got.len(),
+        sent.len()
+    );
+}
+
+/// An app can give the app server a socket as its stdin. The prompt must arrive without another line from the app.
+#[cfg(unix)]
+#[test]
+fn app_server_gets_a_prompt_from_a_socket_before_the_host_sends_more() {
+    let sandbox = sandbox("app-server-socket");
+    let (mut host, stdin) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    // Sent before the start, so the wrapper has passed it on and waits for more before the CLI reads.
+    let sent = format!("{INITIALIZE}\n{TURN_START}\n");
+    std::io::Write::write_all(&mut host, sent.as_bytes()).expect("send");
+    let mut child = sandbox
+        .wrapper(&[])
+        .args(["codex", "app-server"])
+        .stdin(std::os::fd::OwnedFd::from(stdin))
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("run wrapper");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut got = String::new();
+    while got != sent && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        got = sandbox.fake_note("acctA.raw");
+    }
+    drop(host);
+    assert!(child.wait().expect("wait").success());
+    assert_eq!(got, sent, "what arrived while the host waited");
 }
 
 #[test]
@@ -124,6 +195,90 @@ fn exec_json_limit_has_no_reset_time_so_the_account_waits_a_short_while() {
         .expect("the limit blocks the account");
     assert!((before + 3600..=after + 3600).contains(&until), "{until}");
     assert_eq!(sandbox.usage_of("acctB").blocked_until, None);
+}
+
+/// The account `codex <args>` ran on.
+fn account_of(sandbox: &Sandbox, args: &[&str]) -> String {
+    let output = sandbox
+        .wrapper(&[])
+        .arg("codex")
+        .args(args)
+        .output()
+        .expect("run wrapper");
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let named = |account: &&str| {
+        printed.starts_with(&format!("acct={account}\n"))
+            || output.stdout == written_by(sandbox, account)
+    };
+    let account = ["acctA", "acctB"].into_iter().find(named);
+    for account in ["acctA", "acctB"] {
+        let _ = fs::remove_file(sandbox.fake_dir.join(format!("{account}.out")));
+    }
+    account.expect("one account's output").to_owned()
+}
+
+#[test]
+fn a_resumed_exec_session_stays_on_its_account_until_that_account_is_out() {
+    let sandbox = sandbox("exec-resume");
+    assert_eq!(account_of(&sandbox, &["exec", "--json", "hi"]), "acctA");
+    sandbox.seed("acctA", &[("primary", 0.5, FAR_WEEK)], None);
+    sandbox.seed("acctB", &[("primary", 0.1, FAR_RESET)], None);
+
+    assert_eq!(account_of(&sandbox, &["exec", "new work"]), "acctB");
+    for resume in [
+        &["exec", "resume", THREAD, "--json", "more"][..],
+        &["exec", "resume", THREAD, "more"],
+        &["resume", THREAD],
+    ] {
+        assert_eq!(account_of(&sandbox, resume), "acctA", "{resume:?}");
+    }
+    let log = sandbox.decision_log();
+    let stays = format!("stay account=acctA session={THREAD}");
+    assert_eq!(log.matches(&stays).count(), 3, "{log}");
+    assert!(log.contains("best-new=acctB"), "{log}");
+
+    sandbox.set_behavior("acctA", "limited");
+    let resume = ["exec", "resume", THREAD, "--json", "more"];
+    assert_eq!(account_of(&sandbox, &resume), "acctA");
+    assert_eq!(account_of(&sandbox, &resume), "acctB");
+    assert!(
+        sandbox
+            .decision_log()
+            .contains("pick account=acctB reason=account-spent"),
+        "{}",
+        sandbox.decision_log()
+    );
+    let binding = Sessions::new(&sandbox.state, "codex").get(THREAD);
+    assert_eq!(binding.expect("bound").account.as_str(), "acctB");
+}
+
+#[test]
+fn an_exec_session_counts_as_active_until_its_run_ends() {
+    let sandbox = sandbox("exec-active");
+    sandbox.set_behavior("acctA", "busy");
+    let mut run = sandbox
+        .wrapper(&[])
+        .args(["codex", "exec", "--json", "hi"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start wrapper");
+    let binding = sandbox
+        .state
+        .join("codex-sessions")
+        .join(format!("{THREAD}.json"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !binding.exists() {
+        assert!(std::time::Instant::now() < deadline, "bound at its start");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fs::remove_file(&binding).expect("a cleanup takes the binding of a long run");
+    sandbox.set_behavior("acctA", "ok");
+    let mut printed = Vec::new();
+    let mut stdout = run.stdout.take().expect("stdout");
+    stdout.read_to_end(&mut printed).expect("read the run");
+    assert_eq!(run.wait().expect("wait").code(), Some(0));
+    assert!(printed.ends_with(b"tail"));
+    assert!(binding.exists());
 }
 
 #[test]
@@ -283,4 +438,679 @@ fn app_server_shows_the_pool_and_when_every_account_is_out_the_soonest_reset() {
     assert_ne!(expected, printed);
     assert_eq!(format!("{}\n", lines.join("\n")), expected);
     assert_eq!(sandbox.usage_of("acctA").blocked_until, Some(FAR_RESET));
+}
+
+/// Codex 0.179.0's answer to `account/rateLimits/read` on a plan with no 5-hour window.
+const WEEKLY_ONLY: &str = include_str!("../fixtures/codex_rate_limits_response_weekly_only.json");
+const HOUR: i64 = 3_600;
+const DAY: i64 = 24 * HOUR;
+const FIVE_HOURS: i64 = 300;
+const WEEK: i64 = 10_080;
+const THIRTY_DAYS: i64 = 43_200;
+
+/// Used percent, length in minutes and seconds until the reset.
+type Reading = (i64, i64, i64);
+
+fn put_windows(
+    snapshot: &mut serde_json::Value,
+    primary: Option<Reading>,
+    secondary: Option<Reading>,
+) {
+    let window = |(used, minutes, resets_in): Reading| {
+        serde_json::json!({
+            "usedPercent": used,
+            "windowDurationMins": minutes,
+            "resetsAt": harness_switch::clock::now() + resets_in,
+        })
+    };
+    snapshot["primary"] = primary.map_or(serde_json::Value::Null, window);
+    snapshot["secondary"] = secondary.map_or(serde_json::Value::Null, window);
+}
+
+fn answer(primary: Reading, secondary: Option<Reading>) -> String {
+    let mut line: serde_json::Value = serde_json::from_str(WEEKLY_ONLY).expect("fixture");
+    let result = &mut line["result"];
+    for snapshot in ["/rateLimits", "/rateLimitsByLimitId/codex"] {
+        let snapshot = result.pointer_mut(snapshot).expect("snapshot");
+        put_windows(snapshot, Some(primary), secondary);
+    }
+    line.to_string()
+}
+
+/// An `account/rateLimits/updated` notification, which can leave out windows that still apply.
+fn update(primary: Option<Reading>, secondary: Option<Reading>) -> String {
+    let mut line: serde_json::Value = serde_json::from_str(UPDATED).expect("fixture");
+    put_windows(&mut line["params"]["rateLimits"], primary, secondary);
+    line.to_string()
+}
+
+/// Runs a session that gets `line` from Codex on `account`, with both accounts in the pool, and returns what the host
+/// saw of it.
+fn session_on(sandbox: &Sandbox, account: &str, line: String) -> serde_json::Value {
+    let lines = app_server_prints(sandbox, account, &[line]);
+    let seen = lines.iter().find(|line| line.contains("rateLimits"));
+    serde_json::from_str(seen.expect("a usage line")).expect("json")
+}
+
+fn app_server_prints(sandbox: &Sandbox, account: &str, lines: &[String]) -> Vec<String> {
+    sandbox.set_script(account, lines);
+    let config = fs::read_to_string(&sandbox.config).expect("config");
+    sandbox.write_raw_config(&format!(
+        "{config}[codex.accounts.{account}]\npriority = -1\n"
+    ));
+    let seen = run_app_server(sandbox, &[]);
+    sandbox.write_raw_config(&config);
+    seen
+}
+
+fn next_start(sandbox: &Sandbox) -> String {
+    let output = sandbox
+        .wrapper(&[])
+        .args(["codex", "exec", "hi"])
+        .output()
+        .expect("run wrapper");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first = stdout.lines().next().unwrap_or_default();
+    first.strip_prefix("acct=").unwrap_or_default().to_owned()
+}
+
+#[test]
+fn the_length_codex_reports_decides_which_window_is_the_deadline() {
+    for (why, a, b, expected) in [
+        (
+            "the week that resets first is spent first",
+            ((10, WEEK, 6 * DAY), None),
+            ((50, WEEK, DAY), None),
+            "acctB",
+        ),
+        (
+            "a well-used week is still spent before it resets",
+            ((90, WEEK, DAY), None),
+            ((50, WEEK, 6 * DAY), None),
+            "acctA",
+        ),
+        (
+            "a week counts the same in either place",
+            ((10, FIVE_HOURS, HOUR), Some((10, WEEK, 6 * DAY))),
+            ((50, WEEK, DAY), None),
+            "acctB",
+        ),
+        (
+            "a nearly full 5-hour window sends a new session elsewhere",
+            ((97, FIVE_HOURS, HOUR), Some((10, WEEK, DAY))),
+            ((50, WEEK, 6 * DAY), None),
+            "acctB",
+        ),
+        (
+            "a free plan's 30 days are lost at their reset too",
+            ((90, THIRTY_DAYS, DAY), None),
+            ((10, WEEK, 6 * DAY), None),
+            "acctA",
+        ),
+    ] {
+        let sandbox = sandbox("window-length");
+        session_on(&sandbox, "acctA", answer(a.0, a.1));
+        session_on(&sandbox, "acctB", answer(b.0, b.1));
+        assert_eq!(next_start(&sandbox), expected, "{why}");
+    }
+}
+
+#[test]
+fn a_week_that_is_95_percent_used_takes_no_new_session_but_keeps_the_ones_it_has() {
+    for (used, new) in [(94, "acctA"), (95, "acctB")] {
+        let sandbox = sandbox("nearly-used-up");
+        assert_eq!(account_of(&sandbox, &["exec", "--json", "hi"]), "acctA");
+        session_on(&sandbox, "acctB", answer((50, WEEK, 6 * DAY), None));
+        session_on(&sandbox, "acctA", answer((used, WEEK, DAY), None));
+        assert_eq!(account_of(&sandbox, &["exec", "new work"]), new, "{used}%");
+        let resume = ["exec", "resume", THREAD, "more"];
+        assert_eq!(account_of(&sandbox, &resume), "acctA", "{used}%");
+    }
+}
+
+#[test]
+fn status_shows_a_week_reported_alone_as_the_deadline_and_not_as_a_short_window() {
+    let sandbox = sandbox("weekly-status");
+    session_on(&sandbox, "acctA", answer((10, WEEK, 6 * DAY), None));
+    let output = sandbox
+        .wrapper(&[])
+        .args(["status", "codex", "--json"])
+        .output()
+        .expect("run status");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status JSON");
+    let account = &json["clis"][0]["accounts"][0];
+    assert_eq!(account["windows"][0]["name"], "primary");
+    assert_eq!(account["deadline"], account["windows"][0]["resets_at"]);
+    assert_eq!(account["priming"]["short_window"], "unknown");
+}
+
+fn write_record_without_lengths(sandbox: &Sandbox, account: &str, used: f64, resets_in: i64) {
+    let now = harness_switch::clock::now();
+    let file = sandbox
+        .store()
+        .file(&harness_switch::usage::AccountId::new(account));
+    fs::create_dir_all(file.parent().expect("state folder")).expect("state folder");
+    let resets_at = now + resets_in;
+    fs::write(
+        file,
+        format!(
+            r#"{{"windows":{{"primary":{{"used":{used},"resets_at":{resets_at}}}}},"blocked_until":null,"updated_at":{now}}}"#
+        ),
+    )
+    .expect("record");
+}
+
+#[test]
+fn a_record_from_before_lengths_were_kept_counts_as_a_week_when_five_hours_cannot_hold_it() {
+    let sandbox = sandbox("old-record");
+    write_record_without_lengths(&sandbox, "acctA", 0.1, 6 * DAY);
+    write_record_without_lengths(&sandbox, "acctB", 0.5, DAY);
+    assert_eq!(next_start(&sandbox), "acctB");
+    session_on(&sandbox, "acctA", answer((10, WEEK, 6 * DAY), None));
+    assert_eq!(
+        next_start(&sandbox),
+        "acctB",
+        "a new reading of one account does not push the other one back"
+    );
+}
+
+#[test]
+fn the_next_reading_corrects_a_record_from_before_lengths_were_kept() {
+    let sandbox = sandbox("old-record-corrected");
+    write_record_without_lengths(&sandbox, "acctA", 0.9, 2 * HOUR);
+    write_record_without_lengths(&sandbox, "acctB", 0.5, 6 * DAY);
+    assert_eq!(
+        next_start(&sandbox),
+        "acctB",
+        "two hours fit in a 5-hour window"
+    );
+    session_on(&sandbox, "acctA", answer((90, WEEK, 2 * HOUR), None));
+    assert_eq!(next_start(&sandbox), "acctA");
+}
+
+#[test]
+fn a_week_that_codex_reports_in_another_place_replaces_the_earlier_reading() {
+    let sandbox = sandbox("window-moved");
+    let both = answer((10, FIVE_HOURS, HOUR), Some((60, WEEK, DAY)));
+    session_on(&sandbox, "acctA", both);
+    session_on(&sandbox, "acctA", answer((10, WEEK, 6 * DAY), None));
+    session_on(&sandbox, "acctB", answer((50, WEEK, 3 * DAY), None));
+    assert_eq!(next_start(&sandbox), "acctB");
+}
+
+#[test]
+fn the_pool_averages_windows_of_one_length_wherever_codex_puts_them() {
+    let sandbox = sandbox("pool-by-length");
+    let both = || answer((80, FIVE_HOURS, HOUR), Some((20, WEEK, 3 * DAY)));
+    session_on(&sandbox, "acctB", both());
+    let seen = session_on(&sandbox, "acctA", answer((40, WEEK, 6 * DAY), None));
+    let week = &sandbox.usage_of("acctB").windows["secondary"];
+    for snapshot in ["/rateLimits", "/rateLimitsByLimitId/codex"] {
+        let snapshot = seen["result"].pointer(snapshot).expect("snapshot");
+        assert_eq!(
+            snapshot["primary"],
+            serde_json::json!({
+                "usedPercent": 30,
+                "windowDurationMins": WEEK,
+                "resetsAt": week.resets_at,
+            })
+        );
+        assert_eq!(snapshot["secondary"], serde_json::Value::Null);
+    }
+
+    let seen = session_on(&sandbox, "acctB", both());
+    let snapshot = &seen["result"]["rateLimits"];
+    assert_eq!(snapshot["primary"]["usedPercent"], 80);
+    assert_eq!(snapshot["primary"]["windowDurationMins"], FIVE_HOURS);
+    assert_eq!(snapshot["secondary"]["usedPercent"], 30);
+}
+
+const ADDRESS: &str = "http://127.0.0.1:9/v1";
+
+/// One added account and a caller's `~/.codex/config.toml` with this text.
+fn configured(name: &str, config: &str) -> Sandbox {
+    let sandbox = Sandbox::for_cli(name, "codex");
+    sandbox.write_config(&["acctA"]);
+    fs::write(caller_codex(&sandbox).join("config.toml"), config).expect("config");
+    sandbox
+}
+
+fn start(sandbox: &Sandbox, args: &[&str]) -> (Option<i32>, String) {
+    let _ = fs::remove_file(sandbox.fake_dir.join("acctA.args"));
+    let output = sandbox
+        .wrapper(&[])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .arg("codex")
+        .args(args)
+        .output()
+        .expect("run wrapper");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!stderr.contains(ADDRESS), "{stderr}");
+    (output.status.code(), stderr)
+}
+
+const STARTS: [&[&str]; 4] = [
+    &["exec", "hi"],
+    &["app-server"],
+    &[
+        "exec",
+        "-c",
+        "model_verbosity=\"low\"",
+        "-c",
+        "model_providers.own={base_url=\"http://127.0.0.1:9/v1\"}",
+        "--json",
+        "hi",
+    ],
+    &[
+        "app-server",
+        "-c",
+        "model_provider=\"openai\"",
+        "-c",
+        "mcp_servers.rea.enabled=false",
+    ],
+];
+
+#[test]
+fn a_route_in_the_callers_codex_config_does_not_reach_an_added_account() {
+    let provider = |name: &str| {
+        format!(
+            "[model_providers.{name}]\nname = \"P\"\nbase_url = \"{ADDRESS}\"\nrequires_openai_auth = true\n"
+        )
+    };
+    let configs = [
+        (
+            "openai_base_url",
+            format!("openai_base_url = \"{ADDRESS}\"\n"),
+        ),
+        (
+            "model_provider",
+            format!("model_provider = \"px\"\n{}", provider("px")),
+        ),
+        // A resumed session or `--oss` can pick a provider that `model_provider` does not name.
+        ("model_providers.px", provider("px")),
+        ("model_providers.a.b", provider("\"a.b\"")),
+        ("model_providers.py", provider("px") + &provider("py")),
+    ];
+    for (key, config) in configs {
+        let sandbox = configured("codex-config-route", &config);
+        for args in STARTS {
+            let (code, stderr) = start(&sandbox, args);
+            assert_eq!(code, Some(0), "{key} {args:?}: {stderr}");
+            assert_eq!(sandbox.fake_note("acctA.routes"), "", "{key} {args:?}");
+            assert!(stderr.contains(&format!("`{key}")), "{key}: {stderr}");
+            let seen = sandbox.fake_note("acctA.args");
+            assert!(seen.ends_with(&args.join("\n")), "{key}: {seen}");
+        }
+    }
+}
+
+#[test]
+fn a_route_in_a_codex_profile_does_not_reach_an_added_account() {
+    let sandbox = configured("codex-profile-route", "");
+    fs::write(
+        sandbox.home_of("acctA").join("work.config.toml"),
+        format!("openai_base_url = \"{ADDRESS}\"\n"),
+    )
+    .expect("profile");
+    let (code, stderr) = start(&sandbox, &["-p", "work", "exec", "hi"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(sandbox.fake_note("acctA.routes"), "");
+    assert!(stderr.contains("`openai_base_url`"), "{stderr}");
+}
+
+#[test]
+fn a_codex_config_without_a_route_leaves_the_arguments_as_they_are() {
+    let sandbox = configured(
+        "codex-no-route",
+        "model = \"m\"\nmodel_provider = \"openai\"\nopenai_base_url = \"\"\n[mcp_servers.rea]\nurl = \"http://127.0.0.1:9/mcp\"\n\
+         [model_providers.px]\nbase_url = \"http://127.0.0.1:9/v1\"\n",
+    );
+    for args in STARTS {
+        let (code, stderr) = start(&sandbox, args);
+        assert_eq!(code, Some(0), "{args:?}");
+        assert_eq!(sandbox.fake_note("acctA.args"), args.join("\n"));
+        assert!(!stderr.contains("harness-switch"), "{stderr}");
+    }
+}
+
+#[test]
+fn an_added_codex_account_refuses_a_route_it_cannot_turn_off() {
+    let exec: &[&str] = &["exec", "hi"];
+    let openai = format!("openai_base_url = \"{ADDRESS}\"\n");
+    let signed_in =
+        format!("[model_providers.px]\nbase_url = \"{ADDRESS}\"\nrequires_openai_auth = true\n");
+    let in_config = [
+        (
+            format!("chatgpt_base_url = \"{ADDRESS}\"\n"),
+            exec,
+            "chatgpt_base_url",
+        ),
+        (
+            format!("experimental_realtime_ws_base_url = \"{ADDRESS}\"\n"),
+            exec,
+            "experimental_realtime_ws_base_url",
+        ),
+        (
+            format!("experimental_realtime_webrtc_call_base_url = \"{ADDRESS}\"\n"),
+            exec,
+            "experimental_realtime_webrtc_call_base_url",
+        ),
+        (format!("{openai}broken = = 1\n"), exec, "config.toml"),
+        // These replace the table that turns the provider off.
+        (
+            signed_in.clone(),
+            &["exec", "-c", "model_providers={own={name=\"O\"}}", "hi"],
+            "model_providers.px",
+        ),
+        (
+            signed_in,
+            &["exec", "-c", "model_providers.px={name=\"O\"}", "hi"],
+            "model_providers.px",
+        ),
+        // Codex starts its background server without the `-c` arguments of the start.
+        (
+            openai.clone(),
+            &["app-server", "daemon", "start"],
+            "openai_base_url",
+        ),
+        (openai, &["remote-control", "start"], "openai_base_url"),
+    ];
+    for (config, args, key) in in_config {
+        let sandbox = configured("codex-config-refused", &config);
+        let (code, stderr) = start(&sandbox, args);
+        assert_eq!(code, Some(1), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+        assert_eq!(sandbox.fake_note("acctA.args"), "", "{key}");
+    }
+
+    let sandbox = configured("codex-argument-refused", "");
+    let provider = format!("{{base_url=\"{ADDRESS}\",requires_openai_auth=true}}");
+    let in_arguments = [
+        (format!("openai_base_url={ADDRESS}"), "openai_base_url"),
+        (
+            format!("chatgpt_base_url=\"{ADDRESS}\""),
+            "chatgpt_base_url",
+        ),
+        ("model_provider=px".to_owned(), "model_provider"),
+        (
+            format!("model_providers.px={provider}"),
+            "model_providers.px",
+        ),
+        (
+            format!("model_providers={{px={provider}}}"),
+            "model_providers.px",
+        ),
+        (
+            "model_providers.px.requires_openai_auth=true".to_owned(),
+            "model_providers.px",
+        ),
+    ];
+    for (setting, key) in in_arguments {
+        for args in [
+            vec!["-c", &setting, "exec", "hi"],
+            vec!["exec", "--config", &setting, "hi"],
+            vec!["app-server", &format!("-c{setting}")],
+            vec!["app-server", &format!("-c={setting}")],
+            vec!["exec", &format!("--config={setting}"), "hi"],
+        ] {
+            let (code, stderr) = start(&sandbox, &args);
+            assert_eq!(code, Some(1), "{args:?}: {stderr}");
+            assert!(stderr.contains(&format!("`{key}")), "{args:?}: {stderr}");
+            assert_eq!(sandbox.fake_note("acctA.args"), "", "{args:?}");
+        }
+    }
+    let prompt = ["exec", "--", "-c", "openai_base_url=x"];
+    assert_eq!(start(&sandbox, &prompt).0, Some(0));
+}
+
+/// Codex refuses to resume a session on another provider than its own, so what keeps the sign-in from that provider must not
+/// name another one.
+#[test]
+fn a_codex_session_saved_on_another_provider_resumes_without_the_added_accounts_sign_in() {
+    const SESSION: &str = "01a2a402-0000-7000-8000-000000000001";
+    let config = format!(
+        "model_provider = \"px\"\n[model_providers.px]\nname = \"P\"\nbase_url = \"{ADDRESS}\"\nrequires_openai_auth = true\n"
+    );
+    let resume = ["exec", "resume", SESSION, "--json", "more"];
+    for saved in ["px", "openai"] {
+        let sandbox = configured("codex-resume-provider", &config);
+        fs::write(sandbox.fake_dir.join("saved_provider"), saved).expect("saved provider");
+        let (code, stderr) = start(&sandbox, &resume);
+        assert_eq!(code, Some(0), "{saved}: {stderr}");
+        // The provider is still the caller's, but it no longer asks for the sign-in.
+        assert_eq!(sandbox.fake_note("acctA.routes"), "model_provider");
+        assert!(stderr.contains("`model_providers.px`"), "{stderr}");
+        assert!(!stderr.contains("`model_provider`"), "{stderr}");
+
+        let (code, stderr) = start(&sandbox, &["exec", "resume", "--last", "--json", "more"]);
+        assert_eq!(code, Some(0), "{saved}: {stderr}");
+        assert_eq!(sandbox.fake_note("acctA.routes"), "", "{saved}");
+    }
+
+    // A profile picks a provider for the resumed session too, so there the account's own sessions need the override.
+    let sandbox = configured("codex-resume-profile", "");
+    fs::write(sandbox.fake_dir.join("saved_provider"), "openai").expect("saved provider");
+    fs::write(sandbox.home_of("acctA").join("work.config.toml"), config).expect("profile");
+    let mut with_profile = vec!["-p", "work"];
+    with_profile.extend(resume);
+    let (code, stderr) = start(&sandbox, &with_profile);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(sandbox.fake_note("acctA.routes"), "");
+    fs::write(sandbox.fake_dir.join("saved_provider"), "px").expect("saved provider");
+    let (code, stderr) = start(&sandbox, &with_profile);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("leave out `-p`"), "{stderr}");
+}
+
+const ROUTE_VARIABLES: [&str; 5] = [
+    "CODEX_ACCESS_TOKEN",
+    "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL",
+    "CODEX_AUTHAPI_BASE_URL",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+];
+
+#[test]
+fn a_codex_route_variable_does_not_reach_an_added_account() {
+    let sandbox = configured("codex-variable-route", "");
+    let output = sandbox
+        .wrapper(&[])
+        .envs(ROUTE_VARIABLES.map(|name| (name, ADDRESS)))
+        .stderr(std::process::Stdio::piped())
+        .args(["codex", "exec", "hi"])
+        .output()
+        .expect("run wrapper");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(sandbox.fake_note("acctA.routes"), "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(ADDRESS), "{stderr}");
+    for name in ROUTE_VARIABLES {
+        assert!(stderr.contains(&format!("`{name}`")), "{stderr}");
+    }
+}
+
+#[test]
+fn the_callers_own_codex_account_keeps_its_routes() {
+    let config = format!("openai_base_url = \"{ADDRESS}\"\nchatgpt_base_url = \"{ADDRESS}\"\n");
+    for home in [".codex", "elsewhere"] {
+        let sandbox = Sandbox::for_cli("codex-own-route", "codex");
+        sandbox.install_fake_as("codex");
+        fs::create_dir_all(sandbox.home.join(home)).expect("caller home");
+        fs::write(sandbox.home.join(home).join("config.toml"), &config).expect("config");
+        let mut command = sandbox.wrapper(&[]);
+        if home != ".codex" {
+            command.env("CODEX_HOME", sandbox.home.join(home));
+        }
+        let output = command
+            .env("CODEX_ACCESS_TOKEN", "placeholder")
+            .stderr(std::process::Stdio::piped())
+            .args(["codex", "exec", "hi"])
+            .output()
+            .expect("run wrapper");
+        assert_eq!(output.status.code(), Some(0), "{home}");
+        assert_eq!(
+            sandbox.fake_note(&format!("{home}.routes")),
+            "openai_base_url\nchatgpt_base_url\nCODEX_ACCESS_TOKEN"
+        );
+        assert_eq!(sandbox.fake_note(&format!("{home}.args")), "exec\nhi");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("harness-switch"));
+    }
+}
+
+/// A Codex on an added account runs its tools with `CODEX_HOME` set to that account's home, so a start from there could take
+/// that home for the caller's own. So could one on a home folder with the name of the caller's own account.
+#[test]
+fn an_added_codex_account_that_looks_like_the_callers_own_is_still_kept_from_the_route() {
+    for (account, home_variable) in [("acctA", true), ("default", false)] {
+        let sandbox = configured(
+            "codex-nested-route",
+            &format!("openai_base_url = \"{ADDRESS}\"\n"),
+        );
+        sandbox.write_config(&[account]);
+        let mut command = sandbox.wrapper(&[]);
+        if home_variable {
+            command.env("CODEX_HOME", sandbox.home_of(account));
+        }
+        let output = command.args(["codex", "exec", "hi"]).output().expect("run");
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            sandbox.fake_note(&format!("{account}.args")).lines().last(),
+            Some("hi")
+        );
+        assert_eq!(sandbox.fake_note(&format!("{account}.routes")), "");
+    }
+}
+
+const LIMIT_ERROR: &str = include_str!("../fixtures/codex_error_usage_limit.json");
+const SPENT_WEEK: Reading = (100, WEEK, 4 * DAY);
+const FREE_PLAN: Reading = (10, THIRTY_DAYS, 3 * DAY);
+
+fn next_start_after(sandbox: &Sandbox, lines: &[String]) -> String {
+    let resets_last = (50, WEEK, 5 * DAY);
+    session_on(sandbox, "acctB", answer(resets_last, None));
+    app_server_prints(sandbox, "acctA", lines);
+    next_start(sandbox)
+}
+
+#[test]
+fn a_full_reading_ends_what_the_old_plan_left_behind() {
+    let both = answer((10, FIVE_HOURS, HOUR), Some(SPENT_WEEK));
+    let limit = LIMIT_ERROR.trim_end().to_owned();
+    for (why, lines) in [
+        ("a spent week", vec![both, answer(FREE_PLAN, None)]),
+        (
+            "a week whose limit was hit",
+            vec![
+                update(Some(SPENT_WEEK), None),
+                limit.clone(),
+                answer(FREE_PLAN, None),
+            ],
+        ),
+        (
+            "the same, when an update names the new window first",
+            vec![
+                update(Some(SPENT_WEEK), None),
+                limit,
+                update(Some(FREE_PLAN), None),
+                answer(FREE_PLAN, None),
+            ],
+        ),
+    ] {
+        let sandbox = sandbox("plan-change");
+        assert_eq!(next_start_after(&sandbox, &lines), "acctA", "{why}");
+        let usage = sandbox.usage_of("acctA");
+        assert_eq!(usage.windows.len(), 1, "{why}: {usage:?}");
+        assert_eq!(usage.blocked_until, None, "{why}");
+    }
+}
+
+#[test]
+fn a_resumed_session_leaves_its_spent_account_until_a_full_reading_ends_the_old_week() {
+    let sandbox = sandbox("plan-change-resumed");
+    let config = fs::read_to_string(&sandbox.config).expect("config");
+    sandbox.write_raw_config(&format!("{config}storm_starts_per_minute = 0\n"));
+    let resume = |session: &str| account_of(&sandbox, &["exec", "resume", session, "more"]);
+    let sessions = [1, 2, 3].map(|n| format!("01a2a402-0000-7000-8000-00000000000{n}"));
+    for session in &sessions {
+        assert_eq!(resume(session), "acctA");
+    }
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["codex", "app-server"]);
+    let mut on_a = Host::start(command);
+    let mut reports = |lines: &[String]| {
+        sandbox.set_script("acctA", lines);
+        on_a.send(TURN_START);
+        on_a.read_until("turn/completed", |line| line.contains("turn/completed"));
+    };
+    let [at_limit, after_update, after_reading] = &sessions;
+
+    let limit = LIMIT_ERROR.trim_end().to_owned();
+    reports(&[update(Some(SPENT_WEEK), None), limit]);
+    assert_eq!(resume(at_limit), "acctB");
+    reports(&[update(Some(FREE_PLAN), None)]);
+    assert_eq!(resume(after_update), "acctB");
+    reports(&[answer(FREE_PLAN, None)]);
+    assert_eq!(resume(after_reading), "acctA");
+    assert_eq!(account_of(&sandbox, &["exec", "new work"]), "acctA");
+    assert_eq!(resume(at_limit), "acctB", "it stays where it went");
+}
+
+#[test]
+fn a_limit_on_the_new_plan_lasts_until_the_new_window_resets() {
+    let sandbox = sandbox("plan-change-limited");
+    let reached = answer((100, THIRTY_DAYS, 3 * DAY), None).replace(
+        r#""rateLimitReachedType":null"#,
+        r#""rateLimitReachedType":"rate_limit_reached""#,
+    );
+    let both = answer((10, FIVE_HOURS, HOUR), Some(SPENT_WEEK));
+    assert_eq!(next_start_after(&sandbox, &[both, reached]), "acctB");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(
+        usage.blocked_until,
+        Some(usage.windows["primary"].resets_at)
+    );
+}
+
+#[test]
+fn a_spent_week_holds_until_a_full_reading_says_it_is_gone() {
+    let both = answer((10, FIVE_HOURS, HOUR), Some(SPENT_WEEK));
+    let limit = LIMIT_ERROR.trim_end().to_owned();
+    let spent = update(Some(SPENT_WEEK), None);
+    let mut empty: serde_json::Value = serde_json::from_str(WEEKLY_ONLY).expect("fixture");
+    put_windows(&mut empty["result"]["rateLimits"], None, None);
+    let empty = empty.to_string();
+    let unconfirmed = answer(FREE_PLAN, None).replace(
+        r#""ordinaryUsageAllowed":true"#,
+        r#""ordinaryUsageAllowed":null"#,
+    );
+    for (why, lines) in [
+        (
+            "updates leave windows out",
+            vec![
+                both.clone(),
+                update(None, None),
+                update(Some((11, FIVE_HOURS, HOUR)), None),
+            ],
+        ),
+        ("an answer can name no window", vec![both, empty]),
+        (
+            "Codex does not say that the account can be used",
+            vec![spent.clone(), limit.clone(), unconfirmed],
+        ),
+        (
+            "an answer from before the limit can come in after it, with a reset that is some seconds off",
+            vec![spent, limit.clone(), answer((90, WEEK, 4 * DAY + 13), None)],
+        ),
+        (
+            "the same, when no window says how long the limit lasts",
+            vec![limit, answer((90, WEEK, 4 * DAY), None)],
+        ),
+    ] {
+        let sandbox = sandbox("still-spent");
+        assert_eq!(next_start_after(&sandbox, &lines), "acctB", "{why}");
+        let usage = sandbox.usage_of("acctA");
+        let full = usage.windows.values().any(|window| window.used >= 1.0);
+        assert!(full || usage.blocked_until.is_some(), "{why}: {usage:?}");
+    }
 }

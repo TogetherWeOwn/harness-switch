@@ -1,32 +1,33 @@
-//! For a CLI whose sessions do not report usage (`Adapter::usage_args`), runs the CLI's own usage command on each
-//! account whose record is stale and records what it prints. The CLI does the asking; the wrapper only reads stdout.
+//! Runs a CLI's own check (`Adapter::check`) on the accounts that need one and records what it says: on all of them for a CLI
+//! whose sessions do not report usage, else on those that are signed out or in doubt. The CLI does the asking; the wrapper only reads its
+//! output.
 
 use std::ffi::OsString;
 use std::thread;
 use std::time::Duration;
 
-use crate::adapter::{Adapter, Signal};
+use crate::adapter::{Adapter, SignIn, Signal};
 use crate::config::{Account, CliSetup};
+use crate::proc::{self, Output};
 use crate::store::Store;
-use crate::usage::UsageUpdate;
-use crate::{clock, observe, proc};
+use crate::{clock, observe};
 
 pub const STALE_AFTER: i64 = 600;
 const WAIT: Duration = Duration::from_secs(20);
 
-/// Refreshes every account of `setup` that is not disabled and whose usage record is older than [`STALE_AFTER`], in
-/// parallel.
+/// Checks every account of `setup` that needs it, is not disabled and whose latest reading or check is older than
+/// [`STALE_AFTER`], in parallel.
 pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store) {
-    if adapter.usage_args.is_none() {
-        return;
-    }
     let now = clock::now();
     let due: Vec<&Account> = setup
         .accounts
         .iter()
         .filter(|account| {
             let usage = store.load(&account.id);
-            !usage.disabled() && now - usage.updated_at >= STALE_AFTER
+            let unsure = usage.signed_out_at.is_some() || usage.in_doubt();
+            (adapter.check.reports_usage || unsure)
+                && !usage.disabled()
+                && now - usage.updated_at >= STALE_AFTER
         })
         .collect();
     thread::scope(|scope| {
@@ -36,29 +37,45 @@ pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store) {
     });
 }
 
-/// Runs the usage command on one account. Returns whether it reported usage. Either way the attempt counts as the
-/// account's latest reading, so an account that is signed out or offline is not asked again on every launch.
+/// Checks one account. Returns whether the CLI reported usage. Either way the attempt counts as the account's latest
+/// reading, so an account that is signed out or offline is not asked again on every launch.
 pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: &Account) -> bool {
-    let Some(usage_args) = adapter.usage_args else {
-        return false;
-    };
-    let args: Vec<OsString> = usage_args.iter().map(OsString::from).collect();
-    let stdout = match adapter.command(&setup.binary, &account.home, &args) {
-        Ok(mut command) => proc::stdout_within(&mut command, WAIT).unwrap_or_default(),
+    let check = &adapter.check;
+    let args: Vec<OsString> = check.args.iter().map(OsString::from).collect();
+    let answered = |output: &Output| (check.sign_in)(output).is_some();
+    let output = match adapter.command(&setup.binary, account, &args) {
+        Ok(mut command) => proc::ask(&mut command, check.stdin, WAIT, answered).unwrap_or_default(),
         Err(error) => {
             eprintln!("harness-switch: {error}");
-            Vec::new()
+            Output::default()
         }
     };
     let mut reported = false;
-    for line in stdout.split(|&byte| byte == b'\n') {
-        let signal = (adapter.classify)(line);
-        reported |= matches!(signal, Signal::Usage(_) | Signal::Rejected(_));
-        observe::record(store, account, signal);
+    if check.reports_usage {
+        for line in output.stdout.split(|&byte| byte == b'\n') {
+            let signal = (adapter.classify)(line);
+            reported |= matches!(signal, Signal::Usage(_) | Signal::Rejected(_));
+            observe::record(store, account, signal);
+        }
     }
-    if !reported && let Err(error) = store.update(&account.id, UsageUpdate::default(), clock::now())
-    {
-        eprintln!("harness-switch: cannot record usage: {error}");
+    if reported {
+        return true;
     }
-    reported
+    let before = store.load(&account.id);
+    let was_signed_out = before.signed_out_at.is_some();
+    let recorded = match (check.sign_in)(&output) {
+        Some(SignIn::Gone) => {
+            observe::record(store, account, Signal::SignedOut { session: None });
+            Ok(())
+        }
+        Some(SignIn::Works) if was_signed_out => store.sign_in(&account.id, clock::now()),
+        _ if was_signed_out || before.in_doubt() || check.reports_usage => {
+            store.checked(&account.id, clock::now())
+        }
+        _ => Ok(()),
+    };
+    if let Err(error) = recorded {
+        eprintln!("harness-switch: cannot record the check: {error}");
+    }
+    false
 }

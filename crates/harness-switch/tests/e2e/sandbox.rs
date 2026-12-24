@@ -93,6 +93,15 @@ impl Sandbox {
         ));
     }
 
+    pub fn prefer(&self, name: &str) {
+        let status = self
+            .wrapper(&[])
+            .args(["account", "prefer", self.cli, name])
+            .status()
+            .expect("prefer");
+        assert!(status.success());
+    }
+
     pub fn write_raw_config(&self, text: &str) {
         fs::write(&self.config, text).expect("write config");
     }
@@ -121,7 +130,7 @@ impl Sandbox {
     pub fn seed(&self, account: &str, windows: &[(&str, f64, i64)], blocked_until: Option<i64>) {
         let windows = windows
             .iter()
-            .map(|&(name, used, resets_at)| (name.to_owned(), Window { used, resets_at }))
+            .map(|&(name, used, resets_at)| (name.to_owned(), Window::new(used, resets_at)))
             .collect();
         let update = UsageUpdate {
             windows,
@@ -146,6 +155,17 @@ impl Sandbox {
 
     pub fn usage_of(&self, account: &str) -> Usage {
         self.store().load(&AccountId::new(account))
+    }
+
+    /// Whether the `working` CLI of `account` ends within three seconds.
+    #[cfg(unix)]
+    pub fn stops_working(&self, account: &str) -> bool {
+        let working = self.fake_dir.join(format!("{account}.working"));
+        let working = fs::File::open(working).expect("the CLI at work");
+        (0..300).any(|_| {
+            thread::sleep(Duration::from_millis(10));
+            working.try_lock().is_ok()
+        })
     }
 
     pub fn decision_log(&self) -> String {
@@ -183,6 +203,12 @@ impl Sandbox {
             .env_remove("FAKE_CLAUDE_VERSION")
             .env_remove("FAKE_VERSION_GATE")
             .env_remove("CODEX_HOME")
+            .env_remove("CODEX_ACCESS_TOKEN")
+            .env_remove("CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL")
+            .env_remove("CODEX_AUTHAPI_BASE_URL")
+            .env_remove("CODEX_REFRESH_TOKEN_URL_OVERRIDE")
+            .env_remove("CODEX_REVOKE_TOKEN_URL_OVERRIDE")
+            .env_remove("CLOUD_CODE_URL")
             .env_remove("FAKE_EXIT")
             .env_remove("FAKE_LOGIN_EXIT")
             .env_remove("FAKE_IGNORE_APP_DATA_DIR")
@@ -296,6 +322,13 @@ impl Host {
     pub fn terminate_wrapper(&self) {
         let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).expect("pid"));
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("signal wrapper");
+    }
+
+    /// Ends the wrapper with SIGKILL, as a caller's timeout does.
+    #[cfg(unix)]
+    pub fn kill_wrapper(&mut self) {
+        self.child.kill().expect("kill wrapper");
+        self.child.wait().expect("wait for wrapper");
     }
 
     pub fn finish(mut self) -> (Vec<String>, ExitStatus) {

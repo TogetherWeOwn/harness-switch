@@ -1,24 +1,38 @@
 //! Runs a CLI that cannot switch accounts mid-session. Its stdout is copied to the host line for line
 //! while each line is classified, so the next launch knows the account's usage and its limits. A usage
-//! line shows the pool across accounts; every other byte is the CLI's own.
-//! Stdin, stderr, signals and the exit code are the CLI's own.
+//! line shows the pool across accounts; every other byte is the CLI's own. The session it names is bound to the
+//! account, again when the run ends, so the next start of that session comes back to it.
+//! Stderr, signals and the exit code are the CLI's own. So is stdin, unless the host's prompts come there:
+//! then its bytes are copied unchanged, and the first prompt makes the start count.
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::Stdio;
-use std::sync::Arc;
+use std::process::{ChildStdin, Stdio};
 use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::thread;
 
-use crate::adapter::{Adapter, Signal};
+use crate::adapter::{Adapter, IsPrompt, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
-use crate::proc;
-use crate::store::Store;
+use crate::launch::Picked;
+use crate::sessions::{Sessions, Start};
+use crate::store::{Store, WeekSource};
 use crate::usage::{self, Usage, UsageUpdate};
+use crate::{claude, proc, refresh};
 
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
     let (mut update, reported) = match signal {
-        Signal::Usage(update) => return Some(update),
+        Signal::Usage(update) | Signal::ClaudeWeek(_, update) => return Some(update),
+        Signal::FullUsage {
+            mut update,
+            limited,
+            ..
+        } => {
+            update.blocked_until =
+                limited.then(|| usage::block_end(&update.windows, update.blocked_until, now));
+            return Some(update);
+        }
         Signal::Rejected(update) => {
             let reported = update.blocked_until;
             (update, reported)
@@ -32,6 +46,10 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
         }
         _ => return None,
     };
+    // A guessed end would pass for a reported one and end the unpaid state.
+    if current.unpaid.is_some() && reported.is_none() && !update.shows_paid() {
+        return Some(update);
+    }
     let mut windows = current.windows.clone();
     windows.extend(update.windows.clone());
     update.blocked_until = Some(usage::block_end(&windows, reported, now));
@@ -40,10 +58,19 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
 
 pub fn record(store: &Store, account: &Account, signal: Signal) {
     let now = clock::now();
-    if let Signal::Disabled { .. } = signal {
-        disable(store, account, now);
-        return;
+    match signal {
+        Signal::Disabled { .. } => return disable(store, account, now),
+        Signal::SignedOut { .. } => return sign_out(store, account, now),
+        Signal::Unauthenticated => return doubt(store, account, now),
+        Signal::BillingSuspended { .. } => return unpaid(store, account, now),
+        _ => {}
     }
+    let full = match &signal {
+        Signal::FullUsage {
+            confirmed_usable, ..
+        } => Some(*confirmed_usable),
+        _ => None,
+    };
     let Some(update) = update_for(signal, &store.load(&account.id), now) else {
         return;
     };
@@ -53,8 +80,22 @@ pub fn record(store: &Store, account: &Account, signal: Signal) {
             &format!("limit account={} blocked-until={until}", account.id),
         );
     }
-    if let Err(error) = store.update(&account.id, update, now) {
+    let recorded = match full {
+        Some(confirmed_usable) => store.replace(&account.id, update, confirmed_usable, now),
+        None => store.update(&account.id, update, now),
+    };
+    if let Err(error) = recorded {
         eprintln!("harness-switch: cannot record usage: {error}");
+    }
+}
+
+fn unpaid(store: &Store, account: &Account, now: i64) {
+    match store.unpaid(&account.id, now) {
+        Ok(until) => store.log(
+            now,
+            &format!("unpaid account={} blocked-until={until}", account.id),
+        ),
+        Err(error) => eprintln!("harness-switch: cannot record the unpaid account: {error}"),
     }
 }
 
@@ -71,22 +112,95 @@ fn disable(store: &Store, account: &Account, now: i64) {
     );
 }
 
-/// Starts the CLI on `account` and returns the exit code to use.
+fn sign_out(store: &Store, account: &Account, now: i64) {
+    match store.sign_out(&account.id, now) {
+        Ok(true) => {
+            store.log(now, &format!("signed-out account={}", account.id));
+            // The host can keep this text, and an account's folder can have a person's name. Only the log names it.
+            eprintln!(
+                "harness-switch: an account is signed out, so starts use the others until it is signed in again; \
+                 `harness-switch status {}` names it",
+                store.cli()
+            );
+        }
+        Ok(false) => {}
+        Err(error) => eprintln!("harness-switch: cannot record the signed-out account: {error}"),
+    }
+}
+
+/// For a session that failed for want of a sign-in, of a network or of another provider's key, which its CLI does not tell
+/// apart. The next start's
+/// check does.
+pub fn doubt(store: &Store, account: &Account, now: i64) {
+    if let Err(error) = store.doubt(&account.id, now) {
+        eprintln!("harness-switch: cannot record the failed sign-in: {error}");
+    }
+}
+
+/// Copies the host's lines to the CLI up to the first prompt, and the bytes after it.
+fn relay(mut cli: ChildStdin, is_prompt: IsPrompt, start: &Weak<Mutex<Start>>) {
+    let mut host = io::stdin().lock();
+    let mut line = Vec::new();
+    let mut prompted = false;
+    while !prompted {
+        line.clear();
+        if !matches!(host.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            return;
+        }
+        prompted = is_prompt(&line);
+        // It counts before the CLI has it, because a CLI can answer and end at once.
+        if prompted && let Some(start) = start.upgrade() {
+            let mut start = start.lock().unwrap_or_else(PoisonError::into_inner);
+            start.prompted(clock::now());
+        }
+        if cli.write_all(&line).is_err() {
+            return;
+        }
+    }
+    // `io::copy` would splice here on Linux. A splice from a socket keeps the pipe locked while it waits for the host, so
+    // the CLI could not read the prompt that is already in it.
+    loop {
+        let count = match host.fill_buf() {
+            Ok(bytes) if !bytes.is_empty() && cli.write_all(bytes).is_ok() => bytes.len(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            _ => return,
+        };
+        host.consume(count);
+    }
+}
+
+/// Starts the CLI on the picked account and returns the exit code to use. With `stand_in`, the caller can treat this
+/// process as the CLI's own.
 pub fn run(
     adapter: &Adapter,
     setup: &CliSetup,
     store: &Store,
+    sessions: &Sessions,
     args: &[OsString],
-    account: &Account,
+    picked: Picked<'_>,
+    stand_in: Option<proc::StandIn>,
 ) -> i32 {
-    let mut command = match adapter.command(&setup.binary, &account.home, args) {
+    let Picked { account, start } = picked;
+    let command = match adapter.command(&setup.binary, account, args) {
         Ok(command) => command,
         Err(error) => {
             eprintln!("harness-switch: {error}");
             return 1;
         }
     };
-    let mut child = match command.stdout(Stdio::piped()).spawn() {
+    let prompts = (adapter.prompts)(args);
+    let began = clock::now();
+    let command = match &stand_in {
+        Some(stand_in) => stand_in.command(command),
+        None => Ok(command),
+    };
+    let started = command.and_then(|mut command| {
+        if prompts.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        command.stdout(Stdio::piped()).spawn()
+    });
+    let mut child = match started {
         Ok(child) => child,
         Err(error) => {
             eprintln!(
@@ -101,26 +215,72 @@ pub fn run(
         return 1;
     };
     proc::forward_signals(Arc::new(AtomicU32::new(child.id())));
+    // Only this function keeps the start, so it ends with the CLI while the thread may still wait for the host.
+    let start = Arc::new(Mutex::new(start));
+    if let Some((stdin, is_prompt)) = child.stdin.take().zip(prompts) {
+        let start = Arc::downgrade(&start);
+        thread::spawn(move || relay(stdin, is_prompt, &start));
+    }
 
     let model = crate::adapter::model_arg(args);
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
-    loop {
+    let mut session = None;
+    let mut silent = true;
+    let mut host_reads = true;
+    while host_reads {
         line.clear();
         if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
         }
-        record(store, account, (adapter.classify)(&line));
+        silent = false;
+        let signal = (adapter.classify)(&line);
+        if let Signal::SessionId(named) = &signal {
+            sessions.bind_or_warn(named, &account.id);
+            session = Some(named.clone());
+        }
+        match signal {
+            // No turn of this run is older than the run, so only a block from before it can go.
+            Signal::ClaudeWeek(week, update) => {
+                let source = WeekSource::Turn(week, update);
+                if let Err(error) = store.record_week(&account.id, began, source) {
+                    eprintln!("harness-switch: cannot record usage: {error}");
+                }
+            }
+            signal => record(store, account, signal),
+        }
         let rewritten =
             (adapter.rewrite)(&line, &|| store.view(setup, &account.id, model.as_deref()));
         let shown = rewritten.as_deref().unwrap_or(&line);
-        if out.write_all(shown).and_then(|()| out.flush()).is_err() {
-            proc::terminate(&mut child);
-            return 1;
-        }
+        host_reads = out.write_all(shown).and_then(|()| out.flush()).is_ok();
     }
-    child.wait().map_or(1, proc::exit_code)
+    let status = if host_reads || stand_in.is_some() {
+        // A CLI that still writes finds its stdout closed, as it would without this process between.
+        drop(reader);
+        child.wait().ok()
+    } else {
+        proc::terminate(&mut child);
+        None
+    };
+    // Its pid can now become another process's, and the check below can take a while.
+    let stood_in = stand_in.map(proc::StandIn::release).is_some();
+    let code = status.map_or(1, proc::exit_code);
+    // `codex exec` without a sign-in says so on stderr only, which is the host's. Claude Code says it on stdout.
+    let signed_out = || store.load(&account.id).signed_out_at.is_some();
+    if silent && code == 1 && adapter.name != claude::ADAPTER.name && !signed_out() {
+        refresh::account_now(adapter, setup, store, account);
+    }
+    if let Some(session) = session {
+        sessions.bind_or_warn(&session, &account.id);
+    }
+    match status {
+        Some(status) if stood_in => {
+            crate::private::remove_all();
+            proc::end_as(status)
+        }
+        _ => code,
+    }
 }
 
 #[cfg(test)]
@@ -131,7 +291,7 @@ mod tests {
     const NOW: i64 = 1_000_000;
 
     fn window(used: f64, resets_at: i64) -> Window {
-        Window { used, resets_at }
+        Window::new(used, resets_at)
     }
 
     fn usage_with(windows: &[(&str, Window)]) -> Usage {
@@ -217,5 +377,49 @@ mod tests {
             NOW,
         );
         assert_eq!(update.and_then(|u| u.blocked_until), Some(NOW + 3600));
+    }
+
+    #[test]
+    fn only_a_reported_window_or_reset_ends_the_unpaid_state() {
+        let limit = |resets_at| Signal::LimitReached {
+            resets_at,
+            session: None,
+            request_id: None,
+        };
+        let full = |used| UsageUpdate {
+            windows: [("five_hour".to_owned(), window(used, NOW + 700))].into(),
+            blocked_until: None,
+        };
+        let test_ends = NOW + usage::TEST_SECONDS;
+        for (signal, unpaid_after, blocked_until) in [
+            (
+                Signal::Rejected(UsageUpdate::default()),
+                true,
+                Some(test_ends),
+            ),
+            (limit(None), true, Some(test_ends)),
+            (limit(Some(NOW + 50)), false, Some(NOW + 50)),
+            // Both windows are full, so the later reset counts.
+            (Signal::Rejected(full(1.0)), false, Some(NOW + 9_000)),
+            (Signal::Usage(full(0.5)), false, None),
+        ] {
+            let tested = Usage {
+                blocked_until: Some(test_ends),
+                unpaid: Some(usage::Unpaid {
+                    wait: 7_200,
+                    until: NOW - 1,
+                }),
+                ..usage_with(&[("seven_day", window(1.0, NOW + 9_000))])
+            };
+            let what = format!("{signal:?}");
+            let update = update_for(signal, &tested, NOW).expect("an update");
+            let after = usage::apply(tested.clone(), update, NOW);
+            let expected = tested.unpaid.filter(|_| unpaid_after);
+            assert_eq!(
+                (after.unpaid, after.blocked_until),
+                (expected, blocked_until),
+                "{what}"
+            );
+        }
     }
 }

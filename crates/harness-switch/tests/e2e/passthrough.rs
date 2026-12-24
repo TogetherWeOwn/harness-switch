@@ -30,7 +30,7 @@ fn seed(
             .iter()
             .map(|&(name, used, resets_in)| {
                 let resets_at = now + resets_in;
-                (name.to_owned(), Window { used, resets_at })
+                (name.to_owned(), Window::new(used, resets_at))
             })
             .collect(),
         blocked_until: blocked_until.map(|wait| now + wait),
@@ -116,6 +116,61 @@ fn ties_go_to_the_first_configured_account() {
         .output()
         .expect("run wrapper");
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=acctA"));
+}
+
+/// The account `cli <args>` starts on and the one `status` calls next, by the used weeks of acctA, which resets first, and
+/// acctB.
+fn picks(cli: &'static str, args: &[&str], [week_a, week_b]: [f64; 2]) -> [String; 2] {
+    let sandbox = Sandbox::for_cli("room-in-the-week", cli);
+    sandbox.write_config(&["acctA", "acctB"]);
+    let now = harness_switch::clock::now();
+    for (account, used, days) in [("acctA", week_a, 1), ("acctB", week_b, 6)] {
+        sandbox.seed(account, &[("seven_day", used, now + days * DAY)], None);
+    }
+    let run = |args: &[&str]| {
+        let mut command = sandbox.wrapper(&[]);
+        command.args(args).stdin(std::process::Stdio::null());
+        command.output().expect("run wrapper").stdout
+    };
+    let status: serde_json::Value =
+        serde_json::from_slice(&run(&["status", cli, "--json"])).expect("status JSON");
+    let first = status["clis"][0]["next"]["account"].as_str();
+    run(&[&[cli], args].concat());
+    let log = sandbox.decision_log();
+    let started = log.split("pick account=").nth(1).expect("a pick");
+    [started.split(' ').next(), first].map(|name| name.unwrap_or_default().to_owned())
+}
+
+#[test]
+fn a_new_session_that_cannot_move_avoids_an_account_whose_week_is_nearly_used_up() {
+    let stream = ["--input-format", "stream-json", "--output-format"];
+    let stream = [&stream[..], &["stream-json"]].concat();
+    let mut starts = vec![
+        ("codex", vec!["app-server"], "acctB", "acctB"),
+        ("codex", vec!["exec", "--json", "hi"], "acctB", "acctB"),
+        ("codex", vec![], "acctB", "acctB"),
+        ("claude", stream.clone(), "acctA", "acctA"),
+        ("claude", vec!["-p", "hi"], "acctA", "acctA"),
+        ("claude", vec![], "acctA", "acctA"),
+    ];
+    // `status` ranks for `agy acp`, the one that can move.
+    if cfg!(target_os = "linux") {
+        starts.extend([
+            ("antigravity", vec!["acp"], "acctA", "acctA"),
+            ("antigravity", vec!["-p", "hi"], "acctB", "acctA"),
+            ("antigravity", stream, "acctB", "acctA"),
+            ("antigravity", vec![], "acctB", "acctA"),
+        ]);
+    }
+    for (cli, args, started, first) in starts {
+        assert_eq!(
+            picks(cli, &args, [0.99, 0.5]),
+            [started, first],
+            "{cli} {args:?}"
+        );
+    }
+    let picks = picks("codex", &["app-server"], [0.99, 0.96]);
+    assert_eq!(picks, ["acctA", "acctA"], "every week is nearly used up");
 }
 
 #[test]
@@ -251,14 +306,7 @@ fn status_lists_accounts_and_marks_the_next_one() {
         .update(
             &harness_switch::usage::AccountId::new("acctA"),
             UsageUpdate {
-                windows: [(
-                    "five_hour".to_owned(),
-                    Window {
-                        used: 0.6,
-                        resets_at: now + 5000,
-                    },
-                )]
-                .into(),
+                windows: [("five_hour".to_owned(), Window::new(0.6, now + 5000))].into(),
                 blocked_until: None,
             },
             now,
@@ -318,20 +366,20 @@ fn help_and_version_answer_without_a_cli() {
 
 #[test]
 fn the_updater_runs_with_the_callers_own_config_and_picks_no_account() {
-    let sandbox = Sandbox::new("update");
-    sandbox.write_config(&["acctA", "acctB"]);
-    let output = sandbox
-        .wrapper(&[])
-        .env("CLAUDE_CONFIG_DIR", sandbox.root.join("callers"))
-        .args(["claude", "update"])
-        .output()
-        .expect("run wrapper");
-    assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=callers\n"));
-    assert!(
-        sandbox.decision_log().is_empty(),
-        "{}",
-        sandbox.decision_log()
-    );
+    for (cli, home) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
+        let sandbox = Sandbox::for_cli("update", cli);
+        sandbox.write_config(&["acctA", "acctB"]);
+        let output = sandbox
+            .wrapper(&[])
+            .env(home, sandbox.root.join("callers"))
+            .args([cli, "update"])
+            .output()
+            .expect("run wrapper");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.starts_with("acct=callers\n"), "{cli}: {stdout}");
+        let log = sandbox.decision_log();
+        assert!(log.is_empty(), "{cli}: {log}");
+    }
 }
 
 #[test]
@@ -591,6 +639,35 @@ fn only_an_old_private_copy_no_run_holds_is_swept() {
     assert!(starting.exists(), "a starting run's copy was removed");
 }
 
+/// The shell limits how big a file can get, so the copy fails half-way as it does on a full disk.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_cannot_be_written_whole_is_removed() {
+    let (sandbox, callers) = routed_caller("settings-half-written");
+    let file = sandbox.root.join("bot-settings.json");
+    let settings = serde_json::json!({"env": {"PLACEHOLDER": "x".repeat(100_000)}});
+    std::fs::write(&file, settings.to_string()).expect("file");
+    let shell = [
+        "/bin/sh",
+        "-c",
+        r#"trap "" XFSZ; ulimit -f 8; exec "$0" "$@""#,
+    ];
+    let output = sandbox
+        .wrapper(&shell.map(Into::into))
+        .env("CLAUDE_CONFIG_DIR", &callers)
+        .stderr(std::process::Stdio::piped())
+        .arg("claude")
+        .arg("--settings")
+        .arg(&file)
+        .args(["-p", "hi"])
+        .output()
+        .expect("run wrapper");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(errors.contains("cannot write the merged"), "{errors}");
+    let mut left = std::fs::read_dir(sandbox.state.join("private")).expect("private");
+    assert!(left.next().is_none(), "a part of the copy is left");
+}
+
 /// The shell execs the wrapper under its own PID, so the leftover can carry the name the wrapper's copy will get.
 #[cfg(unix)]
 #[test]
@@ -668,4 +745,44 @@ fn starts_at_the_same_moment_spread_at_the_storm_threshold() {
         let picks = |name| log.matches(&format!(" pick account={name} ")).count();
         assert_eq!([picks("acctA"), picks("acctB")], expected, "{log}");
     }
+}
+
+#[test]
+fn preference_moves_only_a_cold_resume_and_expiry_restores_the_configured_pick() {
+    let sandbox = Sandbox::new("prefer-resume");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let config = std::fs::read_to_string(&sandbox.config).expect("config");
+    sandbox.write_raw_config(&format!(
+        "{config}strategy = 'fill-first'\nsticky_seconds = 60\n"
+    ));
+    let resume = || account_for(&sandbox, &["--resume", S1]);
+    assert_eq!(resume(), "acctA");
+    sandbox.prefer("acctB");
+    assert_eq!(resume(), "acctA");
+    let now = harness_switch::clock::now();
+    harness_switch::sessions::Sessions::new(&sandbox.state, "claude")
+        .bind(
+            S1,
+            &harness_switch::usage::AccountId::new("acctA"),
+            now - 60,
+        )
+        .expect("cold");
+    assert_eq!(resume(), "acctB");
+    std::fs::write(
+        sandbox.state.join("claude-preference.json"),
+        serde_json::json!({"account":"acctB","expires_at":now}).to_string(),
+    )
+    .expect("expire");
+    let output = sandbox
+        .wrapper(&[])
+        .args(["status", "claude", "--json"])
+        .output()
+        .expect("status");
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    let report = &doc["clis"][0];
+    assert_eq!(report["preference"]["skipped_reason"], "expired");
+    assert_eq!(report["preference"]["effective"], false);
+    assert_eq!(report["next"]["account"], "acctA");
+    assert_eq!(account_for(&sandbox, &[]), "acctA");
+    assert_eq!(resume(), "acctB");
 }

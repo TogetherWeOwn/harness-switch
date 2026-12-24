@@ -1,9 +1,10 @@
 //! The parts of child-process handling that differ between Unix and Windows.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 /// Exit code to report for a child that ended: its own code, or 128 plus the signal that killed it.
@@ -20,31 +21,95 @@ pub fn terminate(child: &mut Child) {
 /// child; `wait_for_room` waits a moment. Dropping it closes the child's stdin.
 pub use imp::Input;
 
-/// Runs `command` with no stdin and no stderr and returns its stdout, or `None` when it cannot start, fails to
-/// finish within `wait` (it is stopped then), or leaves its stdout open after it exits.
+#[derive(Default)]
+pub struct Output {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Runs `command` with no stdin and returns its stdout, or `None` when it cannot start, fails to finish within `wait` (it is
+/// stopped then), or leaves its stdout open after it exits.
 pub fn stdout_within(command: &mut Command, wait: Duration) -> Option<Vec<u8>> {
+    ask(command, "", wait, |_| true).map(|output| output.stdout)
+}
+
+/// As [`stdout_within`], with stderr too, for a command that gets `stdin`. That one can end when its stdin closes, before it
+/// has answered, so its stdin stays open until the output is `answered`. It is stopped then.
+pub fn ask(
+    command: &mut Command,
+    stdin: &str,
+    wait: Duration,
+    answered: impl Fn(&Output) -> bool,
+) -> Option<Output> {
+    const POLL: Duration = Duration::from_millis(20);
+    const DRAIN: Duration = Duration::from_secs(2);
+    let asks = !stdin.is_empty();
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if asks { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        let _ = tx.send(bytes);
-    });
-    let deadline = Instant::now() + wait;
-    while matches!(child.try_wait(), Ok(None)) {
-        if Instant::now() >= deadline {
-            terminate(&mut child);
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let mut input = child.stdin.take();
+    if let Some(input) = &mut input {
+        // A child that ended already has said why.
+        let _ = input.write_all(stdin.as_bytes());
     }
-    rx.recv_timeout(Duration::from_secs(2)).ok()
+    let (tx, pieces) = mpsc::channel();
+    read_into(child.stdout.take()?, tx.clone(), Piece::Stdout);
+    read_into(child.stderr.take()?, tx, Piece::Stderr);
+    let mut output = Output::default();
+    let mut stdout_open = true;
+    let mut exited = false;
+    let mut deadline = Instant::now() + wait;
+    loop {
+        match pieces.recv_timeout(POLL) {
+            Ok(Piece::Stdout(bytes)) if bytes.is_empty() => stdout_open = false,
+            Ok(Piece::Stdout(bytes)) => output.stdout.extend(bytes),
+            Ok(Piece::Stderr(bytes)) => output.stderr.extend(bytes),
+            Err(RecvTimeoutError::Timeout) => {}
+            // Both are closed.
+            Err(RecvTimeoutError::Disconnected) if exited => return Some(output),
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
+        }
+        if asks && answered(&output) {
+            drop(input);
+            terminate(&mut child);
+            return Some(output);
+        }
+        if !exited && !matches!(child.try_wait(), Ok(None)) {
+            exited = true;
+            deadline = Instant::now() + DRAIN;
+        }
+        if Instant::now() >= deadline {
+            if !exited {
+                terminate(&mut child);
+            }
+            return (exited && !stdout_open).then_some(output);
+        }
+    }
+}
+
+enum Piece {
+    /// Empty at its end.
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+}
+
+fn read_into(
+    mut pipe: impl Read + Send + 'static,
+    pieces: Sender<Piece>,
+    piece: fn(Vec<u8>) -> Piece,
+) {
+    std::thread::spawn(move || {
+        let mut buffer = [0; 8192];
+        loop {
+            let read = pipe.read(&mut buffer).unwrap_or(0);
+            if pieces.send(piece(buffer[..read].to_vec())).is_err() || read == 0 {
+                return;
+            }
+        }
+    });
 }
 
 /// Forwards termination signals to the process whose id is in `pid` (0 means none yet). The flag is true once one came.
@@ -52,6 +117,21 @@ pub fn stdout_within(command: &mut Command, wait: Duration) -> Option<Vec<u8>> {
 pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
     imp::forward_signals(pid)
 }
+
+/// Stands in for a CLI that the caller takes this process for: what ends one of the two ends the other the same way.
+/// `start` comes before the CLI, so a failure leaves the choice to run it some other way.
+pub use imp::StandIn;
+
+/// Ends this process by the signal that ended the CLI, or returns the exit code to use.
+pub fn end_as(cli: ExitStatus) -> i32 {
+    imp::end_as(cli)
+}
+
+/// The first argument of a start that is to become a CLI. Only `StandIn` starts one.
+#[cfg(unix)]
+pub const BECOME: &str = "__become";
+#[cfg(unix)]
+pub use imp::become_cli;
 
 /// Waits for a child that shares our terminal and returns its exit code. Ctrl-C already reaches the whole
 /// foreground group, so it only keeps this process alive; a termination signal is passed on.
@@ -61,18 +141,23 @@ pub fn wait_in_foreground(child: &mut Child) -> i32 {
 
 #[cfg(unix)]
 mod imp {
+    use std::ffi::OsString;
+    use std::fs::OpenOptions;
     use std::io::{self, Write};
-    use std::os::fd::AsFd;
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::{Child, ChildStdin, ExitStatus};
+    use std::os::fd::{AsFd, AsRawFd, RawFd};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::path::PathBuf;
+    use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
+    use nix::unistd::{Pid, close};
+
+    use super::BECOME;
 
     const GRACE: Duration = Duration::from_secs(3);
     const POLL: Duration = Duration::from_millis(20);
@@ -154,6 +239,86 @@ mod imp {
         child.wait().map_or(1, exit_code)
     }
 
+    /// Reads the CLI's pid, then a line that says the CLI has ended. Its input ends without that line when this process is
+    /// killed: SIGKILL leaves this process no time to act itself.
+    const WATCH: &str = r#"read -r pid && ! read -r ended && kill -9 "$pid""#;
+
+    pub struct StandIn {
+        watcher: Child,
+        line: ChildStdin,
+    }
+
+    impl StandIn {
+        pub fn start() -> io::Result<Self> {
+            // In a group of its own, so that a signal to the caller's group does not end it first.
+            let mut watcher = Command::new("/bin/sh")
+                .args(["-c", WATCH])
+                .env_clear()
+                .current_dir("/")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()?;
+            let line = watcher.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+            Ok(Self { watcher, line })
+        }
+
+        /// The start of `cli` through `become_cli`, so the watcher knows its pid before it runs. The caller sets its stdio.
+        pub fn command(&self, cli: Command) -> io::Result<Command> {
+            fcntl(&self.line, FcntlArg::F_SETFD(FdFlag::empty()))?;
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .arg0(env!("CARGO_PKG_NAME"))
+                .arg(BECOME)
+                .arg(self.line.as_raw_fd().to_string())
+                .arg(cli.get_program())
+                .args(cli.get_args());
+            for (name, value) in cli.get_envs() {
+                match value {
+                    Some(value) => command.env(name, value),
+                    None => command.env_remove(name),
+                };
+            }
+            Ok(command)
+        }
+
+        /// The CLI has ended, so there is nothing left to kill.
+        pub fn release(mut self) {
+            let _ = self.line.write_all(b"ended\n");
+            // A CLI that ended before it told its pid leaves the watcher waiting for one more line.
+            drop(self.line);
+            let _ = self.watcher.wait();
+        }
+    }
+
+    pub fn end_as(cli: ExitStatus) -> i32 {
+        if let Some(signal) = cli.signal() {
+            let _ = signal_hook::low_level::emulate_default_handler(signal);
+        }
+        exit_code(cli)
+    }
+
+    /// Tells the watcher at the other end of the inherited descriptor `line` this process's pid, then becomes the CLI.
+    pub fn become_cli(line: RawFd, cli: &[OsString]) -> i32 {
+        let told = OpenOptions::new()
+            .write(true)
+            .open(format!("/dev/fd/{line}"))
+            .and_then(|mut line| writeln!(line, "{}", std::process::id()))
+            .and_then(|()| Ok(close(line)?));
+        let error = match (told, cli) {
+            (Ok(()), [program, args @ ..]) => Command::new(program).args(args).exec(),
+            (Ok(()), []) => io::ErrorKind::InvalidInput.into(),
+            (Err(error), _) => error,
+        };
+        let program = cli.first().map(PathBuf::from).unwrap_or_default();
+        eprintln!(
+            "harness-switch: cannot start {}: {error}",
+            program.display()
+        );
+        127
+    }
+
     pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
         let came = Arc::new(AtomicBool::new(false));
         for signal in FORWARDED {
@@ -196,7 +361,7 @@ mod imp {
     use std::io::{self, Write};
     use std::os::windows::io::AsHandle;
     use std::path::PathBuf;
-    use std::process::{Child, ChildStdin, ExitStatus};
+    use std::process::{Child, ChildStdin, Command, ExitStatus};
     use std::sync::atomic::{AtomicBool, AtomicU32};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -337,9 +502,46 @@ mod imp {
         Arc::default()
     }
 
+    /// Windows cannot replace a process, so the caller never had the CLI's own, and ending it ends no CLI.
+    pub struct StandIn;
+
+    impl StandIn {
+        pub fn start() -> io::Result<Self> {
+            Ok(Self)
+        }
+
+        pub fn command(&self, cli: Command) -> io::Result<Command> {
+            Ok(cli)
+        }
+
+        pub fn release(self) {}
+    }
+
+    pub fn end_as(cli: ExitStatus) -> i32 {
+        exit_code(cli)
+    }
+
     /// Ctrl-C and Ctrl-Break reach every process on the console; the handler keeps this one alive for the child.
     pub fn wait_in_foreground(child: &mut Child) -> i32 {
         let _ = ctrlc::set_handler(|| {});
         child.wait().map_or(1, exit_code)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// As when a signal ends the CLI's process before it could tell the watcher its pid.
+    #[test]
+    fn a_stand_in_that_never_learned_a_pid_lets_go() {
+        let stand_in = StandIn::start().expect("watcher");
+        let (done, released) = mpsc::channel();
+        std::thread::spawn(move || {
+            stand_in.release();
+            let _ = done.send(());
+        });
+        let released = released.recv_timeout(Duration::from_secs(5));
+        released.expect("the watcher still waits");
     }
 }

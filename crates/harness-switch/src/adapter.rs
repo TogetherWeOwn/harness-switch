@@ -2,8 +2,11 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::config::Account;
+use crate::private::LaunchFile;
+use crate::proc::Output;
 use crate::rewrite::LazyView;
-use crate::usage::{UsageUpdate, Window};
+use crate::usage::{OpenWeek, UsageUpdate, Window};
 use crate::{antigravity, claude, codex};
 
 /// What one stdout line of a supervised CLI means to the switcher.
@@ -11,7 +14,15 @@ use crate::{antigravity, claude, codex};
 pub enum Signal {
     Pass,
     Usage(UsageUpdate),
+    /// An event can report weekly use without proving that the subscription has room.
+    ClaudeWeek(Option<OpenWeek>, UsageUpdate),
     Rejected(UsageUpdate),
+    /// Every window the account has now. One recorded earlier that is not among them is gone.
+    FullUsage {
+        update: UsageUpdate,
+        limited: bool,
+        confirmed_usable: bool,
+    },
     BillingSuspended {
         session: Option<String>,
         turn_end: bool,
@@ -33,6 +44,13 @@ pub enum Signal {
         session: Option<String>,
         request_id: Option<String>,
     },
+    /// The CLI has no sign-in, or one that its provider took back for good.
+    SignedOut {
+        session: Option<String>,
+    },
+    /// The CLI cannot sign in, which need not be the account's fault: it can be for want of a network, or of a key for another
+    /// provider.
+    Unauthenticated,
     SessionId(String),
     /// The answer to a host request.
     Response {
@@ -41,6 +59,8 @@ pub enum Signal {
         session: Option<String>,
         /// Whether the CLI refused the request.
         refused: bool,
+        /// Whether it did so because it cannot sign in, as in [`Signal::Unauthenticated`].
+        unauthenticated: bool,
         /// Whether it says how a turn ended, as only the answer to a prompt does.
         ends_turn: bool,
         /// The MCP servers the CLI would not take, though it took the request.
@@ -180,12 +200,13 @@ impl Replay {
 pub struct Switching {
     /// Whether this start can move to another account. One that cannot is observed instead.
     pub moves: fn(&[OsString]) -> bool,
-    pub session_id_arg: fn(&[OsString]) -> Option<String>,
     /// Whether a start continues an earlier conversation, with or without naming its session id.
     pub continues: fn(&[OsString]) -> bool,
     /// Whether a start runs on a copy of the session it names, so only the CLI's own lines name the one that runs.
     pub forks: fn(&[OsString]) -> bool,
     pub resume_args: fn(&[OsString], &str) -> Vec<OsString>,
+    /// The files a start's arguments name that the host may remove or replace once the CLI has read them.
+    pub launch_files: fn(&[OsString]) -> Vec<LaunchFile>,
     /// Whether the host drives this start with requests on stdin. If not, its work is in its arguments, which the next child
     /// would run again, and stdin is data.
     pub driven: fn(&[OsString]) -> bool,
@@ -221,10 +242,37 @@ pub const UNANSWERED: &str = "harness-switch: the CLI stopped before it answered
 pub const UNSENT: &str =
     "harness-switch: the CLI stopped before it got this request, so this request did not run.";
 
+/// A run of the CLI that asks about an account and starts no session there.
+pub struct Check {
+    pub args: &'static [&'static str],
+    /// What the CLI reads. It gets no more until it has answered, and an empty text means no stdin.
+    pub stdin: &'static str,
+    /// Whether its stdout reports usage, for a CLI whose sessions do not. Such a check runs on every account, any other only
+    /// on one that is signed out or in doubt.
+    pub reports_usage: bool,
+    /// `None` until the output has the answer.
+    pub sign_in: fn(&Output) -> Option<SignIn>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignIn {
+    Works,
+    Gone,
+    /// The CLI cannot tell, as without a network.
+    Unknown,
+}
+
+/// Tells a prompt from the other lines the host sends on stdin.
+pub type IsPrompt = fn(&[u8]) -> bool;
+
 /// How a CLI is pointed at an account home.
 pub enum HomeVia {
-    /// The CLI reads its home from this environment variable.
-    Env(&'static str),
+    /// The CLI reads its home from this environment variable, and its config from the same home. For an added account the
+    /// function turns off what would send the account's sign-in elsewhere, or says why it cannot.
+    Env(
+        &'static str,
+        fn(&mut Command, &Path, &[OsString]) -> Result<(), String>,
+    ),
     /// The CLI has no such variable: this adds the caller's arguments with whatever arguments and environment pick
     /// the home, or says why it cannot.
     Custom(fn(&mut Command, &Path, &[OsString]) -> Result<(), String>),
@@ -253,17 +301,29 @@ pub struct Adapter {
     pub account_free: fn(&[OsString]) -> bool,
     /// Whether this invocation's stdout is a JSON-lines stream that `classify` can read.
     pub supervise: fn(&[OsString]) -> bool,
+    /// The id of the session a start goes on with, when its arguments name one.
+    pub session_id_arg: fn(&[OsString]) -> Option<String>,
+    /// How to see the prompts of a supervised start on its stdin. `None` when they are not there or cannot be told: then
+    /// the start counts as one itself.
+    pub prompts: fn(&[OsString]) -> Option<IsPrompt>,
     pub classify: fn(&[u8]) -> Signal,
     /// Fills a stdout line's usage numbers and reset times with the pool's, keeping the CLI's own shape. `None` keeps
     /// the line as it is.
     pub rewrite: fn(&[u8], &LazyView) -> Option<Vec<u8>>,
     /// `None` means the CLI only picks its account at launch: its stream is observed, never switched.
     pub switching: Option<Switching>,
-    /// The CLI's own usage command, for a CLI whose sessions do not report usage. Its output goes through `classify`.
-    pub usage_args: Option<&'static [&'static str]>,
+    pub check: Check,
 }
 
 impl Adapter {
+    /// Whether a new session needs room in the week too, because it cannot move when that runs out. Claude Code's never do,
+    /// not even its `-p` text runs, which cannot move either.
+    pub fn needs_week_room(&self, args: &[OsString]) -> bool {
+        self.switching
+            .as_ref()
+            .is_none_or(|switching| !(switching.driven)(args))
+    }
+
     /// The caller's own home: the home variable when it is set, else the built-in one.
     pub fn default_home(&self) -> Option<PathBuf> {
         self.home_env
@@ -273,11 +333,11 @@ impl Adapter {
             .or_else(self.builtin_home)
     }
 
-    /// `binary args` on the account at `home`, with inherited route overrides dropped.
+    /// `binary args` on `account`, with inherited route overrides dropped.
     pub fn command(
         &self,
         binary: &Path,
-        home: &Path,
+        account: &Account,
         args: &[OsString],
     ) -> Result<Command, String> {
         let mut command = Command::new(binary);
@@ -285,10 +345,14 @@ impl Adapter {
             command.env_remove(name);
         }
         match self.home {
-            HomeVia::Env(name) => {
-                command.env(name, home).args(args);
+            HomeVia::Env(name, turn_routes_off) => {
+                command.env(name, &account.home);
+                if account.is_added(self) {
+                    turn_routes_off(&mut command, &account.home, args)?;
+                }
+                command.args(args);
             }
-            HomeVia::Custom(point) => point(&mut command, home, args)?,
+            HomeVia::Custom(point) => point(&mut command, &account.home, args)?,
         }
         Ok(command)
     }

@@ -1,11 +1,13 @@
 use std::ffi::OsString;
+use std::path::Path;
 
 use crate::adapter::{self, ADAPTERS, Adapter};
 use crate::cli::{self, Command};
 use crate::config::{self, CliSetup, Config};
 use crate::paths::Paths;
 use crate::sessions::Sessions;
-use crate::store::Store;
+use crate::status::{AccountReport, Report};
+use crate::store::{Preference, Store};
 use crate::usage::AccountId;
 use crate::{accounts, clock, help, launch, refresh, status};
 
@@ -54,6 +56,28 @@ fn way_back(cli: &str, name: &str, by_user: bool, by_provider: bool) -> String {
         (true, false) => format!("to use it again, {enable}"),
         (false, _) => restore,
     }
+}
+
+/// One line per account in use whose sign-in is gone, with the command that signs it in.
+fn sign_in_steps(paths: &Paths, adapter: &Adapter, report: &Report) -> String {
+    let gone = report.accounts.iter().filter(|account| {
+        account.signed_out_since.is_some() && !account.disabled && account.disabled_since.is_none()
+    });
+    let step = |account: &AccountReport| {
+        let name = &account.account;
+        let managed = paths.accounts_root(adapter.name).join(name);
+        if Path::new(&account.home) == managed {
+            let cli = adapter.name;
+            return format!("account {name}: run `harness-switch account add {cli} {name}`\n");
+        }
+        let login = [&[adapter.program], adapter.login_args].concat().join(" ");
+        format!(
+            "account {name}: run `{login}` with the home {}\n",
+            account.home
+        )
+    };
+    gone.map(|account| format!("signed out, {}", step(account)))
+        .collect()
 }
 
 fn check_sign_in(adapter: &Adapter, paths: &Paths, config: &Config, name: &str) {
@@ -186,6 +210,13 @@ fn restore(cli: &str, name: &str) -> Result<i32, i32> {
 }
 
 pub fn run(argv: &[OsString]) -> i32 {
+    #[cfg(unix)]
+    if let [_, first, line, cli @ ..] = argv
+        && first == crate::proc::BECOME
+        && let Some(line) = line.to_str().and_then(|line| line.parse().ok())
+    {
+        return crate::proc::become_cli(line, cli);
+    }
     match cli::parse(argv) {
         Ok(command) => dispatch(command).unwrap_or_else(|code| code),
         Err(message) => fail(message, 2),
@@ -194,6 +225,16 @@ pub fn run(argv: &[OsString]) -> i32 {
 
 fn dispatch(command: Command) -> Result<i32, i32> {
     match command {
+        Command::CheckClaudeWeek => {
+            let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
+            let resolve = || setup_for(&crate::claude::ADAPTER, &paths, &load_config(&paths)?);
+            let setup = resolve()?;
+            crate::claude::check_week::run(&setup, &paths.state_dir, || {
+                resolve().is_ok_and(|current| current == setup)
+            })
+            .map_err(|error| fail(error, 1))?;
+            Ok(0)
+        }
         Command::Run { cli, args } => {
             let adapter = adapter_named(&cli)?;
             let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
@@ -245,9 +286,11 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             if json {
                 print!("{}", status::json(&reports));
             } else {
-                reports
-                    .iter()
-                    .for_each(|report| print!("{}", status::table(report)));
+                for report in &reports {
+                    let adapter = adapter_named(report.cli)?;
+                    let steps = sign_in_steps(&paths, adapter, report);
+                    print!("{}{steps}", status::table(report));
+                }
             }
             Ok(code)
         }
@@ -257,17 +300,55 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let config = load_config(&paths)?;
             let binary = config::binary(adapter, config.get(adapter.name));
             let code = accounts::add(adapter, &paths, &binary, &name).map_err(|e| fail(e, 1))?;
-            if adapter.usage_args.is_some() {
-                // Whatever the login's exit code: `agy` left with Ctrl-C may still have signed in.
-                let store = Store::new(&paths.state_dir, adapter.name);
-                if let Err(error) = store.expire(&AccountId::new(name.as_str())) {
+            let store = Store::new(&paths.state_dir, adapter.name);
+            let id = AccountId::new(name.as_str());
+            let checked = adapter.check.reports_usage;
+            if checked || store.load(&id).signed_out_at.is_some() {
+                // `agy` left with Ctrl-C may still have signed in, so the next start checks after any exit code.
+                let recorded = match code {
+                    0 => store.sign_in(&id, clock::now()),
+                    _ => store.expire(&id),
+                };
+                if let Err(error) = recorded {
                     eprintln!("harness-switch: cannot record the sign-in: {error}");
                 }
-                if code == 0 {
-                    check_sign_in(adapter, &paths, &config, &name);
-                }
+            }
+            if checked && code == 0 {
+                check_sign_in(adapter, &paths, &config, &name);
             }
             Ok(code)
+        }
+        Command::AccountPrefer {
+            cli,
+            name,
+            expires_at,
+        } => {
+            let adapter = adapter_named(&cli)?;
+            let (_, store, account) = pool_account(adapter, &name)?;
+            if expires_at.is_some_and(|until| until <= clock::now()) {
+                return Err(fail("--until must be in the future", 2));
+            }
+            store
+                .prefer(&Preference {
+                    account,
+                    expires_at,
+                })
+                .map_err(|e| fail(format!("cannot save preference: {e}"), 1))?;
+            let until = expires_at.map_or_else(|| "cleared".to_owned(), clock::rfc3339);
+            eprintln!(
+                "harness-switch: {} prefers {name} until {until}",
+                adapter.name
+            );
+            Ok(0)
+        }
+        Command::AccountUnprefer { cli } => {
+            let adapter = adapter_named(&cli)?;
+            let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
+            Store::new(&paths.state_dir, adapter.name)
+                .unprefer()
+                .map_err(|e| fail(format!("cannot clear preference: {e}"), 1))?;
+            eprintln!("harness-switch: {} has no preferred account", adapter.name);
+            Ok(0)
         }
         Command::AccountRestore { cli, name } => restore(&cli, &name),
         Command::AccountList { cli } => {

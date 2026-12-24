@@ -627,10 +627,7 @@ fn a_blocked_account_shows_its_cooldown_and_a_rolled_over_window_shows_nothing()
         UsageUpdate {
             windows: [(
                 "five_hour".to_owned(),
-                Window {
-                    used: 1.0,
-                    resets_at: 1_796_689_800 + 600,
-                },
+                Window::new(1.0, 1_796_689_800 + 600),
             )]
             .into(),
             blocked_until: Some(1_796_689_800 + 600),
@@ -877,14 +874,7 @@ fn api_call_answers_a_codex_usage_read_from_the_recorded_primary_window() {
         .update(
             &AccountId::new("carol@example.com"),
             UsageUpdate {
-                windows: [(
-                    "primary".to_owned(),
-                    Window {
-                        used: 0.73,
-                        resets_at: 1_796_693_400,
-                    },
-                )]
-                .into(),
+                windows: [("primary".to_owned(), Window::new(0.73, 1_796_693_400))].into(),
                 blocked_until: None,
             },
             1_796_689_800 - 2,
@@ -910,14 +900,7 @@ fn api_call_reports_a_window_that_has_reset_as_unused() {
     world.record(
         "alice@example.com",
         UsageUpdate {
-            windows: [(
-                "five_hour".to_owned(),
-                Window {
-                    used: 0.9,
-                    resets_at: 1_796_689_800,
-                },
-            )]
-            .into(),
+            windows: [("five_hour".to_owned(), Window::new(0.9, 1_796_689_800))].into(),
             blocked_until: None,
         },
         1_796_689_800 - 5,

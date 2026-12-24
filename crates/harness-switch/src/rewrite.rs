@@ -13,6 +13,8 @@ use crate::usage::{Pool, Usage};
 pub struct View {
     pub pool: Pool,
     pub own: Usage,
+    /// Whether that account is the only one and signs in from the caller's own home, as the CLI does without the wrapper.
+    pub alone: bool,
     /// The model the session works with, when known.
     pub model: Option<String>,
     pub now: i64,

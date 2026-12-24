@@ -1,11 +1,12 @@
 //! Which account a session should start on. Pure: no I/O.
 //!
-//! Every strategy first leaves out accounts that are blocked, disabled, cordoned or already tried, then orders the rest
-//! by `priority` (lowest first), by whether the account's short window still has room for a new session, by whether a
-//! burst of sessions just started there, and only then by the strategy's own key.
+//! Every strategy first leaves out accounts that are blocked, disabled, signed out, cordoned or already tried, then orders the
+//! rest by `priority` (lowest first), by whether the account still has room for a new session, by whether a burst of
+//! sessions just started there, and only then by the strategy's own key.
 
 use serde::{Deserialize, Serialize};
 
+use crate::store::Preference;
 use crate::usage::{AccountId, Usage, Window};
 
 /// How a new session chooses among usable accounts of the same priority.
@@ -38,6 +39,8 @@ pub struct Rules {
     pub strategy: Strategy,
     /// A new session avoids an account whose short window is used this much or more, unless every account is.
     pub new_session_max_used: f64,
+    /// The weekly windows count for `new_session_max_used` too.
+    pub needs_week_room: bool,
     /// After this many sessions start on one account within a minute, the next ones prefer another account
     /// of the same priority. 0 turns this off.
     pub storm_starts_per_minute: u32,
@@ -49,6 +52,7 @@ impl Default for Rules {
         Self {
             strategy: Strategy::DrainSoonest,
             new_session_max_used: 0.95,
+            needs_week_room: false,
             storm_starts_per_minute: 4,
             prime_idle_windows: true,
         }
@@ -67,12 +71,35 @@ pub struct Candidate<'a> {
     pub recent_starts: u32,
 }
 
+impl Candidate<'_> {
+    fn at_threshold(&self, rules: &Rules, model: Option<&str>, now: i64) -> bool {
+        used_against_new_session_max(self.usage, rules, model, now) >= rules.new_session_max_used
+    }
+
+    fn busy(&self, rules: &Rules) -> bool {
+        rules.storm_starts_per_minute > 0 && self.recent_starts >= rules.storm_starts_per_minute
+    }
+}
+
 /// Model families that have their own weekly bucket, as in `seven_day_opus`.
 const MODEL_FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 
-/// Whether a window name is a weekly one: Claude's `seven_day*`, Codex's `secondary`.
-pub fn is_weekly(name: &str) -> bool {
-    name.starts_with("seven_day") || name == "secondary"
+const DAY_MINUTES: i64 = 24 * 60;
+
+/// What kind of window this is, in the names Claude Code uses. Codex's `primary` and `secondary` say only where a window
+/// stands in its answer: `primary` is 5 hours, 7 days or 30 days long, depending on the plan. So its length decides.
+pub fn kind(name: &str, minutes: Option<i64>) -> &str {
+    match minutes {
+        None => name,
+        Some(minutes) if minutes <= DAY_MINUTES => "five_hour",
+        Some(minutes) if minutes <= 14 * DAY_MINUTES => "seven_day",
+        Some(_) => "thirty_day",
+    }
+}
+
+/// Whether a kind of window is a weekly one. Thirty days count too, so they set the deadline as a week does.
+fn is_weekly(kind: &str) -> bool {
+    kind.starts_with("seven_day") || kind == "thirty_day"
 }
 
 /// The model family a window limits on its own, as `opus` for `seven_day_opus`.
@@ -96,15 +123,18 @@ fn live<'u>(
     usage
         .windows
         .iter()
-        .filter(move |(name, window)| window.resets_at > now && limits(name, model))
-        .map(|(name, window)| (name.as_str(), window))
+        .map(|(name, window)| (kind(name, window.minutes), window))
+        .filter(move |(kind, window)| window.resets_at > now && limits(kind, model))
 }
 
 fn is_out(usage: &Usage, now: i64) -> bool {
-    usage.disabled() || usage.blocked_until.is_some_and(|until| until > now)
+    usage.disabled()
+        || usage.signed_out_at.is_some()
+        || usage.blocked_until.is_some_and(|until| until > now)
 }
 
-/// Remaining fraction of the tightest window that limits `model`, or `None` while the account is blocked or disabled.
+/// Remaining fraction of the tightest window that limits `model`, or `None` while the account is blocked, disabled or
+/// signed out.
 pub fn headroom(usage: &Usage, model: Option<&str>, now: i64) -> Option<f64> {
     if is_out(usage, now) {
         return None;
@@ -115,9 +145,14 @@ pub fn headroom(usage: &Usage, model: Option<&str>, now: i64) -> Option<f64> {
     Some(1.0 - used)
 }
 
-fn short_used(usage: &Usage, model: Option<&str>, now: i64) -> f64 {
+fn used_against_new_session_max(
+    usage: &Usage,
+    rules: &Rules,
+    model: Option<&str>,
+    now: i64,
+) -> f64 {
     live(usage, model, now)
-        .filter(|(name, _)| !is_weekly(name))
+        .filter(|(name, _)| rules.needs_week_room || !is_weekly(name))
         .map(|(_, window)| window.used.clamp(0.0, 1.0))
         .fold(0.0, f64::max)
 }
@@ -194,7 +229,8 @@ pub fn free_at(usage: &Usage, model: Option<&str>, now: i64) -> Option<i64> {
     block.max(full)
 }
 
-/// When no account a new session may use has room: the one that frees up first, and when. Ties go by config order.
+/// When no account a new session may use has room: the one that frees up first, and when. Ties go by config order. A
+/// signed-out one comes last, so its CLI's own error shows only when no account is signed in.
 pub fn soonest_free(
     cands: &[Candidate<'_>],
     model: Option<&str>,
@@ -205,11 +241,11 @@ pub fn soonest_free(
         .enumerate()
         .filter(|(_, cand)| takes_new_sessions(cand, now))
         .map(|(index, cand)| (index, free_at(cand.usage, model, now).unwrap_or(now)))
-        .min_by_key(|&(index, at)| (at, index))
+        .min_by_key(|&(index, at)| (cands[index].usage.signed_out_at.is_some(), at, index))
 }
 
-/// Indices of the accounts a new session may start on, best first. Blocked, disabled, cordoned and ended accounts are
-/// left out.
+/// Indices of the accounts a new session may start on, best first. Blocked, disabled, signed-out, cordoned and ended
+/// accounts are left out.
 pub fn order(cands: &[Candidate<'_>], rules: &Rules, model: Option<&str>, now: i64) -> Vec<usize> {
     let mut ranked: Vec<(usize, f64)> = cands
         .iter()
@@ -218,19 +254,18 @@ pub fn order(cands: &[Candidate<'_>], rules: &Rules, model: Option<&str>, now: i
         .filter_map(|(index, cand)| Some((index, headroom(cand.usage, model, now)?)))
         .filter(|&(_, room)| room > 0.0)
         .collect();
-    let storm = rules.storm_starts_per_minute;
     ranked.sort_by(|&(a, room_a), &(b, room_b)| {
         let (ca, cb) = (&cands[a], &cands[b]);
-        let full =
-            |cand: &Candidate<'_>| short_used(cand.usage, model, now) >= rules.new_session_max_used;
-        let busy = |cand: &Candidate<'_>| storm > 0 && cand.recent_starts >= storm;
         let due = |cand: &Candidate<'_>| {
             deadline(cand.usage, model, cand.ends_at, now).unwrap_or(i64::MAX)
         };
         ca.priority
             .cmp(&cb.priority)
-            .then(full(ca).cmp(&full(cb)))
-            .then(busy(ca).cmp(&busy(cb)))
+            .then(
+                ca.at_threshold(rules, model, now)
+                    .cmp(&cb.at_threshold(rules, model, now)),
+            )
+            .then(ca.busy(rules).cmp(&cb.busy(rules)))
             .then_with(|| match rules.strategy {
                 Strategy::DrainSoonest => due(ca).cmp(&due(cb)).then(room_b.total_cmp(&room_a)),
                 Strategy::MostHeadroom => room_b.total_cmp(&room_a),
@@ -281,7 +316,7 @@ pub fn short_window(usage: &Usage, now: i64) -> ShortWindow {
     let last_reset = usage
         .windows
         .iter()
-        .filter(|(name, _)| !is_weekly(name))
+        .filter(|(name, window)| !is_weekly(kind(name, window.minutes)))
         .map(|(_, window)| window.resets_at)
         .max();
     match last_reset {
@@ -293,17 +328,16 @@ pub fn short_window(usage: &Usage, now: i64) -> ShortWindow {
 
 pub const PRIME_MAX_WEEKLY_USED: f64 = 0.9;
 
-pub fn prime(
+fn prime(
     cands: &[Candidate<'_>],
-    rules: &Rules,
+    ranked: &[usize],
     model: Option<&str>,
     now: i64,
     recently_primed: &[AccountId],
 ) -> Option<usize> {
-    let ranked = order(cands, rules, model, now);
     let best = *ranked.first()?;
     let top = cands[best].priority;
-    let index = ranked.into_iter().find(|&index| {
+    let index = ranked.iter().copied().find(|&index| {
         let cand = &cands[index];
         cand.priority == top
             && !recently_primed.contains(cand.id)
@@ -313,6 +347,109 @@ pub fn prime(
                 .all(|(_, window)| window.used < PRIME_MAX_WEEKLY_USED)
     })?;
     (index != best).then_some(index)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NextReason {
+    Rank,
+    Prime,
+    Preference,
+    Fallback,
+}
+
+pub struct Selection {
+    pub order: Vec<usize>,
+    pub next: Option<(usize, NextReason)>,
+    pub skipped: Option<&'static str>,
+}
+
+fn preferred(
+    preference: &Preference,
+    cands: &[Candidate<'_>],
+    ranked: &[usize],
+    rules: &Rules,
+    model: Option<&str>,
+    now: i64,
+) -> Result<usize, &'static str> {
+    let index = cands
+        .iter()
+        .position(|c| *c.id == preference.account)
+        .ok_or("not in pool")?;
+    let cand = &cands[index];
+    if let Some(closed) = closed(cand, now) {
+        return Err(closed.reason());
+    }
+    if cand.usage.signed_out_at.is_some() {
+        return Err("signed out");
+    }
+    if cand.usage.blocked_until.is_some_and(|until| until > now) {
+        return Err("blocked");
+    }
+    if !ranked.contains(&index) {
+        return Err("usage limit reached");
+    }
+    if cand.at_threshold(rules, model, now)
+        && ranked
+            .iter()
+            .any(|&i| !cands[i].at_threshold(rules, model, now))
+    {
+        return Err("new_session_max_used");
+    }
+    if cand.busy(rules) && ranked.iter().any(|&i| !cands[i].busy(rules)) {
+        return Err("storm_starts_per_minute");
+    }
+    Ok(index)
+}
+
+pub fn select(
+    cands: &[Candidate<'_>],
+    rules: &Rules,
+    model: Option<&str>,
+    now: i64,
+    preference: Option<&Preference>,
+    primes: Option<&crate::sessions::Primes>,
+) -> Selection {
+    let order = order(cands, rules, model, now);
+    let active = preference.filter(|pref| pref.expires_at.is_none_or(|until| until > now));
+    let skipped = match active {
+        Some(pref) => match preferred(pref, cands, &order, rules, model, now) {
+            Ok(index) => {
+                return Selection {
+                    order,
+                    next: Some((index, NextReason::Preference)),
+                    skipped: None,
+                };
+            }
+            Err(reason) => Some(reason),
+        },
+        None => preference.map(|_| "expired"),
+    };
+    let alternatives = active.map(|pref| {
+        order
+            .iter()
+            .copied()
+            .filter(|&i| *cands[i].id != pref.account)
+            .collect::<Vec<_>>()
+    });
+    let ranked = alternatives.as_deref().unwrap_or(&order);
+    let prime = primes
+        .filter(|p| rules.prime_idle_windows && p.slot_free)
+        .and_then(|p| {
+            let recent: Vec<_> = p.accounts.keys().cloned().collect();
+            prime(cands, ranked, model, now, &recent)
+        });
+    let next = prime
+        .map(|index| (index, NextReason::Prime))
+        .or_else(|| ranked.first().map(|&index| (index, NextReason::Rank)))
+        .or_else(|| {
+            soonest_free(cands, model, now).map(|(index, _)| (index, NextReason::Fallback))
+        });
+    Selection {
+        order,
+        next,
+        skipped,
+    }
 }
 
 #[cfg(test)]
@@ -331,7 +468,7 @@ mod tests {
         Usage {
             windows: windows
                 .iter()
-                .map(|&(name, used, resets_at)| (name.to_owned(), Window { used, resets_at }))
+                .map(|&(name, used, resets_at)| (name.to_owned(), Window::new(used, resets_at)))
                 .collect(),
             blocked_until,
             ..Usage::default()
@@ -360,6 +497,80 @@ mod tests {
                     recent_starts: 0,
                 })
                 .collect()
+        }
+    }
+
+    #[test]
+    fn preference_respects_model_windows_and_weekly_room() {
+        let pref = Preference {
+            account: AccountId::new("b"),
+            expires_at: None,
+        };
+        let pool = Pool::new(vec![
+            ("a", Usage::default()),
+            (
+                "b",
+                usage(
+                    &[
+                        ("seven_day_opus", 1.0, NOW + DAY),
+                        ("seven_day", 0.96, NOW + DAY),
+                    ],
+                    None,
+                ),
+            ),
+        ]);
+        let next = |model, needs_week_room| {
+            let rules = Rules {
+                needs_week_room,
+                ..Rules::default()
+            };
+            select(&pool.cands(), &rules, model, NOW, Some(&pref), None).next
+        };
+        assert_eq!(next(Some("opus"), false), Some((0, NextReason::Rank)));
+        assert_eq!(next(None, false), Some((0, NextReason::Rank)));
+        assert_eq!(
+            next(Some("sonnet"), false),
+            Some((1, NextReason::Preference))
+        );
+        assert_eq!(next(Some("sonnet"), true), Some((0, NextReason::Rank)));
+    }
+
+    #[test]
+    fn preference_has_no_exception_to_hard_limits_even_when_everyone_is_busy() {
+        let pref = Preference {
+            account: AccountId::new("b"),
+            expires_at: None,
+        };
+        let near = usage(&[("five_hour", 0.99, NOW + DAY)], None);
+        let mut pool = Pool::new(vec![("a", near.clone()), ("b", near)]);
+        let rules = Rules::default();
+        let pick = |pool: &Pool, cordon, ends_at| {
+            let mut cands = pool.cands();
+            for c in &mut cands {
+                c.recent_starts = rules.storm_starts_per_minute;
+            }
+            cands[1].cordon = cordon;
+            cands[1].ends_at = ends_at;
+            select(&cands, &rules, None, NOW, Some(&pref), None).next
+        };
+        let fallback = Some((0, NextReason::Rank));
+        assert_eq!(pick(&pool, false, None), Some((1, NextReason::Preference)));
+        assert_eq!(pick(&pool, true, None), fallback);
+        assert_eq!(pick(&pool, false, Some(NOW)), fallback);
+        for unavailable in [
+            Usage {
+                disabled_at: Some(NOW),
+                ..Usage::default()
+            },
+            Usage {
+                signed_out_at: Some(NOW),
+                ..Usage::default()
+            },
+            usage(&[], Some(NOW + 1)),
+            usage(&[("seven_day", 1.0, NOW + DAY)], None),
+        ] {
+            pool.usages[1] = unavailable;
+            assert_eq!(pick(&pool, false, None), fallback);
         }
     }
 
@@ -539,6 +750,20 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_window_is_what_its_length_says() {
+        for (minutes, expected) in [
+            (Some(300), "five_hour"),
+            (Some(1_440), "five_hour"),
+            (Some(10_079), "seven_day"),
+            (Some(10_080), "seven_day"),
+            (Some(43_200), "thirty_day"),
+            (None, "primary"),
+        ] {
+            assert_eq!(kind("primary", minutes), expected, "{minutes:?}");
+        }
+    }
+
+    #[test]
     fn excluded_accounts_are_skipped_and_full_ones_cannot_continue() {
         let pool = spread();
         let cands = pool.cands();
@@ -704,7 +929,14 @@ mod tests {
 
     fn primed(cands: &[Candidate<'_>], recent: &[&str]) -> Option<String> {
         let recent: Vec<_> = recent.iter().map(|name| AccountId::new(*name)).collect();
-        prime(cands, &Rules::default(), None, NOW, &recent).map(|index| cands[index].id.to_string())
+        prime(
+            cands,
+            &order(cands, &Rules::default(), None, NOW),
+            None,
+            NOW,
+            &recent,
+        )
+        .map(|index| cands[index].id.to_string())
     }
 
     #[test]
@@ -722,13 +954,9 @@ mod tests {
         let mut pool = priming_pool();
         pool.usages[2].blocked_until = Some(NOW + 60);
         assert_eq!(primed(&pool.cands(), &[]).as_deref(), Some("spare"));
-        pool.usages[1].windows.insert(
-            "seven_day".to_owned(),
-            Window {
-                used: 0.9,
-                resets_at: NOW + 6 * DAY,
-            },
-        );
+        pool.usages[1]
+            .windows
+            .insert("seven_day".to_owned(), Window::new(0.9, NOW + 6 * DAY));
         assert_eq!(
             primed(&pool.cands(), &[]),
             None,

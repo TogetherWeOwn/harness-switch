@@ -2,10 +2,16 @@
 //!
 //! One JSON file per account holds a serialized [`Usage`]:
 //! `{"windows":{"five_hour":{"used":0.4,"resets_at":1796706000}},"blocked_until":null,"updated_at":1796700000}`.
-//! `used` is 0..=1, every time is unix seconds. Missing fields read as empty. An account its provider disabled also has
-//! `"disabled_at":<when it was seen>`, which only `harness-switch account restore` clears. An account the user took out
-//! of rotation has `"disabled_by_user":true`, which only `harness-switch account enable` clears. No reading or reset
-//! clears either.
+//! `used` is 0..=1, every time is unix seconds. Missing fields read as empty. A window whose CLI reports its length also
+//! has `"minutes"`; [`Usage::with_codex_lengths`] adds it to Codex records from before it was kept. An account its
+//! provider disabled also has `"disabled_at":<when it was seen>`, which only `harness-switch account restore` clears. An
+//! account the user took out of rotation has `"disabled_by_user":true`, which only `harness-switch account enable`
+//! clears. No reading or reset clears either. An account whose sign-in is gone has `"signed_out_at":<when it was seen>`,
+//! which a reading, a check that finds it signed in and `harness-switch account add` clear. `"doubted_at"` is when a
+//! session last failed without saying whether the sign-in is gone. It only limits how often that leads to a check.
+//! An account whose plan has ended or whose payment is past due has
+//! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports a usage window or a limit's
+//! reset time.
 
 use std::collections::BTreeMap;
 
@@ -32,10 +38,26 @@ impl std::fmt::Display for AccountId {
     }
 }
 
+const WEEK_MINUTES: i64 = 7 * 24 * 60;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Window {
     pub used: f64,
     pub resets_at: i64,
+    /// The window's length, from a CLI that reports it. [`rank::kind`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<i64>,
+}
+
+impl Window {
+    /// A window whose name says how long it is.
+    pub fn new(used: f64, resets_at: i64) -> Self {
+        Self {
+            used,
+            resets_at,
+            minutes: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -44,7 +66,15 @@ pub struct Usage {
     pub windows: BTreeMap<String, Window>,
     pub blocked_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub weekly_blocked_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signed_out_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doubted_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unpaid: Option<Unpaid>,
     /// 0 when no reading or check has come in since the account was last signed in.
     pub updated_at: i64,
     /// Set by `account disable`, cleared only by `account enable`. No session starts or resumes here meanwhile.
@@ -52,10 +82,63 @@ pub struct Usage {
     pub disabled_by_user: bool,
 }
 
+/// The wait of an account whose plan has ended or whose payment is past due. Nothing says when it is paid for, so after the
+/// wait one start tests it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unpaid {
+    /// In seconds.
+    pub wait: i64,
+    pub until: i64,
+}
+
+const FIRST_WAIT: i64 = 3600;
+/// Also how long an account can stay unused after it is paid for.
+const LONGEST_WAIT: i64 = 4 * 3600;
+/// How long a start that tests an unpaid account keeps the others away. Claude Code reports usage with its first answer.
+pub const TEST_SECONDS: i64 = 120;
+
+impl Unpaid {
+    /// The wait after one more failure, twice the last one. A failure during a wait is another session's, not a new test.
+    pub fn again(last: Option<Self>, now: i64) -> Self {
+        let wait = match last {
+            Some(last) if now < last.until => return last,
+            Some(last) => (2 * last.wait).min(LONGEST_WAIT),
+            None => FIRST_WAIT,
+        };
+        Self {
+            wait,
+            until: now + wait,
+        }
+    }
+}
+
 impl Usage {
+    /// Fills in the length of the Codex windows in a record from before lengths were kept. Codex reported either 5 hours
+    /// and a week, or later one window alone. That one is a week when, at the last reading, it had more time left than
+    /// 5 hours; the sixth hour allows for clocks that disagree. The next reading brings the real length.
+    #[must_use]
+    pub fn with_codex_lengths(mut self) -> Self {
+        let alone = !self.windows.contains_key("secondary");
+        for (name, window) in &mut self.windows {
+            let left = window.resets_at - self.updated_at;
+            window.minutes = window.minutes.or(match name.as_str() {
+                "secondary" => Some(WEEK_MINUTES),
+                "primary" if alone && left > 6 * 3600 => Some(WEEK_MINUTES),
+                "primary" => Some(5 * 60),
+                _ => None,
+            });
+        }
+        self
+    }
+
     /// Disabled by its provider or by the user: nothing starts or resumes here, and it is no part of the pool.
     pub fn disabled(&self) -> bool {
         self.disabled_at.is_some() || self.disabled_by_user
+    }
+
+    /// A session failed without saying whether the sign-in is gone, and no reading or check has come in since.
+    pub fn in_doubt(&self) -> bool {
+        self.doubted_at.is_some() && self.updated_at == 0
     }
 }
 
@@ -65,15 +148,173 @@ pub struct UsageUpdate {
     pub blocked_until: Option<i64>,
 }
 
+impl UsageUpdate {
+    /// Claude Code reports a window, and when a limit resets, only for an account that is paid for. A 429 that can pass
+    /// has neither.
+    pub(crate) fn shows_paid(&self) -> bool {
+        !self.windows.is_empty() || self.blocked_until.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpenWeek(Window);
+
+impl OpenWeek {
+    pub(crate) fn new(used: f64, resets_at: i64) -> Option<Self> {
+        (0.0..1.0)
+            .contains(&used)
+            .then_some(Self(Window::new(used, resets_at)))
+    }
+}
+
+impl Usage {
+    /// Older files can already show zero use while the matching block still holds.
+    pub(crate) fn weekly_block(&self, now: i64) -> Option<i64> {
+        let until = self.blocked_until?;
+        (until > now
+            && self.windows.get("seven_day")?.resets_at == until
+            && !self.disabled()
+            && self.signed_out_at.is_none()
+            && self.unpaid.is_none()
+            && self.updated_at > 0
+            && !self.windows.iter().any(|(name, w)| {
+                name != "seven_day" && rank::family(name).is_none() && w.resets_at == until
+            }))
+        .then_some(until)
+    }
+
+    pub(crate) fn keeps_block(&self, now: i64) -> bool {
+        self.blocked_until.is_some_and(|until| until > now)
+            && self.unpaid.is_none_or(|unpaid| unpaid.until > now)
+    }
+
+    pub(crate) fn update_unblocked_windows(&mut self, update: UsageUpdate, now: i64) {
+        if self.disabled()
+            || self.signed_out_at.is_some()
+            || self.unpaid.is_some()
+            || self.updated_at == 0
+            || self.updated_at > now
+        {
+            return;
+        }
+        let weekly = self.weekly_block(now).is_some();
+        for (name, window) in update.windows {
+            let account_window = rank::family(&name).is_none();
+            if window.resets_at <= now
+                || (account_window && Some(window.resets_at) == self.blocked_until)
+            {
+                continue;
+            }
+            if self.windows.get(&name).is_some_and(|old| {
+                (account_window && Some(old.resets_at) == self.blocked_until)
+                    || (old.used >= 1.0
+                        && old.resets_at > now
+                        && (window.used < 1.0 || window.resets_at <= old.resets_at))
+            }) {
+                continue;
+            }
+            if weekly {
+                self.weekly_blocked_at.get_or_insert(self.updated_at);
+            }
+            self.windows.insert(name, window);
+            self.updated_at = now;
+        }
+    }
+
+    pub(crate) fn recover_week(&mut self, week: OpenWeek, started: i64, now: i64) -> bool {
+        let Some(until) = self.weekly_block(now) else {
+            return false;
+        };
+        let reset = week.0.resets_at;
+        let blocked_at = self.weekly_blocked_at.unwrap_or(self.updated_at);
+        if blocked_at <= 0
+            || blocked_at >= started
+            || blocked_at > self.updated_at
+            || self.updated_at > now
+            || started > now
+            || reset < until
+            || reset > now + WEEK_MINUTES * 60
+        {
+            return false;
+        }
+        self.windows.insert("seven_day".into(), week.0);
+        self.blocked_until = None;
+        self.weekly_blocked_at = None;
+        self.updated_at = now;
+        true
+    }
+}
+
+/// The reset of the recorded week when `update` proves that the week was another account's, as from before another sign-in.
+/// A week keeps its reset while it runs, so one account cannot report two.
+fn wrong_week(
+    recorded: &BTreeMap<String, Window>,
+    update: &BTreeMap<String, Window>,
+    now: i64,
+) -> Option<i64> {
+    let old = recorded.get("seven_day")?.resets_at;
+    let new = update.get("seven_day")?.resets_at;
+    (old > now && old.abs_diff(new) > SAME_RESET as u64).then_some(old)
+}
+
 pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
+    let unpaid = usage.unpaid.filter(|_| !update.shows_paid());
     let mut windows = usage.windows;
+    // An event need not name a model's week, so one it leaves out stays. One that ends with a wrong week is as wrong.
+    if let Some(week) = wrong_week(&windows, &update.windows, now) {
+        windows.retain(|name, old| {
+            rank::family(name).is_none() || (old.resets_at - week).abs() > SAME_RESET
+        });
+    }
+    // Codex may report a window under another name than before, as when a plan loses its 5-hour window.
+    windows.retain(|name, old| {
+        let kind = rank::kind(name, old.minutes);
+        !update
+            .windows
+            .iter()
+            .any(|(name, new)| rank::kind(name, new.minutes) == kind)
+    });
     windows.extend(update.windows);
-    let blocked_until = update
-        .blocked_until
-        .or_else(|| usage.blocked_until.filter(|&until| until > now));
+    let blocked_until = update.blocked_until.or_else(|| {
+        usage
+            .blocked_until
+            .filter(|&until| until > now && usage.unpaid == unpaid)
+    });
     Usage {
         windows,
         blocked_until,
+        weekly_blocked_at: None,
+        // Only a CLI that is signed in reports usage or a limit.
+        signed_out_at: None,
+        unpaid,
+        updated_at: now,
+        ..usage
+    }
+}
+
+/// Codex's readings of one window give resets up to 13 seconds apart. Two windows reset hours apart.
+const SAME_RESET: i64 = 600;
+
+/// Whether a block until `until` waited for a window that is not in `windows`, all the account has. With an hour or less to
+/// go it can also be the guess of [`block_end`], which is no window's reset.
+fn waited_for_a_gone_window(until: i64, windows: &BTreeMap<String, Window>, now: i64) -> bool {
+    until - now > UNKNOWN_RESET_WAIT
+        && windows
+            .values()
+            .all(|window| (window.resets_at - until).abs() > SAME_RESET)
+}
+
+/// Puts `full`, every window the account has, in place of the recorded ones.
+pub fn replace(usage: Usage, full: UsageUpdate, confirmed_usable: bool, now: i64) -> Usage {
+    let block = usage.blocked_until.filter(|&until| {
+        let over = confirmed_usable && waited_for_a_gone_window(until, &full.windows, now);
+        until > now && !over
+    });
+    Usage {
+        blocked_until: full.blocked_until.or(block),
+        windows: full.windows,
+        // As in [`apply`].
+        signed_out_at: None,
         updated_at: now,
         ..usage
     }
@@ -95,11 +336,11 @@ pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now:
         .unwrap_or(now + UNKNOWN_RESET_WAIT)
 }
 
-/// Every account of one CLI that new work can go to, taken together. A disabled, cordoned or ended account neither adds
-/// usage nor keeps the pool from being out.
+/// Every account of one CLI that new work can go to, taken together. A disabled, signed-out, cordoned or ended account
+/// neither adds usage nor keeps the pool from being out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pool {
-    /// Per window: the mean use over the accounts that report it, and its soonest reset still ahead.
+    /// Per [`rank::kind`] of window: the mean use over the accounts that report it, and its soonest reset still ahead.
     pub windows: BTreeMap<String, Window>,
     /// When no account can take `model`'s work: when the first one can again, as [`crate::rank::free_at`] says.
     pub all_out_until: Option<i64>,
@@ -108,13 +349,15 @@ pub struct Pool {
 pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
     let open: Vec<_> = cands
         .iter()
-        .filter(|cand| rank::takes_new_sessions(cand, now))
+        .filter(|cand| rank::takes_new_sessions(cand, now) && cand.usage.signed_out_at.is_none())
         .map(|cand| cand.usage)
         .collect();
     let mut seen = BTreeMap::<&str, Vec<Window>>::new();
     for usage in &open {
         for (name, window) in &usage.windows {
-            seen.entry(name).or_default().push(*window);
+            seen.entry(rank::kind(name, window.minutes))
+                .or_default()
+                .push(*window);
         }
     }
     let windows = seen
@@ -130,7 +373,7 @@ pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
                     .min()
             };
             let resets_at = soonest(true).or_else(|| soonest(false))?;
-            Some((name.to_owned(), Window { used, resets_at }))
+            Some((name.to_owned(), Window::new(used, resets_at)))
         })
         .collect();
     let all_out_until = open
@@ -155,7 +398,7 @@ mod tests {
     }
 
     fn window(used: f64, resets_at: i64) -> Window {
-        Window { used, resets_at }
+        Window::new(used, resets_at)
     }
 
     fn usage_with(windows: &[(&str, Window)], blocked_until: Option<i64>) -> Usage {
@@ -166,6 +409,53 @@ mod tests {
                 .collect(),
             blocked_until,
             ..Usage::default()
+        }
+    }
+
+    #[test]
+    fn an_open_week_cannot_lift_another_block_or_a_limit_from_a_concurrent_turn() {
+        let until = NOW + 86400;
+        let mut blocked = usage_with(&[("seven_day", window(0.0, until))], Some(until));
+        blocked.updated_at = NOW - 10;
+        let mut same_time = blocked.clone();
+        same_time
+            .windows
+            .insert("five_hour".into(), window(1.0, until));
+        let week = OpenWeek::new(0.31, until + 86400).expect("open week");
+        for mut usage in [
+            same_time,
+            Usage {
+                blocked_until: Some(until - 1),
+                ..blocked.clone()
+            },
+            Usage {
+                updated_at: NOW,
+                ..blocked.clone()
+            },
+            Usage {
+                updated_at: 0,
+                ..blocked.clone()
+            },
+            Usage {
+                disabled_at: Some(NOW - 1),
+                ..blocked.clone()
+            },
+            Usage {
+                disabled_by_user: true,
+                ..blocked.clone()
+            },
+            Usage {
+                signed_out_at: Some(NOW - 1),
+                ..blocked.clone()
+            },
+            Usage {
+                unpaid: Some(Unpaid { wait: 3600, until }),
+                ..blocked
+            },
+        ] {
+            let before = usage.clone();
+            assert!(!usage.recover_week(week, NOW, NOW + 1));
+            assert_eq!(usage, before);
         }
     }
 
@@ -186,6 +476,48 @@ mod tests {
         assert_eq!(after.windows["five_hour"], window(0.3, NOW + 20));
         assert_eq!(after.windows["seven_day"], window(0.5, NOW + 10));
         assert_eq!(after.updated_at, NOW);
+    }
+
+    #[test]
+    fn a_week_with_another_reset_takes_only_the_model_weeks_that_end_with_the_old_one_along() {
+        const DAY: i64 = 86_400;
+        let recorded = || {
+            usage_with(
+                &[
+                    ("five_hour", window(0.9, NOW + 3_600)),
+                    ("seven_day", window(0.99, NOW + 2 * DAY)),
+                    ("seven_day_fable", window(0.12, NOW + 2 * DAY)),
+                    ("seven_day_opus", window(1.0, NOW + 5 * DAY)),
+                ],
+                None,
+            )
+        };
+        let kept = |name: &str, resets_at: i64, now: i64| {
+            let update = UsageUpdate {
+                windows: [(name.to_owned(), window(0.17, resets_at))].into(),
+                blocked_until: None,
+            };
+            let windows = apply(recorded(), update, now).windows;
+            let models = windows.into_iter().filter(|(_, old)| old.used != 0.17);
+            models.map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept("seven_day", NOW + 5 * DAY, NOW),
+            ["five_hour", "seven_day_opus"],
+            "a week that still runs cannot get another reset"
+        );
+        let models = ["five_hour", "seven_day_fable", "seven_day_opus"];
+        assert_eq!(kept("seven_day", NOW + 2 * DAY, NOW), models, "same week");
+        assert_eq!(
+            kept("seven_day", NOW + 9 * DAY, NOW + 2 * DAY),
+            models,
+            "the next week"
+        );
+        assert_eq!(
+            kept("five_hour", NOW + 7_200, NOW),
+            ["seven_day", "seven_day_fable", "seven_day_opus"],
+            "a reading that does not name the week"
+        );
     }
 
     #[test]
@@ -248,6 +580,46 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_record_from_before_lengths_were_kept_gets_them() {
+        const DAY: i64 = 86_400;
+        let (short, week) = (Some(300), Some(10_080));
+        for (why, windows, expected) in [
+            ("a week alone", vec![("primary", 6 * DAY)], vec![week]),
+            ("five hours alone", vec![("primary", 5 * 3600)], vec![short]),
+            (
+                "with a second one, the first is the short one",
+                vec![("primary", 6 * DAY), ("secondary", 3600)],
+                vec![short, week],
+            ),
+            (
+                "other CLIs name the length",
+                vec![("five_hour", 3600), ("seven_day", 6 * DAY)],
+                vec![None, None],
+            ),
+        ] {
+            // Read ten days ago, so every window has rolled over since.
+            let read_at = NOW - 10 * DAY;
+            let windows: Vec<_> = windows
+                .into_iter()
+                .map(|(name, left)| (name, window(0.5, read_at + left)))
+                .collect();
+            let record = Usage {
+                updated_at: read_at,
+                ..usage_with(&windows, None)
+            };
+            let filled = record.with_codex_lengths();
+            let minutes: Vec<_> = filled.windows.values().map(|w| w.minutes).collect();
+            assert_eq!(minutes, expected, "{why}");
+        }
+        let known = Window {
+            minutes: Some(43_200),
+            ..window(0.5, NOW + 3600)
+        };
+        let record = usage_with(&[("primary", known)], None);
+        assert_eq!(record.clone().with_codex_lengths(), record);
+    }
+
+    #[test]
     fn pool_is_out_only_when_every_account_is_blocked_and_then_shows_the_soonest_unblock() {
         let blocked = |until| usage_with(&[], Some(until));
         let all_out = pooled(&[blocked(NOW + 900), blocked(NOW + 100)]);
@@ -268,6 +640,20 @@ mod tests {
         assert_eq!(block_end(&windows, Some(NOW + 7), NOW), NOW + 7);
         assert_eq!(block_end(&windows, None, NOW), NOW + 100);
         assert_eq!(block_end(&BTreeMap::new(), None, NOW), NOW + 3600);
+    }
+
+    #[test]
+    fn the_state_file_of_an_account_without_marks_names_none() {
+        let json = serde_json::to_string(&Usage::default()).expect("serialize");
+        assert_eq!(
+            json,
+            r#"{"windows":{},"blocked_until":null,"updated_at":0}"#
+        );
+        let older = r#"{"windows":{},"blocked_until":null,"unpaid":null,"updated_at":0}"#;
+        assert_eq!(
+            serde_json::from_str::<Usage>(older).expect("parse"),
+            Usage::default()
+        );
     }
 
     #[test]

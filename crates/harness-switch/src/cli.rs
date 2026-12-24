@@ -7,18 +7,47 @@ const SYMLINK_PREFIX: &str = "harness-switch-";
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
-    Run { cli: String, args: Vec<OsString> },
-    Status { cli: Option<String>, json: bool },
+    Run {
+        cli: String,
+        args: Vec<OsString>,
+    },
+    Status {
+        cli: Option<String>,
+        json: bool,
+    },
     Help(Option<&'static str>),
     Version,
-    AccountAdd { cli: String, name: String },
-    AccountList { cli: Option<String> },
-    AccountRestore { cli: String, name: String },
-    AccountDisable { cli: String, name: String },
-    AccountEnable { cli: String, name: String },
+    CheckClaudeWeek,
+    AccountAdd {
+        cli: String,
+        name: String,
+    },
+    AccountList {
+        cli: Option<String>,
+    },
+    AccountRestore {
+        cli: String,
+        name: String,
+    },
+    AccountDisable {
+        cli: String,
+        name: String,
+    },
+    AccountEnable {
+        cli: String,
+        name: String,
+    },
+    AccountPrefer {
+        cli: String,
+        name: String,
+        expires_at: Option<i64>,
+    },
+    AccountUnprefer {
+        cli: String,
+    },
 }
 
-const USAGE: &str = "usage: harness-switch <cli> [args...] | status [<cli>] [--json] | account add|disable|enable|restore <cli> <name> | account list [<cli>] | help [<command>] | --version";
+const USAGE: &str = "usage: harness-switch <cli> [args...] | check-week claude | status [<cli>] [--json] | account add|disable|enable|restore <cli> <name> | account prefer <cli> <name> [--until <RFC3339>] | account unprefer <cli> | account list [<cli>] | help [<command>] | --version";
 
 fn text(arg: Option<&OsString>) -> Result<Option<String>, String> {
     arg.map(|arg| {
@@ -31,6 +60,21 @@ fn text(arg: Option<&OsString>) -> Result<Option<String>, String> {
 
 fn required(arg: Option<&OsString>) -> Result<String, String> {
     text(arg)?.ok_or_else(|| USAGE.to_owned())
+}
+
+fn expiry(value: &str) -> Result<i64, String> {
+    let invalid = || "--until needs an RFC3339 timestamp with a time zone".to_owned();
+    let when = value
+        .parse::<toml::value::Datetime>()
+        .map_err(|_| invalid())?;
+    let second = when.time.and_then(|time| time.second).ok_or_else(invalid)?;
+    if when.offset.is_none()
+        || second >= 60
+        || !matches!(value.as_bytes().get(10), Some(b'T' | b't'))
+    {
+        return Err(invalid());
+    }
+    crate::config::unix_seconds(&when).ok_or_else(invalid)
 }
 
 fn status(args: &[OsString]) -> Result<Command, String> {
@@ -104,11 +148,29 @@ pub fn parse(argv: &[OsString]) -> Result<Command, String> {
     match text(rest.first())?.as_deref() {
         None => Err(USAGE.to_owned()),
         Some("--version" | "-V") => Ok(Command::Version),
+        Some("check-week") if rest.len() == 2 && rest[1] == "claude" => {
+            Ok(Command::CheckClaudeWeek)
+        }
+        Some("check-week") => Err(USAGE.to_owned()),
         Some("status") => status(&rest[1..]),
         Some("account") => match text(rest.get(1))?.as_deref() {
             Some("add") => Ok(Command::AccountAdd {
                 cli: required(rest.get(2))?,
                 name: required(rest.get(3))?,
+            }),
+            Some("prefer") if rest.len() >= 4 => Ok(Command::AccountPrefer {
+                cli: required(rest.get(2))?,
+                name: required(rest.get(3))?,
+                expires_at: match &rest[4..] {
+                    [] => None,
+                    [flag, value] if flag == "--until" => {
+                        Some(expiry(value.to_str().ok_or(USAGE)?)?)
+                    }
+                    _ => return Err(USAGE.to_owned()),
+                },
+            }),
+            Some("unprefer") if rest.len() == 3 => Ok(Command::AccountUnprefer {
+                cli: required(rest.get(2))?,
             }),
             Some("list") => Ok(Command::AccountList {
                 cli: text(rest.get(2))?,

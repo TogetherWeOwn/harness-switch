@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use harness_switch::sessions::Sessions;
-use harness_switch::usage::AccountId;
+use harness_switch::usage::{AccountId, Window};
 use serde_json::Value;
 
 use crate::sandbox::{
@@ -108,7 +108,21 @@ fn limit_on_the_first_account_moves_the_session_to_the_second() {
     assert_eq!(binding.account.as_str(), "acctB");
 }
 
+/// Both wordings, and the lines around them, as Claude Code 2.1.356 prints them.
 const PAST_DUE: &str = "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at <billing page>";
+const PLAN_ENDED: &str = "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at <billing page>";
+
+fn unpaid(text: &str) -> [String; 2] {
+    let codes = r#""api_error_status":403,"api_error_code":"oauth_not_allowed_for_organization","api_error_type":"permission_error""#;
+    [
+        format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{text}"}}]}},"error":"oauth_org_not_allowed","is_api_error_message":true,{codes}}}"#
+        ),
+        format!(
+            r#"{{"duration_api_ms":0,"is_error":true,"subtype":"success",{codes},"result":"{text}","type":"result"}}"#
+        ),
+    ]
+}
 
 fn billing_turn(sandbox: &Sandbox) -> Vec<String> {
     let mut host = start(sandbox);
@@ -118,66 +132,260 @@ fn billing_turn(sandbox: &Sandbox) -> Vec<String> {
     lines
 }
 
-#[test]
-fn billing_suspension_moves_the_session_and_expires_without_a_probe() {
-    let sandbox = Sandbox::new("billing");
-    sandbox.write_config(&["acctA", "acctB"]);
-    let assistant = format!(
-        r#"{{"type":"assistant","is_api_error_message":true,"api_error_status":403,"message":{{"content":[{{"type":"text","text":"{PAST_DUE}"}}]}}}}"#
-    );
-    let result = format!(
-        r#"{{"type":"result","is_error":true,"api_error_status":403,"result":"{PAST_DUE}"}}"#
-    );
-    let errors = [assistant, result];
-    sandbox.set_script("acctA", &errors);
-    let before = harness_switch::clock::now();
-    let lines = billing_turn(&sandbox);
-    assert_eq!(result_text(&lines), "ok from acctB");
-    assert!(!lines.iter().any(|line| line.contains(PAST_DUE)));
-    assert!(sandbox.fake_note("acctB.args").contains("--resume"));
-    let until = sandbox.usage_of("acctA").blocked_until.expect("cooldown");
-    let now = harness_switch::clock::now();
-    assert!((before + 3600..=now + 3600).contains(&until));
-
-    // Another session is still bound to A. Even after payment it must skip A until expiry.
-    let sessions = Sessions::new(&sandbox.state, "claude");
-    let a = harness_switch::usage::AccountId::new("acctA");
-    let paid = r#"{"type":"result","is_error":false,"result":"paid"}"#;
-    sandbox.set_script("acctA", &[paid.to_owned()]);
-    sessions.bind(SESSION, &a, now).expect("bind A");
-    assert_eq!(result_text(&billing_turn(&sandbox)), "ok from acctB");
-    sandbox.seed("acctA", &[], Some(now - 1));
-    sessions.bind(SESSION, &a, now).expect("bind A");
-    assert_eq!(result_text(&billing_turn(&sandbox)), "paid");
-
-    // If payment fails again and B is unavailable, surface the original pair once.
-    sandbox.seed("acctB", &[], Some(FAR));
-    sandbox.set_script("acctA", &errors);
-    let lines = billing_turn(&sandbox);
-    assert!(lines.ends_with(&errors));
-    assert_eq!(sandbox.decision_log().matches("no-account-left").count(), 1);
-    assert!(
-        sandbox
-            .usage_of("acctA")
-            .blocked_until
-            .is_some_and(|end| end > now)
-    );
+/// Starts a session that last ran on `acctA` and says which account answered.
+fn billing_turn_of_acct_a(sandbox: &Sandbox) -> String {
+    Sessions::new(&sandbox.state, "claude")
+        .bind(
+            SESSION,
+            &AccountId::new("acctA"),
+            harness_switch::clock::now(),
+        )
+        .expect("bind A");
+    result_text(&billing_turn(sandbox))
 }
 
 #[test]
-fn only_a_past_due_error_result_switches_accounts() {
-    for (status, error, text, expected) in [
-        (403, true, "Permission denied", "Permission denied"),
-        (403, false, PAST_DUE, PAST_DUE),
-        (500, true, PAST_DUE, PAST_DUE),
-        (403, true, PAST_DUE, "ok from acctB"),
+fn billing_suspension_moves_the_session_and_expires_without_a_probe() {
+    for text in [PAST_DUE, PLAN_ENDED] {
+        let sandbox = Sandbox::new("billing");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let errors = unpaid(text);
+        sandbox.set_script("acctA", &errors);
+        let before = harness_switch::clock::now();
+        let lines = billing_turn(&sandbox);
+        assert_eq!(result_text(&lines), "ok from acctB");
+        assert!(!lines.iter().any(|line| line.contains(text)));
+        assert!(sandbox.fake_note("acctB.args").contains("--resume"));
+        let until = sandbox.usage_of("acctA").blocked_until.expect("cooldown");
+        let now = harness_switch::clock::now();
+        assert!((before + 3600..=now + 3600).contains(&until));
+
+        // Another session is still bound to A. Even after payment it must skip A until expiry.
+        let paid = r#"{"type":"result","is_error":false,"result":"paid"}"#;
+        sandbox.set_script("acctA", &[paid.to_owned()]);
+        assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+        end_wait(&sandbox);
+        assert_eq!(billing_turn_of_acct_a(&sandbox), "paid");
+
+        // If payment fails again and B is unavailable, surface the original pair once.
+        end_wait(&sandbox);
+        sandbox.seed("acctB", &[], Some(FAR));
+        sandbox.set_script("acctA", &errors);
+        let lines = billing_turn(&sandbox);
+        assert!(lines.ends_with(&errors));
+        assert_eq!(sandbox.decision_log().matches("no-account-left").count(), 1);
+        assert!(
+            sandbox
+                .usage_of("acctA")
+                .blocked_until
+                .is_some_and(|end| end > now)
+        );
+    }
+}
+
+/// Lets the time pass until `acctA` can be picked again.
+fn end_wait(sandbox: &Sandbox) {
+    let file = sandbox.store().file(&AccountId::new("acctA"));
+    let state = std::fs::read_to_string(&file).expect("state");
+    let past = harness_switch::clock::now() - 1;
+    let mut state: Value = serde_json::from_str(&state).expect("json");
+    state["blocked_until"] = past.into();
+    if state["unpaid"].is_object() {
+        state["unpaid"]["until"] = past.into();
+    }
+    std::fs::write(&file, state.to_string()).expect("write state");
+}
+
+#[test]
+fn one_start_tests_an_unpaid_account_and_the_wait_grows_while_it_fails() {
+    let sandbox = Sandbox::new("billing-retry");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_script("acctA", &unpaid(PAST_DUE));
+    for hours in [1, 2, 4, 4] {
+        let before = harness_switch::clock::now();
+        assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+        let until = sandbox.usage_of("acctA").blocked_until.expect("a wait");
+        let now = harness_switch::clock::now();
+        let wait = hours * 3600;
+        assert!(
+            (before + wait..=now + wait).contains(&until),
+            "{hours} h: {}",
+            until - now
+        );
+        end_wait(&sandbox);
+    }
+
+    // The test has said nothing yet, so the next start stays away.
+    let paid = r#"{"type":"result","is_error":false,"result":"paid"}"#.to_owned();
+    sandbox.set_script("acctA", std::slice::from_ref(&paid));
+    assert_eq!(billing_turn_of_acct_a(&sandbox), "paid");
+    assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+
+    // Claude Code reports usage only for an account that can serve.
+    end_wait(&sandbox);
+    let usage = line_of(include_str!("../fixtures/rate_limit_warning.json"));
+    sandbox.set_script("acctA", &[usage, paid]);
+    for _ in 0..2 {
+        assert_eq!(billing_turn_of_acct_a(&sandbox), "paid");
+    }
+    sandbox.set_script("acctA", &unpaid(PAST_DUE));
+    let before = harness_switch::clock::now();
+    assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+    let until = sandbox.usage_of("acctA").blocked_until.expect("a wait");
+    assert!(until <= harness_switch::clock::now() + 3600 && until >= before + 3600);
+}
+
+/// `acctA` has waited as an unpaid account and is the first pick again. Storm control sends no start away from it.
+fn after_the_wait(name: &str) -> Sandbox {
+    let sandbox = Sandbox::new(name);
+    sandbox.write_config(&["acctA", "acctB"]);
+    let config = std::fs::read_to_string(&sandbox.config).expect("config");
+    let options =
+        "strategy = 'fill-first'\nprime_idle_windows = false\nstorm_starts_per_minute = 0\n";
+    sandbox.write_raw_config(&format!("{config}{options}"));
+    sandbox.set_script("acctA", &unpaid(PLAN_ENDED));
+    assert_eq!(result_text(&billing_turn(&sandbox)), "ok from acctB");
+    end_wait(&sandbox);
+    sandbox
+}
+
+/// Starts Claude Code as an app does to read usage, models or commands. A prompt can still follow.
+fn open(sandbox: &Sandbox) -> Host {
+    let mut command = sandbox.wrapper(&[]);
+    let args = sandbox.stream_args().into_iter();
+    command.args(args.filter(|arg| !arg.starts_with("--session-id")));
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.read_until_type("control_response");
+    host
+}
+
+fn ask(mut host: Host) -> Vec<String> {
+    host.send(&user_message("hi"));
+    host.read_until_type("result");
+    host.finish().0
+}
+
+#[test]
+fn a_status_check_leaves_the_test_of_an_unpaid_account_to_the_next_chat() {
+    let sandbox = after_the_wait("billing-status-check");
+    let paid = r#"{"type":"result","is_error":false,"result":"paid"}"#;
+    sandbox.set_script("acctA", &[paid.to_owned()]);
+    for _ in 0..2 {
+        let check = open(&sandbox);
+        assert_eq!(result_text(&ask(open(&sandbox))), "ok from acctB");
+        check.finish();
+    }
+    assert_eq!(result_text(&ask(open(&sandbox))), "paid");
+    assert_eq!(result_text(&ask(open(&sandbox))), "ok from acctB");
+}
+
+#[test]
+fn of_the_starts_at_one_moment_one_tests_an_unpaid_account_and_moves_once() {
+    let sandbox = after_the_wait("billing-burst");
+    let earlier = sandbox.decision_log().len();
+    let gate = std::sync::Barrier::new(4);
+    let turns: Vec<_> = std::thread::scope(|scope| {
+        let chats: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    gate.wait();
+                    let host = open(&sandbox);
+                    // Every one has picked before any has a prompt.
+                    gate.wait();
+                    ask(host)
+                })
+            })
+            .collect();
+        let chats = chats.into_iter();
+        chats.map(|chat| chat.join().expect("a chat")).collect()
+    });
+    for lines in turns {
+        assert_eq!(result_text(&lines), "ok from acctB");
+        assert_eq!(count_type(&lines, "result"), 1, "{lines:#?}");
+    }
+    let log = sandbox.decision_log().split_off(earlier);
+    for once in [
+        " pick account=acctA ",
+        " unpaid account=acctA ",
+        " switch from=acctA to=acctB ",
+    ] {
+        assert_eq!(log.matches(once).count(), 1, "{once}: {log}");
+    }
+    let until = sandbox.usage_of("acctA").blocked_until.expect("a wait");
+    assert!(until > harness_switch::clock::now() + 7_100, "{until}");
+}
+
+/// Claude Code 2.1.356 reports a 429 without usage headers like this, with no window and no reset time.
+#[test]
+fn a_temporary_429_in_the_test_of_an_unpaid_account_leaves_its_mark_and_wait() {
+    let sandbox = after_the_wait("billing-429");
+    let busy = [
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","isUsingOverage":false}}"#,
+        r#"{"type":"result","is_error":true,"api_error_status":429,"result":"busy"}"#,
+    ];
+    sandbox.set_script("acctA", &busy.map(str::to_owned));
+    assert_eq!(result_text(&ask(open(&sandbox))), "busy");
+    assert_eq!(result_text(&ask(open(&sandbox))), "ok from acctB");
+
+    end_wait(&sandbox);
+    sandbox.set_script("acctA", &unpaid(PLAN_ENDED));
+    assert_eq!(result_text(&ask(open(&sandbox))), "ok from acctB");
+    let unpaid = sandbox.usage_of("acctA").unpaid.expect("still unpaid");
+    assert_eq!(unpaid.wait, 7_200);
+}
+
+/// Claude Code can answer from what another account cached, so an answer proves neither a sign-in nor a payment.
+#[test]
+fn a_usage_answer_brings_back_neither_a_signed_out_nor_an_unpaid_account() {
+    let sandbox = Sandbox::new("usage-answer-signed-out");
+    sandbox.write_config(&["acctA"]);
+    let (id, now) = (AccountId::new("acctA"), harness_switch::clock::now());
+    sandbox.store().unpaid(&id, now).expect("unpaid");
+    sandbox.store().sign_out(&id, now).expect("sign out");
+    let before = sandbox.usage_of("acctA");
+    assert!(before.unpaid.is_some() && before.signed_out_at.is_some());
+    cache_usage(&sandbox, &line_of(USAGE));
+    usage_on(&sandbox, "acctA");
+    assert_eq!(sandbox.usage_of("acctA"), before);
+}
+
+/// An unpaid account that is also signed out waits on after the sign-in, and one start tests it then.
+#[test]
+fn a_new_sign_in_leaves_the_wait_of_an_unpaid_account_as_it_was() {
+    let sandbox = after_the_wait("billing-signed-out");
+    let (id, now) = (AccountId::new("acctA"), harness_switch::clock::now());
+    sandbox.store().sign_out(&id, now).expect("sign out");
+    assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+
+    sandbox.store().sign_in(&id, now).expect("sign in");
+    assert_eq!(billing_turn_of_acct_a(&sandbox), "ok from acctB");
+    let log = sandbox.decision_log();
+    assert_eq!(log.matches(" unpaid account=acctA ").count(), 2, "{log}");
+    let unpaid = sandbox.usage_of("acctA").unpaid.expect("still unpaid");
+    assert_eq!(unpaid.wait, 7_200);
+}
+
+/// A 403 for a conversation from another organization has another code. That account can serve other conversations.
+#[test]
+fn only_an_unpaid_error_result_switches_accounts() {
+    let unpaid = "oauth_not_allowed_for_organization";
+    for (status, error, code, expected) in [
+        (403, true, "another_code", PLAN_ENDED),
+        (403, false, unpaid, PLAN_ENDED),
+        (500, true, unpaid, PLAN_ENDED),
+        (403, true, unpaid, "ok from acctB"),
     ] {
         let sandbox = Sandbox::new("billing-result");
         sandbox.write_config(&["acctA", "acctB"]);
         sandbox.set_script("acctA", &[format!(
-            r#"{{"type":"result","is_error":{error},"api_error_status":{status},"result":"{text}"}}"#
+            r#"{{"type":"result","is_error":{error},"api_error_status":{status},"api_error_code":"{code}","result":"{PLAN_ENDED}"}}"#
         )]);
-        assert_eq!(result_text(&billing_turn(&sandbox)), expected);
+        assert_eq!(
+            result_text(&billing_turn(&sandbox)),
+            expected,
+            "{status} {code}"
+        );
         assert_eq!(
             sandbox.usage_of("acctA").blocked_until.is_some(),
             expected == "ok from acctB"
@@ -1020,19 +1228,19 @@ fn a_session_stays_when_no_other_account_can_start() {
         first,
         &[REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of),
     );
+    // The caller's own account gets the settings unread. An added one refuses them.
     let settings = sandbox.root.join("settings.json");
-    std::fs::write(&settings, "{}").expect("settings");
+    std::fs::write(&settings, "[]").expect("settings");
     let mut command = sandbox.wrapper(&[]);
     let errors = std::fs::File::create(sandbox.fake_dir.join("stderr")).expect("stderr");
     command
         .args(sandbox.stream_args())
+        .env("CLAUDE_CONFIG_DIR", sandbox.home_of(first))
         .arg("--settings")
         .arg(&settings)
         .stderr(errors);
     let mut host = Host::start(command);
     host.send(&line_of(INITIALIZE));
-    host.read_until_type("control_response");
-    std::fs::remove_file(&settings).expect("remove settings");
     host.send(&user_message("Reply with just: ok"));
     host.read_until_type("result");
     assert!(result_text(&host.seen).starts_with("You've hit your weekly limit"));
@@ -1305,6 +1513,293 @@ fn rate_limit_events_show_the_pool_across_accounts() {
     assert_eq!(sandbox.usage_of("acctA").windows["five_hour"].used, 0.2);
 }
 
+const USAGE: &str = include_str!("../fixtures/usage_response.json");
+
+/// Another account's answer: a five-hour window as well, and less of the week used.
+fn other_usage() -> String {
+    let session =
+        r#"{"utilization":61,"resets_at":"2099-12-31T20:00:00+00:00","utilization_precise":60.2}"#;
+    line_of(USAGE)
+        .replace(r#""five_hour":null"#, &format!(r#""five_hour":{session}"#))
+        .replace("80.3", "20.2")
+        .replace("81", "21")
+        .replace(
+            r#""utilization":12,"utilization_precise":12"#,
+            r#""utilization":32,"utilization_precise":32"#,
+        )
+        .replace(r#""percent":12"#, r#""percent":32"#)
+        .replace(r#""percent_precise":12"#, r#""percent_precise":32"#)
+        .replace("2100-01-01T00", "2100-01-02T00")
+}
+
+/// Asks for the usage on `account` and returns the answer's line.
+fn usage_on(sandbox: &Sandbox, account: &str) -> String {
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    let now = harness_switch::clock::now();
+    let bound = sessions.bind(SESSION, &AccountId::new(account), now);
+    bound.expect("bind the session");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.send(&get_usage());
+    let (lines, _) = host.finish();
+    assert!(!sandbox.fake_note(&format!("{account}.args")).is_empty());
+    let answer = lines
+        .iter()
+        .find(|line| line.contains(r#""request_id":"u1""#));
+    answer.expect("the usage answer").clone()
+}
+
+fn get_usage() -> String {
+    control_request(
+        "u1",
+        &serde_json::json!({"subtype": "get_usage", "skip_behaviors": true}),
+    )
+}
+
+fn rate_limits(answer: &str) -> Value {
+    parsed(answer)["response"]["response"]["rate_limits"].take()
+}
+
+fn unix(rfc3339: &Value) -> i64 {
+    let text = rfc3339.as_str().expect("a time").replace("+00:00", "Z");
+    harness_switch::clock::parse_rfc3339_utc(&text).expect("RFC 3339")
+}
+
+#[test]
+fn the_usage_answer_and_the_usage_event_show_the_same_pool() {
+    let sandbox = Sandbox::new("usage-answer");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.seed("acctA", &[("seven_day", 0.7, FAR)], None);
+    let later = FAR + 86_400;
+    sandbox.seed("acctB", &[("seven_day", 0.2, later)], None);
+    std::fs::write(sandbox.fake_dir.join("acctA.usage"), USAGE).expect("usage");
+    let event = format!(
+        r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed_warning","resetsAt":{FAR},"rateLimitType":"seven_day","utilization":0.8}},"session_id":"{SESSION}"}}"#
+    );
+    sandbox.set_script("acctA", &[event]);
+
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    let before = ask_usage(&mut host, "before");
+    let own = sandbox.usage_of("acctA").windows["seven_day"];
+    host.send(&user_message("Reply with just: ok"));
+    host.read_until_type("rate_limit_event");
+    let event = parsed(host.seen.last().expect("the event"));
+    let after = ask_usage(&mut host, "after");
+    let (lines, _) = host.finish();
+
+    let week = |answer: &Value| answer["response"]["response"]["rate_limits"]["seven_day"].clone();
+    assert_eq!(own.used, 0.7, "the answer is no reading");
+    assert_eq!(week(&before)["utilization"], 45, "{lines:#?}");
+    let shown = &event["rate_limit_info"];
+    assert_eq!(shown["utilization"], 0.5, "{lines:#?}");
+    assert_eq!(week(&after)["utilization"], 50, "{lines:#?}");
+    assert_eq!(unix(&week(&after)["resets_at"]), FAR);
+    assert_eq!(shown["resetsAt"], FAR);
+}
+
+#[test]
+fn the_usage_answer_is_the_same_on_every_account() {
+    let sandbox = Sandbox::new("usage-any-account");
+    sandbox.write_config(&["acctA", "acctB"]);
+    std::fs::write(sandbox.fake_dir.join("acctA.usage"), USAGE).expect("usage");
+    std::fs::write(sandbox.fake_dir.join("acctB.usage"), other_usage()).expect("usage");
+
+    let of_a = [("seven_day", 0.8, FAR), ("seven_day_fable", 0.12, FAR)];
+    sandbox.seed("acctA", &of_a, None);
+    let later = FAR + 86_400;
+    let of_b = [
+        ("five_hour", 0.6, FAR - 14_400),
+        ("seven_day", 0.2, later),
+        ("seven_day_fable", 0.32, later),
+    ];
+    sandbox.seed("acctB", &of_b, None);
+    let on_b = rate_limits(&usage_on(&sandbox, "acctB"));
+    let on_a = rate_limits(&usage_on(&sandbox, "acctA"));
+    let hosts_read = |limits: &Value| {
+        ["five_hour", "seven_day", "model_scoped"].map(|part| {
+            let windows = match &limits[part] {
+                Value::Array(models) => models.clone(),
+                window => vec![window.clone()],
+            };
+            let read = |window: &Value| (window["utilization"].clone(), unix(&window["resets_at"]));
+            windows.iter().map(read).collect::<Vec<_>>()
+        })
+    };
+    let expected = [
+        vec![(60.into(), FAR - 14_400)],
+        vec![(50.into(), FAR)],
+        vec![(22.into(), FAR)],
+    ];
+    assert_eq!(hosts_read(&on_b), expected);
+    assert_eq!(hosts_read(&on_a), expected);
+}
+
+#[test]
+fn a_usage_answer_behind_the_limit_reaches_the_host_once_and_is_no_reading() {
+    let sandbox = Sandbox::new("usage-behind-limit");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "interrupted");
+    std::fs::write(sandbox.fake_dir.join("acctA.usage"), USAGE).expect("usage");
+    let mut host = start(&sandbox);
+    host.send(&get_usage());
+    host.read_until_type("result");
+    let (lines, _) = host.finish();
+
+    let is_answer = |line: &&String| line.contains(r#""request_id":"u1""#);
+    let answers: Vec<_> = lines.iter().filter(is_answer).collect();
+    assert_eq!(answers.len(), 1, "{lines:#?}");
+    let limits = rate_limits(answers[0]);
+    assert_eq!(windows_of(&limits)[1], serde_json::json!([]), "no reading");
+    assert_eq!(result_text(&lines), "ok from acctB");
+    let limit = [("seven_day".to_owned(), Window::new(1.0, 1_796_968_800))];
+    assert_eq!(sandbox.usage_of("acctA").windows, limit.into());
+    assert_eq!(sandbox.usage_of("acctB").windows, [].into());
+}
+
+/// An answer Claude Code cached in the config folder, which every account shares, while another account ran.
+fn cache_usage(sandbox: &Sandbox, answer: &str) {
+    let config = sandbox.home.join(".claude");
+    std::fs::create_dir_all(&config).expect("config folder");
+    std::fs::write(config.join("usage-cache"), answer).expect("usage cache");
+}
+
+/// `acctA`'s week is nearly used up, and it has a Fable week.
+fn cached_from_a() -> String {
+    line_of(USAGE).replace("80.3", "98.6").replace("81", "99")
+}
+
+fn week_event(used: f64, resets_at: i64) -> String {
+    format!(
+        r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":{resets_at},"rateLimitType":"seven_day","utilization":{used}}},"session_id":"{SESSION}"}}"#
+    )
+}
+
+fn ask_usage(host: &mut Host, id: &str) -> Value {
+    host.send(&get_usage().replace("u1", id));
+    let id = format!(r#""request_id":"{id}""#);
+    host.read_until("the usage answer", |line| line.contains(&id));
+    parsed(host.seen.last().expect("the answer"))
+}
+
+fn windows_of(limits: &Value) -> Value {
+    let named = [
+        "five_hour",
+        "seven_day",
+        "seven_day_opus",
+        "seven_day_sonnet",
+    ];
+    let named = named.map(|name| limits[name]["utilization"].clone());
+    let rows = |list: &str, key: &str| -> Vec<Value> {
+        let rows = limits[list].as_array().expect("rows").iter();
+        rows.map(|row| row[key].clone()).collect()
+    };
+    serde_json::json!([
+        named,
+        rows("limits", "percent"),
+        rows("model_scoped", "utilization")
+    ])
+}
+
+#[test]
+fn cached_usage_of_another_account_is_neither_recorded_nor_shown() {
+    let sandbox = Sandbox::new("usage-cached");
+    sandbox.write_config(&["acctB", "acctA"]);
+    cache_usage(&sandbox, &cached_from_a());
+    sandbox.set_script("acctB", &[week_event(0.17, FAR + 86_400)]);
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+
+    let before = ask_usage(&mut host, "before");
+    assert_eq!(
+        sandbox.usage_of("acctB").windows,
+        [].into(),
+        "the answer names no account, so it is no reading"
+    );
+    host.send(&user_message("Reply with just: ok"));
+    host.read_until_type("rate_limit_event");
+    let after = ask_usage(&mut host, "after");
+    host.finish();
+    let week = Window::new(0.17, FAR + 86_400);
+    assert_eq!(
+        sandbox.usage_of("acctB").windows,
+        [("seven_day".to_owned(), week)].into()
+    );
+    assert_eq!(sandbox.usage_of("acctA").windows, [].into());
+
+    let none = Value::Null;
+    let limits = |answer: &Value| answer["response"]["response"]["rate_limits"].clone();
+    assert_eq!(
+        windows_of(&limits(&before)),
+        serde_json::json!([[none, none, none, none], [], []])
+    );
+    assert_eq!(
+        windows_of(&limits(&after)),
+        serde_json::json!([[none, 17, none, none], [17], []])
+    );
+    for mut answer in [before, after] {
+        let limits = answer["response"]["response"]["rate_limits"].take();
+        for field in ["extra_usage", "spend", "seven_day_breakdown"] {
+            assert_eq!(limits[field], none, "{field}");
+        }
+        let mut cached = parsed(&cached_from_a());
+        cached["response"]["response"]["rate_limits"] = none.clone();
+        cached["response"]["request_id"] = answer["response"]["request_id"].clone();
+        assert_eq!(answer, cached, "the rest of the answer is Claude Code's");
+    }
+}
+
+#[test]
+fn a_usage_answer_without_limits_shows_the_recorded_pool() {
+    let unknown = r#"{"type":"control_response","response":{"subtype":"success","request_id":"u1","response":{"session":{"total_cost_usd":0},"subscription_type":null,"rate_limits_available":false,"rate_limits":null,"behaviors":null}}}"#;
+    let sandbox = Sandbox::new("usage-null");
+    sandbox.write_config(&["acctA", "acctB"]);
+    cache_usage(&sandbox, unknown);
+    assert_eq!(usage_on(&sandbox, "acctB"), unknown, "nothing to show");
+
+    sandbox.seed("acctA", &[("seven_day", 0.51, FAR)], None);
+    let of_b = [("seven_day", 0.17, FAR + 60), ("seven_day_fable", 0.4, FAR)];
+    sandbox.seed("acctB", &of_b, None);
+    let mut answer = parsed(&usage_on(&sandbox, "acctB"));
+    let body = &mut answer["response"]["response"];
+    let limits = body["rate_limits"].take();
+    let none = Value::Null;
+    assert_eq!(
+        windows_of(&limits),
+        serde_json::json!([[none, 34, none, none], [34, 40], [40]])
+    );
+    assert_eq!(unix(&limits["seven_day"]["resets_at"]), FAR);
+    assert_eq!(body["rate_limits_available"].take(), true);
+    let mut rest = parsed(unknown);
+    rest["response"]["response"]["rate_limits_available"].take();
+    assert_eq!(answer, rest);
+}
+
+/// The one account there is signs in from the config folder itself, as Claude Code does without harness-switch.
+#[test]
+fn a_usage_answer_with_no_other_account_is_the_clis_own() {
+    let sandbox = Sandbox::new("usage-alone");
+    let binary = crate::sandbox::fake_exe();
+    sandbox.write_raw_config(&format!("[claude]\nbinary = '{}'\n", binary.display()));
+    cache_usage(&sandbox, &line_of(USAGE));
+    sandbox.seed("default", &[("seven_day", 0.5, FAR)], None);
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    ask_usage(&mut host, "u1");
+    assert_eq!(host.seen.last(), Some(&line_of(USAGE)));
+    host.finish();
+    let week = sandbox.usage_of("default").windows["seven_day"];
+    assert_eq!(week.used, 0.5, "still no reading");
+}
+
 #[test]
 fn a_session_that_never_hits_a_limit_is_forwarded_untouched() {
     let sandbox = Sandbox::new("no-limit");
@@ -1316,6 +1811,143 @@ fn a_session_that_never_hits_a_limit_is_forwarded_untouched() {
     assert_eq!(count_type(&lines, "control_response"), 1);
     assert_eq!(result_text(&lines), "ok from acctA");
     assert!(sandbox.fake_note("acctB.args").is_empty());
+}
+
+/// A print run without `--input-format stream-json`.
+fn print_command(sandbox: &Sandbox) -> std::process::Command {
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["claude", "-p", "hi", "--output-format", "stream-json"]);
+    command.stdout(std::process::Stdio::piped());
+    command
+}
+
+/// What a print run prints, and its exit code.
+fn print_run(sandbox: &Sandbox) -> (Vec<String>, Option<i32>) {
+    let output = print_command(sandbox).output().expect("run");
+    let stdout = String::from_utf8(output.stdout).expect("utf-8");
+    (
+        stdout.lines().map(str::to_owned).collect(),
+        output.status.code(),
+    )
+}
+
+#[test]
+fn a_print_run_with_stream_json_output_shows_the_pool_and_is_a_reading() {
+    let sandbox = Sandbox::new("print-usage");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.seed("acctA", &[("seven_day", 0.1, FAR)], None);
+    sandbox.seed("acctB", &[("seven_day", 0.8, FAR + 3_600)], None);
+    let event = |used: f64| {
+        format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":{FAR},"rateLimitType":"seven_day","utilization":{used}}},"session_id":"{SESSION}"}}"#
+        )
+    };
+    let result = r#"{"type":"result","subtype":"success","result":"caf\u00e9"}"#.to_owned();
+    let init = format!(r#"{{"type":"system","subtype":"init","session_id":"{SESSION}"}}"#);
+    sandbox.set_script("acctA", &[init.clone(), event(0.4), result.clone()]);
+    let (lines, code) = print_run(&sandbox);
+
+    assert_eq!(code, Some(0));
+    assert_eq!(lines[1..], [init, event(0.6), result]);
+    assert_eq!(sandbox.usage_of("acctA").windows["seven_day"].used, 0.4);
+    let bound = Sessions::new(&sandbox.state, "claude").get(SESSION);
+    let account = bound.map(|binding| binding.account);
+    assert_eq!(account, Some(AccountId::new("acctA")), "a resume goes back");
+}
+
+/// Nobody can ask a print run for the usage, so such an answer cannot be told to be this account's.
+#[test]
+fn a_usage_answer_in_a_print_run_is_no_reading_but_a_usage_event_beside_it_is() {
+    let sandbox = Sandbox::new("print-usage-answer");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.seed("acctA", &[("seven_day", 0.1, FAR)], None);
+    sandbox.set_script("acctA", &[line_of(USAGE)]);
+    let before = sandbox.usage_of("acctA");
+    print_run(&sandbox);
+    assert_eq!(sandbox.usage_of("acctA"), before);
+
+    for (used, answer_first) in [(0.4, true), (0.5, false)] {
+        let event = format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":{FAR},"rateLimitType":"seven_day","utilization":{used}}},"session_id":"{SESSION}"}}"#
+        );
+        let mut script = [event, line_of(USAGE)];
+        if answer_first {
+            script.reverse();
+        }
+        sandbox.set_script("acctA", &script);
+        print_run(&sandbox);
+        let windows = sandbox.usage_of("acctA").windows;
+        assert_eq!(windows.len(), 1, "{windows:?}");
+        assert_eq!(windows["seven_day"].used, used);
+    }
+}
+
+#[test]
+fn an_open_week_in_a_print_run_lifts_only_its_weekly_block() {
+    let sandbox = Sandbox::new("print-early-week");
+    sandbox.write_config(&["acctA"]);
+    let now = harness_switch::clock::now();
+    let until = now + 3 * 86400;
+    weekly_block(&sandbox, until, 1.0);
+    sandbox.set_script("acctA", &[open_week(now).to_string()]);
+    print_run(&sandbox);
+    let after = sandbox.usage_of("acctA");
+    assert_eq!(after.blocked_until, None);
+    assert_eq!(
+        after.windows["seven_day"],
+        Window::new(0.31, now + 5 * 86400)
+    );
+    assert_eq!(after.windows["seven_day_sonnet"], Window::new(1.0, until));
+}
+
+#[test]
+fn a_print_run_that_hits_the_limit_ends_with_it_and_the_next_one_uses_another_account() {
+    let sandbox = Sandbox::new("print-limited");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "limited");
+    let (lines, _) = print_run(&sandbox);
+    assert_eq!(
+        lines[1..],
+        [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of)
+    );
+    assert!(sandbox.fake_note("acctB.args").is_empty(), "no second run");
+    assert!(sandbox.usage_of("acctA").blocked_until.is_some());
+
+    let (lines, _) = print_run(&sandbox);
+    assert_eq!(result_text(&lines), "ok from acctB");
+}
+
+#[cfg(unix)]
+#[test]
+fn killing_a_print_run_kills_its_cli() {
+    let sandbox = Sandbox::new("print-killed");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "working");
+    let mut host = Host::start(print_command(&sandbox));
+    host.read_until("the CLI at work", |line| line == "working");
+    host.kill_wrapper();
+    assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_print_run_ends_by_the_signal_that_ended_its_cli() {
+    use std::os::unix::process::ExitStatusExt;
+    let sandbox = Sandbox::new("print-signal");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "die");
+    let output = print_command(&sandbox).output().expect("run");
+    assert_eq!(output.status.signal(), Some(15));
+}
+
+#[test]
+fn a_print_run_whose_stdout_is_closed_early_still_ends_as_its_cli_does() {
+    let sandbox = Sandbox::new("print-closed");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "exit3");
+    let mut run = print_command(&sandbox).spawn().expect("run");
+    drop(run.stdout.take());
+    assert_eq!(run.wait().expect("wait").code(), Some(3));
 }
 
 #[test]
@@ -1433,4 +2065,449 @@ fn the_callers_own_config_reaches_every_account() {
             }
         }
     }
+}
+
+pub(crate) fn weekly_block(sandbox: &Sandbox, until: i64, used: f64) {
+    let file = sandbox.store().file(&AccountId::new("acctA"));
+    std::fs::create_dir_all(file.parent().expect("state")).expect("state");
+    let usage = serde_json::json!({
+        "windows": {
+            "seven_day": {"used": used, "resets_at": until},
+            "seven_day_sonnet": {"used": 1.0, "resets_at": until}
+        },
+        "blocked_until": until, "updated_at": harness_switch::clock::now() - 60
+    });
+    std::fs::write(file, usage.to_string()).expect("weekly block");
+}
+
+fn open_week(now: i64) -> Value {
+    serde_json::json!({"type":"rate_limit_event","rate_limit_info":{
+        "status":"allowed","resetsAt":now + 3600,"rateLimitType":"five_hour",
+        "overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,
+        "unifiedWindows":{
+            "five_hour":{"utilization":0.02,"resetsAt":now + 3600,"status":"allowed"},
+            "seven_day":{"utilization":0.31,"resetsAt":now + 5 * 86400,"status":"allowed"}
+        }
+    }})
+}
+
+#[test]
+fn an_open_week_in_a_running_turn_lifts_only_its_weekly_block() {
+    for used in [0.0, 1.0] {
+        let sandbox = Sandbox::new("early-week");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args()).args([
+            "--setting-sources",
+            "project",
+            "--strict-mcp-config",
+        ]);
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.read_until_type("control_response");
+        let now = harness_switch::clock::now();
+        let until = now + 3 * 86400;
+        weekly_block(&sandbox, until, used);
+        sandbox.seed("acctB", &[("seven_day", 0.9, until)], None);
+        let done = r#"{"type":"result","subtype":"success","is_error":false}"#;
+        let mut script = Vec::new();
+        if used == 0.0 {
+            let mut short = open_week(now);
+            short["rate_limit_info"]["unifiedWindows"]
+                .as_object_mut()
+                .expect("windows")
+                .remove("seven_day");
+            script.push(short.to_string());
+        }
+        script.extend([open_week(now).to_string(), done.into()]);
+        sandbox.set_script("acctA", &script);
+        let prompt = user_message("once");
+        host.send(&prompt);
+        host.read_until_type("result");
+        let (lines, status) = host.finish();
+        assert!(status.success());
+        assert_eq!(lines.last().expect("result"), done);
+        assert_eq!(
+            sandbox.fake_note("acctA.stdin").lines().last(),
+            Some(prompt.as_str())
+        );
+        assert_eq!(sandbox.fake_note("acctA.stdin").lines().count(), 2);
+        assert!(sandbox.fake_note("acctB.args").is_empty());
+        let sessions = Sessions::new(&sandbox.state, "claude");
+        assert_eq!(
+            sessions.get(SESSION).expect("bound").account.as_str(),
+            "acctA"
+        );
+        let after = sandbox.usage_of("acctA");
+        assert_eq!(after.blocked_until, None);
+        assert_eq!(
+            after.windows["seven_day"],
+            Window::new(0.31, now + 5 * 86400)
+        );
+        assert_eq!(after.windows["seven_day_sonnet"], Window::new(1.0, until));
+    }
+}
+
+#[test]
+fn a_weekly_reading_updates_usage_during_an_unrelated_five_hour_block() {
+    let sandbox = Sandbox::new("week-during-short-block");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.read_until_type("control_response");
+    let now = harness_switch::clock::now();
+    let until = now + 1800;
+    let old_week = now + 3 * 86400;
+    sandbox.seed(
+        "acctA",
+        &[
+            ("five_hour", 1.0, until),
+            ("seven_day", 0.1, old_week),
+            ("seven_day_sonnet", 1.0, old_week),
+        ],
+        Some(until),
+    );
+    sandbox.set_script("acctA", &[open_week(now).to_string()]);
+    host.send(&user_message("once"));
+    let (_, status) = host.finish();
+    assert!(status.success());
+    let after = sandbox.usage_of("acctA");
+    assert_eq!(
+        after.windows["seven_day"],
+        Window::new(0.31, now + 5 * 86400)
+    );
+    assert_eq!(after.blocked_until, Some(until));
+    assert_eq!(after.windows["five_hour"], Window::new(1.0, until));
+    assert_eq!(
+        after.windows["seven_day_sonnet"],
+        Window::new(1.0, old_week)
+    );
+}
+
+fn check_week(sandbox: &Sandbox) -> std::process::Command {
+    let mut check = sandbox.wrapper(&[]);
+    check.args(["check-week", "claude"]);
+    check
+}
+
+fn check_answer(now: i64) -> String {
+    use harness_switch::clock::rfc3339;
+    line_of(USAGE)
+        .replace("2099-12-30T17:32:27.971074+00:00", "AS_OF")
+        .replace("2099-12-25T00:00:00+00:00", &rfc3339(now - 86400))
+        .replace("2100-01-01T00:00:00+00:00", &rfc3339(now + 6 * 86400))
+}
+
+#[test]
+fn the_weekly_check_waits_through_ui_invalidation_for_one_complete_reply() {
+    let sandbox = Sandbox::new("week-stream");
+    sandbox.write_config(&["acctA"]);
+    let now = harness_switch::clock::now();
+    weekly_block(&sandbox, now + 86400, 0.0);
+    let before = sandbox.usage_of("acctA");
+    let answer = check_answer(now);
+    let notice = r#"{"type":"system","subtype":"ui_invalidate"}"#;
+    let file = sandbox.fake_dir.join("acctA.usage");
+    for (behavior, stream) in [
+        ("no-reply", notice.to_owned()),
+        ("truncated", format!("{notice}\n{answer}")),
+        ("ok", format!("{notice}\n{answer}\n{answer}")),
+        ("ok", format!("bad json\n{answer}")),
+        ("ok", format!("{answer}\nbad json")),
+        ("ok", format!("{}\n{answer}", answer.replace("u1", "other"))),
+        (
+            "ok",
+            format!("{answer}\n{}", answer.replace("success", "error")),
+        ),
+        (
+            "ok",
+            format!("{}\n{answer}", r#"{"type":"system","subtype":"error"}"#),
+        ),
+        (
+            "ok",
+            format!("{}{answer}", format!("{notice}\n").repeat(7000)),
+        ),
+    ] {
+        sandbox.set_behavior("acctA", behavior);
+        std::fs::write(&file, stream).expect("stream");
+        assert!(check_week(&sandbox).status().expect("check").success());
+        assert_eq!(sandbox.usage_of("acctA"), before, "{behavior}");
+    }
+    sandbox.set_behavior("acctA", "invalidate");
+    std::fs::write(file, answer).expect("reply");
+    assert!(check_week(&sandbox).status().expect("check").success());
+    let after = sandbox.usage_of("acctA");
+    assert_eq!(after.blocked_until, None);
+    assert_eq!(after.windows["seven_day"].resets_at, now + 6 * 86400);
+}
+
+#[test]
+fn the_scheduled_check_uses_a_fresh_config_and_only_the_blocked_account() {
+    let sandbox = Sandbox::new("idle-week");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let now = harness_switch::clock::now();
+    let until = now + 2 * 86400;
+    weekly_block(&sandbox, until, 0.0);
+    cache_usage(&sandbox, &cached_from_a());
+    let file = sandbox.fake_dir.join("acctA.usage");
+    let before = sandbox.usage_of("acctA");
+    let answer = check_answer(now);
+    for bad in [
+        answer.replace("AS_OF", &harness_switch::clock::rfc3339(now - 1)),
+        answer.replace("AS_OF", "missing"),
+        answer.replace("80.3", "100"),
+        answer.replace(
+            r#""five_hour":null"#,
+            r#""five_hour":{"utilization":100,"utilization_precise":100,"locked_reason":null}"#,
+        ),
+        answer.replace(r#""locked_reason":null"#, r#""locked_reason":"rejected""#),
+        answer.replace(r#""total_cost_usd":0"#, r#""total_cost_usd":1"#),
+        answer.replace("\"is_enabled\":false", "\"is_enabled\":true"),
+        answer.replace("success", "error"),
+        answer.replace("u1", "another"),
+        "bad output".to_owned(),
+    ] {
+        std::fs::write(&file, bad).expect("bad answer");
+        assert!(check_week(&sandbox).status().expect("check").success());
+        assert_eq!(sandbox.usage_of("acctA"), before);
+    }
+    std::fs::write(&file, answer).expect("usage");
+    sandbox.set_behavior("acctA", "exit1");
+    assert!(check_week(&sandbox).status().expect("check").success());
+    assert_eq!(sandbox.usage_of("acctA"), before);
+    sandbox.set_behavior("acctA", "ok");
+    let output = check_week(&sandbox).output().expect("check");
+    assert!(output.status.success() && output.stdout.is_empty());
+    let after = sandbox.usage_of("acctA");
+    assert_eq!(after.blocked_until, None);
+    assert_eq!(after.windows["seven_day"].resets_at, now + 6 * 86400);
+    assert!((after.windows["seven_day"].used - 0.803).abs() < 1e-10);
+    assert_eq!(after.windows["seven_day_sonnet"], Window::new(1.0, until));
+    assert!(sandbox.fake_note("acctB.checks").is_empty());
+    assert!(!sandbox.state.join("claude-sessions").exists());
+    for line in sandbox.fake_note("acctA.checks").lines() {
+        assert_eq!(parsed(line), parsed(&get_usage().replace("u1", "week")));
+    }
+}
+
+fn waiting_check(sandbox: &Sandbox, now: i64) -> std::process::Child {
+    sandbox.set_behavior("acctA", "wait");
+    std::fs::write(sandbox.fake_dir.join("acctA.usage"), check_answer(now)).expect("answer");
+    let mut first = check_week(sandbox).spawn().expect("check");
+    let started = std::time::Instant::now();
+    while sandbox.fake_note("acctA.checks").is_empty() {
+        assert!(
+            started.elapsed() < crate::sandbox::TIMEOUT
+                && first.try_wait().expect("wait").is_none()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    first
+}
+
+#[test]
+fn the_weekly_check_cannot_follow_a_label_to_a_different_home() {
+    let sandbox = Sandbox::new("changed-week-home");
+    sandbox.write_config(&["acctA"]);
+    let now = harness_switch::clock::now();
+    weekly_block(&sandbox, now + 86400, 1.0);
+    let before = sandbox.usage_of("acctA");
+    let mut first = waiting_check(&sandbox, now);
+    sandbox.write_config(&["other/acctA"]);
+    std::fs::write(sandbox.fake_dir.join("release"), "").expect("release");
+    assert!(first.wait().expect("wait").success());
+    assert_eq!(sandbox.usage_of("acctA"), before);
+}
+
+#[test]
+fn a_slow_weekly_check_neither_holds_chat_starts_nor_overwrites_a_new_limit() {
+    let sandbox = Sandbox::new("raced-week");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let now = harness_switch::clock::now();
+    weekly_block(&sandbox, now + 86400, 1.0);
+    let mut first = waiting_check(&sandbox, now);
+    assert!(check_week(&sandbox).status().expect("overlap").success());
+    let chats = [start(&sandbox), start(&sandbox)];
+    for chat in chats {
+        let (lines, status) = chat.finish();
+        assert!(status.success());
+        assert_eq!(result_text(&lines), "ok from acctB");
+    }
+    assert!(first.try_wait().expect("wait").is_none());
+    assert_eq!(sandbox.fake_note("acctA.checks").lines().count(), 1);
+    assert!(sandbox.fake_note("acctA.stdin").is_empty());
+    weekly_block(&sandbox, now + 2 * 86400, 1.0);
+    let newer = sandbox.usage_of("acctA");
+    std::fs::write(sandbox.fake_dir.join("release"), "").expect("release");
+    assert!(first.wait().expect("wait").success());
+    assert_eq!(sandbox.usage_of("acctA"), newer);
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    assert_eq!(
+        sessions.get(SESSION).expect("binding").account.as_str(),
+        "acctB"
+    );
+}
+
+#[test]
+fn a_weekly_check_that_never_answers_leaves_the_block_in_place() {
+    let sandbox = Sandbox::new("week-timeout");
+    sandbox.write_config(&["acctA"]);
+    weekly_block(&sandbox, harness_switch::clock::now() + 86400, 1.0);
+    let before = sandbox.usage_of("acctA");
+    sandbox.set_behavior("acctA", "wait");
+    let started = std::time::Instant::now();
+    let mut child = check_week(&sandbox).spawn().expect("check");
+    loop {
+        if let Some(status) = child.try_wait().expect("check") {
+            assert!(status.success());
+            break;
+        }
+        if started.elapsed() > crate::sandbox::TIMEOUT {
+            std::fs::write(sandbox.fake_dir.join("release"), "").expect("release");
+            child.wait().expect("end");
+            panic!("check did not time out");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(sandbox.fake_note("acctA.checks").lines().count(), 1);
+    assert_eq!(sandbox.usage_of("acctA"), before);
+}
+
+#[test]
+fn a_refused_weekly_recovery_still_records_an_independent_model_limit() {
+    for reset in [Value::Null, (harness_switch::clock::now() + 86400).into()] {
+        let sandbox = Sandbox::new("week-model-limit");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args());
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.read_until_type("control_response");
+        let now = harness_switch::clock::now();
+        let until = now + 3 * 86400;
+        weekly_block(&sandbox, until, 1.0);
+        let mut event = open_week(now);
+        let windows = &mut event["rate_limit_info"]["unifiedWindows"];
+        if reset.is_null() {
+            windows["seven_day"]["status"] = Value::Null;
+        } else {
+            windows["seven_day"]["resetsAt"] = reset;
+        }
+        windows["seven_day_opus"] =
+            serde_json::json!({"status":"rejected","resetsAt":until,"utilization":1.0});
+        sandbox.set_script("acctA", &[event.to_string()]);
+        host.send(&user_message("once"));
+        let (_, status) = host.finish();
+        assert!(status.success());
+        let after = sandbox.usage_of("acctA");
+        assert_eq!(after.blocked_until, Some(until));
+        assert_eq!(after.windows["seven_day"], Window::new(1.0, until));
+        assert_eq!(after.windows["seven_day_opus"], Window::new(1.0, until));
+        assert_eq!(after.windows["five_hour"], Window::new(0.02, now + 3600));
+    }
+}
+
+#[test]
+fn incomplete_or_contradictory_events_cannot_lift_a_weekly_block() {
+    let now = harness_switch::clock::now();
+    for (field, value) in [
+        ("/isUsingOverage", true.into()),
+        ("/isUsingOverage", Value::Null),
+        ("/unifiedWindows/seven_day", Value::Null),
+        ("/unifiedWindows/seven_day", serde_json::json!({})),
+        ("/unifiedWindows/seven_day/status", "rejected".into()),
+        ("/unifiedWindows/seven_day/status", Value::Null),
+        ("/unifiedWindows/seven_day/utilization", (-0.1).into()),
+        ("/unifiedWindows/seven_day/utilization", 1.0.into()),
+        ("/unifiedWindows/seven_day/utilization", Value::Null),
+        ("/unifiedWindows/seven_day/resetsAt", (now - 1).into()),
+        ("/unifiedWindows/seven_day/resetsAt", (now + 60).into()),
+        ("/unifiedWindows/seven_day/resetsAt", "unknown".into()),
+        ("/unifiedWindows/five_hour/status", "rejected".into()),
+        ("/status", Value::Null),
+    ] {
+        let sandbox = Sandbox::new("uncertain-week");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args());
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.read_until_type("control_response");
+        let until = now + 86400;
+        weekly_block(&sandbox, until, 1.0);
+        let mut event = open_week(now);
+        *event["rate_limit_info"].pointer_mut(field).expect("field") = value;
+        sandbox.set_script("acctA", &[event.to_string()]);
+        host.send(&user_message("once"));
+        let (_, status) = host.finish();
+        assert!(status.success());
+        let after = sandbox.usage_of("acctA");
+        assert_eq!(after.blocked_until, Some(until), "{event}");
+        assert_eq!(
+            after.windows["seven_day"],
+            Window::new(1.0, until),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn early_recovery_restores_the_preference_without_moving_a_running_chat() {
+    let sandbox = Sandbox::new("prefer-recovered");
+    sandbox.write_config(&["acctB", "acctA"]);
+    let config = std::fs::read_to_string(&sandbox.config).expect("config");
+    sandbox.write_raw_config(&format!("{config}strategy = 'fill-first'\n"));
+    sandbox.prefer("acctA");
+    let now = harness_switch::clock::now();
+    weekly_block(&sandbox, now + 86400, 0.0);
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    assert_eq!(result_text(&host.seen), "ok from acctB");
+    assert!(sandbox.fake_note("acctA.checks").is_empty());
+
+    std::fs::write(sandbox.fake_dir.join("acctA.usage"), check_answer(now)).expect("answer");
+    assert!(check_week(&sandbox).status().expect("check").success());
+    for (model, expected) in [("sonnet", "acctB"), ("opus", "acctA")] {
+        let new = sandbox
+            .wrapper(&[])
+            .args(["claude", "--model", model, "-p", "new"])
+            .output()
+            .expect("new session");
+        assert!(new.status.success());
+        assert!(
+            new.stdout
+                .starts_with(format!("acct={expected}\n").as_bytes())
+        );
+    }
+
+    host.send(&user_message("keep going"));
+    host.read_until_type("result");
+    let (lines, status) = host.finish();
+    assert!(status.success());
+    assert_eq!(count_type(&lines, "result"), 2);
+    assert_eq!(result_text(&lines), "ok from acctB");
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    assert_eq!(
+        sessions.get(SESSION).expect("binding").account.as_str(),
+        "acctB"
+    );
+}
+
+#[test]
+fn a_preferred_account_that_hits_a_limit_is_tried_only_once() {
+    let sandbox = Sandbox::new("prefer-switch");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.prefer("acctB");
+    sandbox.set_behavior("acctB", "limited");
+    sandbox.set_behavior("acctA", "limited");
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    let (lines, _) = host.finish();
+    assert_eq!(count_type(&lines, "result"), 1);
+    let log = sandbox.decision_log();
+    assert!(log.contains("switch from=acctB to=acctA"), "{log}");
+    assert_eq!(log.matches(" switch from=").count(), 1, "{log}");
+    assert_eq!(log.matches("no-account-left").count(), 1, "{log}");
 }

@@ -30,7 +30,7 @@ pub struct Account {
 }
 
 impl Account {
-    fn new(id: AccountId, home: PathBuf) -> Self {
+    pub(crate) fn new(id: AccountId, home: PathBuf) -> Self {
         Self {
             id,
             home,
@@ -38,6 +38,17 @@ impl Account {
             ends_at: None,
             cordon: false,
         }
+    }
+
+    /// Whether this is an account beside the caller's own. The home variable alone does not tell: a CLI on an added
+    /// account passes that account's home on to the tools it runs.
+    pub fn is_added(&self, adapter: &Adapter) -> bool {
+        let own = if self.id.as_str() == DEFAULT_ACCOUNT {
+            adapter.default_home()
+        } else {
+            (adapter.builtin_home)()
+        };
+        own.is_none_or(|own| same_folder_key(&own) != same_folder_key(&self.home))
     }
 }
 
@@ -75,7 +86,8 @@ pub struct CliSection {
     /// Seconds a session stays on its account after its last activity (default 3600, Claude Code's
     /// prompt-cache lifetime on a subscription). 0 re-picks on every launch.
     pub sticky_seconds: Option<i64>,
-    /// A new session avoids an account whose short window is at least this full (0..=1, default 0.95).
+    /// A new session avoids an account whose short window is at least this full (0..=1, default 0.95). For Codex, and
+    /// for Antigravity except `agy acp`, the weekly window counts too.
     pub new_session_max_used: Option<f64>,
     /// Session starts per account per minute before new ones prefer another account (default 4, 0 = off).
     pub storm_starts_per_minute: Option<u32>,
@@ -234,12 +246,14 @@ pub fn resolve(
         new_session_max_used: section
             .and_then(|s| s.new_session_max_used)
             .unwrap_or(defaults.new_session_max_used),
+        // `status` ranks with this one. A launch sets its own, by its arguments.
+        needs_week_room: adapter.switching.is_none(),
         storm_starts_per_minute: section
             .and_then(|s| s.storm_starts_per_minute)
             .unwrap_or(defaults.storm_starts_per_minute),
         // Only a CLI whose own sessions report usage and stay on their account can show that a primed window started.
         prime_idle_windows: adapter.switching.is_some()
-            && adapter.usage_args.is_none()
+            && !adapter.check.reports_usage
             && section
                 .and_then(|s| s.prime_idle_windows)
                 .unwrap_or(defaults.prime_idle_windows),
@@ -295,7 +309,7 @@ fn apply_account_options(
     Ok(())
 }
 
-fn unix_seconds(when: &toml::value::Datetime) -> Option<i64> {
+pub(crate) fn unix_seconds(when: &toml::value::Datetime) -> Option<i64> {
     let date = when.date?;
     let midnight = clock::unix_from_date(date.year.into(), date.month.into(), date.day.into());
     let time = when.time.map_or(0, |time| {
@@ -336,6 +350,10 @@ fn check_unique(adapter: &Adapter, accounts: &[Account]) -> Result<(), ConfigErr
         }
     }
     Ok(())
+}
+
+pub fn same_folder(one: &Path, other: &Path) -> bool {
+    same_folder_key(one) == same_folder_key(other)
 }
 
 fn same_folder_key(home: &Path) -> PathBuf {

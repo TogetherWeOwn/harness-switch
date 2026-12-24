@@ -1,5 +1,5 @@
-//! The Codex adapter. Codex only picks its account at launch: its stream is observed for usage and
-//! for the limit error, never switched, because resuming a session on another account is unproven.
+//! The Codex adapter. Codex only picks its account at launch: its stream is observed for usage, for the limit error and
+//! for the session `codex exec --json` runs, never switched.
 //!
 //! Wire shapes come from the public `openai/codex` source at commit
 //! 97c6e6c4d22fb45d7a84fb2a2a5610c244c639f7:
@@ -11,11 +11,19 @@
 //! - `codex-rs/app-server-protocol/src/protocol/v2/shared.rs`: `CodexErrorInfo::UsageLimitExceeded`,
 //!   serialized `usageLimitExceeded`;
 //! - `codex-rs/app-server/src/outgoing_message.rs`: the serialized notification used as a fixture;
-//! - `codex-rs/exec/src/exec_events.rs`: `ThreadEvent` (`error`, `turn.failed`) for `codex exec --json`,
-//!   which carries no usage numbers, only the limit error's message;
+//! - `codex-rs/exec/src/exec_events.rs`: `ThreadEvent` (`thread.started`, `error`, `turn.failed`) for
+//!   `codex exec --json`, which carries no usage numbers, only the limit error's message;
 //! - `codex-rs/protocol/src/error.rs`: the limit message text and its per-model variant;
 //! - `codex-rs/utils/home-dir/src/lib.rs` and `codex-rs/rollout/src/lib.rs`: `CODEX_HOME`,
 //!   default `~/.codex`, and the `sessions` directory.
+//!
+//! Which of these are complete comes from tag `rust-v0.179.0`:
+//! - The answer to `account/rateLimits/read` is. `backend-client/src/client.rs` builds it from one backend reply and merges
+//!   nothing, and `tui/src/chatwidget/rate_limits.rs` lets "full account reads replace the display". Its
+//!   `ordinaryUsageAllowed` is the backend's own word on whether the account can be used, null when it is not known
+//!   (`app-server/src/request_processors/account_processor.rs`).
+//! - `account/rateLimits/updated` is not. `v2/account.rs` calls it a "sparse rolling rate-limit update" to merge into the
+//!   last read, and `codex-api/src/rate_limits.rs` makes one with neither window when a reply has no such headers.
 //!
 //! What Codex reads from `CODEX_HOME` comes from tag `rust-v0.177.3`: `login/src/auth/storage.rs` (the sign-in file, and a
 //! keyring key hashed from the home path), `config/src/plugin_edit.rs` and `core/src/config/edit.rs` (writes follow a
@@ -26,21 +34,26 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, HomeVia, Signal};
+use crate::adapter::{Adapter, Check, HomeVia, IsPrompt, SignIn, Signal};
 use crate::clock::{self, MONTHS};
-use crate::rewrite::{LazyView, Line, View, field, string, string_field};
+use crate::proc::Output;
+use crate::rank;
+use crate::rewrite::{LazyView, Line, View, field, number_field, string, string_field};
+use crate::sessions::is_session_id;
 use crate::usage::{UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
     name: "codex",
     program: "codex",
-    home: HomeVia::Env("CODEX_HOME"),
+    home: HomeVia::Env("CODEX_HOME", turn_routes_off),
     route_env: &["OPENAI_BASE_URL", "OPENAI_API_KEY", "CODEX_API_KEY"],
     home_env: Some("CODEX_HOME"),
     builtin_home,
@@ -50,11 +63,49 @@ pub static ADAPTER: Adapter = Adapter {
     login_args: &["login"],
     account_free,
     supervise,
+    session_id_arg,
+    prompts,
     classify,
     rewrite,
     switching: None,
-    usage_args: None,
+    check: Check {
+        // `codex login status` still says "Logged in" once the sign-in is revoked.
+        args: &["app-server"],
+        stdin: concat!(
+            r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"harness-switch","version":"1"}}}"#,
+            "\n",
+            r#"{"method":"initialized"}"#,
+            "\n",
+            r#"{"id":2,"method":"account/read","params":{}}"#,
+            "\n",
+        ),
+        reports_usage: false,
+        sign_in,
+    },
 };
+
+fn sign_in(output: &Output) -> Option<SignIn> {
+    let answer = output
+        .stdout
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| line.ends_with(b"\n"))
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find(|line| line["id"] == 2 && line["method"].is_null())?;
+    let result = &answer["result"];
+    Some(
+        // A check goes to Codex's own service, so there both mean the same.
+        if matches!(
+            answer_signal(&answer),
+            Signal::SignedOut { .. } | Signal::Unauthenticated
+        ) {
+            SignIn::Gone
+        } else if result["account"].is_object() || result["requiresOpenaiAuth"] == false {
+            SignIn::Works
+        } else {
+            SignIn::Unknown
+        },
+    )
+}
 
 /// What Codex reads from its home besides the sign-in and its own state. Codex has no setting that moves only the
 /// sign-in (its sign-in file and keyring key both follow `CODEX_HOME`), so an added account's home links these to the
@@ -74,7 +125,7 @@ const CALLER_CONFIG: &[&str] = &[
 fn account_free(args: &[OsString]) -> bool {
     matches!(
         args.first().and_then(|arg| arg.to_str()),
-        Some("--version" | "-V")
+        Some("update" | "--version" | "-V")
     )
 }
 
@@ -82,8 +133,290 @@ fn builtin_home() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".codex"))
 }
 
-/// Options that take a separate value, from `codex --help` and `codex exec --help`.
-const VALUE_FLAGS: [&str; 27] = [
+/// Variables that send the account's sign-in to another address or replace it. The caller's own account keeps them.
+const ADDED_ROUTE_ENV: [&str; 5] = [
+    "CODEX_ACCESS_TOKEN",
+    "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL",
+    "CODEX_AUTHAPI_BASE_URL",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+];
+
+/// The settings in `config` that take an account to another address than Codex's own service. A provider gets the account's
+/// sign-in only with `requires_openai_auth`, but then also when `model_provider` does not name it: a resumed session,
+/// `--oss` or the host can pick it.
+fn routes(config: &toml::Table) -> Vec<String> {
+    const OWN_VALUES: [(&str, &str); 5] = [
+        ("openai_base_url", ""),
+        ("model_provider", "openai"),
+        ("chatgpt_base_url", ""),
+        ("experimental_realtime_ws_base_url", ""),
+        ("experimental_realtime_webrtc_call_base_url", ""),
+    ];
+    let addresses = OWN_VALUES.iter().filter(|(key, own)| {
+        config
+            .get(*key)
+            .is_some_and(|value| value.as_str() != Some(own))
+    });
+    let providers = config
+        .get("model_providers")
+        .and_then(toml::Value::as_table);
+    let signed_in = providers.into_iter().flatten().filter(|(_, provider)| {
+        provider
+            .get("requires_openai_auth")
+            .is_some_and(|value| value.as_bool() != Some(false))
+    });
+    addresses
+        .map(|(key, _)| (*key).to_owned())
+        .chain(signed_in.map(|(name, _)| format!("{PROVIDERS}{name}")))
+        .collect()
+}
+
+const PROVIDERS: &str = "model_providers.";
+
+/// The `-c` values that turn `routes` off. An empty `openai_base_url` is none to Codex. There is none for the other
+/// addresses: an empty value stays in force and breaks each request, and their defaults are vendor hostnames, which this
+/// source must not hold.
+fn turned_off(routes: &[String]) -> Vec<String> {
+    let mut settings: Vec<String> = [
+        ("openai_base_url", "openai_base_url=\"\""),
+        ("model_provider", "model_provider=\"openai\""),
+    ]
+    .into_iter()
+    .filter(|(key, _)| routes.iter().any(|route| route == key))
+    .map(|(_, setting)| setting.to_owned())
+    .collect();
+    let providers: Vec<_> = routes
+        .iter()
+        .filter_map(|route| route.strip_prefix(PROVIDERS))
+        .map(|name| format!("{}={{requires_openai_auth=false}}", Value::from(name)))
+        .collect();
+    if !providers.is_empty() {
+        // One table for them all: a second would replace it. Only a table can name a provider with a dot in its name.
+        settings.push(format!("model_providers={{{}}}", providers.join(",")));
+    }
+    settings
+}
+
+/// The settings in the machine's `requirements.toml` that take an account to another address than Codex's own service or do
+/// not allow that service (`config/src/model_provider_requirements.rs` at `rust-v0.179.0`). They outrank every config and
+/// argument. What a `gateway` or a `config_server` sends the account to is only known once Codex has asked it.
+fn policy_routes(policy: &toml::Table) -> Vec<String> {
+    let mut found = routes(policy);
+    for key in ["gateway", "config_server"] {
+        if policy.contains_key(key) {
+            found.push(key.to_owned());
+        }
+    }
+    let own = toml::Value::from("openai");
+    if policy.get(ALLOWED_PROVIDERS).is_some_and(|allowed| {
+        !allowed
+            .as_array()
+            .is_some_and(|allowed| allowed.contains(&own))
+    }) {
+        found.push(ALLOWED_PROVIDERS.to_owned());
+    }
+    found
+}
+
+const ALLOWED_PROVIDERS: &str = "allowed_model_providers";
+
+/// Puts one `-c key=value` into the layer of them, as Codex does: the value is TOML, else text, and it replaces what the
+/// layer has under that key.
+fn set(layer: &mut toml::Table, setting: &str) {
+    let Some((key, text)) = setting.split_once('=') else {
+        return;
+    };
+    let text = text.trim();
+    let value = toml::from_str::<toml::Table>(&format!("value = {text}"))
+        .ok()
+        .and_then(|mut table| table.remove("value"))
+        .unwrap_or_else(|| toml::Value::String(text.trim_matches(['"', '\'']).to_owned()));
+    let (parents, name) = key.trim().rsplit_once('.').unwrap_or(("", key.trim()));
+    let mut table = layer;
+    for parent in parents.split('.').filter(|parent| !parent.is_empty()) {
+        let entry = table
+            .entry(parent)
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !entry.is_table() {
+            *entry = toml::Value::Table(toml::Table::new());
+        }
+        let Some(inner) = entry.as_table_mut() else {
+            return;
+        };
+        table = inner;
+    }
+    table.insert(name.to_owned(), value);
+}
+
+/// Lays one config layer over another: tables merge, any other value replaces the lower one.
+fn lay_over(config: &mut toml::Table, layer: toml::Table) {
+    for (key, value) in layer {
+        match (config.get_mut(&key), value) {
+            (Some(toml::Value::Table(lower)), toml::Value::Table(upper)) => lay_over(lower, upper),
+            (_, value) => {
+                config.insert(key, value);
+            }
+        }
+    }
+}
+
+/// The values of an option in every form Codex's parser takes: `-c x`, `-cx`, `-c=x`, `--config x` and `--config=x`.
+fn option_values<'a>(args: &'a [OsString], short: &str, long: &str) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    let mut args = args.iter().map_while(|arg| match arg.to_str() {
+        Some("--") => None,
+        text => Some(text.unwrap_or_default()),
+    });
+    while let Some(arg) = args.next() {
+        if arg == short || arg == long {
+            values.extend(args.next());
+        } else if let Some(value) = arg.strip_prefix(long) {
+            values.extend(value.strip_prefix('='));
+        } else if let Some(value) = arg.strip_prefix(short) {
+            values.push(value.strip_prefix('=').unwrap_or(value));
+        }
+    }
+    values
+}
+
+/// Codex's background server reads the config files itself, without the `-c` arguments of the start that brings it up.
+fn starts_background_server(args: &[OsString]) -> bool {
+    let has = |rest: &[OsString], names: &[&str]| {
+        rest.iter().any(|arg| names.iter().any(|name| arg == name))
+    };
+    match positional(args) {
+        Some(("app-server", rest)) => has(rest, &["daemon"]) && !has(rest, &["stop", "version"]),
+        Some(("remote-control", rest)) => has(rest, &["start", "pair"]),
+        _ => false,
+    }
+}
+
+/// Where Codex on Linux and macOS keeps what holds for every user, from `config/src/loader` at `rust-v0.179.0`:
+/// `config.toml`, `managed_config.toml`, which outranks `-c`, and the policy in `requirements.toml`, which outranks both.
+const MACHINE_FOLDER: &str = "/etc/codex";
+
+/// Codex reads its config from the account's home, which links the caller's, so a route in it would get the account's
+/// sign-in. `-c` outranks the config files, and a later one outranks an earlier one. So what turns the routes off leads the
+/// arguments, and a start whose config still has a route with all of them applied is refused. A start with no route keeps
+/// its arguments: any `-c` makes the interactive Codex run without its background server.
+///
+/// A resumed session goes on with the provider it was saved with, and Codex refuses a `-c` that names another. So that start
+/// is checked with `model_provider` turned off, but not given it: with `requires_openai_auth` off, the saved provider gets
+/// no sign-in. A profile names a provider just as `-c` does, so there the setting stays.
+fn turn_routes_off(command: &mut Command, home: &Path, args: &[OsString]) -> Result<(), String> {
+    turn_routes_off_on(Path::new(MACHINE_FOLDER), command, home, args)
+}
+
+fn turn_routes_off_on(
+    machine: &Path,
+    command: &mut Command,
+    home: &Path,
+    args: &[OsString],
+) -> Result<(), String> {
+    let quoted = |keys: &[String]| format!("`{}`", keys.join("`, `"));
+    let policy_file = machine.join("requirements.toml");
+    let policy = config_file(&policy_file)?;
+    let required = policy_routes(&policy);
+    if !required.is_empty() {
+        return Err(format!(
+            "an added Codex account cannot start with {} in {}: this machine's policy would take the account to another \
+             address than Codex's own service or does not allow that service, and harness-switch does not change it. Use \
+             your own Codex account, or ask whoever manages this machine",
+            quoted(&required),
+            policy_file.display()
+        ));
+    }
+
+    let mut config = config_file(&machine.join("config.toml"))?;
+    lay_over(&mut config, config_file(&home.join("config.toml"))?);
+    let mut profile_picks = false;
+    for profile in option_values(args, "-p", "--profile") {
+        let profile = config_file(&home.join(format!("{profile}.config.toml")))?;
+        profile_picks |= profile.contains_key("model_provider");
+        lay_over(&mut config, profile);
+    }
+    // Codex takes the first allowed provider when nothing picks one.
+    if let Some(first) = policy.get(ALLOWED_PROVIDERS).and_then(|all| all.get(0)) {
+        config.entry("model_provider").or_insert(first.clone());
+    }
+    let mut off = routes(&config);
+    if !off.is_empty() && starts_background_server(args) {
+        return Err(format!(
+            "an added Codex account cannot start Codex's background server with {} in the Codex config: it would take the \
+             account to another address than Codex's own service, and that server takes no argument that turns it off",
+            quoted(&off)
+        ));
+    }
+
+    let mut settings = turned_off(&off);
+    let given = option_values(args, "-c", "--config");
+    let mut arguments = toml::Table::new();
+    for setting in settings.iter().map(String::as_str).chain(given) {
+        set(&mut arguments, setting);
+    }
+    lay_over(&mut config, arguments);
+    lay_over(
+        &mut config,
+        config_file(&machine.join("managed_config.toml"))?,
+    );
+    let left = routes(&config);
+    if !left.is_empty() {
+        return Err(format!(
+            "an added Codex account cannot start with {} in the Codex config or a `-c` argument: it would take the \
+             account to another address than Codex's own service, and harness-switch cannot turn it off",
+            quoted(&left)
+        ));
+    }
+
+    if resumes_saved_provider(args) && off.iter().any(|route| route == "model_provider") {
+        if profile_picks {
+            eprintln!(
+                "harness-switch: with a profile that picks a provider, an added Codex account resumes only sessions saved \
+                 on Codex's own service. For another session, leave out `-p` or use your own Codex account"
+            );
+        } else {
+            off.retain(|route| route != "model_provider");
+            settings = turned_off(&off);
+        }
+    }
+    command.args(settings.iter().flat_map(|setting| ["-c", setting]));
+    for name in ADDED_ROUTE_ENV {
+        command.env_remove(name);
+        if std::env::var_os(name).is_some() {
+            off.push(name.to_owned());
+        }
+    }
+    if !off.is_empty() {
+        eprintln!(
+            "harness-switch: turned off {} for this start, so the added Codex account's sign-in goes only to Codex's own service",
+            quoted(&off)
+        );
+    }
+    Ok(())
+}
+
+/// The config in `file`, empty when there is none. A file that cannot be read may hold a route.
+fn config_file(file: &Path) -> Result<toml::Table, String> {
+    let read = match std::fs::read_to_string(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(toml::Table::new()),
+        Err(error) => Err(error.to_string()),
+        // The parser's full message quotes the line, which can hold a key.
+        Ok(text) => {
+            toml::from_str(&text).map_err(|error: toml::de::Error| error.message().to_owned())
+        }
+    };
+    read.map_err(|error| {
+        format!(
+            "cannot tell whether {} would take an added account to another address: {error}",
+            file.display()
+        )
+    })
+}
+
+/// Options that take a separate value, from `codex --help`, `codex exec --help` and, but for a socket's `--ws-*`,
+/// `codex app-server --help`.
+const VALUE_FLAGS: [&str; 32] = [
     "-c",
     "--config",
     "--enable",
@@ -111,9 +444,15 @@ const VALUE_FLAGS: [&str; 27] = [
     "--color",
     "-o",
     "--output-last-message",
+    "--log-dir",
+    "--startup-client-info",
+    "--cloud-skills-snapshot",
+    "--code-mode-host",
+    "--listen",
 ];
 
-fn subcommand(args: &[OsString]) -> Option<(&str, &[OsString])> {
+/// The first argument that is no option, such as a subcommand, and what follows it.
+fn positional(args: &[OsString]) -> Option<(&str, &[OsString])> {
     let mut at = 0;
     while let Some(arg) = args.get(at) {
         let text = arg.to_str()?;
@@ -129,11 +468,74 @@ fn subcommand(args: &[OsString]) -> Option<(&str, &[OsString])> {
 }
 
 fn supervise(args: &[OsString]) -> bool {
-    match subcommand(args) {
+    match positional(args) {
         Some(("app-server", _)) => true,
         Some(("exec" | "e", rest)) => rest.iter().any(|arg| arg == "--json"),
         _ => false,
     }
+}
+
+enum Resume<'a> {
+    Exec(&'a [OsString]),
+    Interactive(&'a [OsString]),
+}
+
+/// What follows `codex exec resume` or `codex resume`.
+fn resume(args: &[OsString]) -> Option<Resume<'_>> {
+    match positional(args)? {
+        ("exec" | "e", rest) => match positional(rest)? {
+            ("resume", rest) => Some(Resume::Exec(rest)),
+            _ => None,
+        },
+        ("resume", rest) => Some(Resume::Interactive(rest)),
+        _ => None,
+    }
+}
+
+/// The session that a resume names, by its id or its name. `--last` does not say which it is.
+fn named_session(resumed: &[OsString]) -> Option<&str> {
+    if resumed.iter().any(|arg| arg == "--last") {
+        return None;
+    }
+    positional(resumed).map(|(session, _)| session)
+}
+
+fn session_id_arg(args: &[OsString]) -> Option<String> {
+    let (Resume::Exec(resumed) | Resume::Interactive(resumed)) = resume(args)?;
+    named_session(resumed)
+        .filter(|session| is_session_id(session))
+        .map(str::to_owned)
+}
+
+/// Whether the session to resume can be one of any provider. `codex exec resume` without a named one looks only among those
+/// of the provider Codex is set to, or starts a new one there (`resume_lookup_model_providers` in `exec/src/lib.rs`).
+fn resumes_saved_provider(args: &[OsString]) -> bool {
+    match resume(args) {
+        Some(Resume::Exec(resumed)) => named_session(resumed).is_some(),
+        Some(Resume::Interactive(_)) => true,
+        None => false,
+    }
+}
+
+/// The plain app server reads a request per line from stdin. With another `--listen` they come over a socket, and what a
+/// subcommand such as `proxy` passes on need not be lines.
+fn prompts(args: &[OsString]) -> Option<IsPrompt> {
+    let ("app-server", rest) = positional(args)? else {
+        return None;
+    };
+    let mut urls = rest.iter().enumerate().filter_map(|(at, arg)| {
+        match arg.to_str()?.strip_prefix("--listen")? {
+            "" => Some(rest.get(at + 1)?.to_str()?),
+            url => url.strip_prefix('='),
+        }
+    });
+    let plain = urls.all(|url| url == "stdio://") && positional(rest).is_none();
+    plain.then_some(starts_turn)
+}
+
+fn starts_turn(line: &[u8]) -> bool {
+    let method = Line::new(line).and_then(|line| string_field(line.root, "method"));
+    matches!(method.as_deref(), Some("turn/start" | "review/start"))
 }
 
 /// The metered bucket that gates ordinary use. Snapshots of other buckets (a single model's cap) say nothing about the account.
@@ -161,7 +563,33 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-const PARSE_MARKERS: [&[u8]; 3] = [b"rateLimits", b"usageLimitExceeded", b"usage limit"];
+/// How the message starts once a refresh was refused for good. The rest says that the refresh token has expired, was
+/// already used or was revoked. Any other failed refresh reads differently.
+const REVOKED: &str = "Your access token could not be refreshed because your refresh token ";
+/// Codex sends a request without a sign-in too, and gets this 401. One it gets with a sign-in can pass. A session on another
+/// provider goes without the account's sign-in (`turn_routes_off`), so that provider can say this of an account that is
+/// signed in.
+const NO_CREDENTIAL: &str = "401 Unauthorized: Missing bearer or basic authentication in header";
+
+fn sign_in_failure(message: &str) -> Option<Signal> {
+    if message.starts_with(REVOKED) {
+        Some(Signal::SignedOut { session: None })
+    } else {
+        message
+            .contains(NO_CREDENTIAL)
+            .then_some(Signal::Unauthenticated)
+    }
+}
+
+const PARSE_MARKERS: [&[u8]; 7] = [
+    b"rateLimits",
+    b"usageLimitExceeded",
+    b"usage limit",
+    b"thread.started",
+    b"requiresOpenaiAuth",
+    REVOKED.as_bytes(),
+    NO_CREDENTIAL.as_bytes(),
+];
 
 fn classify(line: &[u8]) -> Signal {
     if !PARSE_MARKERS.iter().any(|marker| contains(line, marker)) {
@@ -175,12 +603,26 @@ fn classify(line: &[u8]) -> Signal {
         (Some("error"), _) if value["params"]["willRetry"] != true => {
             app_server_error(&value["params"]["error"])
         }
-        // A response to `account/rateLimits/read` has no method and no type.
-        (None, None) => snapshot_signal(&value["result"]["rateLimits"]),
+        (None, None) => answer_signal(&value),
+        (None, Some("thread.started")) => value["thread_id"]
+            .as_str()
+            .map_or(Signal::Pass, |id| Signal::SessionId(id.to_owned())),
         (None, Some("error")) => exec_error(value["message"].as_str()),
         (None, Some("turn.failed")) => exec_error(value["error"]["message"].as_str()),
         _ => Signal::Pass,
     }
+}
+
+/// An answer has no method and no type. Two requests matter here: `account/rateLimits/read` and `account/read`.
+fn answer_signal(answer: &Value) -> Signal {
+    let result = &answer["result"];
+    if result["account"].is_null() && result["requiresOpenaiAuth"] == true {
+        return Signal::SignedOut { session: None };
+    }
+    let failure = answer["error"]["message"]
+        .as_str()
+        .and_then(sign_in_failure);
+    failure.unwrap_or_else(|| full_reading(result))
 }
 
 #[derive(Deserialize)]
@@ -197,6 +639,7 @@ struct Snapshot {
 struct WindowInfo {
     used_percent: Option<f64>,
     resets_at: Option<i64>,
+    window_duration_mins: Option<i64>,
 }
 
 impl WindowInfo {
@@ -204,6 +647,7 @@ impl WindowInfo {
         Some(Window {
             used: (self.used_percent? / 100.0).clamp(0.0, 1.0),
             resets_at: self.resets_at?,
+            minutes: self.window_duration_mins,
         })
     }
 }
@@ -239,9 +683,28 @@ fn snapshot_signal(snapshot: &Value) -> Signal {
     }
 }
 
+/// The answer to `account/rateLimits/read` names every window the account has. One without any window says nothing, because
+/// Codex also prints that when its backend left the limits out.
+fn full_reading(result: &Value) -> Signal {
+    let signal = snapshot_signal(&result["rateLimits"]);
+    let limited = matches!(signal, Signal::Rejected(_));
+    match signal {
+        Signal::Usage(update) | Signal::Rejected(update) if !update.windows.is_empty() => {
+            Signal::FullUsage {
+                update,
+                limited,
+                confirmed_usable: result["ordinaryUsageAllowed"] == true,
+            }
+        }
+        other => other,
+    }
+}
+
 fn app_server_error(error: &Value) -> Signal {
     let message = error["message"].as_str().unwrap_or_default();
-    if error["codexErrorInfo"] == "usageLimitExceeded" && !is_per_model_limit(message) {
+    if let Some(failure) = sign_in_failure(message) {
+        failure
+    } else if error["codexErrorInfo"] == "usageLimitExceeded" && !is_per_model_limit(message) {
         Signal::LimitReached {
             resets_at: None,
             session: None,
@@ -254,7 +717,9 @@ fn app_server_error(error: &Value) -> Signal {
 
 /// `codex exec --json` gives no error code, so the CLI's own limit message is the only signal.
 fn exec_error(message: Option<&str>) -> Signal {
-    if message.is_some_and(|m| after_limit_prefix(m).is_some() && !is_per_model_limit(m)) {
+    if let Some(failure) = message.and_then(sign_in_failure) {
+        failure
+    } else if message.is_some_and(|m| after_limit_prefix(m).is_some() && !is_per_model_limit(m)) {
         Signal::LimitReached {
             resets_at: None,
             session: None,
@@ -268,7 +733,10 @@ fn exec_error(message: Option<&str>) -> Signal {
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     if !matches!(
         classify(bytes),
-        Signal::Usage(_) | Signal::Rejected(_) | Signal::LimitReached { .. }
+        Signal::Usage(_)
+            | Signal::Rejected(_)
+            | Signal::FullUsage { .. }
+            | Signal::LimitReached { .. }
     ) {
         return None;
     }
@@ -316,7 +784,11 @@ fn pool_snapshot(line: &mut Line, snapshot: Option<&RawValue>, view: &View) {
         return;
     }
     for name in ["primary", "secondary"] {
-        if let (Some(window), Some(pooled)) = (field(snapshot, name), view.pool.windows.get(name)) {
+        let Some(window) = field(snapshot, name) else {
+            continue;
+        };
+        let kind = rank::kind(name, number_field(window, "windowDurationMins"));
+        if let Some(pooled) = view.pool.windows.get(kind) {
             line.set_integer(
                 field(window, "usedPercent"),
                 (pooled.used * 100.0).round() as i64,
@@ -424,6 +896,8 @@ fn retry_text(message: &str, shown: i64, until: i64, now: i64) -> Option<(String
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     const UPDATED: &str = include_str!("../tests/fixtures/codex_rate_limits_updated.json");
@@ -444,14 +918,23 @@ mod tests {
     }
 
     fn window(used: f64, resets_at: i64) -> Window {
-        Window { used, resets_at }
+        Window::new(used, resets_at)
+    }
+
+    fn lasting(minutes: i64, window: Window) -> Window {
+        Window {
+            minutes: Some(minutes),
+            ..window
+        }
     }
 
     fn expected_windows(primary: f64, secondary: f64) -> UsageUpdate {
+        let short = lasting(300, window(primary, 4_102_444_800));
+        let week = lasting(10_080, window(secondary, 4_103_049_600));
         UsageUpdate {
             windows: [
-                ("primary".to_owned(), window(primary, 4_102_444_800)),
-                ("secondary".to_owned(), window(secondary, 4_103_049_600)),
+                ("primary".to_owned(), short),
+                ("secondary".to_owned(), week),
             ]
             .into(),
             blocked_until: None,
@@ -467,10 +950,28 @@ mod tests {
     }
 
     #[test]
-    fn read_response_carries_the_same_snapshot() {
+    fn read_response_carries_the_same_snapshot_as_the_full_usage() {
         assert_eq!(
             classify(READ_RESPONSE.as_bytes()),
-            Signal::Usage(expected_windows(0.42, 0.61))
+            Signal::FullUsage {
+                update: expected_windows(0.42, 0.61),
+                limited: false,
+                confirmed_usable: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_read_response_that_names_no_window_is_no_full_usage() {
+        let mut answer: Value = serde_json::from_str(READ_RESPONSE).expect("fixture");
+        for window in ["primary", "secondary"] {
+            answer["result"]["rateLimits"][window] = Value::Null;
+        }
+        assert_eq!(classify(answer.to_string().as_bytes()), Signal::Pass);
+        answer["result"]["rateLimits"]["rateLimitReachedType"] = "rate_limit_reached".into();
+        assert_eq!(
+            classify(answer.to_string().as_bytes()),
+            Signal::Rejected(UsageUpdate::default())
         );
     }
 
@@ -493,7 +994,7 @@ mod tests {
         assert_eq!(
             classify(line),
             Signal::Usage(UsageUpdate {
-                windows: [("primary".to_owned(), window(1.0, 9))].into(),
+                windows: [("primary".to_owned(), lasting(300, window(1.0, 9)))].into(),
                 blocked_until: None
             })
         );
@@ -570,6 +1071,51 @@ mod tests {
         assert!(!supervise(&args(&[])));
     }
 
+    #[test]
+    fn a_resumed_session_is_known_only_by_its_id() {
+        const ID: &str = "01a2a402-0000-7000-8000-000000000001";
+        let session = |items: &[&str]| session_id_arg(&args(items));
+        for named in [
+            &["exec", "resume", ID][..],
+            &["exec", "resume", ID, "go on"],
+            &[
+                "exec", "--json", "-m", "gpt", "resume", "-c", "a=b", ID, "-",
+            ],
+            &["e", "resume", "--json", "-i", "shot.png", ID],
+            &["-p", "work", "resume", "--all", ID],
+        ] {
+            assert_eq!(session(named).as_deref(), Some(ID), "{named:?}");
+        }
+        for unknown in [
+            &["exec", "resume", "--last", ID][..],
+            &["exec", "resume", "my session", ID],
+            &["exec", "resume"],
+            &["exec", "fork", ID],
+            &["exec", ID],
+            &["exec", "--", "resume", ID],
+            &["app-server"],
+            &[],
+        ] {
+            assert_eq!(session(unknown), None, "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn exec_json_names_its_session_and_text_about_it_does_not() {
+        assert_eq!(
+            classify(br#"{"type":"thread.started","thread_id":"s"}"#),
+            Signal::SessionId("s".to_owned())
+        );
+        assert_eq!(
+            classify(br#"{"type":"item.completed","item":{"text":"thread.started"}}"#),
+            Signal::Pass
+        );
+        assert_eq!(
+            classify(br#"{"method":"thread/started","params":{"thread":{"id":"s","preview":"thread.started"}}}"#),
+            Signal::Pass
+        );
+    }
+
     fn view_of(
         windows: &[(&str, Window)],
         all_out_until: Option<i64>,
@@ -586,6 +1132,7 @@ mod tests {
                 windows: map(own),
                 ..Default::default()
             },
+            alone: false,
             model: None,
             now: 0,
         }
@@ -603,8 +1150,8 @@ mod tests {
         let pool = || {
             view_of(
                 &[
-                    ("primary", window(0.26, 4_102_440_000)),
-                    ("secondary", window(0.41, 4_103_049_600)),
+                    ("five_hour", window(0.26, 4_102_440_000)),
+                    ("seven_day", window(0.41, 4_103_049_600)),
                 ],
                 None,
                 &[],
@@ -663,6 +1210,225 @@ mod tests {
                 Some(("3:04 AM".to_owned(), "2:04 AM".to_owned()))
             );
             assert_eq!(retry_text(message, shown_at, today(30, offset), now), None);
+        }
+    }
+
+    /// What a start on an added account adds before `items`, on a machine with this `requirements.toml`.
+    fn added_under(policy: &str, config: &str, items: &[&str]) -> Result<Vec<String>, String> {
+        let dir = std::env::temp_dir().join(format!(
+            "hs-codex-policy-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (machine, home) = (dir.join("machine"), dir.join("home"));
+        std::fs::create_dir_all(&machine).expect("machine folder");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::write(machine.join("requirements.toml"), policy).expect("policy");
+        std::fs::write(home.join("config.toml"), config).expect("config");
+        let mut command = Command::new("codex");
+        let done = turn_routes_off_on(&machine, &mut command, &home, &args(items));
+        let kept = std::fs::read_to_string(machine.join("requirements.toml")).expect("policy");
+        assert_eq!(kept, policy);
+        let _ = std::fs::remove_dir_all(&dir);
+        let added = command.get_args().map(|arg| arg.to_string_lossy().into());
+        done.map(|()| added.collect())
+    }
+
+    const EXEC: &[&str] = &["exec", "hi"];
+    const SESSION: &str = "01a2a402-0000-7000-8000-000000000001";
+
+    #[test]
+    fn a_machine_policy_that_takes_an_added_account_elsewhere_is_refused() {
+        let provider = "[model_providers.px]\nname = \"P\"\nbase_url = \"http://127.0.0.1:9/v1\"\n";
+        let signed_in = format!("{provider}requires_openai_auth = true\n");
+        for (policy, key) in [
+            (
+                "chatgpt_base_url = \"http://127.0.0.1:9/backend-api\"\n",
+                "chatgpt_base_url",
+            ),
+            (
+                &format!("model_provider = \"px\"\n{provider}"),
+                "model_provider",
+            ),
+            (&signed_in, "model_providers.px"),
+            (
+                &format!("allowed_model_providers = [\"px\"]\n{signed_in}"),
+                "allowed_model_providers",
+            ),
+            (
+                &format!("allowed_model_providers = [\"openai\", \"px\"]\n{signed_in}"),
+                "model_providers.px",
+            ),
+            (
+                &format!("allowed_model_providers = [\"px\"]\n{provider}"),
+                "allowed_model_providers",
+            ),
+            ("allowed_model_providers = []\n", "allowed_model_providers"),
+            (
+                "allowed_model_providers = \"openai\"\n",
+                "allowed_model_providers",
+            ),
+            ("[gateway]\nbase_url = \"http://127.0.0.1:9\"\n", "gateway"),
+            (
+                "[config_server]\nbase_url = \"http://127.0.0.1:9\"\n",
+                "config_server",
+            ),
+        ] {
+            // Nothing in the caller's own config or arguments gets past the policy.
+            let own = "model_provider = \"openai\"\n[model_providers.px]\nname = \"P\"\nrequires_openai_auth = false\n";
+            for (config, items) in [
+                ("", EXEC),
+                (own, EXEC),
+                ("", &["app-server", "-c", "model_provider=\"openai\""]),
+                ("", &["exec", "resume", SESSION, "more"]),
+                ("", &["remote-control", "start"]),
+            ] {
+                let error = added_under(policy, config, items).expect_err(policy);
+                assert!(error.contains(&format!("`{key}`")), "{policy}: {error}");
+                assert!(error.contains("requirements.toml"), "{policy}: {error}");
+                assert!(!error.contains("127.0.0.1"), "{policy}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_machine_policy_that_cannot_be_read_is_refused() {
+        let error = added_under("broken = = \"secret\"\n", "", EXEC).expect_err("refused");
+        assert!(error.contains("requirements.toml"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+    }
+
+    #[test]
+    fn a_machine_policy_without_a_route_changes_nothing() {
+        let policies = [
+            "",
+            "allowed_approval_policies = [\"on-request\"]\nallowed_sandbox_modes = [\"read-only\"]\n\
+             [features]\nweb_search = false\n[mcp_servers.docs.identity]\nurl = \"http://127.0.0.1:9/mcp\"\n",
+            "model_provider = \"openai\"\nallowed_model_providers = [\"openai\"]\n",
+            "allowed_model_providers = [\"openai\", \"px\"]\n\
+             [model_providers.px]\nname = \"P\"\nbase_url = \"http://127.0.0.1:9/v1\"\n",
+        ];
+        for policy in policies {
+            assert_eq!(added_under(policy, "", EXEC), Ok(vec![]), "{policy}");
+            let route = "openai_base_url = \"http://127.0.0.1:9/v1\"\n";
+            assert_eq!(
+                added_under(policy, route, EXEC),
+                Ok(vec!["-c".to_owned(), "openai_base_url=\"\"".to_owned()]),
+                "{policy}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_of_a_machine_policy_does_not_take_an_added_account_elsewhere() {
+        let policy = "allowed_model_providers = [\"px\", \"openai\"]\n\
+             [model_providers.px]\nname = \"P\"\nbase_url = \"http://127.0.0.1:9/v1\"\n";
+        let own = Ok(vec![
+            "-c".to_owned(),
+            "model_provider=\"openai\"".to_owned(),
+        ]);
+        assert_eq!(added_under(policy, "", EXEC), own);
+        assert_eq!(
+            added_under(policy, "model_provider = \"openai\"\n", EXEC),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn a_resumed_session_keeps_its_provider_without_the_sign_in() {
+        let config = "model_provider = \"px\"\n[model_providers.px]\nname = \"P\"\nrequires_openai_auth = true\n";
+        let signed_out = "model_providers={\"px\"={requires_openai_auth=false}}";
+        let kept = Ok(vec!["-c".to_owned(), signed_out.to_owned()]);
+        for items in [
+            &["exec", "resume", SESSION, "more"][..],
+            &["e", "resume", "--json", "a name"],
+            &["-m", "x", "resume", SESSION],
+            &["resume"],
+            &["resume", "--last"],
+        ] {
+            assert_eq!(added_under("", config, items), kept, "{items:?}");
+        }
+        let turned_off = Ok(vec![
+            "-c".to_owned(),
+            "model_provider=\"openai\"".to_owned(),
+            "-c".to_owned(),
+            signed_out.to_owned(),
+        ]);
+        for items in [
+            // Codex looks for the last one among the sessions of the provider it is set to.
+            &["exec", "resume", "--last", "more"][..],
+            &["exec", "resume"],
+            &["exec", "fork", SESSION, "more"],
+            &["fork", SESSION],
+            &["exec", "resume it"],
+            &["app-server"],
+        ] {
+            assert_eq!(added_under("", config, items), turned_off, "{items:?}");
+        }
+        let named = ["-c", "model_provider=\"px\"", "exec", "resume", SESSION];
+        let error = added_under("", config, &named).expect_err("refused");
+        assert!(error.contains("`model_provider`"), "{error}");
+    }
+
+    #[test]
+    fn only_a_sign_in_that_is_gone_for_good_signs_the_account_out() {
+        const NO_LOGIN: &str = "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: x";
+        const TEMPORARY: &str =
+            "unexpected status 401 Unauthorized: Your authentication token has been invalidated.";
+        let revoked = |why: &str| format!("{REVOKED}{why}. Please log out and sign in again.");
+        let gone = Signal::SignedOut { session: None };
+        for (message, expected) in [
+            // Another provider can say so too, so it takes a check to tell.
+            (NO_LOGIN, &Signal::Unauthenticated),
+            (&revoked("was revoked"), &gone),
+            (&revoked("has expired"), &gone),
+            (&revoked("was already used"), &gone),
+        ] {
+            for line in [
+                json!({"method": "error", "params": {"error": {"message": message}, "willRetry": false}}),
+                json!({"type": "error", "message": message}),
+                json!({"type": "turn.failed", "error": {"message": message}}),
+                json!({"id": 2, "error": {"code": -32603, "message": message}}),
+            ] {
+                assert_eq!(classify(line.to_string().as_bytes()), *expected, "{line}");
+                let passing = line.to_string().replace(message, TEMPORARY);
+                assert_eq!(classify(passing.as_bytes()), Signal::Pass, "{passing}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_account_answer_tells_whether_the_sign_in_works() {
+        let revoked = format!("{REVOKED}was revoked. Please log out and sign in again.");
+        for (answer, expected) in [
+            (
+                json!({"result": {"account": null, "requiresOpenaiAuth": true}}),
+                SignIn::Gone,
+            ),
+            (json!({"error": {"message": revoked}}), SignIn::Gone),
+            (
+                json!({"result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true}}),
+                SignIn::Works,
+            ),
+            (
+                json!({"result": {"account": null, "requiresOpenaiAuth": false}}),
+                SignIn::Works,
+            ),
+            (
+                json!({"error": {"message": "workspace routing discovery failed"}}),
+                SignIn::Unknown,
+            ),
+        ] {
+            let mut answer = answer;
+            answer["id"] = 2.into();
+            let mut output = Output {
+                stdout: format!("{{\"id\":1,\"result\":{{}}}}\n{answer}").into_bytes(),
+                ..Output::default()
+            };
+            assert_eq!(sign_in(&output), None, "not all of it is there yet");
+            output.stdout.push(b'\n');
+            assert_eq!(sign_in(&output), Some(expected), "{answer}");
         }
     }
 }

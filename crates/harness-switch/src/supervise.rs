@@ -9,23 +9,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::adapter::{
-    Adapter, Cancels, Opens, Replay, Signal, Switching, UNANSWERED, UNSENT, model_arg,
+    Adapter, Cancels, IsPrompt, Opens, Replay, Signal, Switching, UNANSWERED, UNSENT, model_arg,
 };
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::ids::Ids;
-use crate::launch;
+use crate::launch::{self, Picked};
 use crate::machine::{Before, Machine, Replayed, Step};
 use crate::observe;
+use crate::private::LaunchFile;
 use crate::proc::{self, Input};
 use crate::rank;
-use crate::sessions::{self, Sessions};
+use crate::sessions::{self, Sessions, Start};
 use crate::setup_log::{SetupLog, SetupRequest};
 use crate::store::Store;
 use crate::usage::{AccountId, UsageUpdate};
-
-// Billing has no quota reset. Retry independently of full model-specific windows.
-const BILLING_RETRY_SECONDS: i64 = 3600;
 
 /// How long a new CLI may take for its next answer to the replayed setup. The Agent SDK waits as long for each.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
@@ -190,6 +188,9 @@ impl HostLine {
 struct Link {
     /// The current CLI's stdin, until that CLI has everything or takes no more.
     input: Option<Arc<Input>>,
+    /// The current CLI's start, which its first prompt makes count.
+    start: Option<Start>,
+    is_prompt: IsPrompt,
     /// The lines the current CLI gets before the host's next one. The replay log has them.
     replaying: VecDeque<HostLine>,
     /// The line that starts its turn, if there is one, until it has answered its setup. Up to then it gets nothing that could
@@ -219,6 +220,7 @@ struct Link {
     cancelled: HashSet<String>,
     /// The host's messages whose turn has yet to end.
     turns: usize,
+    turn_started: Option<i64>,
     interrupts: Vec<Interrupt>,
     replay: ReplayLog,
 }
@@ -295,6 +297,8 @@ impl Link {
     fn new(input: Option<Arc<Input>>) -> Self {
         Self {
             input,
+            start: None,
+            is_prompt: |_| false,
             replaying: VecDeque::new(),
             after_setup: None,
             next: None,
@@ -309,6 +313,7 @@ impl Link {
             questions: Ids::default(),
             cancelled: HashSet::new(),
             turns: 0,
+            turn_started: None,
             interrupts: Vec::new(),
             replay: ReplayLog::default(),
         }
@@ -365,6 +370,7 @@ impl Link {
             bytes = renamed;
         }
         if replay == Replay::Turn {
+            self.turn_started.get_or_insert_with(clock::now);
             self.turns += 1;
         }
         match replay.cancels() {
@@ -439,6 +445,12 @@ impl Link {
         let id = next.replay.request_id();
         self.replay.owed.extend(id.map(str::to_owned));
         input.write(&next.bytes[last..])?;
+        if let Some(start) = &mut self.start
+            && start.pending()
+            && (self.is_prompt)(&next.bytes)
+        {
+            start.prompted(clock::now());
+        }
         self.next = None;
         self.sent = 0;
         Ok(())
@@ -532,6 +544,7 @@ impl Link {
         self.turns = self.turns.saturating_sub(1);
         let mut interrupts = std::mem::take(&mut self.interrupts);
         if self.turns == 0 {
+            self.turn_started = None;
             return;
         }
         for interrupt in &mut interrupts {
@@ -697,6 +710,8 @@ struct Supervisor<'a> {
     store: &'a Store,
     sessions: &'a Sessions,
     args: Vec<OsString>,
+    /// The files `args` named at the start, until the first move makes `args` name private copies of them.
+    launch_files: Vec<LaunchFile>,
     shared: Arc<Shared>,
     child: Child,
     account: AccountId,
@@ -723,10 +738,15 @@ pub fn run(
     store: &Store,
     sessions: &Sessions,
     args: Vec<OsString>,
-    first: &Account,
+    first: Picked<'_>,
 ) -> i32 {
+    let Picked {
+        account: first,
+        start,
+    } = first;
+    let launch_files = (switching.launch_files)(&args);
     let command = adapter
-        .command(&setup.binary, &first.home, &args)
+        .command(&setup.binary, first, &args)
         .map_err(io::Error::other);
     let spawned = match command.and_then(spawn) {
         Ok(spawned) => spawned,
@@ -738,8 +758,11 @@ pub fn run(
             return 127;
         }
     };
+    let mut link = Link::new(Some(spawned.stdin));
+    link.start = Some(start);
+    link.is_prompt = (adapter.prompts)(&args).unwrap_or(link.is_prompt);
     let shared = Arc::new(Shared {
-        link: Mutex::new(Link::new(Some(spawned.stdin))),
+        link: Mutex::new(link),
         changed: Condvar::new(),
         pid: Arc::new(AtomicU32::new(spawned.child.id())),
     });
@@ -756,8 +779,9 @@ pub fn run(
         setup,
         store,
         sessions,
-        session: (switching.session_id_arg)(&args).filter(|_| !(switching.forks)(&args)),
+        session: (adapter.session_id_arg)(&args).filter(|_| !(switching.forks)(&args)),
         args,
+        launch_files,
         shared,
         child: spawned.child,
         account: first.id.clone(),
@@ -768,7 +792,14 @@ pub fn run(
         leaving: false,
         signalled,
     };
-    supervisor.pump_stdout(BufReader::new(spawned.stdout))
+    let code = supervisor.pump_stdout(BufReader::new(spawned.stdout));
+    // The threads keep the link, so the start of a CLI that is gone has to end here.
+    let start = lock(&supervisor.shared.link).start.take();
+    if let Some(account) = start.as_ref().and_then(Start::unused_prime) {
+        let entry = format!("prime-released account={account} reason=no-prompt");
+        store.log(clock::now(), &entry);
+    }
+    code
 }
 
 impl<'a> Supervisor<'a> {
@@ -802,17 +833,12 @@ impl<'a> Supervisor<'a> {
                 Signal::BillingSuspended { turn_end: true, .. } if billing_reported => {
                     Signal::TurnEnd
                 }
-                Signal::BillingSuspended { session, turn_end } => {
-                    billing_reported = !turn_end;
-                    limit_ends_turn = turn_end;
-                    Signal::LimitReached {
-                        resets_at: Some(clock::now() + BILLING_RETRY_SECONDS),
-                        session,
-                        request_id: None,
-                    }
-                }
                 signal => signal,
             };
+            if let Signal::BillingSuspended { turn_end, .. } = signal {
+                billing_reported = !turn_end;
+                limit_ends_turn = turn_end;
+            }
             if matches!(signal, Signal::TurnEnd | Signal::SessionId(_)) {
                 billing_reported = false;
             }
@@ -855,8 +881,9 @@ impl<'a> Supervisor<'a> {
             if signal == Signal::TurnEnd {
                 link.end_turn();
             }
+            let started = link.turn_started;
             drop(guard);
-            self.record(&signal);
+            self.record(&signal, started);
             let answered = answered.filter(|session| !setting_up && self.opened.contains(session));
             if let Some(session) = answered {
                 self.bind_to(&session);
@@ -1159,14 +1186,24 @@ impl<'a> Supervisor<'a> {
         }
     }
 
-    fn record(&mut self, signal: &Signal) {
+    fn record(&mut self, signal: &Signal, started: Option<i64>) {
         let shown = match signal {
+            Signal::ClaudeWeek(week, update) => {
+                let source = crate::store::WeekSource::Turn(*week, update.clone());
+                if let Err(error) =
+                    self.store
+                        .record_week(&self.account, started.unwrap_or_default(), source)
+                {
+                    eprintln!("harness-switch: cannot record usage: {error}");
+                }
+                None
+            }
             Signal::Usage(update) => {
-                self.update_usage(update.clone());
+                self.update_usage(&self.account, update.clone());
                 None
             }
             Signal::Rejected(update) => {
-                self.update_usage(update.clone());
+                self.update_usage(&self.account, update.clone());
                 return;
             }
             Signal::SessionId(session) => Some(session.clone()),
@@ -1199,9 +1236,16 @@ impl<'a> Supervisor<'a> {
                 session: Some(session),
                 ..
             }
+            | Signal::BillingSuspended {
+                session: Some(session),
+                ..
+            }
             | Signal::ModelLimitReached {
                 session: Some(session),
                 ..
+            }
+            | Signal::SignedOut {
+                session: Some(session),
             }
             | Signal::Disabled {
                 session: Some(session),
@@ -1222,6 +1266,17 @@ impl<'a> Supervisor<'a> {
             Signal::TurnEnd => {
                 self.start_over();
                 None
+            }
+            Signal::Response {
+                unauthenticated: true,
+                ..
+            }
+            | Signal::Unauthenticated => {
+                let mut accounts = self.setup.accounts.iter();
+                if let Some(current) = accounts.find(|account| account.id == self.account) {
+                    observe::doubt(self.store, current, clock::now());
+                }
+                return;
             }
             Signal::Response { .. } => None,
             _ => return,
@@ -1244,13 +1299,11 @@ impl<'a> Supervisor<'a> {
     }
 
     fn bind_to(&self, session: &str) {
-        if let Err(error) = self.sessions.bind(session, &self.account, clock::now()) {
-            eprintln!("harness-switch: cannot record the session: {error}");
-        }
+        self.sessions.bind_or_warn(session, &self.account);
     }
 
-    fn update_usage(&self, update: UsageUpdate) {
-        if let Err(error) = self.store.update(&self.account, update, clock::now()) {
+    fn update_usage(&self, account: &AccountId, update: UsageUpdate) {
+        if let Err(error) = self.store.update(account, update, clock::now()) {
             eprintln!("harness-switch: cannot record usage: {error}");
         }
     }
@@ -1344,29 +1397,28 @@ impl<'a> Supervisor<'a> {
             return None;
         };
         let model = self.model(&link.replay);
-        let resumed = (self.switching.resume_args)(&self.args, &session);
         // The next CLI is ready to start before the old one stops, so an account it cannot start on costs nothing.
         let ready = loop {
             let Some(next) = self.reserve(now, model.as_deref()) else {
                 break None;
             };
-            self.tried.push(next.id.clone());
-            match self
-                .adapter
-                .command(&self.setup.binary, &next.home, &resumed)
-            {
-                Ok(command) => break Some((next.id.clone(), command)),
+            self.tried.push(next.account.id.clone());
+            match self.next_command(next.account, &session) {
+                Ok(command) => break Some((next, command)),
                 Err(error) => {
                     self.store.log(
                         now,
-                        &format!("switch-skipped account={} reason=cannot-start", next.id),
+                        &format!(
+                            "switch-skipped account={} reason=cannot-start",
+                            next.account.id
+                        ),
                     );
                     // The host can keep this text too, so only the log names the account.
                     eprintln!("harness-switch: cannot move to another account: {error}");
                 }
             }
         };
-        let Some((next_id, command)) = ready else {
+        let Some((next, command)) = ready else {
             self.store.log(now, "no-account-left");
             let free_at = self
                 .store
@@ -1382,6 +1434,7 @@ impl<'a> Supervisor<'a> {
             );
             return None;
         };
+        let next_id = next.account.id.clone();
         self.store.log(
             now,
             &format!(
@@ -1448,6 +1501,7 @@ impl<'a> Supervisor<'a> {
         let continue_line = self.switching.continue_line;
         link.after_setup = Some(continue_line.map_or_else(Vec::new, |line| line(&session)));
         link.input = Some(spawned.stdin);
+        link.start = Some(next.start);
         drop(link);
         shared.changed.notify_all();
 
@@ -1475,20 +1529,28 @@ impl<'a> Supervisor<'a> {
         })
     }
 
+    /// The start that goes on with `session` on `account`.
+    fn next_command(&mut self, account: &Account, session: &str) -> Result<Command, String> {
+        for file in &self.launch_files {
+            file.restore(&mut self.args).map_err(|error| {
+                format!("cannot write a private copy of a file the start named: {error}")
+            })?;
+        }
+        self.launch_files.clear();
+        let resumed = (self.switching.resume_args)(&self.args, session);
+        self.adapter.command(&self.setup.binary, account, &resumed)
+    }
+
     /// The best account this turn has not tried, with its start recorded under the pick lock, so switches and launches
     /// that pick at once see each other.
-    fn reserve(&self, now: i64, model: Option<&str>) -> Option<&'a Account> {
+    fn reserve(&self, now: i64, model: Option<&str>) -> Option<Picked<'a>> {
         let picking = self.sessions.pick(now, self.setup.sticky_seconds);
-        let usages = self.store.load_all(&self.setup.accounts);
+        let usages = launch::usages(self.setup, self.store, &picking.census);
         let cands = launch::candidates(self.setup, &usages, &picking.census);
         let next = rank::pick(&cands, &self.setup.rules, model, now, &self.tried)?;
-        if let Err(error) = picking.started(next, now) {
-            eprintln!("harness-switch: cannot record the session start: {error}");
-        }
-        self.setup
-            .accounts
-            .iter()
-            .find(|account| &account.id == next)
+        let mut accounts = self.setup.accounts.iter();
+        let account = accounts.find(|account| &account.id == next)?;
+        Some(Picked::new(&picking, self.store, account, false, now))
     }
 }
 

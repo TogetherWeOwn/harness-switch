@@ -53,14 +53,7 @@ fn sandbox(name: &str) -> Sandbox {
 #[cfg(target_os = "linux")]
 fn nearly_full(sandbox: &Sandbox, account: &str) {
     let update = UsageUpdate {
-        windows: [(
-            "five_hour".to_owned(),
-            Window {
-                used: 0.99,
-                resets_at: FAR_RESET,
-            },
-        )]
-        .into(),
+        windows: [("five_hour".to_owned(), Window::new(0.99, FAR_RESET))].into(),
         blocked_until: None,
     };
     sandbox
@@ -100,6 +93,33 @@ fn launch_refreshes_usage_through_agy_and_starts_on_the_account_with_room() {
         "DBUS_SESSION_BUS_ADDRESS=disabled:"
     );
     assert!(sandbox.decision_log().contains("pick account=acctB"));
+}
+
+/// `agy` sends the account's sign-in to the address in this variable.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_inherited_cloud_code_address_does_not_reach_an_added_account() {
+    let sandbox = sandbox("agy-route");
+    for args in [
+        &["-p", "hi"] as &[&str],
+        &["usage", "--json"],
+        &["acp", "--gemini-dir", "profile"],
+    ] {
+        let output = sandbox
+            .wrapper(&[])
+            .env("CLOUD_CODE_URL", "http://127.0.0.1:9")
+            .stdin(Stdio::null())
+            .arg("antigravity")
+            .args(args)
+            .output()
+            .expect("run wrapper");
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(
+            sandbox.fake_note("acctA.env"),
+            "DBUS_SESSION_BUS_ADDRESS=disabled:",
+            "{args:?}"
+        );
+    }
 }
 
 const CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
@@ -427,7 +447,7 @@ fn a_failed_check_after_a_sign_in_while_disabled_keeps_the_limit_and_is_not_repe
     let sandbox = signed_in_pair("agy-add-enable-failed");
     sandbox.seed("acctA", &[], Some(FAR_RESET));
     run(&sandbox, &["account", "disable", "antigravity", "acctA"]);
-    sandbox.set_behavior("acctA", "signed-out");
+    sandbox.set_behavior("acctA", "offline");
     run(&sandbox, &["account", "add", "antigravity", "acctA"]);
     run(&sandbox, &["account", "enable", "antigravity", "acctA"]);
 
@@ -445,7 +465,7 @@ fn a_failed_check_after_a_sign_in_while_disabled_keeps_the_limit_and_is_not_repe
 fn a_failed_check_with_no_known_limit_leaves_the_last_reading_until_the_next_check() {
     let sandbox = signed_in_pair("agy-add-enable-failed-open");
     run(&sandbox, &["account", "disable", "antigravity", "acctA"]);
-    sandbox.set_behavior("acctA", "signed-out");
+    sandbox.set_behavior("acctA", "offline");
     run(&sandbox, &["account", "add", "antigravity", "acctA"]);
     run(&sandbox, &["account", "enable", "antigravity", "acctA"]);
     assert_eq!(start(&sandbox), "acct=acctA");

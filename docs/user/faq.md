@@ -2,15 +2,15 @@
 
 ## Does Harness Switch read or send my token?
 
-It never reads your sign-in, never sends anything, and never logs a token. It only chooses which per-account CLI home folder the official CLI starts with, and the CLI does its own sign-in. One exception: on an added Claude Code account it reads a `--settings` file you pass, which may hold a key, and hands Claude Code a merged copy only you can read, removed when the CLI exits.
+It never reads your sign-in, never sends anything, and never logs a token. It only chooses which per-account CLI home folder the official CLI starts with, and the CLI does its own sign-in. There are two exceptions, both for files that may hold a key. The first is the files you pass to Claude Code with `--settings` or `--mcp-config`. On an added account it reads a `--settings` file and hands Claude Code a merged copy. A session that switches accounts gets copies of both kinds of files. Only you can read the copies, and they are removed when the CLI exits. The second is on an added Codex account: it reads your Codex config and the machine's Codex policy, to find addresses that would get the account's sign-in.
 
 ## Does it make network connections?
 
-No. The wrapper opens no sockets and no connections. Only the official CLI talks to its vendor, including when harness-switch runs `agy usage --json` to learn an Antigravity account's quota.
+No. The wrapper opens no sockets and no connections. Only the official CLI talks to its vendor, including when harness-switch runs `agy usage --json` to learn an Antigravity account's quota, or asks a CLI whether a signed-out account is signed in again.
 
 ## Which CLIs does it support?
 
-Claude Code, Codex and Antigravity (`agy`). Muse and Devin are planned. Claude Code and Antigravity switch a running session on a limit; Codex picks its account at launch and records usage, with no mid-session switch ([why](../../README.md#harness-switch)).
+Claude Code, Codex and Antigravity (`agy`). Muse and Devin are planned. Claude Code and Antigravity switch a running session on a limit; Codex picks its account at launch, goes back to it for `codex exec resume <id>`, and records usage, with no mid-session switch ([why](../../README.md#harness-switch)).
 
 ## How do I add Antigravity accounts?
 
@@ -20,10 +20,14 @@ Run `harness-switch account add antigravity <name>`, sign in with that Google ac
 
 Run `harness-switch account disable <cli> <name>`, and `harness-switch account enable <cli> <name>` to bring it back. No new or resumed session uses it in between, sessions already running there keep going, and its sign-in and settings stay, so there is nothing to sign in again. See [Set up accounts](../../README.md#set-up-accounts).
 
+## What happens when an account is signed out?
+
+New sessions use your other accounts, and `harness-switch status` names the account and the command that signs it in, such as `harness-switch account add claude work`. After that sign-in it is used again, with nothing else to do. See [When an account needs a sign-in](../../README.md#when-an-account-needs-a-sign-in).
+
 ## What happens when an account hits its limit?
 
 In stream-json mode (T3 Code, the Agent SDK) the session moves to the next account and continues: your tool sees the reply stop and pick up again, in the same session, with no limit message. In Antigravity the prompt that hits the limit ends with the limit message, because running it again could repeat what it did. An `agy acp` session is on the next account for your next prompt, and after `agy -p` the next start uses another account. In other modes the CLI's limit message is shown and the next start uses another account. When every account is out, the limit message shows when the first account comes back, not when the last one used does. See [How switching works](../../README.md#how-switching-works).
 
 ## Which usage does my tool see?
 
-All of that CLI's accounts together. The usage lines your tool reads (Claude Code's rate-limit events, Codex's rate-limit updates, `agy usage --json`) keep the CLI's exact shape, but each window shows the average use across your accounts and the soonest reset. To see one account on its own, run `harness-switch status <cli>` or read it from the usage API, where each account is its own entry ([details](../../README.md#what-your-tool-sees)).
+All of that CLI's accounts together. The usage lines your tool reads (Claude Code's rate-limit events and `get_usage` answers, Codex's rate-limit updates, `agy usage --json`) keep the CLI's exact shape, but each window shows the average use across your accounts and the soonest reset. To see one account on its own, run `harness-switch status <cli>` or read it from the usage API, where each account is its own entry ([details](../../README.md#what-your-tool-sees)). A `get_usage` answer shows no numbers until a turn on one of your accounts has reported usage.

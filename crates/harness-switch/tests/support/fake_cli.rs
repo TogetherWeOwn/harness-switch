@@ -1,4 +1,5 @@
-//! Stand-in for a vendor CLI, driven by the e2e tests. It never reads anything inside its home directory.
+//! Stand-in for a vendor CLI, driven by the e2e tests. It never reads anything inside its home directory, except its config
+//! files as Codex.
 //!
 //! It names itself after the last component of its sign-in folder (`CODEX_HOME`; for Claude Code
 //! `CLAUDE_SECURESTORAGE_CONFIG_DIR`, else `CLAUDE_CONFIG_DIR`, else `~/.claude`) and keeps notes in `$FAKE_DIR`:
@@ -6,11 +7,13 @@
 //! `<name>.stdin` (every stdin line) and `login.txt`. Plain output says `route=inherited` when a route or key reaches it
 //! from its environment or, as Claude Code applies it, from `settings.json` in its config folder. Like Claude Code, a
 //! stream-json turn appends its user line to
-//! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
+//! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. Without `--input-format stream-json` it runs one
+//! turn and reads no stdin. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `early` (limited before
 //! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
 //! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
-//! `<name>.left`), `stuck` (the same, but at `initialize`), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
+//! `<name>.left`), `stuck` (the same, but at `initialize`), `working` (says so and works on for ten seconds, with a lock on
+//! `$FAKE_DIR/<name>.working` while it lives), `held` (ends with the lines of `$FAKE_DIR/end` once that exists), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
 //! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation;
 //! `refusing` refuses every permission mode, every MCP server and the request `open`; `repeating` gives each of its answers
 //! twice until its first turn; `asking` asks the host something before it answers
@@ -19,14 +22,28 @@
 //! limit once SIGTERM comes. Every behavior refuses a control request or ACP method named
 //! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
+//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`. The file `usage-cache` in
+//! the config folder comes before it: as Claude Code does, the stand-in answers with the usage cached there, whichever
+//! account cached it.
+//! What a CLI prints when it cannot sign in was captured from Claude Code 2.1.356, codex 0.179.0 and agy 1.6.3 with
+//! empty or placeholder sign-ins: `signed-out` has none, `revoked` has one its provider took back, `unauthorized` gets a
+//! 401 that can pass, and `offline` has no network. As Codex, `keyless` is signed in, but its session is on another
+//! provider that wants a key. `auth status`, Codex's `account/read` and `agy usage` say so too.
+//! A stream-json start writes the settings and MCP servers it has to `<name>.loaded`, and its answers name the servers. Like
+//! Claude Code, it exits 1 when it cannot read a file that names them.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
-//! every byte it writes to stdout in `<name>.out`.
+//! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
+//! `exec --json` has named its session and does not end.
+//! `<name>.routes` lists what would send that start to another address or sign it in as someone else, one name per line:
+//! from `config.toml`, the `-p` profile's file, each `-c` and the environment. When `$FAKE_DIR/saved_provider` exists, it
+//! names the provider of every saved session, and `exec resume` with a `-c model_provider` or a profile that picks another
+//! one fails, as in Codex 0.179.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
 //! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
-//! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`.
+//! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`, with a line `CLOUD_CODE_URL` when that is set.
 //! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
 //! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
 
@@ -45,9 +62,22 @@ const CODEX_REACHED: &str = include_str!("../fixtures/codex_rate_limits_reached.
 const CODEX_ERROR_LIMIT: &str = include_str!("../fixtures/codex_error_usage_limit.json");
 const CODEX_EXEC_ERROR: &str = include_str!("../fixtures/codex_exec_error.json");
 const CODEX_EXEC_FAILED: &str = include_str!("../fixtures/codex_exec_turn_failed.json");
+const CODEX_THREAD: &str = "01a2a402-0000-7000-8000-000000000001";
+const NO_CREDENTIAL: &str = include_str!("../fixtures/claude_no_credential.jsonl");
+const LOGIN_EXPIRED: &str = include_str!("../fixtures/claude_login_expired.jsonl");
+const UNAUTHORIZED: &str = include_str!("../fixtures/claude_unauthorized.jsonl");
+const CODEX_REVOKED: &str = "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.";
+const CODEX_NO_CREDENTIAL: &str = "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.example.com/v1/responses";
+const CODEX_OFFLINE: &str = "workspace routing discovery failed";
+const AGY_NO_LOGIN: &str =
+    "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.";
+const AGY_LOG_TOKEN: &str = "I1223 17:55:32.982661     326 keyring.go:60] keyringAuth: loaded token, expiry=2020-01-01 00:00:00 +0000 UTC expired=true";
+const AGY_LOG_REVOKED: &str = r#"I1223 17:55:32.998481     326 keyring.go:73] keyringAuth: saved token invalid: oauth2: "invalid_grant" "Token has been expired or revoked.""#;
+const AGY_LOG_OFFLINE: &str = "W1223 17:55:32.309247     353 keyring.go:71] keyringAuth: token validation failed due to network error (token may still be valid)";
 const AGY_USAGE: &str = include_str!("../fixtures/antigravity_usage.json");
 const AGY_RESULT_LIMIT: &str = include_str!("../fixtures/antigravity_result_limit.json");
 const AGY_RESULT_DISABLED: &str = include_str!("../fixtures/antigravity_result_disabled.json");
+const AGY_RESULT_NO_LOGIN: &str = r#"{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out","num_turns":0}"#;
 const AGY_LIMIT: &str = "You have exhausted your quota on this model.";
 const AGY_FLAG: &str = "--app_data_dir=";
 const AGY_CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
@@ -79,7 +109,11 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
-fn finish_ok(name: &str, session: &str) {
+fn finish_ok(name: &str, session: &str, servers: &[String]) {
+    let name = match servers {
+        [] => name.to_owned(),
+        servers => format!("{name} with {}", servers.join(", ")),
+    };
     emit(&format!(
         r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"ok from {name}"}}]}},"session_id":"{session}"}}"#
     ));
@@ -115,9 +149,135 @@ fn put_line(name: &str, dir: &Path, line: &str) {
     put(name, dir, format!("{}\n", line.trim_end()).as_bytes());
 }
 
+fn merge(base: &mut toml::Table, over: toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(over)) => merge(base, over),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+/// As Codex 0.179 reads them: a later layer wins, tables of two layers merge, an empty `openai_base_url` is none, and a provider gets the
+/// account's sign-in only with `requires_openai_auth`.
+fn codex_routes(home: &Path, args: &[String]) -> Vec<String> {
+    let file = |name: String| {
+        fs::read_to_string(home.join(name))
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+            .unwrap_or_default()
+    };
+    let mut config = file("config.toml".to_owned());
+    if let Some(profile) = flag_value(args, "-p") {
+        merge(&mut config, file(format!("{profile}.config.toml")));
+    }
+    let mut given = toml::Table::new();
+    for pair in args.windows(2).filter(|pair| pair[0] == "-c") {
+        let Some((key, text)) = pair[1].split_once('=') else {
+            continue;
+        };
+        let value = toml::from_str::<toml::Table>(&format!("value = {text}"))
+            .ok()
+            .and_then(|mut table| table.remove("value"))
+            .unwrap_or_else(|| toml::Value::String(text.to_owned()));
+        // A later `-c` replaces what an earlier one set under its key.
+        let mut table = &mut given;
+        let mut path = key.split('.').peekable();
+        while let Some(part) = path.next() {
+            if path.peek().is_none() {
+                table.insert(part.to_owned(), value);
+                break;
+            }
+            table = table
+                .entry(part)
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .expect("a table on the way to a key");
+        }
+    }
+    merge(&mut config, given);
+    let set = |key: &str, off: &str| {
+        config
+            .get(key)
+            .is_some_and(|value| value.as_str() != Some(off))
+    };
+    let mut routes: Vec<String> = [
+        ("openai_base_url", ""),
+        ("model_provider", "openai"),
+        ("chatgpt_base_url", "unset"),
+        ("experimental_realtime_ws_base_url", "unset"),
+        ("experimental_realtime_webrtc_call_base_url", "unset"),
+    ]
+    .into_iter()
+    .filter(|(key, off)| set(key, off))
+    .map(|(key, _)| key.to_owned())
+    .collect();
+    let providers = config
+        .get("model_providers")
+        .and_then(toml::Value::as_table);
+    routes.extend(
+        providers
+            .into_iter()
+            .flatten()
+            .filter(|(_, provider)| {
+                provider.get("requires_openai_auth") == Some(&toml::Value::Boolean(true))
+            })
+            .map(|(name, _)| name.clone()),
+    );
+    routes.extend(
+        [
+            "CODEX_ACCESS_TOKEN",
+            "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL",
+            "CODEX_AUTHAPI_BASE_URL",
+            "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+            "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+        ]
+        .into_iter()
+        .filter(|name| env::var_os(name).is_some())
+        .map(str::to_owned),
+    );
+    routes
+}
+
+/// Why Codex 0.179 does not resume a session: only a `-c` or a profile counts as a request for a provider.
+fn codex_resume_refusal(home: &Path, dir: &Path, args: &[String]) -> Option<String> {
+    let saved = fs::read_to_string(dir.join("saved_provider")).ok()?;
+    let named = args
+        .windows(2)
+        .any(|pair| pair[0] == "resume" && pair[1] != "--last");
+    let argument = args
+        .windows(2)
+        .filter(|pair| pair[0] == "-c")
+        .filter_map(|pair| pair[1].strip_prefix("model_provider="))
+        .next_back()
+        .map(|value| value.trim_matches('"').to_owned());
+    let profile = || {
+        let file = home.join(format!("{}.config.toml", flag_value(args, "-p")?));
+        let table: toml::Table = toml::from_str(&fs::read_to_string(file).ok()?).ok()?;
+        Some(table.get("model_provider")?.as_str()?.to_owned())
+    };
+    let asked = argument.or_else(profile)?;
+    (named && asked != saved).then(|| {
+        format!("Cannot change this thread's model provider from `{saved}` to `{asked}` on resume.")
+    })
+}
+
 fn codex_app_server(name: &str, dir: &Path) -> i32 {
     let behavior = behavior_of(name, dir);
-    for line in io::stdin().lock().lines().map_while(Result::ok) {
+    let mut input = io::stdin().lock();
+    let mut raw = Vec::new();
+    while matches!(input.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(format!("{name}.raw")))
+        {
+            let _ = file.write_all(&raw);
+        }
+        let line = String::from_utf8_lossy(&std::mem::take(&mut raw)).into_owned();
+        let line = line.trim_end_matches(['\n', '\r']).to_owned();
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
         match request["method"].as_str() {
@@ -127,8 +287,45 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                 &serde_json::json!({"id": request["id"], "result": {"userAgent": "fake"}})
                     .to_string(),
             ),
+            Some("account/read") => {
+                append(&dir.join(format!("{name}.checks")), "account/read");
+                let error = match behavior.as_str() {
+                    "revoked" => Some(CODEX_REVOKED),
+                    "offline" => Some(CODEX_OFFLINE),
+                    _ => None,
+                };
+                let account = (behavior != "signed-out").then(|| {
+                    serde_json::json!({"type": "chatgpt", "email": "nobody@example.com", "planType": "plus"})
+                });
+                let answer = match error {
+                    Some(message) => serde_json::json!({
+                        "error": {"code": -32603, "message": message}, "id": request["id"]}),
+                    None => serde_json::json!({
+                        "id": request["id"], "result": {"account": account, "requiresOpenaiAuth": true}}),
+                };
+                put_line(name, dir, &answer.to_string());
+            }
+            Some("account/rateLimits/read") => put_line(
+                name,
+                dir,
+                &serde_json::json!({"id": request["id"], "result": {"rateLimits": {}}}).to_string(),
+            ),
             Some("turn/start") => {
-                if let Some(script) = script_of(name, dir) {
+                let failure = match behavior.as_str() {
+                    "signed-out" | "keyless" => Some((
+                        CODEX_NO_CREDENTIAL,
+                        serde_json::json!({"httpConnectionFailed": {"httpStatusCode": 401}}),
+                    )),
+                    "revoked" => Some((CODEX_REVOKED, "unauthorized".into())),
+                    "offline" => Some((CODEX_OFFLINE, "other".into())),
+                    _ => None,
+                };
+                if let Some((message, info)) = failure {
+                    let error = serde_json::json!({"method": "error", "params": {
+                        "error": {"message": message, "codexErrorInfo": info},
+                        "willRetry": false, "threadId": "t", "turnId": "u"}});
+                    put_line(name, dir, &error.to_string());
+                } else if let Some(script) = script_of(name, dir) {
                     script.lines().for_each(|line| put_line(name, dir, line));
                 } else if behavior == "limited" {
                     put_line(name, dir, CODEX_UPDATED);
@@ -156,8 +353,36 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
     0
 }
 
-fn codex_exec_json(name: &str, dir: &Path) -> i32 {
-    put_line(name, dir, r#"{"type":"thread.started","thread_id":"t"}"#);
+fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
+    let failure = match behavior_of(name, dir).as_str() {
+        "signed-out" => {
+            eprintln!("Error: Not logged in. Run `codex login` or set CODEX_API_KEY.");
+            return 1;
+        }
+        "revoked" => Some(CODEX_REVOKED),
+        "offline" => Some(CODEX_OFFLINE),
+        "keyless" => Some(CODEX_NO_CREDENTIAL),
+        _ => None,
+    };
+    let thread = flag_value(args, "resume").unwrap_or_else(|| CODEX_THREAD.to_owned());
+    put_line(
+        name,
+        dir,
+        &format!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#),
+    );
+    if let Some(message) = failure {
+        for line in [
+            serde_json::json!({"type": "error", "message": message}),
+            serde_json::json!({"type": "turn.failed", "error": {"message": message}}),
+        ] {
+            put_line(name, dir, &line.to_string());
+        }
+        return 1;
+    }
+    let started = std::time::Instant::now();
+    while behavior_of(name, dir) == "busy" && started.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     put(name, dir, b"warning \xff not json\n");
     if behavior_of(name, dir) == "limited" {
         put_line(name, dir, CODEX_EXEC_ERROR);
@@ -180,7 +405,148 @@ fn codex_exec_json(name: &str, dir: &Path) -> i32 {
     0
 }
 
+fn claude_config() -> Option<PathBuf> {
+    env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".claude")))
+}
+
+fn check_week(home: &Path, args: &[String], settings: &str) -> i32 {
+    let dir = home
+        .parent()
+        .and_then(Path::parent)
+        .expect("scratch")
+        .join("fake");
+    let name = home.file_name().expect("account").to_string_lossy();
+    let config = claude_config().expect("private config");
+    let cwd = env::current_dir().expect("private working directory");
+    assert_eq!(
+        config.parent().and_then(|p| p.canonicalize().ok()),
+        cwd.canonicalize().ok()
+    );
+    assert_eq!(
+        env::var_os("HOME").map(PathBuf::from).as_deref(),
+        config.parent()
+    );
+    assert!(env::var_os("FAKE_DIR").is_none());
+    assert!(!config.exists());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(settings).expect("settings")["disableAllHooks"],
+        true
+    );
+    for flag in ["--tools", "--setting-sources"] {
+        assert_eq!(flag_value(args, flag).as_deref(), Some(""));
+    }
+    assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
+    let mut input = io::stdin().lock().lines();
+    let request = input.next().expect("one request").expect("read");
+    append(&dir.join(format!("{name}.checks")), &request);
+    let behavior = behavior_of(&name, &dir);
+    if behavior == "wait" {
+        while !dir.join("release").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let request = serde_json::from_str(&request).expect("request");
+    let Some(answer) = usage_answer(&name, &dir, &request) else {
+        return 1;
+    };
+    let now = harness_switch::clock::rfc3339(harness_switch::clock::now());
+    let answer = answer.replace("AS_OF", &now);
+    if behavior == "truncated" {
+        io::stdout()
+            .write_all(answer.as_bytes())
+            .expect("partial reply");
+        return 0;
+    }
+    if behavior == "invalidate" {
+        drop(input);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(io::stdin().lock().lines().next().is_none());
+        });
+        emit(r#"{"type":"system","subtype":"ui_invalidate"}"#);
+        if rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_ok()
+        {
+            return 0;
+        }
+        emit(&answer);
+        assert!(rx.recv().expect("closed stdin"));
+        return 0;
+    }
+    emit(&answer);
+    if behavior != "no-reply" {
+        assert!(input.next().is_none());
+    }
+    i32::from(behavior == "exit1")
+}
+
+fn usage_answer(name: &str, dir: &Path, request: &serde_json::Value) -> Option<String> {
+    if request["request"]["subtype"] != "get_usage" {
+        return None;
+    }
+    let cached = claude_config().map(|config| config.join("usage-cache"));
+    let line = cached
+        .and_then(|cache| fs::read_to_string(cache).ok())
+        .or_else(|| fs::read_to_string(dir.join(format!("{name}.usage"))).ok())?;
+    let id = format!(r#""request_id":{}"#, request["request_id"]);
+    Some(line.replace(r#""request_id":"u1""#, &id))
+}
+
+/// Like Claude Code, takes the last `--settings` and the servers of every `--mcp-config`, which takes all values up to the
+/// next flag. Each value is JSON or a file.
+fn load(name: &str, dir: &Path) -> Result<Vec<String>, String> {
+    let read = |value: &str| {
+        if let Ok(inline @ serde_json::Value::Object(_)) = serde_json::from_str(value) {
+            return Ok(inline);
+        }
+        let text = fs::read_to_string(value).map_err(|error| error.to_string())?;
+        serde_json::from_str::<serde_json::Value>(&text).map_err(|error| error.to_string())
+    };
+    let args: Vec<String> = env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let mut settings = None;
+    let mut configs = Vec::new();
+    let mut rest = args.iter().peekable();
+    while let Some(arg) = rest.next() {
+        if arg == "--settings" {
+            settings = rest.next().map(String::as_str);
+        } else if arg == "--mcp-config" {
+            configs.extend(rest.next().map(String::as_str));
+            while let Some(more) = rest.next_if(|next| !next.starts_with('-')) {
+                configs.push(more);
+            }
+        } else if let Some(value) = arg.strip_prefix("--settings=") {
+            settings = Some(value);
+        } else if let Some(value) = arg.strip_prefix("--mcp-config=") {
+            configs.push(value);
+        }
+    }
+    let settings = settings.map(read).transpose()?;
+    let mut servers = serde_json::Map::new();
+    for config in configs {
+        if let Some(more) = read(config)?["mcpServers"].as_object() {
+            servers.extend(more.clone());
+        }
+    }
+    let loaded = serde_json::json!({"settings": settings, "mcpServers": &servers});
+    fs::write(dir.join(format!("{name}.loaded")), loaded.to_string())
+        .map_err(|error| error.to_string())?;
+    Ok(servers.keys().cloned().collect())
+}
+
 fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
+    let servers = match load(name, dir) {
+        Ok(servers) => servers,
+        Err(error) => {
+            eprintln!("Error: cannot load the settings or MCP servers: {error}");
+            return 1;
+        }
+    };
     let session = flag_value(args, "--session-id")
         .or_else(|| flag_value(args, "--resume"))
         .unwrap_or_default();
@@ -190,7 +556,12 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         return 1;
     }
     let mut copies = if behavior == "repeating" { 2 } else { 1 };
-    let mut input = io::stdin().lock();
+    let driven = flag_value(args, "--input-format").as_deref() == Some("stream-json");
+    let mut input: Box<dyn BufRead> = if driven {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(&b"{\"type\":\"user\"}\n"[..])
+    };
     while let Some(Ok(line)) = input.by_ref().lines().next() {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = line.contains(r#""type":"control_request""#);
@@ -226,17 +597,15 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 }
                 _ => {}
             }
-            let answer = serde_json::json!({"type": "control_response", "response": response});
+            let answer = usage_answer(name, dir, &value).unwrap_or_else(|| {
+                serde_json::json!({"type": "control_response", "response": response}).to_string()
+            });
             for _ in 0..copies {
-                emit(&answer.to_string());
+                emit(&answer);
             }
         } else if line.contains(r#""type":"user""#) {
             copies = 1;
-            if let Some(config) = env::var_os("CLAUDE_CONFIG_DIR")
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| env::home_dir().map(|home| home.join(".claude")))
-            {
+            if let Some(config) = claude_config() {
                 let projects = config.join("projects");
                 let _ = fs::create_dir_all(&projects);
                 append(&projects.join(format!("{session}.jsonl")), &line);
@@ -260,18 +629,26 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     emit(RESULT_LIMIT);
                 }
                 "partway" => stop_at_limit(name, &mut input),
+                "working" => work(name, dir),
+                "held" => {
+                    let end = (0..3000).find_map(|_| {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        fs::read_to_string(dir.join("end")).ok()
+                    });
+                    end.unwrap_or_default().lines().for_each(emit);
+                }
                 "interrupted" | "confirming" => {
                     let next = input.by_ref().lines().next();
                     let next = next.and_then(Result::ok).unwrap_or_default();
                     let next = serde_json::from_str::<serde_json::Value>(&next).unwrap_or_default();
                     let receipt = serde_json::json!({"type": "control_response", "response": {
                         "subtype": "success", "request_id": next["request_id"], "response": {}}});
-                    let receipt = receipt.to_string();
+                    let receipt =
+                        usage_answer(name, dir, &next).unwrap_or_else(|| receipt.to_string());
                     let mut lines = vec![REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT];
                     lines.insert(if behavior == "confirming" { 0 } else { 3 }, &receipt);
-                    for line in lines {
-                        emit(line);
-                    }
+                    let lines: Vec<_> = lines.into_iter().map(str::trim_end).collect();
+                    emit(&lines.join("\n"));
                 }
                 #[cfg(unix)]
                 "stopping" => {
@@ -281,19 +658,30 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     emit(RESULT_LIMIT);
                     return 1;
                 }
+                "signed-out" => emit(NO_CREDENTIAL),
+                "revoked" => emit(LOGIN_EXPIRED),
+                "unauthorized" => emit(UNAUTHORIZED),
                 "exit3" => {
-                    finish_ok(name, &session);
+                    finish_ok(name, &session, &servers);
                     return 3;
                 }
                 "die" => {
-                    finish_ok(name, &session);
+                    finish_ok(name, &session, &servers);
                     return die();
                 }
-                _ => finish_ok(name, &session),
+                _ => finish_ok(name, &session, &servers),
             }
         }
     }
     0
+}
+
+/// Works on for ten seconds whatever happens to its stdout, and holds a lock on `<name>.working` as long as it lives.
+fn work(name: &str, dir: &Path) {
+    let alive = fs::File::create(dir.join(format!("{name}.working")));
+    let _held = alive.map(|file| file.lock().map(|()| file));
+    emit("working");
+    std::thread::sleep(std::time::Duration::from_secs(10));
 }
 
 /// Hits the limit with only the start of its further input read, and leaves a process behind that holds the rest.
@@ -349,10 +737,7 @@ fn routed() -> bool {
         "apiKeyHelper",
     ];
     let read = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
-    let config = env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|home| home.join(".claude")))
+    let config = claude_config()
         .and_then(|config| fs::read_to_string(config.join("settings.json")).ok())
         .map(read)
         .unwrap_or_default();
@@ -440,6 +825,18 @@ fn plain(name: &str) -> i32 {
         .ok()
         .and_then(|code| code.parse().ok())
         .unwrap_or(0)
+}
+
+/// Whether the CLI still has a sign-in of its own. It keeps one that only the network or a passing 401 holds back.
+fn has_sign_in(name: &str, dir: &Path) -> bool {
+    !["signed-out", "revoked"].contains(&behavior_of(name, dir).as_str())
+}
+
+fn auth_status(name: &str, dir: &Path) -> i32 {
+    append(&dir.join(format!("{name}.checks")), "auth status");
+    let signed_in = has_sign_in(name, dir);
+    println!("{{\n  \"loggedIn\": {signed_in},\n  \"authMethod\": \"none\"\n}}");
+    i32::from(!signed_in)
 }
 
 fn login(dir: &Path, home: &Path, args: &[String]) -> i32 {
@@ -618,6 +1015,18 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
             );
         };
         let behavior = behavior_of(name, dir);
+        if ["signed-out", "revoked", "offline"].contains(&behavior.as_str())
+            && request["method"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("session/"))
+        {
+            emit(
+                &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+                    "code": -32000, "message": "Authentication required"}})
+                .to_string(),
+            );
+            continue;
+        }
         if behavior == "deaf" {
             match request["method"].as_str() {
                 Some("session/prompt") if cancelled => {
@@ -716,17 +1125,34 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
 /// model has written. All but `ok` read their input to the end first.
 fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
     let bus = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+    let route = env::var_os("CLOUD_CODE_URL").map_or("", |_| "\nCLOUD_CODE_URL");
     let _ = fs::write(
         dir.join(format!("{name}.env")),
-        format!("DBUS_SESSION_BUS_ADDRESS={bus}"),
+        format!("DBUS_SESSION_BUS_ADDRESS={bus}{route}"),
     );
     let behavior = behavior_of(name, dir);
+    // agy reads its log flag before the subcommand only.
+    let logs = args
+        .first()
+        .is_some_and(|arg| arg == "--log-file=/dev/stderr");
+    let args = &args[usize::from(logs)..];
+    if args.first().is_some_and(|arg| arg == "usage") {
+        append(&dir.join(format!("{name}.checks")), "usage");
+    }
     match args.first().map(String::as_str) {
         None => login(dir, home, args),
         Some("conversations") => agy_conversations(home),
         Some("acp") => agy_acp(name, dir),
-        Some("usage") if behavior == "signed-out" => {
-            eprintln!("Error: Please sign in to view account usage.");
+        Some("usage") if ["signed-out", "revoked", "offline"].contains(&behavior.as_str()) => {
+            if logs {
+                let lines: &[&str] = match behavior.as_str() {
+                    "revoked" => &[AGY_LOG_TOKEN, AGY_LOG_REVOKED],
+                    "offline" => &[AGY_LOG_TOKEN, AGY_LOG_OFFLINE],
+                    _ => &[],
+                };
+                lines.iter().for_each(|line| eprintln!("{line}"));
+            }
+            eprintln!("{AGY_NO_LOGIN}");
             1
         }
         Some("usage") if behavior == "spent" => {
@@ -763,6 +1189,10 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             }
             if behavior == "disabled" {
                 emit(AGY_RESULT_DISABLED);
+                return 1;
+            }
+            if ["signed-out", "revoked", "offline"].contains(&behavior.as_str()) {
+                emit(AGY_RESULT_NO_LOGIN);
                 return 1;
             }
             emit(&format!(
@@ -808,7 +1238,13 @@ fn main() {
     }
     let codex_home = env::var_os("CODEX_HOME");
     let is_codex = codex_home.is_some();
-    let first = args.first().map(String::as_str);
+    let mut command = args.as_slice();
+    while let (true, [flag, _, rest @ ..]) = (is_codex, command)
+        && flag == "-c"
+    {
+        command = rest;
+    }
+    let first = command.first().map(String::as_str);
     if !is_codex && first == Some("--version") {
         if let Some(gate) = env::var_os("FAKE_VERSION_GATE").map(PathBuf::from) {
             let _ = fs::write(gate.with_extension("asked"), "");
@@ -838,6 +1274,10 @@ fn main() {
             |dir| dir.to_string_lossy().into_owned(),
         );
         let _ = fs::write(dir.join(format!("{name}.config")), config);
+        if is_codex {
+            let routes = codex_routes(&home, &args).join("\n");
+            let _ = fs::write(dir.join(format!("{name}.routes")), routes);
+        }
         #[cfg(unix)]
         if let Some(mode) = settings_file_mode() {
             let _ = fs::write(
@@ -846,12 +1286,20 @@ fn main() {
             );
         }
     }
-    let code = if matches!(first, Some("auth" | "login")) {
+    if args.iter().any(|arg| arg == "--no-session-persistence") && dir.as_os_str().is_empty() {
+        std::process::exit(check_week(&home, &args, &raw[1].to_string_lossy()));
+    }
+    let code = if first == Some("auth") && args.get(1).is_some_and(|arg| arg == "status") {
+        auth_status(&name, &dir)
+    } else if matches!(first, Some("auth" | "login")) {
         login(&dir, &home, &args)
     } else if is_codex && first == Some("app-server") {
         codex_app_server(&name, &dir)
+    } else if let (true, Some(refusal)) = (is_codex, codex_resume_refusal(&home, &dir, &args)) {
+        eprintln!("Error: thread/resume: {refusal}");
+        1
     } else if is_codex && args.iter().any(|arg| arg == "--json") {
-        codex_exec_json(&name, &dir)
+        codex_exec_json(&name, &dir, &args)
     } else if args.iter().any(|arg| arg.contains("stream-json")) {
         stream(&name, &dir, &args)
     } else {

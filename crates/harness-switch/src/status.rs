@@ -7,7 +7,7 @@ use crate::adapter::Adapter;
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch;
-use crate::rank;
+use crate::rank::{self, NextReason};
 use crate::sessions::Sessions;
 use crate::store::Store;
 use crate::usage::Usage;
@@ -21,8 +21,12 @@ pub struct Report {
     pub strategy: &'static str,
     pub sticky_seconds: i64,
     pub new_session_max_used_percent: f64,
+    #[serde(skip)]
+    pub needs_week_room: bool,
     pub storm_starts_per_minute: u32,
     pub prime_idle_windows: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preference: Option<PreferenceReport>,
     pub next: Option<Next>,
     pub accounts: Vec<AccountReport>,
 }
@@ -33,11 +37,12 @@ pub struct Next {
     pub reason: NextReason,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum NextReason {
-    Rank,
-    Prime,
+#[derive(Debug, Serialize)]
+pub struct PreferenceReport {
+    pub account: String,
+    pub expires_at: Option<String>,
+    pub effective: bool,
+    pub skipped_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -49,6 +54,8 @@ pub struct AccountReport {
     pub deadline: Option<String>,
     pub blocked_until: Option<String>,
     pub disabled_since: Option<String>,
+    /// When its CLI was first seen without a sign-in that works: no new or resumed session runs here meanwhile.
+    pub signed_out_since: Option<String>,
     /// Taken out of rotation with `account disable`: no new or resumed session runs here.
     pub disabled: bool,
     pub sessions: u32,
@@ -110,16 +117,28 @@ pub fn report(
     sessions: &Sessions,
     now: i64,
 ) -> Report {
-    let usages = store.load_all(&setup.accounts);
     let census = sessions.census(now, setup.sticky_seconds);
+    let preference = store.preference();
+    let usages = if preference.is_some() {
+        launch::usages(setup, store, &census)
+    } else {
+        store.load_all(&setup.accounts)
+    };
     let primes = sessions.primes(now);
     let cands = launch::candidates(setup, &usages, &census);
-    let order = rank::order(&cands, &setup.rules, None, now);
-    let prime = launch::prime_candidate(setup, &cands, &primes, None, now);
-    let next = match prime {
-        Some(index) => Some((index, NextReason::Prime)),
-        None => order.first().map(|&index| (index, NextReason::Rank)),
-    };
+    let rank::Selection {
+        order,
+        next,
+        skipped,
+    } = rank::select(
+        &cands,
+        &setup.rules,
+        None,
+        now,
+        preference.as_ref(),
+        Some(&primes),
+    );
+    let next = next.filter(|&(_, reason)| preference.is_some() || reason != NextReason::Fallback);
     let accounts = setup
         .accounts
         .iter()
@@ -139,6 +158,7 @@ pub fn report(
                 .filter(|&until| until > now)
                 .map(clock::rfc3339),
             disabled_since: usage.disabled_at.map(clock::rfc3339),
+            signed_out_since: usage.signed_out_at.map(clock::rfc3339),
             disabled: usage.disabled_by_user,
             sessions: census.get(id).map_or(0, |count| count.bound),
             options: options(account),
@@ -155,8 +175,15 @@ pub fn report(
         strategy: setup.rules.strategy.name(),
         sticky_seconds: setup.sticky_seconds,
         new_session_max_used_percent: percent(setup.rules.new_session_max_used),
+        needs_week_room: setup.rules.needs_week_room,
         storm_starts_per_minute: setup.rules.storm_starts_per_minute,
         prime_idle_windows: setup.rules.prime_idle_windows,
+        preference: preference.map(|pref| PreferenceReport {
+            account: pref.account.to_string(),
+            expires_at: pref.expires_at.map(clock::rfc3339),
+            effective: skipped.is_none(),
+            skipped_reason: skipped,
+        }),
         next: next.map(|(index, reason)| Next {
             account: setup.accounts[index].id.to_string(),
             reason,
@@ -264,6 +291,7 @@ pub fn table(report: &Report) -> String {
             match (&account.disabled_since, account.headroom_percent) {
                 (Some(_), _) => "provider-disabled".to_owned(),
                 (None, _) if account.disabled => "disabled".to_owned(),
+                (None, _) if account.signed_out_since.is_some() => "signed out".to_owned(),
                 (None, Some(room)) => format!("{room:.0}%"),
                 (None, None) => "blocked".to_owned(),
             },
@@ -278,6 +306,8 @@ pub fn table(report: &Report) -> String {
                 Some(next) if next.reason == NextReason::Prime => {
                     "<- next (primes its short window)"
                 }
+                Some(next) if next.reason == NextReason::Preference => "<- next (preferred)",
+                Some(next) if next.reason == NextReason::Fallback => "<- next (no account free)",
                 Some(_) => "<- next",
                 None => "",
             }
@@ -294,11 +324,16 @@ pub fn table(report: &Report) -> String {
         })
         .collect();
     let mut text = format!(
-        "{} (binary: {}; strategy: {}; sessions stay {}s; new sessions avoid short windows at {:.0}% or more; {} starts per account per minute; priming idle short windows: {})\n",
+        "{} (binary: {}; strategy: {}; sessions stay {}s; new sessions avoid {} at {:.0}% or more; {} starts per account per minute; priming idle short windows: {})\n",
         report.cli,
         report.binary,
         report.strategy,
         report.sticky_seconds,
+        if report.needs_week_room {
+            "short and weekly windows"
+        } else {
+            "short windows"
+        },
         report.new_session_max_used_percent,
         match report.storm_starts_per_minute {
             0 => "no limit on".to_owned(),
@@ -310,6 +345,16 @@ pub fn table(report: &Report) -> String {
             "off"
         },
     );
+    if let Some(pref) = &report.preference {
+        let until = pref.expires_at.as_deref().unwrap_or("cleared");
+        let state = pref
+            .skipped_reason
+            .map_or_else(|| "effective".to_owned(), |why| format!("skipped ({why})"));
+        text.push_str(&format!(
+            "Preferred account {} until {until}, {state}\n",
+            pref.account
+        ));
+    }
     for row in &rows {
         let cells: Vec<String> = row
             .iter()

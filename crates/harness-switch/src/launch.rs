@@ -6,11 +6,29 @@ use std::process::Command;
 use crate::adapter::{self, Adapter, Switching};
 use crate::clock;
 use crate::config::{Account, CliSetup};
-use crate::rank::{self, Candidate, Closed};
-use crate::sessions::{Census, Picking, Primes, Sessions};
+use crate::proc::StandIn;
+use crate::rank::{self, Candidate, Closed, NextReason};
+use crate::sessions::{Census, Picking, Sessions, Start};
 use crate::store::Store;
 use crate::usage::{AccountId, Usage};
-use crate::{accounts, observe, refresh, supervise};
+use crate::{accounts, claude, observe, refresh, supervise};
+
+/// The usage a pick goes by. A start that has yet to get a prompt may still test an unpaid account, so that one stays blocked
+/// for the others until then.
+pub fn usages(
+    setup: &CliSetup,
+    store: &Store,
+    census: &BTreeMap<AccountId, Census>,
+) -> Vec<(AccountId, Usage)> {
+    let mut usages = store.load_all(&setup.accounts);
+    for (id, usage) in &mut usages {
+        if usage.unpaid.is_some() {
+            let pending = census.get(id).and_then(|count| count.pending_until);
+            usage.blocked_until = usage.blocked_until.max(pending);
+        }
+    }
+    usages
+}
 
 /// The ranking's view of every account: its usage, options and recent starts.
 pub fn candidates<'a>(
@@ -33,6 +51,26 @@ pub fn candidates<'a>(
         .collect()
 }
 
+/// The account a CLI starts on, with that start recorded.
+pub struct Picked<'a> {
+    pub account: &'a Account,
+    pub start: Start,
+}
+
+impl<'a> Picked<'a> {
+    /// `primes` says whether the start is to begin the account's idle short window.
+    pub fn new(
+        picking: &Picking<'_>,
+        store: &Store,
+        account: &'a Account,
+        primes: bool,
+        now: i64,
+    ) -> Self {
+        let start = picking.start(store, &account.id, primes, now);
+        Self { account, start }
+    }
+}
+
 fn when(time: Option<i64>) -> String {
     time.map_or_else(|| "-".to_owned(), clock::rfc3339)
 }
@@ -52,20 +90,6 @@ fn facts(
         .map_or_else(|| "blocked".to_owned(), |room| format!("{room:.2}"));
     let due = rank::deadline(usage, model, setup.accounts[index].ends_at, now);
     format!("headroom={room} deadline={}", when(due))
-}
-
-pub fn prime_candidate(
-    setup: &CliSetup,
-    cands: &[Candidate<'_>],
-    primes: &Primes,
-    model: Option<&str>,
-    now: i64,
-) -> Option<usize> {
-    if !setup.rules.prime_idle_windows || !primes.slot_free {
-        return None;
-    }
-    let recent: Vec<_> = primes.accounts.keys().cloned().collect();
-    rank::prime(cands, &setup.rules, model, now, &recent)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,11 +120,10 @@ fn choose<'a>(
     model: Option<&str>,
     priming: Priming,
     now: i64,
-) -> Option<&'a Account> {
+) -> Option<Picked<'a>> {
     let picking = sessions.pick(now, setup.sticky_seconds);
-    let usages = store.load_all(&setup.accounts);
+    let usages = usages(setup, store, &picking.census);
     let cands = candidates(setup, &usages, &picking.census);
-    let best = rank::pick(&cands, &setup.rules, model, now, &[]).cloned();
     let label = session.unwrap_or("-");
 
     let binding = session.and_then(|session| sessions.get(session));
@@ -110,11 +133,11 @@ fn choose<'a>(
         Some(binding) => match setup.accounts.iter().position(|a| a.id == binding.account) {
             None => "account-gone",
             Some(index) if usages[index].1.disabled() => "account-disabled",
+            Some(index) if usages[index].1.signed_out_at.is_some() => "account-signed-out",
             Some(index) if !rank::can_continue(&usages[index].1, model, now) => "account-spent",
             Some(index) => {
                 let account = &setup.accounts[index];
-                let other = best
-                    .as_ref()
+                let other = rank::pick(&cands, &setup.rules, model, now, &[])
                     .filter(|best| *best != &account.id)
                     .map_or_else(String::new, |best| {
                         format!(
@@ -131,75 +154,74 @@ fn choose<'a>(
                         facts(setup, &usages, &account.id, model, now),
                     ),
                 );
-                record(&picking, &account.id, now);
-                return Some(account);
+                return Some(Picked::new(&picking, store, account, false, now));
             }
         },
     };
 
+    let new_or_cold = matches!(reason, "new" | "cache-cold");
     let may_prime = match priming {
-        Priming::On => matches!(reason, "new" | "cache-cold"),
+        Priming::On => new_or_cold,
         Priming::ColdOnly => reason == "cache-cold",
         Priming::Off => false,
     };
-    if may_prime {
-        let primes = sessions.primes(now);
-        if let Some(index) = prime_candidate(setup, &cands, &primes, model, now) {
-            let account = &setup.accounts[index];
-            match sessions.claim_prime(&account.id, now) {
-                Ok(true) => {
-                    store.log(
-                        now,
-                        &format!(
-                            "prime account={} reason={reason} session={label} short-window=idle instead-of={} {}",
-                            account.id,
-                            best.as_ref().map_or("-", AccountId::as_str),
-                            facts(setup, &usages, &account.id, model, now),
-                        ),
-                    );
-                    record(&picking, &account.id, now);
-                    return Some(account);
-                }
-                Ok(false) => {}
-                Err(error) => eprintln!("harness-switch: cannot record the priming pick: {error}"),
-            }
-        }
-    }
-    // With no account free, the one that frees up first starts, so the CLI shows its own limit message.
-    let (id, free_at) = match best {
-        Some(id) => (id, String::new()),
-        None => {
-            store.log(now, "no-account-left");
-            let (index, at) = rank::soonest_free(&cands, model, now)?;
-            (
-                cands[index].id.clone(),
-                format!(" free-at={}", clock::rfc3339(at)),
-            )
-        }
+    let primes = may_prime.then(|| sessions.primes(now));
+    let preference = if new_or_cold {
+        store.preference()
+    } else {
+        None
     };
-    let account = setup.accounts.iter().find(|account| account.id == id)?;
+    let selection = rank::select(
+        &cands,
+        &setup.rules,
+        model,
+        now,
+        preference.as_ref(),
+        primes.as_ref(),
+    );
+    if selection.order.is_empty() {
+        store.log(now, "no-account-left");
+    }
+    let (index, selected_by) = selection.next?;
+    let account = &setup.accounts[index];
+    let id = &account.id;
+    if selected_by == NextReason::Prime {
+        let best = cands[selection.order[0]].id;
+        store.log(
+            now,
+            &format!(
+                "prime account={id} reason={reason} session={label} short-window=idle instead-of={best} {}",
+                facts(setup, &usages, id, model, now),
+            ),
+        );
+        return Some(Picked::new(&picking, store, account, true, now));
+    }
+    let why = match selected_by {
+        NextReason::Preference => " preferred".to_owned(),
+        NextReason::Fallback => match cands[index].usage.signed_out_at {
+            Some(since) => format!(" signed-out-since={}", clock::rfc3339(since)),
+            None => format!(
+                " free-at={}",
+                when(rank::free_at(cands[index].usage, model, now))
+            ),
+        },
+        _ => String::new(),
+    };
     store.log(
         now,
         &format!(
-            "pick account={} reason={reason} strategy={} session={label} {}{free_at}",
+            "pick account={} reason={reason} strategy={} session={label} {}{why}",
             account.id,
             setup.rules.strategy.name(),
-            facts(setup, &usages, &account.id, model, now),
+            facts(setup, &usages, id, model, now),
         ),
     );
-    record(&picking, &account.id, now);
-    Some(account)
-}
-
-fn record(picking: &Picking<'_>, account: &AccountId, now: i64) {
-    if let Err(error) = picking.started(account, now) {
-        eprintln!("harness-switch: cannot record the session start: {error}");
-    }
+    Some(Picked::new(&picking, store, account, false, now))
 }
 
 /// Where `binary` resolves the way a spawn finds it: as given when it names a folder, else the first match on `PATH`.
 /// Windows looks in the running program's own folder before `PATH`.
-fn resolve(binary: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve(binary: &Path) -> Option<PathBuf> {
     if binary.components().count() > 1 {
         return Some(binary.to_path_buf());
     }
@@ -217,7 +239,7 @@ fn resolve(binary: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn is_self(binary: &Path) -> bool {
+pub(crate) fn is_self(binary: &Path) -> bool {
     let canonical = |path: &Path| std::fs::canonicalize(path).ok();
     let me = std::env::current_exe().ok().and_then(|exe| canonical(&exe));
     me.is_some() && resolve(binary).and_then(|found| canonical(&found)) == me
@@ -240,16 +262,16 @@ pub fn launch(
         );
         return 1;
     }
-    let session = adapter
-        .switching
-        .as_ref()
-        .and_then(|switching| (switching.session_id_arg)(&args));
+    let session = (adapter.session_id_arg)(&args);
     if (adapter.account_free)(&args) {
         return run_in_place(Command::new(&setup.binary).args(&args), setup);
     }
     refresh::stale(adapter, setup, store);
+    let mut setup = setup.clone();
+    setup.rules.needs_week_room = adapter.needs_week_room(&args);
+    let setup = &setup;
     let model = adapter::model_arg(&args);
-    let Some(account) = choose(
+    let Some(mut picked) = choose(
         setup,
         store,
         sessions,
@@ -276,26 +298,40 @@ pub fn launch(
         );
         return 1;
     };
+    let account = picked.account;
     accounts::prepare(adapter, account);
     let supervised = (adapter.supervise)(&args);
+    if !supervised || (adapter.prompts)(&args).is_none() {
+        picked.start.prompted(clock::now());
+    }
     let moves = |switching: &&Switching| supervised && (switching.moves)(&args);
     if let Some(switching) = adapter.switching.as_ref().filter(moves) {
-        return supervise::run(adapter, switching, setup, store, sessions, args, account);
+        return supervise::run(adapter, switching, setup, store, sessions, args, picked);
     }
     // Nothing here reads whether the CLI has the session, so the start itself binds it.
-    if let Some(session) = &session
-        && let Err(error) = sessions.bind(session, &account.id, clock::now())
-    {
-        eprintln!("harness-switch: cannot record the session: {error}");
+    if let Some(session) = &session {
+        sessions.bind_or_warn(session, &account.id);
     }
-    if supervised {
-        return observe::run(adapter, setup, store, &args, account);
+    if supervised && adapter.name != claude::ADAPTER.name {
+        return observe::run(adapter, setup, store, sessions, &args, picked, None);
+    }
+    // Without a stand-in, a killed run would leave Claude Code at work. Then its output goes unread instead.
+    if supervised && let Ok(stand_in) = StandIn::start() {
+        return observe::run(
+            adapter,
+            setup,
+            store,
+            sessions,
+            &args,
+            picked,
+            Some(stand_in),
+        );
     }
     passthrough(adapter, setup, account, &args)
 }
 
 fn passthrough(adapter: &Adapter, setup: &CliSetup, account: &Account, args: &[OsString]) -> i32 {
-    match adapter.command(&setup.binary, &account.home, args) {
+    match adapter.command(&setup.binary, account, args) {
         Ok(mut command) if crate::private::held() => run_and_wait(&mut command, setup),
         Ok(mut command) => run_in_place(&mut command, setup),
         Err(error) => {
@@ -378,7 +414,7 @@ mod tests {
     fn seen(store: &Store, name: &str, windows: &[(&str, f64, i64)], at: i64) {
         let windows = windows
             .iter()
-            .map(|&(window, used, resets_at)| (window.to_owned(), Window { used, resets_at }))
+            .map(|&(window, used, resets_at)| (window.to_owned(), Window::new(used, resets_at)))
             .collect();
         let update = UsageUpdate {
             windows,
@@ -437,8 +473,30 @@ mod tests {
                 priming,
                 now,
             )
-            .map_or("-", |account| account.id.as_str())
+            .map_or("-", |mut picked| {
+                picked.start.prompted(now);
+                picked.account.id.as_str()
+            })
         }
+    }
+
+    #[test]
+    fn preference_applies_at_the_cold_boundary_and_stops_at_expiry() {
+        let world = world("preference", true);
+        world
+            .sessions
+            .bind(S1, &AccountId::new("busy"), NOW - 3600)
+            .expect("bind");
+        world
+            .store
+            .prefer(&crate::store::Preference {
+                account: AccountId::new("spare"),
+                expires_at: Some(NOW + 1),
+            })
+            .expect("prefer");
+        assert_eq!(world.start(Some(S1), Priming::On, NOW - 1), "busy");
+        assert_eq!(world.start(Some(S1), Priming::On, NOW), "spare");
+        assert_eq!(world.start(None, Priming::On, NOW + 1), "idle");
     }
 
     fn args(items: &[&str]) -> Vec<OsString> {
@@ -465,6 +523,14 @@ mod tests {
             let mut with = args(&stream);
             with.push(flag.into());
             assert_eq!(priming(claude, &with), Priming::ColdOnly, "{flag}");
+        }
+        for (print, expected) in [
+            ("-p", Priming::On),
+            ("-cp", Priming::ColdOnly),
+            ("-pc", Priming::ColdOnly),
+        ] {
+            let run = args(&[print, "hi", "--output-format", "stream-json"]);
+            assert_eq!(priming(claude, &run), expected, "{print}");
         }
         assert_eq!(priming(claude, &args(&["-p", "hi"])), Priming::Off);
         assert_eq!(
@@ -671,5 +737,31 @@ mod tests {
             "next minute: the other idle account, not `idle` again"
         );
         assert_eq!(world.start(None, Priming::On, NOW + 120), "busy");
+    }
+
+    #[test]
+    fn a_start_holds_the_test_of_an_unpaid_account_while_it_may_get_a_prompt_and_from_that_prompt()
+    {
+        let world = world("unpaid-test", false);
+        let busy = AccountId::new("busy");
+        let due = world.store.unpaid(&busy, NOW).expect("unpaid");
+        let opened = |now| {
+            let (setup, store, sessions) = (&world.setup, &world.store, &world.sessions);
+            choose(setup, store, sessions, None, None, Priming::Off, now).expect("a pick")
+        };
+        let name = |picked: &Picked<'_>| picked.account.id.to_string();
+        assert_eq!(name(&opened(due - 1)), "idle");
+
+        let check = opened(due);
+        assert_eq!(name(&check), "busy");
+        assert_eq!(name(&opened(due + 1)), "idle");
+        drop(check);
+        let mut late = opened(due + 2);
+        assert_eq!(name(&late), "busy", "the first one had no prompt");
+        assert_eq!(name(&opened(due + 16)), "idle");
+        assert_eq!(name(&opened(due + 17)), "busy", "it has waited too long");
+        late.start.prompted(due + 60);
+        assert_eq!(name(&opened(due + 179)), "idle");
+        assert_eq!(name(&opened(due + 180)), "busy", "it has told nothing");
     }
 }

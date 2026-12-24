@@ -108,9 +108,11 @@ fn entry(cli: &str, account: &str, usage: &Usage, now: i64, generation: Generati
     // A provider disable makes the account unavailable, like a limit. The user's own disable is upstream's
     // `disabled` status, which leaves `unavailable` to say whether the account could serve.
     let disabled = usage.disabled_at.is_some();
-    let unavailable = disabled || blocked_until.is_some();
+    let signed_out = usage.signed_out_at.is_some();
+    let unavailable = disabled || signed_out || blocked_until.is_some();
     let status_message = match (disabled, usage.disabled_by_user, blocked_until) {
         (true, _, _) => "disabled by the provider",
+        (false, false, _) if signed_out => "signed out",
         (false, false, Some(_)) => "usage limit reached",
         _ => "",
     };
@@ -153,7 +155,7 @@ fn entry(cli: &str, account: &str, usage: &Usage, now: i64, generation: Generati
         );
     }
     if generation == Generation::V8 {
-        fields.insert("requires_sign_in".to_owned(), json!(false));
+        fields.insert("requires_sign_in".to_owned(), json!(signed_out));
         fields.insert("renewal_state".to_owned(), json!("awaiting_first_renewal"));
         fields.insert(
             "recovery_stage".to_owned(),
@@ -217,7 +219,7 @@ mod tests {
         Usage {
             windows: windows
                 .iter()
-                .map(|&(name, used, resets_at)| (name.to_owned(), Window { used, resets_at }))
+                .map(|&(name, used, resets_at)| (name.to_owned(), Window::new(used, resets_at)))
                 .collect(),
             blocked_until,
             updated_at: 90,
@@ -228,14 +230,7 @@ mod tests {
     #[test]
     fn codex_windows_become_codex_percent_signals() {
         let usage = Usage {
-            windows: [(
-                "primary".to_owned(),
-                Window {
-                    used: 0.73,
-                    resets_at: 500,
-                },
-            )]
-            .into(),
+            windows: [("primary".to_owned(), Window::new(0.73, 500))].into(),
             updated_at: 90,
             ..Usage::default()
         };
@@ -288,6 +283,25 @@ mod tests {
         assert_eq!(entry["disabled"], true);
         assert_eq!(entry["unavailable"], true);
         assert!(entry.get("next_retry_after").is_none());
+    }
+
+    #[test]
+    fn a_signed_out_account_is_unavailable_and_asks_for_a_sign_in() {
+        let mut usage = usage(&[], None);
+        let asks = |usage: &Usage| {
+            let entry = entry("codex", "a", usage, 100, Generation::V8);
+            [
+                entry["unavailable"].clone(),
+                entry["requires_sign_in"].clone(),
+                entry["status_message"].clone(),
+            ]
+        };
+        assert_eq!(asks(&usage), [json!(false), json!(false), json!("")]);
+        usage.signed_out_at = Some(50);
+        assert_eq!(
+            asks(&usage),
+            [json!(true), json!(true), json!("signed out")]
+        );
     }
 
     #[test]

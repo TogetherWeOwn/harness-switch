@@ -1,5 +1,8 @@
+pub(crate) mod check_week;
+
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -8,14 +11,19 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, Cancels, HomeVia, Opens, Replay, Signal, Switching, named_model};
+use crate::adapter::{
+    Adapter, Cancels, Check, HomeVia, IsPrompt, Opens, Replay, SignIn, Signal, Switching,
+    named_model,
+};
 use crate::clock::{self, MONTHS};
-use crate::proc;
+use crate::plan_usage;
+use crate::private::{self, LaunchFile};
+use crate::proc::{self, Output};
 use crate::rank;
 use crate::rewrite::{
     LazyView, Line, View, entries, field, items, number_field, string, string_field,
 };
-use crate::usage::{UsageUpdate, Window};
+use crate::usage::{OpenWeek, UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
     name: "claude",
@@ -39,15 +47,17 @@ pub static ADAPTER: Adapter = Adapter {
     login_args: &["auth", "login"],
     account_free,
     supervise,
+    session_id_arg,
+    prompts,
     classify,
     rewrite,
     switching: Some(Switching {
-        moves: |_| true,
-        session_id_arg,
+        moves,
         continues,
         forks: |args| args.iter().any(|arg| arg == "--fork-session"),
         resume_args,
-        // `supervise` takes only starts with `--input-format stream-json`.
+        launch_files,
+        // `moves` takes only starts with `--input-format stream-json`.
         driven: |_| true,
         continue_line: Some(continue_line),
         replay,
@@ -63,8 +73,22 @@ pub static ADAPTER: Adapter = Adapter {
         // `replay` names no request that one cancels.
         cancelled: |_, _| Vec::new(),
     }),
-    usage_args: None,
+    check: Check {
+        args: &["auth", "status"],
+        stdin: "",
+        reports_usage: false,
+        sign_in,
+    },
 };
+
+/// `claude auth status` finds no sign-in either once a refresh was refused for good, because Claude Code then clears it.
+fn sign_in(output: &Output) -> Option<SignIn> {
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    match status["loggedIn"].as_bool()? {
+        true => Some(SignIn::Works),
+        false => Some(SignIn::Gone),
+    }
+}
 
 /// T3 Code reads the update channel from the caller's own config folder, so `update` must run with that folder too.
 fn account_free(args: &[OsString]) -> bool {
@@ -141,7 +165,7 @@ fn merged(value: Option<&str>) -> Result<String, String> {
     else {
         return Err(REFUSED.to_owned());
     };
-    let copy = crate::private::write(&unrouted(settings))
+    let copy = private::write(unrouted(settings).as_bytes())
         .map_err(|error| format!("cannot write the merged --settings file: {error}"))?;
     Ok(copy.to_string_lossy().into_owned())
 }
@@ -227,9 +251,29 @@ fn flag_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a OsStr> {
     None
 }
 
+fn is_stream_json(args: &[OsString], flag: &str) -> bool {
+    flag_value(args, flag) == Some(OsStr::new("stream-json"))
+}
+
+/// Claude Code ignores both formats outside print mode, where its stdout has to stay the terminal.
 fn supervise(args: &[OsString]) -> bool {
-    let is_stream_json = |flag| flag_value(args, flag) == Some(OsStr::new("stream-json"));
-    is_stream_json("--output-format") && is_stream_json("--input-format")
+    is_stream_json(args, "--output-format")
+        && (moves(args) || prints(args, io::stdout().is_terminal()))
+}
+
+/// Claude Code also prints when its stdout is no terminal. `-c` is the only other short flag that takes no value.
+fn prints(args: &[OsString], to_terminal: bool) -> bool {
+    let flags = ["-p", "--print", "-cp", "-pc"];
+    !to_terminal || args.iter().any(|arg| flags.iter().any(|flag| arg == flag))
+}
+
+/// Without a stream of input the prompt is in the arguments, and another account would run it again.
+fn moves(args: &[OsString]) -> bool {
+    is_stream_json(args, "--input-format")
+}
+
+fn prompts(args: &[OsString]) -> Option<IsPrompt> {
+    is_stream_json(args, "--input-format").then_some(|line| replay(line) == Replay::Turn)
 }
 
 /// Where the host's start cut the conversation. A move carries on from its end instead.
@@ -286,7 +330,7 @@ fn continues(args: &[OsString]) -> bool {
         "-r",
     ];
     args.iter().filter_map(|arg| arg.to_str()).any(|arg| {
-        arg == "-c"
+        matches!(arg, "-c" | "-cp" | "-pc")
             || FLAGS.iter().any(|flag| {
                 arg == *flag
                     || arg
@@ -305,6 +349,41 @@ fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
     resumed.push("--resume".into());
     resumed.push(session_id.into());
     resumed
+}
+
+/// Claude Code reads these files once, as it starts. `--mcp-config` takes every argument up to the next flag. A value can be
+/// a JSON object instead of a path, and a path can start like one.
+fn launch_files(args: &[OsString]) -> Vec<LaunchFile> {
+    let read = |at, flag, value: &OsStr| {
+        let inline: Result<serde_json::Map<String, serde_json::Value>, _> =
+            serde_json::from_slice(value.as_encoded_bytes());
+        inline
+            .is_err()
+            .then(|| LaunchFile::read(at, flag, value))
+            .flatten()
+    };
+    let mut files = Vec::new();
+    let mut rest = args.iter().enumerate().peekable();
+    while let Some((at, arg)) = rest.next() {
+        let Some(arg) = arg.to_str() else {
+            continue;
+        };
+        if arg == "--settings" || arg == "--mcp-config" {
+            files.extend(rest.next().and_then(|(at, value)| read(at, "", value)));
+            while arg == "--mcp-config"
+                && let Some((at, value)) =
+                    rest.next_if(|(_, next)| !next.as_encoded_bytes().starts_with(b"-"))
+            {
+                files.extend(read(at, "", value));
+            }
+            continue;
+        }
+        for flag in ["--settings=", "--mcp-config="] {
+            let value = arg.strip_prefix(flag);
+            files.extend(value.and_then(|value| read(at, flag, value.as_ref())));
+        }
+    }
+    files
 }
 
 fn continue_line(session_id: &str) -> Vec<u8> {
@@ -440,6 +519,8 @@ struct StdoutLine {
     request_id: Option<String>,
     session_id: Option<String>,
     rate_limit_info: Option<RateLimitInfo>,
+    #[serde(default)]
+    error: serde_json::Value,
     api_error: Option<String>,
     api_error_params: Option<ApiErrorParams>,
     response: Option<ControlResponseBody>,
@@ -448,6 +529,20 @@ struct StdoutLine {
 #[derive(Deserialize)]
 struct ApiErrorParams {
     rate_limit_info: Option<RateLimitInfo>,
+    #[serde(default)]
+    login_expired: bool,
+}
+
+impl StdoutLine {
+    /// A 401 that can pass has neither of the two marks.
+    fn signed_out(&self) -> bool {
+        let expired = self
+            .api_error_params
+            .as_ref()
+            .is_some_and(|p| p.login_expired);
+        self.error == AUTHENTICATION_FAILED
+            && (expired || self.api_error.as_deref() == Some("no_credential"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -485,6 +580,8 @@ struct RateLimitInfo {
     status: Option<String>,
     resets_at: Option<i64>,
     rate_limit_type: Option<String>,
+    #[serde(default)]
+    is_using_overage: serde_json::Value,
     utilization: Option<f64>,
     #[serde(default)]
     unified_windows: BTreeMap<String, WindowInfo>,
@@ -498,6 +595,15 @@ struct WindowInfo {
     status: Option<String>,
 }
 
+/// An event does not name the model whose weekly window `seven_day_overage_included` is. `get_usage` does, and Fable is
+/// the only one it lists there.
+fn stored_name(event_name: &str) -> &str {
+    match event_name {
+        "seven_day_overage_included" => "seven_day_fable",
+        name => name,
+    }
+}
+
 fn is_rejected(status: &Option<String>) -> bool {
     status.as_deref() == Some("rejected")
 }
@@ -505,13 +611,36 @@ fn is_rejected(status: &Option<String>) -> bool {
 fn window_of(utilization: Option<f64>, resets_at: Option<i64>, rejected: bool) -> Option<Window> {
     let resets_at = resets_at?;
     let used = utilization.or(rejected.then_some(1.0))?;
-    Some(Window {
-        used: used.clamp(0.0, 1.0),
-        resets_at,
-    })
+    Some(Window::new(used.clamp(0.0, 1.0), resets_at))
 }
 
 impl RateLimitInfo {
+    fn open_week(&self) -> Option<OpenWeek> {
+        if self.is_using_overage != false || self.status.as_deref() != Some("allowed") {
+            return None;
+        }
+        let kind = self.rate_limit_type.as_deref()?;
+        if !matches!(kind, "five_hour" | "seven_day") {
+            return None;
+        }
+        let primary = self.unified_windows.get(kind)?;
+        if primary.resets_at? != self.resets_at?
+            || self
+                .utilization
+                .is_some_and(|used| Some(used) != primary.utilization)
+            || self.unified_windows.iter().any(|(name, w)| {
+                rank::family(name).is_none()
+                    && (w.status.as_deref() != Some("allowed")
+                        || w.resets_at.is_none()
+                        || !w.utilization.is_some_and(|used| (0.0..1.0).contains(&used)))
+            })
+        {
+            return None;
+        }
+        let week = self.unified_windows.get("seven_day")?;
+        OpenWeek::new(week.utilization?, week.resets_at?)
+    }
+
     fn windows(&self) -> BTreeMap<String, Window> {
         let mut windows: BTreeMap<String, Window> = self
             .unified_windows
@@ -519,7 +648,7 @@ impl RateLimitInfo {
             .filter_map(|(name, info)| {
                 let window =
                     window_of(info.utilization, info.resets_at, is_rejected(&info.status))?;
-                Some((name.clone(), window))
+                Some((stored_name(name).to_owned(), window))
             })
             .collect();
         if windows.is_empty()
@@ -527,7 +656,7 @@ impl RateLimitInfo {
             && let Some(window) =
                 window_of(self.utilization, self.resets_at, is_rejected(&self.status))
         {
-            windows.insert(name.clone(), window);
+            windows.insert(stored_name(name).to_owned(), window);
         }
         windows
     }
@@ -553,43 +682,32 @@ impl RateLimitInfo {
             return None;
         }
         let resets_at = self.blocked_until()?;
-        Some((
-            name.clone(),
-            Window {
-                used: 1.0,
-                resets_at,
-            },
-        ))
+        Some((name.clone(), Window::new(1.0, resets_at)))
     }
 }
 
-const PARSE_MARKERS: [&[u8]; 4] = [
+const AUTHENTICATION_FAILED: &str = "authentication_failed";
+
+const PARSE_MARKERS: [&[u8]; 5] = [
+    AUTHENTICATION_FAILED.as_bytes(),
     b"rate_limit",
     b"usage_limit_reached",
     br#""subtype":"init""#,
     b"control_",
 ];
 
-fn billing_suspension(event: &serde_json::Value) -> bool {
-    if event["api_error_status"] != 403 {
-        return false;
-    }
-    let past_due = |text: &serde_json::Value| {
-        text.as_str().is_some_and(|text| {
-            text.contains("Claude Code can't use your Claude subscription, usually because a payment is past due")
-        })
-    };
-    match event["type"].as_str() {
-        Some("assistant") if event["is_api_error_message"] != false => event["message"]["content"]
-            .as_array()
-            .is_some_and(|blocks| {
-                blocks
-                    .iter()
-                    .any(|block| block["type"] == "text" && past_due(&block["text"]))
-            }),
-        Some("result") if event["is_error"] == true => past_due(&event["result"]),
-        _ => false,
-    }
+/// The codes Claude Code gives a 403 that it words as a plan that has ended or a payment that is past due. Any other 403,
+/// such as one for a conversation from another organization, has other codes.
+const UNPAID: &str = "oauth_org_not_allowed";
+const UNPAID_RESULT: &str = "oauth_not_allowed_for_organization";
+
+fn unpaid(event: &serde_json::Value) -> bool {
+    event["api_error_status"] == 403
+        && match event["type"].as_str() {
+            Some("assistant") => event["error"] == UNPAID,
+            Some("result") => event["is_error"] == true && event["api_error_code"] == UNPAID_RESULT,
+            _ => false,
+        }
 }
 
 fn session_of(id: Option<&str>) -> Option<String> {
@@ -598,9 +716,11 @@ fn session_of(id: Option<&str>) -> Option<String> {
 }
 
 fn classify(line: &[u8]) -> Signal {
-    if contains(line, b"payment is past due")
+    if [UNPAID, UNPAID_RESULT]
+        .iter()
+        .any(|code| contains(line, code.as_bytes()))
         && let Ok(event) = serde_json::from_slice(line)
-        && billing_suspension(&event)
+        && unpaid(&event)
     {
         return Signal::BillingSuspended {
             turn_end: event["type"] == "result",
@@ -639,6 +759,9 @@ fn classify(line: &[u8]) -> Signal {
                 },
             }
         }
+        "assistant" if parsed.signed_out() => Signal::SignedOut {
+            session: session_of(parsed.session_id.as_deref()),
+        },
         "system" if parsed.subtype.as_deref() == Some("init") => {
             parsed.session_id.map_or(Signal::Pass, Signal::SessionId)
         }
@@ -652,6 +775,7 @@ fn classify(line: &[u8]) -> Signal {
                     id: response.request_id?,
                     session: None,
                     refused: response.subtype.as_deref() == Some("error"),
+                    unauthenticated: false,
                     ends_turn: false,
                     left_out: servers.map(McpServers::left_out).unwrap_or_default(),
                 })
@@ -684,10 +808,15 @@ fn classify_rate_limit(info: &RateLimitInfo) -> Signal {
     if windows.is_empty() {
         return Signal::Pass;
     }
-    Signal::Usage(UsageUpdate {
+    let update = UsageUpdate {
         windows,
         blocked_until: None,
-    })
+    };
+    if update.windows.contains_key("seven_day") {
+        Signal::ClaudeWeek(info.open_week(), update)
+    } else {
+        Signal::Usage(update)
+    }
 }
 
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
@@ -696,15 +825,22 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
         && !matches!(
             classify(bytes),
             Signal::Usage(_)
+                | Signal::ClaudeWeek(..)
                 | Signal::Rejected(_)
                 | Signal::LimitReached { .. }
                 | Signal::ModelLimitReached { .. }
+                | Signal::Response { .. }
         )
     {
         return None;
     }
     let mut line = Line::new(bytes)?;
     let root = line.root;
+    if string_field(root, "type").as_deref() == Some("control_response") {
+        let body = field(root, "response").and_then(|r| field(r, "response"))?;
+        plan_usage::pool(&mut line, body, view);
+        return line.finish();
+    }
     let view = view();
     match string_field(root, "type").as_deref() {
         Some("rate_limit_event") => pool_info(&mut line, field(root, "rate_limit_info")?, &view),
@@ -738,7 +874,7 @@ fn pool_info(line: &mut Line, info: &RawValue, view: &View) {
             if let Some(until) = view.pool.all_out_until {
                 line.set_integer(field(part, "resetsAt"), until);
             }
-        } else if let Some(pooled) = view.pool.windows.get(name) {
+        } else if let Some(pooled) = view.pool.windows.get(stored_name(name)) {
             line.set_fraction(field(part, "utilization"), pooled.used);
             line.set_integer(field(part, "resetsAt"), pooled.resets_at);
         }
@@ -819,6 +955,8 @@ fn reset_text(message: &str, shown: i64, until: i64, now: i64) -> Option<(String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Account, DEFAULT_ACCOUNT};
+    use crate::usage::AccountId;
 
     const WARNING: &str = include_str!("../tests/fixtures/rate_limit_warning.json");
     const BOTH_WINDOWS: &str = include_str!("../tests/fixtures/rate_limit_both_windows.json");
@@ -843,9 +981,10 @@ mod tests {
     #[test]
     fn the_callers_default_home_runs_untouched() {
         let home = ADAPTER.default_home().expect("a home directory");
+        let account = Account::new(AccountId::new(DEFAULT_ACCOUNT), home);
         let caller = args(&["-p", "hi"]);
         let command = ADAPTER
-            .command(Path::new("hs-no-such-cli"), &home, &caller)
+            .command(Path::new("hs-no-such-cli"), &account, &caller)
             .expect("default home");
         assert_eq!(command.get_args().collect::<Vec<_>>(), caller);
         assert!(command.get_envs().all(|(_, value)| value.is_none()));
@@ -868,7 +1007,7 @@ mod tests {
     }
 
     fn window(used: f64, resets_at: i64) -> Window {
-        Window { used, resets_at }
+        Window::new(used, resets_at)
     }
 
     #[test]
@@ -877,7 +1016,10 @@ mod tests {
             windows: [("seven_day".to_owned(), window(0.79, 1_797_069_600))].into(),
             blocked_until: None,
         };
-        assert_eq!(classify(WARNING.as_bytes()), Signal::Usage(expected));
+        assert_eq!(
+            classify(WARNING.as_bytes()),
+            Signal::ClaudeWeek(None, expected)
+        );
     }
 
     #[test]
@@ -890,7 +1032,10 @@ mod tests {
             .into(),
             blocked_until: None,
         };
-        assert_eq!(classify(BOTH_WINDOWS.as_bytes()), Signal::Usage(expected));
+        assert_eq!(
+            classify(BOTH_WINDOWS.as_bytes()),
+            Signal::ClaudeWeek(None, expected)
+        );
     }
 
     #[test]
@@ -953,6 +1098,7 @@ mod tests {
             id: id.to_owned(),
             session: None,
             refused,
+            unauthenticated: false,
             ends_turn: false,
             left_out: Vec::new(),
         };
@@ -1109,15 +1255,27 @@ mod tests {
     }
 
     #[test]
-    fn supervises_only_stream_json_in_and_out() {
+    fn supervises_stream_json_output_and_moves_only_with_stream_json_input() {
         let both = args(&[
             "--output-format",
             "stream-json",
             "--verbose",
             "--input-format=stream-json",
         ]);
-        assert!(supervise(&both));
-        assert!(!supervise(&args(&["--output-format", "stream-json"])));
+        assert!(supervise(&both) && moves(&both));
+        for print in ["-p", "--print", "-cp"] {
+            let output_only = args(&[print, "hello", "--output-format=stream-json"]);
+            assert!(supervise(&output_only) && !moves(&output_only));
+            assert!(prints(&output_only, true));
+        }
+        let no_flag = args(&["hello", "--output-format=stream-json"]);
+        assert!(prints(&no_flag, false) && !prints(&no_flag, true));
+        assert!(!supervise(&args(&[
+            "-p",
+            "hello",
+            "--output-format",
+            "json"
+        ])));
         assert!(!supervise(&args(&["-p", "hello"])));
         assert!(!supervise(&args(&[])));
     }
@@ -1201,6 +1359,7 @@ mod tests {
                 blocked_until: Some(SHOWN),
                 ..Default::default()
             },
+            alone: false,
             model: None,
             now: NOW,
         }
@@ -1279,5 +1438,40 @@ mod tests {
             Some(("Dec 11, 1am".to_owned(), "Jan 1, 2027, 1:30am".to_owned()))
         );
         assert_eq!(reset_text("resets soon (UTC)", SHOWN, next_year, NOW), None);
+    }
+
+    #[test]
+    fn only_a_missing_or_refused_sign_in_signs_the_account_out() {
+        let signals = |stream: &str| {
+            stream
+                .lines()
+                .map(|l| classify(l.as_bytes()))
+                .collect::<Vec<_>>()
+        };
+        let signed_out = |signal: &Signal| matches!(signal, Signal::SignedOut { session: Some(_) });
+        for stream in [
+            include_str!("../tests/fixtures/claude_no_credential.jsonl"),
+            include_str!("../tests/fixtures/claude_login_expired.jsonl"),
+        ] {
+            assert_eq!(signals(stream).iter().filter(|s| signed_out(s)).count(), 1);
+        }
+        let can_pass = include_str!("../tests/fixtures/claude_unauthorized.jsonl");
+        assert!(!signals(can_pass).iter().any(signed_out));
+        let said = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"authentication_failed, no_credential"}]}}"#;
+        assert_eq!(classify(said.as_bytes()), Signal::Pass);
+    }
+
+    #[test]
+    fn auth_status_tells_whether_the_sign_in_works() {
+        let says = |stdout: &str| {
+            sign_in(&Output {
+                stdout: stdout.into(),
+                ..Output::default()
+            })
+        };
+        let out = "{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\"\n}\n";
+        assert_eq!(says(out), Some(SignIn::Gone));
+        assert_eq!(says(&out.replace("false", "true")), Some(SignIn::Works));
+        assert_eq!(says(""), None);
     }
 }

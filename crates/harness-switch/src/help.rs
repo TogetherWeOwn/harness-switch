@@ -13,11 +13,14 @@ Usage: harness-switch status [<cli>] [--json]
   --json    the same report as JSON (fields may be added; a renamed or
             removed field raises `version`)
 
+If a preference is set, status shows its expiry and why a start may skip it.
 The table lists, per account: its rank for a new session (- when it takes
-none: blocked, provider-disabled, full, disabled, cordoned or ended), headroom
-on its tightest window (or blocked, disabled or provider-disabled), deadline
-(weekly reset or ends_at), sessions bound to it, options (disabled, priority,
-cordoned, ends), and the short window's state (running, idle or unknown).
+none: blocked, provider-disabled, signed out, full, disabled, cordoned or
+ended), headroom on its tightest window (or blocked, signed out, disabled or
+provider-disabled), deadline (weekly reset or ends_at), sessions bound to it,
+options (disabled, priority, cordoned, ends), and the short window's state
+(running, idle or unknown). Below it is the command that signs in each account
+whose sign-in is gone. Starts use the other accounts until then.
 `disabled` is your `account disable`; `provider-disabled` is the provider's.
 Usage is known only for accounts that ran through harness-switch with
 machine-readable output (Claude Code stream-json; Codex `exec --json` or
@@ -33,10 +36,12 @@ Examples:
 ";
 
 const ACCOUNT: &str = "\
-Add, list, disable or enable the accounts harness-switch picks from.
+Manage the accounts harness-switch picks from.
 
 Usage:
   harness-switch account add <cli> <name>       add an account, sign it in
+  harness-switch account prefer <cli> <name> [--until <RFC3339>]
+  harness-switch account unprefer <cli>        clear the preference
   harness-switch account list [<cli>]           list accounts and their homes
   harness-switch account disable <cli> <name>   take it out of rotation
   harness-switch account enable <cli> <name>    put it back in rotation
@@ -66,7 +71,8 @@ the ones every account shares, so a session can resume on any account;
 Claude Code keeps sessions in your own config. For Codex it also links your
 ~/.codex config (config.toml, AGENTS.md, hooks, rules, skills, plugins) into
 the home, and every start on the account adds any link it lacks. Run it again
-to sign the account in again. harness-switch never reads what the login writes.
+to sign the account in again, as when `status` shows it as signed out.
+harness-switch never reads what the login writes.
 
 Antigravity: `agy` starts with no arguments. Pick Google OAuth, sign in with
 that account, then leave with /exit. harness-switch then runs `agy usage
@@ -82,8 +88,9 @@ Examples:
 
 const ACCOUNT_LIST: &str = "\
 List the accounts and their home folders, one per line: <name> <home>,
-then `disabled` for an account `account disable` took out of rotation and
-`provider-disabled` for one its provider disabled (comma-separated if both).
+then, comma-separated, `disabled` for an account `account disable` took out of
+rotation, `provider-disabled` for one its provider disabled and `signed-out`
+for one whose sign-in is gone.
 
 Usage: harness-switch account list [<cli>]
 
@@ -145,11 +152,35 @@ Examples:
   harness-switch account enable claude work
 ";
 
+const ACCOUNT_PREFER: &str = "\
+Prefer one account for new sessions and resumes with a cold cache.
+
+Usage:
+  harness-switch account prefer <cli> <name> [--until <RFC3339>]
+  harness-switch account unprefer <cli>
+
+Choose a name from `account list <cli>`. This replaces the CLI's preference
+until the given time or, without --until, until you replace or clear it.
+Use a timestamp with a time zone, such as 2030-01-02T15:00:00Z.
+Clearing a preference twice is safe. Neither command changes the config.
+
+A usable warm session stays on its account. The preference beats priority,
+strategy and idle priming. Usage and burst limits still apply. If the account
+cannot take a session, normal selection resumes. The preference applies
+again when the account recovers. See `status <cli>` for the next pick.
+";
+
 pub const COMMANDS: &[(&str, &str)] = &[
     ("status", STATUS),
+    (
+        "check-week",
+        "Usage: harness-switch check-week claude\n\nCheck blocked Claude weeks once, without sending a prompt.\nSchedule this separately from chat starts.\n",
+    ),
     ("account", ACCOUNT),
     ("account add", ACCOUNT_ADD),
     ("account list", ACCOUNT_LIST),
+    ("account prefer", ACCOUNT_PREFER),
+    ("account unprefer", ACCOUNT_PREFER),
     ("account restore", ACCOUNT_RESTORE),
     ("account disable", ACCOUNT_DISABLE),
     ("account enable", ACCOUNT_DISABLE),
@@ -195,7 +226,7 @@ pub fn main_page(adapters: &[&Adapter], paths: Option<&Paths>) -> String {
                 program => format!("{}, {program}", a.name),
             };
             let home = match a.home {
-                HomeVia::Env(variable) => format!("home from {variable}"),
+                HomeVia::Env(variable, _) => format!("home from {variable}"),
                 HomeVia::Custom(_) => "account sign-in per start; your settings stay".to_owned(),
             };
             format!("  {name:<20}{home}\n")
@@ -215,7 +246,7 @@ pub fn main_page(adapters: &[&Adapter], paths: Option<&Paths>) -> String {
     let homes = adapters
         .iter()
         .filter_map(|adapter| match adapter.home {
-            HomeVia::Env(variable) => Some(variable),
+            HomeVia::Env(variable, _) => Some(variable),
             HomeVia::Custom(_) => None,
         })
         .collect::<Vec<_>>()
@@ -245,16 +276,20 @@ harness-switch starts an AI harness CLI on the subscription account with the
 most usage left and keeps each session on its account. For a Claude Code
 stream-json session it moves the session to the next account when one hits
 its limit.
-It opens no network connection and never reads your sign-in. On an added
-Claude Code account it reads a `--settings` file you pass, which may hold a
-key, and hands the CLI a private merged copy it removes afterwards.
+It opens no network connection and never reads your sign-in. It reads the
+files you pass to Claude Code with `--settings` or `--mcp-config`, which may
+hold a key: an added account gets a private merged copy of the settings, and
+a session that moves gets private copies of both. It removes them afterwards.
 
 Usage:
   harness-switch <cli> [args...]          run the CLI on the best account
   harness-switch-<cli> [args...]          the same, through a link
   <cli> [args...]                         the same, through a link named <cli>
   harness-switch status [<cli>] [--json]  usage per account, next pick
+  harness-switch check-week claude        check weekly blocks once
   harness-switch account add <cli> <name> add an account, sign it in
+  harness-switch account prefer <cli> <name> [--until <RFC3339>]
+  harness-switch account unprefer <cli>        clear the preference
   harness-switch account list [<cli>]     list accounts and their homes
   harness-switch account restore <cli> <name>
                                           pick a disabled account again
@@ -296,10 +331,13 @@ Config file (TOML; every key is optional):
   sticky_seconds = 3600        a session stays on its account this long
                                after its last activity; 0 re-picks always
   new_session_max_used = 0.95  new sessions avoid an account whose 5-hour
-                               window is this full (0 to 1; 1 = off)
+                               window is this full (0 to 1; 1 = off); the
+                               weekly one too when the session cannot move
+                               (Codex, and Antigravity except agy acp)
   storm_starts_per_minute = 4  an account that took this many starts in a
                                minute goes behind the others of its priority
-                               for new ones (0 = off)
+                               for new ones (0 = off); an app's status check,
+                               which sends no prompt, is no start
   prime_idle_windows = true    send a new session to an account whose
                                5-hour window is idle, so it starts counting
                                (Claude Code stream-json sessions only)
@@ -330,12 +368,16 @@ Environment:
   DBUS_SESSION_BUS_ADDRESS
       set to `disabled:` for an added Antigravity account, so `agy` keeps
       that account's sign-in in its own folder
-  Each start drops variables that would route the CLI elsewhere.
+  Each start drops variables that would route the CLI elsewhere. An added
+  Codex account also ignores such settings in your Codex config, and does
+  not start with one it cannot turn off (chatgpt_base_url) or that the
+  machine's Codex policy sets (/etc/codex/requirements.toml).
 
 State and logs (in the state folder):
   <cli>.log                one line per pick, stay and switch, with reason
   <cli>/<account>.json     each account's last usage reading, and whether
                            `account disable` took it out of rotation
+  <cli>-preference.json    preferred account and optional expiry
   <cli>-sessions/          which account each session runs on
 {files}
 T3 Code: set the CLI's binary path to harness-switch-<cli> and leave its
@@ -409,7 +451,12 @@ mod tests {
             Command::Status { .. } => "harness-switch status [<cli>] [--json]",
             Command::Help(_) => "harness-switch help [<command>]",
             Command::Version => "harness-switch --version",
+            Command::CheckClaudeWeek => "harness-switch check-week claude",
             Command::AccountAdd { .. } => "harness-switch account add <cli> <name>",
+            Command::AccountPrefer { .. } => {
+                "harness-switch account prefer <cli> <name> [--until <RFC3339>]"
+            }
+            Command::AccountUnprefer { .. } => "harness-switch account unprefer <cli>",
             Command::AccountList { .. } => "harness-switch account list [<cli>]",
             Command::AccountRestore { .. } => "harness-switch account restore <cli> <name>",
             Command::AccountDisable { .. } => "harness-switch account disable <cli> <name>",
@@ -431,10 +478,17 @@ mod tests {
             },
             Command::Help(None),
             Command::Version,
+            Command::CheckClaudeWeek,
             Command::AccountAdd {
                 cli: String::new(),
                 name: String::new(),
             },
+            Command::AccountPrefer {
+                cli: String::new(),
+                name: String::new(),
+                expires_at: None,
+            },
+            Command::AccountUnprefer { cli: String::new() },
             Command::AccountList { cli: None },
             Command::AccountRestore {
                 cli: String::new(),
@@ -461,7 +515,7 @@ mod tests {
         for adapter in ADAPTERS {
             assert!(help.contains(adapter.name), "{}", adapter.name);
             assert!(help.contains(&format!("harness-switch-{}", adapter.program)));
-            if let HomeVia::Env(variable) = adapter.home {
+            if let HomeVia::Env(variable, _) = adapter.home {
                 assert!(help.contains(variable), "{variable}");
             }
         }
