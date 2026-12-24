@@ -10,7 +10,7 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{ChildStdin, Stdio};
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 
@@ -23,7 +23,7 @@ use crate::launch::Picked;
 use crate::proc::{self, StandIn};
 use crate::sessions::{Sessions, Start};
 use crate::store::{Store, WeekSource};
-use crate::usage::{self, Usage, UsageUpdate};
+use crate::usage::{self, Quota, Usage, UsageUpdate};
 use crate::{claude, refresh};
 
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
@@ -34,8 +34,9 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
             limited,
             ..
         } => {
+            let main = Quota::Main.windows(&update.windows);
             update.blocked_until =
-                limited.then(|| usage::block_end(&update.windows, update.blocked_until, now));
+                limited.then(|| usage::block_end(&main, update.blocked_until, now));
             return Some(update);
         }
         Signal::Rejected(update) => {
@@ -61,7 +62,8 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
     Some(update)
 }
 
-pub fn record(store: &Store, account: &Account, signal: Signal) {
+/// Records what `signal` says of `account`. A limit that names no window holds back the models that count against `quota`.
+pub fn record(store: &Store, account: &Account, signal: Signal, quota: Quota) {
     let now = clock::now();
     match signal {
         Signal::Disabled { .. } => return disable(store, account, now),
@@ -76,18 +78,24 @@ pub fn record(store: &Store, account: &Account, signal: Signal) {
         } => Some(*confirmed_usable),
         _ => None,
     };
-    let Some(update) = update_for(signal, &store.load(&account.id), now) else {
+    let current = store.load(&account.id).of(quota);
+    let Some(update) = update_for(signal, &current, now) else {
         return;
     };
     if let Some(until) = update.blocked_until {
+        let of = match quota {
+            Quota::Main => "",
+            Quota::ThirdParty => " limits=3p",
+        };
         store.log(
             now,
-            &format!("limit account={} blocked-until={until}", account.id),
+            &format!("limit account={} blocked-until={until}{of}", account.id),
         );
     }
-    let recorded = match full {
-        Some(confirmed_usable) => store.replace(&account.id, update, confirmed_usable, now),
-        None => store.update(&account.id, update, now),
+    let recorded = match (full, quota, update.blocked_until) {
+        (Some(confirmed_usable), ..) => store.replace(&account.id, update, confirmed_usable, now),
+        (None, Quota::ThirdParty, Some(until)) => store.block_3p(&account.id, until, now),
+        (None, ..) => store.update(&account.id, update, now),
     };
     if let Err(error) = recorded {
         eprintln!("harness-switch: cannot record usage: {error}");
@@ -227,7 +235,8 @@ pub fn run(
         proc::terminate(&mut child);
         return 1;
     };
-    proc::forward_signals(Arc::new(AtomicU32::new(child.id())));
+    let pid = Arc::new(AtomicU32::new(child.id()));
+    proc::forward_signals(Arc::clone(&pid));
     // Only this function keeps the start, so it ends with the CLI while the thread may still wait for the host.
     let start = Arc::new(Mutex::new(start));
     if let Some((stdin, is_prompt)) = child.stdin.take().zip(prompts) {
@@ -235,7 +244,8 @@ pub fn run(
         thread::spawn(move || relay(stdin, is_prompt, &start));
     }
 
-    let model = crate::adapter::model_arg(args);
+    let model = (adapter.model_arg)(args);
+    let quota = store.quota(model.as_deref());
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
@@ -282,7 +292,7 @@ pub fn run(
                         eprintln!("harness-switch: cannot record usage: {error}");
                     }
                 }
-                signal => record(store, account, signal),
+                signal => record(store, account, signal, quota),
             }
         }
         let rewritten =
@@ -294,9 +304,11 @@ pub fn run(
     }
     // A CLI that still writes finds its stdout closed, as it would without this process between.
     drop(reader);
-    let status = child.wait();
-    // Its pid can now become another process's, and the check below can take a while.
+    proc::wait_unreaped(&mut child);
+    // Reaped, its pid can become another process's, and the check below can take a while.
+    pid.store(0, Ordering::SeqCst);
     stand_in.release();
+    let status = child.wait();
     let code = status.as_ref().map_or(1, |&status| proc::exit_code(status));
     // `codex exec` without a sign-in says so on stderr only, which is the host's. Claude Code says it on stdout.
     let signed_out = || store.load(&account.id).signed_out_at.is_some();

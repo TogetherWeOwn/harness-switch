@@ -23,7 +23,8 @@
 //! limit once SIGTERM comes. Every behavior refuses a control request or ACP method named
 //! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
-//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`. The file `usage-cache` in
+//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage` and what `agy usage --json`
+//! prints. The file `usage-cache` in
 //! the config folder comes before it: as Claude Code does, the stand-in answers with the usage cached there, whichever
 //! account cached it.
 //! What a CLI prints when it cannot sign in was captured from Claude Code 2.1.356, codex 0.179.0 and agy 1.6.3 with
@@ -52,6 +53,9 @@
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
 //! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
 //! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`, with a line `CLOUD_CODE_URL` when that is set.
+//! `$FAKE_DIR/<name>.models`, when present, holds the models of the account's plan as `agy models` prints them, an id, a tab
+//! and a name per line. Both CLIs list and take only these then, and note in `<name>.lists` that they listed them. Codex uses
+//! the ids alone. `agy models` leaves `<name>.args` alone. `offline` Codex lists them too, as it does with what it has cached or ships with.
 //! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
 //! `FAKE_LOGIN_OPEN` keeps `auth login` and `login` open until `$FAKE_DIR/login-done` exists. While `$FAKE_DIR/<name>.hold`
 //! exists, `auth status` holds back the answer it has.
@@ -83,6 +87,8 @@ const CODEX_NO_CREDENTIAL: &str = "unexpected status 401 Unauthorized: Missing b
 const CODEX_OFFLINE: &str = "workspace routing discovery failed";
 const AGY_NO_LOGIN: &str =
     "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.";
+const AGY_NO_MODELS: &str = "Fetching available models...
+Error: Please sign in to view available models. Launch the CLI without arguments to sign in.";
 const AGY_LOG_TOKEN: &str = "I1223 17:55:32.982661     326 keyring.go:60] keyringAuth: loaded token, expiry=2020-01-01 00:00:00 +0000 UTC expired=true";
 const AGY_LOG_REVOKED: &str = r#"I1223 17:55:32.998481     326 keyring.go:73] keyringAuth: saved token invalid: oauth2: "invalid_grant" "Token has been expired or revoked.""#;
 const AGY_LOG_OFFLINE: &str = "W1223 17:55:32.309247     353 keyring.go:71] keyringAuth: token validation failed due to network error (token may still be valid)";
@@ -143,6 +149,21 @@ fn answer(name: &str, session: &str, servers: &[String]) -> String {
 
 fn script_of(name: &str, dir: &Path) -> Option<String> {
     fs::read_to_string(dir.join(format!("{name}.script"))).ok()
+}
+
+fn models_of(name: &str, dir: &Path) -> Option<String> {
+    fs::read_to_string(dir.join(format!("{name}.models"))).ok()
+}
+
+/// Whether the account's plan has the model of this id, name or, as `agy` takes it, id without its effort.
+fn has_model(name: &str, dir: &Path, model: &str) -> bool {
+    models_of(name, dir).is_none_or(|models| {
+        models.lines().any(|line| {
+            let (id, shown) = line.split_once('\t').expect("an id and a name");
+            let base = id.rsplit_once('-').map_or(id, |(base, _)| base);
+            [id, shown, base].contains(&model)
+        })
+    })
 }
 
 fn behavior_of(name: &str, dir: &Path) -> String {
@@ -287,6 +308,7 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
     let behavior = behavior_of(name, dir);
     let mut input = io::stdin().lock();
     let mut raw = Vec::new();
+    let mut lists_models = false;
     while matches!(input.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
         if let Ok(mut file) = OpenOptions::new()
             .create(true)
@@ -307,7 +329,9 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     .to_string(),
             ),
             Some("account/read") => {
-                append(&dir.join(format!("{name}.checks")), "account/read");
+                if !lists_models {
+                    append(&dir.join(format!("{name}.checks")), "account/read");
+                }
                 let error = match behavior.as_str() {
                     "revoked" => Some(CODEX_REVOKED),
                     "offline" => Some(CODEX_OFFLINE),
@@ -322,6 +346,17 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     None => serde_json::json!({
                         "id": request["id"], "result": {"account": account, "requiresOpenaiAuth": true}}),
                 };
+                put_line(name, dir, &answer.to_string());
+            }
+            Some("model/list") => {
+                lists_models = true;
+                append(&dir.join(format!("{name}.lists")), "model/list");
+                let models = models_of(name, dir).unwrap_or_default();
+                let ids = models.lines().filter_map(|line| line.split_once('\t'));
+                let data: Vec<_> = ids
+                    .map(|(id, shown)| serde_json::json!({"id": id, "model": id, "displayName": shown}))
+                    .collect();
+                let answer = serde_json::json!({"id": request["id"], "result": {"data": data}});
                 put_line(name, dir, &answer.to_string());
             }
             Some("account/rateLimits/read") => put_line(
@@ -399,6 +434,16 @@ fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
         "keyless" => Some(CODEX_NO_CREDENTIAL),
         _ => None,
     };
+    let model = flag_value(args, "-m").or_else(|| {
+        let settings = args.windows(2).filter(|pair| pair[0] == "-c");
+        let mut models = settings.filter_map(|pair| pair[1].strip_prefix("model="));
+        Some(models.next_back()?.trim_matches('"').to_owned())
+    });
+    let refused = model.filter(|model| !has_model(name, dir, model));
+    let refused = refused.map(|model| {
+        format!("The '{model}' model is not supported when using Codex with a ChatGPT account.")
+    });
+    let failure = failure.map(str::to_owned).or(refused);
     let thread = flag_value(args, "resume").unwrap_or_else(|| CODEX_THREAD.to_owned());
     put_line(
         name,
@@ -1058,6 +1103,34 @@ fn agy_conversations(home: &Path) -> i32 {
     0
 }
 
+fn agy_acp_at_once(name: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for line in io::stdin().lines().map_while(Result::ok) {
+            scope.spawn(move || {
+                let request: serde_json::Value = serde_json::from_str(&line).expect("json");
+                let method = request["method"].as_str().unwrap_or_default();
+                let mut answer = serde_json::json!({"jsonrpc": "2.0", "id": request["id"]});
+                if method == "session/resume" {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    OPEN.store(true, Ordering::SeqCst);
+                }
+                if method.starts_with("session/") && !OPEN.load(Ordering::SeqCst) {
+                    answer["error"] =
+                        serde_json::json!({"code": -32002, "message": "Session not found"});
+                } else {
+                    answer["result"] = serde_json::json!({"ran": format!("ok from {name}")});
+                }
+                if method == "session/prompt" {
+                    answer["result"]["stopReason"] = "end_turn".into();
+                }
+                emit(&answer.to_string());
+            });
+        }
+    });
+}
+
 /// `agy acp`: answers every request. A prompt streams one update, then ends the turn. With `limited` or `disabled` it only
 /// fails, with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
 /// error, such as quota). With `partway` it streams an update before the quota error. `limited` never answers the ids
@@ -1073,8 +1146,13 @@ fn agy_conversations(home: &Path) -> i32 {
 /// `4 withdraws 43` takes back. `4 exits` ends the CLI.
 /// `deaf` leaves each prompt and `session/list` open until the host cancels or closes something. Then the last one fails with
 /// the quota error, which proves that the cancellation is there, and so does every later prompt.
+/// `at-once` works on every request as soon as it has it, as agy 1.6.4 does, and takes a moment to open a session.
 /// Only `session/new` answers with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
+    if behavior_of(name, dir) == "at-once" {
+        agy_acp_at_once(name);
+        return 0;
+    }
     let mut input = io::stdin().lock();
     let mut prompt = serde_json::Value::Null;
     let mut cancelled = false;
@@ -1228,6 +1306,21 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                     .to_string(),
                 );
             }
+            Some("session/set_config_option" | "session/set_model")
+                if ["value", "modelId"]
+                    .iter()
+                    .filter_map(|key| request["params"][*key].as_str())
+                    .any(|model| !has_model(name, dir, model)) =>
+            {
+                let params = &request["params"];
+                let model = params["value"].as_str().or(params["modelId"].as_str());
+                let message = format!("Unknown model ID: {}", model.unwrap_or_default());
+                emit(
+                    &serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+                        "code": -32602, "message": message}})
+                    .to_string(),
+                );
+            }
             Some("session/list") if behavior_of(name, dir) == "limited" => fail(AGY_LIMIT),
             Some("authenticate") if behavior_of(name, dir) == "asking" => {
                 // agy writes the method of a request before the id.
@@ -1303,11 +1396,31 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
     if args.first().is_some_and(|arg| arg == "usage") {
         append(&dir.join(format!("{name}.checks")), "usage");
     }
+    let signed_in = !["signed-out", "revoked", "offline"].contains(&behavior.as_str());
+    if let Some(model) = flag_value(args, "--model")
+        && !has_model(name, dir, &model)
+    {
+        eprintln!(
+            "error: invalid model selection (--model \"{model}\" --effort \"\"): model {model} is not recognized as a known model or custom model in settings"
+        );
+        return 1;
+    }
     match args.first().map(String::as_str) {
         None => login(dir, home, args),
         Some("conversations") => agy_conversations(home),
         Some("acp") => agy_acp(name, dir),
-        Some("usage") if ["signed-out", "revoked", "offline"].contains(&behavior.as_str()) => {
+        Some("models") => {
+            append(&dir.join(format!("{name}.lists")), "models");
+            match models_of(name, dir).filter(|_| signed_in) {
+                Some(models) => emit(&models),
+                None => {
+                    eprintln!("{AGY_NO_MODELS}");
+                    return 1;
+                }
+            }
+            0
+        }
+        Some("usage") if !signed_in => {
             if logs {
                 let lines: &[&str] = match behavior.as_str() {
                     "revoked" => &[AGY_LOG_TOKEN, AGY_LOG_REVOKED],
@@ -1324,7 +1437,8 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             0
         }
         Some("usage") => {
-            emit(AGY_USAGE);
+            let own = fs::read_to_string(dir.join(format!("{name}.usage")));
+            emit(own.as_deref().unwrap_or(AGY_USAGE));
             0
         }
         _ if args.iter().any(|arg| arg.contains("json")) => {
@@ -1395,7 +1509,7 @@ fn main() {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if !dir.as_os_str().is_empty() {
+        if !dir.as_os_str().is_empty() && rest.first().is_none_or(|arg| arg != "models") {
             let _ = fs::write(dir.join(format!("{name}.args")), args.join("\n"));
         }
         let command = &rest[usize::from(logs(&rest))..];

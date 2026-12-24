@@ -1,8 +1,10 @@
 //! Which account a session should start on. Pure: no I/O.
 //!
 //! Every strategy first leaves out accounts that are blocked, disabled, signed out, cordoned or already tried, then orders the
-//! rest by `priority` (lowest first), by whether the account still has room for a new session, by whether a burst of
-//! sessions just started there, and only then by the strategy's own key.
+//! rest by whether they have the models a start may use, by `priority` (lowest first), by whether the account still has room for
+//! a new session, by whether a burst of sessions just started there, and only then by the strategy's own key.
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -266,6 +268,72 @@ pub fn spent_until(usage: &Usage, kind: &str, now: i64) -> Option<i64> {
     full_until(usage, Some(limited_model(kind)), length(kind), now)
 }
 
+/// Whether an account's plan has the models a start may use, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Access {
+    /// It has the model the start names, or when that names none, every model that another account has.
+    Has,
+    /// Its CLI has not listed its models yet.
+    Unknown,
+    /// Another account has more models. The start names none, so it can still run here.
+    Fewer,
+    /// It lacks the model the start names, and another account has it or may have it.
+    Lacks,
+}
+
+fn in_pool(cand: &Candidate<'_>, now: i64) -> bool {
+    takes_new_sessions(cand, now) && cand.usage.signed_out_at.is_none()
+}
+
+/// The [`Access`] of each account. When no account in the pool can have the model a start names, the lists may be older than
+/// that model, so the start goes as one that names none, and the CLI itself says what it makes of the name.
+pub fn access(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Vec<Access> {
+    if let Some(model) = model {
+        let has = |cand: &Candidate<'_>| match cand.usage.models.include(model) {
+            Some(true) => Access::Has,
+            None if !cand.usage.lacks_model => Access::Unknown,
+            _ => Access::Lacks,
+        };
+        let of_plan = |cand| in_pool(cand, now) && has(cand) != Access::Lacks;
+        if cands.iter().any(of_plan) {
+            return cands.iter().map(has).collect();
+        }
+    }
+    let missing = missing_models(cands, now);
+    let missing = missing.into_iter().map(|missing| match missing {
+        None => Access::Unknown,
+        Some(missing) if missing.is_empty() => Access::Has,
+        Some(_) => Access::Fewer,
+    });
+    missing.collect()
+}
+
+/// Per account, the ids of the models that another one in the pool has and it does not. `None` while its own are not known.
+pub fn missing_models<'a>(cands: &[Candidate<'a>], now: i64) -> Vec<Option<BTreeSet<&'a str>>> {
+    let known = |cand: &Candidate<'a>| Some(cand.usage.models.known.as_ref()?.keys());
+    let pool = cands.iter().filter(|cand| in_pool(cand, now));
+    let all: BTreeSet<&str> = pool
+        .filter_map(known)
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    let missing = |cand| {
+        let own: BTreeSet<&str> = known(cand)?.map(String::as_str).collect();
+        Some(all.difference(&own).copied().collect())
+    };
+    cands.iter().map(missing).collect()
+}
+
+/// Whether a start that names `model` may not stay on or be given to this account: its plan lacks the model, or is not known to
+/// have it while an account that does is among the `ranked` ones.
+pub fn unfit(access: &[Access], index: usize, ranked: &[usize], model: Option<&str>) -> bool {
+    match access[index] {
+        Access::Lacks => true,
+        Access::Unknown => model.is_some() && ranked.iter().any(|&it| access[it] == Access::Has),
+        Access::Has | Access::Fewer => false,
+    }
+}
+
 /// When no account a new session may use has room: the one that frees up first, and when. Ties go by config order. A
 /// signed-out one comes last, so its CLI's own error shows only when no account is signed in.
 pub fn soonest_free(
@@ -273,21 +341,23 @@ pub fn soonest_free(
     model: Option<&str>,
     now: i64,
 ) -> Option<(usize, i64)> {
+    let access = access(cands, model, now);
     cands
         .iter()
         .enumerate()
-        .filter(|(_, cand)| takes_new_sessions(cand, now))
+        .filter(|&(index, cand)| takes_new_sessions(cand, now) && access[index] != Access::Lacks)
         .map(|(index, cand)| (index, free_at(cand.usage, model, now).unwrap_or(now)))
         .min_by_key(|&(index, at)| (cands[index].usage.signed_out_at.is_some(), at, index))
 }
 
-/// Indices of the accounts a new session may start on, best first. Blocked, disabled, signed-out, cordoned and ended
-/// accounts are left out.
+/// Indices of the accounts a new session may start on, best first. Blocked, disabled, signed-out, cordoned and ended accounts
+/// are left out, and those that lack the model.
 pub fn order(cands: &[Candidate<'_>], rules: &Rules, model: Option<&str>, now: i64) -> Vec<usize> {
+    let access = access(cands, model, now);
     let mut ranked: Vec<(usize, f64)> = cands
         .iter()
         .enumerate()
-        .filter(|(_, cand)| takes_new_sessions(cand, now))
+        .filter(|&(index, cand)| takes_new_sessions(cand, now) && access[index] != Access::Lacks)
         .filter_map(|(index, cand)| Some((index, headroom(cand.usage, model, now)?)))
         .filter(|&(_, room)| room > 0.0)
         .collect();
@@ -296,8 +366,9 @@ pub fn order(cands: &[Candidate<'_>], rules: &Rules, model: Option<&str>, now: i
         let due = |cand: &Candidate<'_>| {
             deadline(cand.usage, model, cand.ends_at, now).unwrap_or(i64::MAX)
         };
-        ca.priority
-            .cmp(&cb.priority)
+        access[a]
+            .cmp(&access[b])
+            .then(ca.priority.cmp(&cb.priority))
             .then(
                 ca.at_threshold(rules, model, now)
                     .cmp(&cb.at_threshold(rules, model, now)),
@@ -358,7 +429,8 @@ pub fn short_window(usage: &Usage, now: i64) -> ShortWindow {
         .max();
     match last_reset {
         Some(reset) if reset > now => ShortWindow::Running,
-        Some(reset) if usage.updated_at <= reset => ShortWindow::Idle,
+        // The CLI said that nothing has used it, or it reset and no reading came in since.
+        Some(reset) if reset == 0 || usage.updated_at <= reset => ShortWindow::Idle,
         _ => ShortWindow::Unknown,
     }
 }
@@ -374,9 +446,11 @@ fn prime(
 ) -> Option<usize> {
     let best = *ranked.first()?;
     let top = cands[best].priority;
+    let access = access(cands, model, now);
     let index = ranked.iter().copied().find(|&index| {
         let cand = &cands[index];
         cand.priority == top
+            && access[index] == access[best]
             && !recently_primed.contains(cand.id)
             && short_window(cand.usage, now) == ShortWindow::Idle
             && live(cand.usage, model, now)
@@ -422,6 +496,9 @@ fn preferred(
     }
     if cand.usage.blocked_until.is_some_and(|until| until > now) {
         return Err("blocked");
+    }
+    if unfit(&access(cands, model, now), index, ranked, model) {
+        return Err("its plan is not known to have the model");
     }
     if !ranked.contains(&index) {
         return Err("usage limit reached");
@@ -756,6 +833,31 @@ mod tests {
     }
 
     #[test]
+    fn a_model_that_no_account_in_the_pool_lists_says_nothing_about_their_order() {
+        let with = |ids: &[&str]| {
+            let listed = ids.iter().map(|id| ((*id).to_owned(), (*id).to_owned()));
+            Usage {
+                models: crate::usage::Models::default().replaced(listed.collect(), NOW),
+                ..Usage::default()
+            }
+        };
+        let signed_out = Usage {
+            signed_out_at: Some(NOW),
+            ..with(&["small", "large", "new"])
+        };
+        let pool = Pool::new(vec![
+            ("few", with(&["small"])),
+            ("all", with(&["small", "large"])),
+            ("gone", signed_out),
+        ]);
+        let ranked = |model| order(&pool.cands(), &Rules::default(), model, NOW);
+        assert_eq!(ranked(Some("large")), [1]);
+        assert_eq!(ranked(Some("small")), [0, 1]);
+        assert_eq!(ranked(Some("new")), ranked(None));
+        assert_eq!(ranked(None), [1, 0]);
+    }
+
+    #[test]
     fn another_model_family_bucket_does_not_limit_this_model() {
         let pool = Pool::new(vec![(
             "a",
@@ -931,6 +1033,8 @@ mod tests {
             ShortWindow::Unknown,
             "a reading after the reset that does not name the window says nothing about it"
         );
+        let unused = read_at(usage(&[("five_hour", 0.0, 0), week], None), NOW - 5);
+        assert_eq!(short_window(&unused, NOW), ShortWindow::Idle);
         let weekly_only = read_at(usage(&[week], None), NOW - 5);
         assert_eq!(short_window(&weekly_only, NOW), ShortWindow::Unknown);
     }

@@ -8,7 +8,7 @@ use crate::clock;
 use crate::config::{self, Account, CliSetup};
 use crate::launch;
 use crate::rewrite::View;
-use crate::usage::{self, AccountId, OpenWeek, Unpaid, Usage, UsageUpdate};
+use crate::usage::{self, AccountId, OpenWeek, Pool, Quota, Unpaid, Usage, UsageUpdate};
 
 /// An account without a network fails every start, and must not be checked before each.
 const DOUBT_AFTER: i64 = 60;
@@ -85,20 +85,41 @@ impl Store {
             .with_codex_lengths()
     }
 
-    pub fn load_all(&self, accounts: &[Account]) -> Vec<(AccountId, Usage)> {
+    /// The limits `model` counts against, or the main ones while no model is known.
+    pub fn quota(&self, model: Option<&str>) -> Quota {
+        adapter::lookup(&self.cli)
+            .zip(model)
+            .map_or(Quota::Main, |(adapter, model)| (adapter.quota)(model))
+    }
+
+    /// Every account's usage as far as it limits the models that count against `quota`.
+    pub fn load_all(&self, accounts: &[Account], quota: Quota) -> Vec<(AccountId, Usage)> {
         accounts
             .iter()
-            .map(|account| (account.id.clone(), self.load(&account.id)))
+            .map(|account| (account.id.clone(), self.load(&account.id).of(quota)))
             .collect()
     }
 
     /// What the host may see of `setup`'s accounts together, for a line from `own`.
     pub fn view(&self, setup: &CliSetup, own: &AccountId, model: Option<&str>) -> View {
         let now = clock::now();
-        let usages = self.load_all(&setup.accounts);
-        let cands = launch::candidates(setup, &usages, &BTreeMap::new());
+        let recorded: Vec<_> = setup.accounts.iter().map(|it| self.load(&it.id)).collect();
+        let mut pool = Pool::default();
+        for quota in Quota::ALL {
+            let ids = setup.accounts.iter().map(|account| account.id.clone());
+            let usages: Vec<_> = ids.zip(recorded.iter().map(|it| it.of(quota))).collect();
+            let mut cands = launch::candidates(setup, &usages, &BTreeMap::new());
+            cands.retain(|cand| !cand.usage.lacks_model);
+            let of_quota = usage::pool(&cands, model, now);
+            let windows = of_quota.windows.into_iter();
+            pool.windows
+                .extend(windows.map(|(name, window)| (quota.recorded_as(&name), window)));
+            if quota == self.quota(model) {
+                pool.all_out_until = of_quota.all_out_until;
+            }
+        }
         View {
-            pool: usage::pool(&cands, model, now),
+            pool,
             own: self.load(own),
             alone: match &setup.accounts[..] {
                 [only] => adapter::lookup(&self.cli)
@@ -118,6 +139,16 @@ impl Store {
                 return usage;
             }
             usage::apply(usage, update, now)
+        })
+    }
+
+    /// Keeps the Claude and GPT models of `agy` off the account until then.
+    pub fn block_3p(&self, id: &AccountId, until: i64, now: i64) -> io::Result<()> {
+        self.change_signed_in(id, now, |usage| Usage {
+            blocked_until_3p: Some(until),
+            signed_out_at: None,
+            updated_at: now,
+            ..usage
         })
     }
 
@@ -203,6 +234,7 @@ impl Store {
     /// the home. The old windows and any limit hold until that check.
     pub fn expire(&self, id: &AccountId) -> io::Result<()> {
         self.change(id, |usage| Usage {
+            models: usage.models.expired(),
             updated_at: 0,
             ..usage
         })
@@ -252,7 +284,21 @@ impl Store {
             signed_out_at: None,
             doubted_at: None,
             signed_in_at: Some(now),
+            models: usage.models.expired(),
             updated_at: 0,
+            ..usage
+        })
+    }
+
+    /// Records the models the account's CLI listed. None of them means that it was asked and could not tell.
+    pub fn record_models(
+        &self,
+        id: &AccountId,
+        listed: BTreeMap<String, String>,
+        now: i64,
+    ) -> io::Result<()> {
+        self.change(id, |usage| Usage {
+            models: usage.models.replaced(listed, now),
             ..usage
         })
     }
@@ -371,7 +417,7 @@ fn write_json(target: &Path, value: &impl serde::Serialize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usage::Window;
+    use crate::usage::{Models, Window};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hs-store-{name}-{}", std::process::id()));
@@ -433,14 +479,17 @@ mod tests {
             Usage {
                 windows: limit.windows,
                 blocked_until: limit.blocked_until,
+                blocked_until_3p: None,
                 weekly_blocked_at: None,
                 disabled_at: Some(10),
                 signed_out_at: None,
                 doubted_at: None,
                 signed_in_at: None,
                 unpaid: None,
+                models: Models::default(),
                 updated_at: 0,
                 disabled_by_user: true,
+                lacks_model: false,
             }
         );
     }

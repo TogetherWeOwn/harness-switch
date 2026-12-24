@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
@@ -6,28 +7,29 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-use crate::adapter::{self, Adapter, Switching};
+use crate::adapter::{Adapter, Switching};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::proc::StandIn;
 use crate::rank::{self, Candidate, Closed, NextReason};
 use crate::sessions::{Home, Picking, Sessions, Start};
 use crate::store::Store;
-use crate::usage::{AccountId, Usage};
+use crate::usage::{AccountId, Quota, Usage};
 use crate::{accounts, observe, private, proc, refresh, supervise};
 
 /// How long an interactive run lasts before it counts as one that works, whatever its exit code says then. One that cannot
 /// go on, such as for a missing conversation, has ended by now, and closing the terminal ends a good one with an error.
 const SETTLED: Duration = Duration::from_secs(60);
 
-/// The usage a pick goes by. A start that has yet to get a prompt may still test an unpaid account, so that one stays blocked
-/// for the others until then.
+/// The usage a pick for `model` goes by. A start that has yet to get a prompt may still test an unpaid account, so that one
+/// stays blocked for the others until then.
 pub fn usages(
     setup: &CliSetup,
     store: &Store,
     pending_until: &BTreeMap<AccountId, i64>,
+    model: Option<&str>,
 ) -> Vec<(AccountId, Usage)> {
-    let mut usages = store.load_all(&setup.accounts);
+    let mut usages = store.load_all(&setup.accounts, store.quota(model));
     for (id, usage) in &mut usages {
         if usage.unpaid.is_some() {
             let pending = pending_until.get(id).copied();
@@ -135,10 +137,14 @@ fn choose<'a>(
     now: i64,
 ) -> Option<Picked<'a>> {
     let picking = sessions.pick(now);
-    let usages = usages(setup, store, &picking.pending_until);
+    let usages = usages(setup, store, &picking.pending_until, model);
     let cands = candidates(setup, &usages, &picking.recent_starts);
     let label = session.unwrap_or("-");
 
+    let unfit = |index| {
+        let ranked = rank::order(&cands, &setup.rules, model, now);
+        rank::unfit(&rank::access(&cands, model, now), index, &ranked, model)
+    };
     let home = session.map(|session| sessions.home(session));
     let binding = home.as_ref().and_then(|home| home.known.as_ref());
     let reason = match binding {
@@ -148,6 +154,7 @@ fn choose<'a>(
             Some(index) if usages[index].1.disabled() => "account-disabled",
             Some(index) if rank::ended(setup.accounts[index].ends_at, now) => "account-ended",
             Some(index) if usages[index].1.signed_out_at.is_some() => "account-signed-out",
+            Some(index) if unfit(index) => "account-lacks-model",
             Some(index) if !rank::can_continue(&usages[index].1, model, now) => "account-spent",
             Some(index) => {
                 let account = &setup.accounts[index];
@@ -242,6 +249,32 @@ fn choose<'a>(
     })
 }
 
+/// The account a start that only prints usage runs on: the one with the most limits, because the pool can show only in those
+/// the CLI prints. It needs no room, because the start uses none.
+fn choose_for_usage<'a>(
+    setup: &'a CliSetup,
+    store: &Store,
+    sessions: &Sessions,
+    now: i64,
+) -> Option<Picked<'a>> {
+    let picking = sessions.pick(now);
+    let usages = usages(setup, store, &picking.pending_until, None);
+    let cands = candidates(setup, &usages, &picking.recent_starts);
+    let ranked = rank::order(&cands, &setup.rules, None, now);
+    let place = |index| ranked.iter().position(|&ranked| ranked == index);
+    let limits = |index: usize| store.load(cands[index].id).windows.len();
+    let signed_in = (0..cands.len()).filter(|&index| {
+        rank::takes_new_sessions(&cands[index], now) && cands[index].usage.signed_out_at.is_none()
+    });
+    let index = signed_in.min_by_key(|&index| {
+        let place = place(index).unwrap_or(usize::MAX);
+        (Reverse(limits(index)), place)
+    })?;
+    let account = &setup.accounts[index];
+    store.log(now, &format!("pick account={} reason=usage", account.id));
+    Some(Picked::new(&picking, store, account, false, now))
+}
+
 /// Where `binary` resolves the way a spawn finds it: as given when it names a folder, else the first match on `PATH`.
 /// Windows looks in the running program's own folder before `PATH`.
 pub(crate) fn resolve(binary: &Path) -> Option<PathBuf> {
@@ -294,18 +327,24 @@ pub fn launch(
     let mut setup = setup.clone();
     setup.rules.needs_week_room = adapter.needs_week_room(&args);
     let setup = &setup;
-    let model = adapter::model_arg(&args);
-    let Some(mut picked) = choose(
-        setup,
-        store,
-        sessions,
-        session.as_deref(),
-        model.as_deref(),
-        priming(adapter, &args),
-        clock::now(),
-    ) else {
+    let model = (adapter.model_arg)(&args);
+    let for_usage = (adapter.shows_usage)(&args)
+        .then(|| choose_for_usage(setup, store, sessions, clock::now()))
+        .flatten();
+    let picked = for_usage.or_else(|| {
+        choose(
+            setup,
+            store,
+            sessions,
+            session.as_deref(),
+            model.as_deref(),
+            priming(adapter, &args),
+            clock::now(),
+        )
+    });
+    let Some(mut picked) = picked else {
         let now = clock::now();
-        let usages = store.load_all(&setup.accounts);
+        let usages = store.load_all(&setup.accounts, Quota::Main);
         let why: Vec<_> = candidates(setup, &usages, &BTreeMap::new())
             .iter()
             .map(|cand| {
