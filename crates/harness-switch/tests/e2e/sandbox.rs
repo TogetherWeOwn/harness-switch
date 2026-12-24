@@ -399,7 +399,6 @@ impl Host {
         })
     }
 
-    /// `read` can fail as a start of the reader's thread can.
     fn start_with(mut command: Command, read: impl FnOnce(&mut Child, Sender<String>)) -> Self {
         let mut child = Running(
             command
@@ -618,22 +617,29 @@ fn a_host_that_fails_as_it_starts_ends_its_wrapper_and_leaves_no_folder_behind()
     sandbox.write_config(&["acctA"]);
     let mut command = sandbox.wrapper(&[]);
     command.args(sandbox.stream_args());
-    let mut stdin = None;
+    let mut started = None;
     let start = std::panic::AssertUnwindSafe(|| {
         Host::start_with(command, |child, _| {
-            stdin = child.stdin.take();
+            started = child.stdin.take().map(|stdin| (child.id(), stdin));
             std::panic::resume_unwind(Box::new("no thread"));
         })
     });
     let panic = std::panic::catch_unwind(start).err().expect("a panic");
     assert_eq!(panic.downcast_ref(), Some(&"no thread"));
+    let (pid, mut stdin) = started.expect("the wrapper's stdin");
+    #[cfg(unix)]
+    {
+        use nix::{errno::Errno, sys::wait, unistd::Pid};
+        let wrapper = Pid::from_raw(i32::try_from(pid).expect("pid"));
+        let left = wait::waitpid(wrapper, Some(wait::WaitPidFlag::WNOHANG));
+        assert_eq!(left, Err(Errno::ECHILD), "nobody waited for the wrapper");
+    }
     // The wrapper reads this for as long as it runs. A child that another test just forked can hold it for a moment.
-    let mut stdin = stdin.expect("the wrapper's stdin");
     let ended = (0..100).any(|_| {
         thread::sleep(Duration::from_millis(10));
         stdin.write_all(b"\n").is_err()
     });
-    assert!(ended, "the wrapper still runs");
+    assert!(ended, "the wrapper {pid} still runs");
     drop(sandbox);
     assert!(!root.exists(), "{} is left", root.display());
     let kept = fs::read_to_string(kept).expect("the other test's file");
