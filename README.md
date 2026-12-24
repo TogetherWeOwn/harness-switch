@@ -65,6 +65,23 @@ harness-switch account enable claude work
 
 A disabled account takes no new session, and a session bound to it resumes on another account. Sessions already running there keep going. harness-switch starts nothing on it, usage checks included, until `account enable`. Its home, sign-in and config options stay as they are, so enabling needs no new sign-in, and a usage limit it is under still holds afterwards. Both commands work for every CLI and every account in the pool, `default` included, and repeating either one changes nothing. The choice is kept in the account's state file (`<state folder>/<cli>/<account>.json`), so it survives restarts. `account list` ends a disabled account's line with `disabled`, and `harness-switch status` shows `disabled` as its headroom and in its options. An account its provider disabled is a separate case, shown as `provider-disabled` and undone only by `account restore`: `account enable` never lifts the provider's disable, and `account restore` never lifts yours. When every account of a CLI is disabled, a start fails with an error rather than use one. `cordon = true` in the config is the gentler setting: it keeps new sessions off an account, but sessions bound to it still resume there.
 
+### Prefer an account temporarily
+
+Use a name from `harness-switch account list <cli>`. Each CLI keeps one preference in `<state folder>/<cli>-preference.json`, separate from usage and config.
+
+```sh
+harness-switch account prefer claude work
+harness-switch account prefer claude personal --until 2030-01-02T15:00:00Z
+harness-switch status claude
+harness-switch account unprefer claude
+```
+
+The second command replaces the first preference. Without `--until`, the choice lasts until you replace or clear it. Use a future RFC 3339 timestamp with a time zone. Expiry takes effect at that second. An invalid command leaves the previous choice intact. Clearing twice is safe.
+
+For new chats and resumes idle for at least `sticky_seconds`, the preference takes precedence over priority, strategy and idle priming. A warm chat stays on its usable account. A cold move can lose account-bound Claude reasoning. To keep a chat on its account longer, increase `sticky_seconds` before its binding expires.
+
+The account must be in the pool and able to take the session. A full window that applies to the model rules it out. If another usable account is below the usage or burst threshold that the preferred account reached, the wrapper skips the preference. Normal selection and mid-run switching still apply. The preference takes effect again when the account recovers, until expiry.
+
 ### When an account needs a sign-in
 
 An account can lose its sign-in: it was signed out, or its provider took the sign-in back. Once its CLI says so, harness-switch leaves the account out of every start and switch while another account can take the session. A running Claude Code session moves to the next account, as at a limit. A Codex or Antigravity session ends with its CLI's own error, and the next start uses another account. harness-switch learns this from sessions with machine-readable output and from the checks below.
@@ -147,7 +164,7 @@ Without a `--model`, a full model-family bucket (`seven_day_sonnet`) does not mo
 
 A short throttle or an overloaded error never moves a session: only a spent usage window does. Claude Code retries those by itself.
 
-**A new session goes to the best account.** Accounts that are blocked, disabled, signed out, cordoned or past their `ends_at` are left out; the rest are ordered by:
+**The normal ranking applies when no preference takes effect.** Accounts that are blocked, disabled, signed out, cordoned or past their `ends_at` are left out; the rest are ordered by:
 
 1. `priority`, lowest first;
 2. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. A running session that harness-switch cannot move to another account stops when any window runs out, so for it the weekly window must be under it too. That is every Codex session and every Antigravity one except `agy acp`, for which `harness-switch status` shows the ranks. Claude Code always goes by the short window alone. When every account is over it, this step is skipped;
@@ -207,7 +224,8 @@ Each pick, stay, priming pick and switch is one line in `<state folder>/claude.l
     "cli": "claude", "binary": "/usr/local/bin/claude", "strategy": "drain-soonest",
     "sticky_seconds": 3600, "new_session_max_used_percent": 95.0, "storm_starts_per_minute": 4,
     "prime_idle_windows": true,
-    "next": {"account": "work", "reason": "prime"},
+    "preference": {"account": "work", "expires_at": null, "effective": true, "skipped_reason": null},
+    "next": {"account": "work", "reason": "preference"},
     "accounts": [{
       "account": "work", "rank": 2, "headroom_percent": 80.0,
       "windows": [{"name": "five_hour", "used_percent": 20.0, "resets_at": "2026-12-08T10:00:00Z", "rolled_over": true}],
@@ -219,6 +237,8 @@ Each pick, stay, priming pick and switch is one line in `<state folder>/claude.l
   }]
 }
 ```
+
+When set, `preference` shows the chosen account, its expiry, whether it applies and why it was skipped. An expired preference stays visible until cleared or replaced. The account ranks show the configured order. `next` shows the actual pick for a new session with no model specified, assuming a stream-json start for Claude and ACP for Antigravity. `next.reason` is `preference` when the preference wins. With a preference on file and no account free, `fallback` identifies the account that will show the CLI's own error.
 
 `next.reason` is `rank` for the strategy's own pick. It is `prime` when the next new stream-json Claude session would prime that account; other starts still get the first-ranked account. `rank` is `null` for an account that takes no new session: blocked, disabled, signed out, full, cordoned or ended. `headroom_percent` is `null` while an account is blocked, signed out or disabled, whoever disabled it; its `windows` still show the last reading. `disabled_since` is when the provider disabled the account, and `signed_out_since` when its CLI was first seen without a sign-in; `disabled` is `true` for an account `harness-switch account disable` took out of rotation. When no CLI is named and one CLI's setup fails, its entry is left out of `clis`, the error goes to stderr, and the exit code is not 0.
 
@@ -262,7 +282,7 @@ Your tool talks to harness-switch as it would to the CLI: the same commands, fla
 
 - **A usage reading shows the pool.** Each window's use is the average over the accounts harness-switch has a reading for, and its reset is the soonest one that gives usage back. That covers Claude Code's `rate_limit_event` lines and its answers to `get_usage`, Codex's `account/rateLimits/updated` notifications and `account/rateLimits/read` answers, and the Gemini buckets of `agy usage --json`. Codex windows are averaged by length, so one account's 5-hour `primary` never mixes with another's weekly one. An account with no reading yet does not count, so with one known account your tool sees that account's own numbers. A Claude Code `get_usage` answer shows only the pool, because its own numbers can be another account's. Every window an account has a reading for is in it, also when Claude Code answers without limits. The 5-hour, weekly, Opus and Sonnet windows are `null` without a reading. Extra usage, spend and the splits of a week (`seven_day_breakdown`, `weekly_scoped_shares`) become `null` where Claude Code's answer has them. When it answers with `rate_limits: null`, harness-switch builds the object from the readings alone, so those fields are missing. With no reading either, `rate_limits` stays `null`. Only when your one account is the CLI's own default home does the answer stay Claude Code's.
 - **When every account is out, the limit shows the soonest reset.** Claude Code's limit event and its "resets Dec 11, 6am" text, and Codex's "Try again at …" text, name the time the first account comes back, not the reset of the account that ran out last. The time keeps the CLI's own format and time zone. Antigravity's quota message names no time; there `agy usage --json` shows the soonest reset.
-- **One account on its own:** `harness-switch status <cli>` lists each account, and in the [usage API](#usage-api) each account is its own entry, so a usage read there is for that account only. There is no option to start a CLI on a chosen account.
+- **One account on its own:** `harness-switch status <cli>` lists each account, and in the [usage API](#usage-api) each account is its own entry, so a usage read there is for that account only. `account prefer` requests an account while it is usable. It does not force the CLI to use it.
 
 ## Known limits
 
