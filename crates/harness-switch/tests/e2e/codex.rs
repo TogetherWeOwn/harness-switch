@@ -179,6 +179,53 @@ fn exec_json_output_is_copied_byte_for_byte_and_the_exit_code_is_the_clis() {
     assert_eq!(sandbox.usage_of("acctA").blocked_until, None);
 }
 
+/// A `codex exec --json` run whose CLI is at work.
+#[cfg(unix)]
+fn exec_at_work(sandbox: &Sandbox) -> Host {
+    sandbox.set_behavior("acctA", "working");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["codex", "exec", "--json", "hi"]);
+    let mut host = Host::start(command);
+    host.read_until("the CLI at work", |line| line == "working");
+    host
+}
+
+#[cfg(unix)]
+#[test]
+fn killing_an_exec_json_run_kills_its_cli() {
+    let sandbox = sandbox("exec-killed");
+    exec_at_work(&sandbox).kill_wrapper();
+    assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
+    assert_eq!(crate::starts::starts(&sandbox), [1, 0]);
+}
+
+/// Its stdin comes through the wrapper, so it ends too. Codex 0.179.0 then ends by itself, but this CLI does not look.
+#[cfg(unix)]
+#[test]
+fn killing_an_app_server_in_a_turn_kills_its_cli() {
+    let sandbox = sandbox("app-server-killed");
+    sandbox.set_behavior("acctA", "working");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["codex", "app-server"]);
+    let mut host = Host::start(command);
+    host.send(INITIALIZE);
+    host.send(TURN_START);
+    host.read_until("the CLI at work", |line| line == "working");
+    host.kill_wrapper();
+    assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
+    assert_eq!(crate::starts::starts(&sandbox), [1, 0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exec_json_run_ends_by_the_signal_that_ended_its_cli() {
+    use std::os::unix::process::ExitStatusExt;
+    let sandbox = sandbox("exec-signal");
+    let host = exec_at_work(&sandbox);
+    host.terminate_wrapper();
+    assert_eq!(host.wait().1.signal(), Some(15));
+}
+
 #[test]
 fn exec_json_limit_has_no_reset_time_so_the_account_waits_a_short_while() {
     let sandbox = sandbox("exec-limited");

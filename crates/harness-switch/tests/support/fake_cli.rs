@@ -36,7 +36,7 @@
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
-//! `exec --json` has named its session and does not end.
+//! `exec --json` has named its session and does not end. Both honor `working`.
 //! `<name>.routes` lists what would send that start to another address or sign it in as someone else, one name per line:
 //! from `config.toml`, the `-p` profile's file, each `-c` and the environment. When `$FAKE_DIR/saved_provider` exists, it
 //! names the provider of every saved session, and `exec resume` with a `-c model_provider` or a profile that picks another
@@ -333,6 +333,7 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     }
                 }
             }
+            Some("turn/start") if behavior == "working" => work(name, dir),
             Some("turn/start") => {
                 put_line(name, dir, CODEX_TURN_STARTED);
                 let failure = match behavior.as_str() {
@@ -402,6 +403,9 @@ fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
     let started = std::time::Instant::now();
     while behavior_of(name, dir) == "busy" && started.elapsed().as_secs() < 30 {
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if behavior_of(name, dir) == "working" {
+        work(name, dir);
     }
     put(name, dir, b"warning \xff not json\n");
     if behavior_of(name, dir) == "limited" {
