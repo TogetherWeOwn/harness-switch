@@ -21,6 +21,7 @@ use crate::private::LaunchFile;
 use crate::proc::{self, Input};
 use crate::rank;
 use crate::sessions::{self, Home, Sessions, Start};
+use crate::setup_log::{SetupLog, SetupRequest};
 use crate::store::Store;
 use crate::usage::{AccountId, Quota, Usage, UsageUpdate};
 
@@ -43,20 +44,9 @@ const ALL_ANSWERED: &str = "Every request has its answer.";
 /// How many bytes the wrapper reads ahead while a new CLI takes its setup, to find the host's lines it waits for.
 const READ_AHEAD: usize = 32 << 20;
 
-struct ReplayEntry {
-    slot: String,
-    merges: bool,
-    request_id: String,
-    line: Vec<u8>,
-    opens: Opens,
-    answered: bool,
-    /// The MCP servers its answer left out.
-    left_out: Vec<String>,
-}
-
 #[derive(Default)]
 struct ReplayLog {
-    entries: Vec<ReplayEntry>,
+    entries: SetupLog,
     /// The prompts and other requests that the current CLI has yet to answer. No later CLI gets them.
     others: Vec<Replay>,
     /// The ids of all requests that the current CLI has in full and has yet to answer, also of those whose answer the host
@@ -73,7 +63,7 @@ impl ReplayLog {
                 merges,
                 request_id,
                 opens,
-            } => self.entries.push(ReplayEntry {
+            } => self.entries.push(SetupRequest {
                 slot,
                 merges,
                 request_id,
@@ -93,13 +83,6 @@ impl ReplayLog {
         self.others.retain(|other| other.request_id() != Some(id));
         self.entries
             .retain(|entry| entry.answered || entry.request_id != id);
-    }
-
-    /// The setup request an answer to `id` belongs to, unless it has one.
-    fn open(&self, id: &str) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|entry| !entry.answered && entry.request_id == id)
     }
 
     /// Whether the next CLI gets the request `id` again. Setup does, because it changes only the CLI's own process, except for a
@@ -133,8 +116,8 @@ impl ReplayLog {
 
     /// What the open request `id` opens. An answer nobody waits for opens nothing.
     fn opens(&self, id: &str) -> &Opens {
-        match (self.open(id), self.other(id)) {
-            (Some(at), _) => &self.entries[at].opens,
+        match (self.entries.open(id), self.other(id)) {
+            (Some(entry), _) => &entry.opens,
             (None, Some(Replay::Once { opens, .. })) => opens,
             _ => &Opens::Nothing,
         }
@@ -159,20 +142,19 @@ impl ReplayLog {
         session: Option<String>,
         left_out: Vec<String>,
     ) -> bool {
-        if let Some(at) = self.open(id) {
-            let mut later = self.entries.split_off(at);
-            let mut entry = later.remove(0);
-            entry.answered = true;
-            let session = entry.opens.session(session);
-            entry.opens = session.map_or(Opens::Nothing, Opens::Session);
-            entry.left_out = left_out;
-            let replaces =
-                |old: &ReplayEntry| old.answered && !old.merges && old.slot == entry.slot;
-            if !refused && !later.iter().any(replaces) {
-                self.entries.retain(|earlier| !replaces(earlier));
-                self.entries.push(entry);
+        if let Some(slot) = self.entries.open(id).map(|entry| entry.slot.clone()) {
+            if refused {
+                self.entries.refuse(id);
+                return false;
             }
-            self.entries.append(&mut later);
+            self.entries.accept(id, session, left_out);
+            let accepted =
+                |entry: &SetupRequest| entry.answered && !entry.merges && entry.slot == slot;
+            let mut left = self.entries.iter().filter(|entry| accepted(entry)).count();
+            self.entries.retain(|entry| {
+                left -= usize::from(accepted(entry));
+                !accepted(entry) || left == 0
+            });
             return false;
         }
         let mut others = self.others.iter();
@@ -288,6 +270,24 @@ fn spawn(mut command: Command) -> io::Result<Spawned> {
             stdout,
         }),
         _ => Err(io::Error::other("child pipes missing")),
+    }
+}
+
+/// Stops the CLI. Clears `pid` first, so signal forwarding does not load it again once another process can have it. A
+/// signal whose pid was loaded before that can still go out.
+fn stop(cli: &mut Child, pid: &AtomicU32) {
+    pid.store(0, Ordering::SeqCst);
+    proc::terminate(cli);
+}
+
+/// Waits for the CLI to end by itself, with signals forwarded until then, and clears `pid`. The CLI is still unreaped at
+/// that point, unless `proc::wait_unreaped` had to fall back to a wait that reaps. As in `stop`, a pid loaded before is not
+/// taken back.
+fn wait_until_ended(cli: &mut Child, pid: &AtomicU32) {
+    // A CLI that `stop` ended is reaped, so a wait for its pid could be for another process.
+    if pid.load(Ordering::SeqCst) != 0 {
+        proc::wait_unreaped(cli);
+        pid.store(0, Ordering::SeqCst);
     }
 }
 
@@ -427,7 +427,7 @@ impl Link {
             self.ahead += line.bytes.len();
             let at_once = match &line.replay {
                 Replay::Answer { .. } => true,
-                Replay::Cancel(Cancels::Request(id)) => self.replay.open(id).is_some(),
+                Replay::Cancel(Cancels::Request(id)) => self.replay.entries.open(id).is_some(),
                 _ => false,
             };
             if at_once {
@@ -1014,7 +1014,7 @@ impl<'a> Supervisor<'a> {
             }
             let delivered = self.emit(&mut out, &lines);
             if delivered.is_err() {
-                proc::terminate(&mut self.child);
+                stop(&mut self.child, &self.shared.pid);
                 return 1;
             }
             let prompted = moving.as_ref().and_then(|moving| moving.prompted.as_ref());
@@ -1027,7 +1027,7 @@ impl<'a> Supervisor<'a> {
                 Ok(replies) => {
                     let replies: Vec<_> = replies.into_iter().map(|lost| lost.answer).collect();
                     if self.emit(&mut out, &replies).is_err() {
-                        proc::terminate(&mut self.child);
+                        stop(&mut self.child, &self.shared.pid);
                         return 1;
                     }
                 }
@@ -1035,7 +1035,7 @@ impl<'a> Supervisor<'a> {
         };
         let failed = given_up.is_some() || self.machine.setting_up();
         if failed {
-            proc::terminate(&mut self.child);
+            stop(&mut self.child, &self.shared.pid);
         }
         let gave_up = given_up.is_some();
         let (why, rest) = given_up.map_or((None, None), |it| (Some(it.why), it.rest));
@@ -1096,12 +1096,13 @@ impl<'a> Supervisor<'a> {
         replies.extend(lost.into_iter().map(|lost| lost.answer));
         released.splice(..0, replies);
         if self.emit(&mut out, &released).is_err() {
-            proc::terminate(&mut self.child);
+            stop(&mut self.child, &self.shared.pid);
             return 1;
         }
         if gave_up {
             return 1;
         }
+        wait_until_ended(&mut self.child, &self.shared.pid);
         self.child.wait().map_or(1, proc::exit_code)
     }
 
@@ -1186,10 +1187,11 @@ impl<'a> Supervisor<'a> {
             return false;
         };
         let link = lock(&self.shared.link);
-        let refused = link.replay.open(id).and_then(|at| {
-            let request = &link.replay.entries[at].line;
-            (self.switching.chosen_model)(request, None)
-        });
+        let refused = link
+            .replay
+            .entries
+            .open(id)
+            .and_then(|request| (self.switching.chosen_model)(&request.line, None));
         if refused.is_none() || refused != self.model(&link.replay) || link.at_work() {
             return false;
         }
@@ -1571,8 +1573,7 @@ impl<'a> Supervisor<'a> {
             ),
         );
         // The old CLI stops first: both share the session's files, and it may still be writing them.
-        self.shared.pid.store(0, Ordering::SeqCst);
-        proc::terminate(&mut self.child);
+        stop(&mut self.child, &self.shared.pid);
         let in_doubt = link.end_input();
         if let Some(line) = &in_doubt {
             let entry = format!("delivery-unknown account={}", self.account);
@@ -1606,7 +1607,7 @@ impl<'a> Supervisor<'a> {
         link.replay.owed.clear();
         let mut replayed = VecDeque::new();
         let mut setup = VecDeque::new();
-        for entry in &link.replay.entries {
+        for entry in link.replay.entries.iter() {
             let (line, before) = if entry.answered {
                 let left_out = entry.left_out.clone();
                 let line = (self.switching.reopen)(&entry.line, &session);
@@ -1734,6 +1735,63 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn shell(script: &str) -> (Child, Arc<AtomicU32>) {
+        let mut cli = Command::new("sh");
+        cli.args(["-c", script]).stdin(Stdio::piped());
+        let cli = cli.stdout(Stdio::piped()).spawn().expect("start a shell");
+        let pid = Arc::new(AtomicU32::new(cli.id()));
+        (cli, pid)
+    }
+
+    /// Whether the process is there, also when it has ended and nobody has reaped it.
+    #[cfg(unix)]
+    fn has_its_pid(cli: &Child) -> bool {
+        let pid = i32::try_from(cli.id()).expect("a pid");
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signals_reach_a_cli_until_it_ends_and_stop_before_it_is_reaped() {
+        let (mut cli, pid) = shell("read -r line");
+        let input = cli.stdin.take();
+        let forwarded = Arc::clone(&pid);
+        let host = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            let while_it_runs = forwarded.load(Ordering::SeqCst);
+            drop(input);
+            while_it_runs
+        });
+        wait_until_ended(&mut cli, &pid);
+        assert_eq!(pid.load(Ordering::SeqCst), 0);
+        assert!(has_its_pid(&cli), "reaped while signals went to its pid");
+        assert_eq!(host.join().expect("host"), cli.id());
+        cli.wait().expect("it ended");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_signal_goes_to_a_cli_that_the_wrapper_stops() {
+        let script = "trap 'echo stopping; read -r line; exit 3' TERM; echo ready; while :; do sleep 0.01; done";
+        let (mut cli, pid) = shell(script);
+        let mut output = BufReader::new(cli.stdout.take().expect("its stdout"));
+        let input = cli.stdin.take();
+        assert_eq!(next_line(&mut output), b"ready\n");
+        let forwarded = Arc::clone(&pid);
+        let host = thread::spawn(move || {
+            assert_eq!(next_line(&mut output), b"stopping\n");
+            let while_it_stops = forwarded.load(Ordering::SeqCst);
+            drop(input);
+            while_it_stops
+        });
+        stop(&mut cli, &pid);
+        assert_eq!(host.join().expect("host"), 0);
+        // It is reaped, so this must not wait for whatever has its pid now.
+        wait_until_ended(&mut cli, &pid);
+        assert_eq!(cli.wait().expect("it ended").code(), Some(3));
+    }
+
     #[test]
     fn after_a_move_only_an_answer_to_an_open_question_goes_on() {
         let switching = crate::claude::ADAPTER.switching.as_ref();
@@ -1770,46 +1828,52 @@ mod tests {
 
     #[test]
     fn replay_log_keeps_accepted_and_open_requests_in_the_order_the_host_sent_them() {
-        let mut log = ReplayLog::default();
-        for (slot, id) in [
-            ("model", "open first"),
-            ("initialize", "init"),
-            ("model", "replaced"),
-            ("settings", "settings"),
-            ("model", "accepted"),
-            ("model", "refused"),
-            ("model", "open last"),
+        for answers in [
+            ["init", "replaced", "settings", "accepted"],
+            ["init", "accepted", "settings", "replaced"],
         ] {
-            log.note(&HostLine {
-                bytes: Vec::new(),
-                replay: Replay::Keep {
-                    slot: slot.into(),
-                    merges: false,
-                    request_id: id.into(),
-                    opens: Opens::Nothing,
-                },
-                recorded: false,
-            });
+            let mut log = ReplayLog::default();
+            for (slot, id) in [
+                ("model", "open first"),
+                ("initialize", "init"),
+                ("model", "replaced"),
+                ("settings", "settings"),
+                ("model", "accepted"),
+                ("model", "refused"),
+                ("model", "open last"),
+            ] {
+                log.note(&HostLine {
+                    bytes: Vec::new(),
+                    replay: Replay::Keep {
+                        slot: slot.into(),
+                        merges: false,
+                        request_id: id.into(),
+                        opens: Opens::Nothing,
+                    },
+                    recorded: false,
+                });
+            }
+            for id in answers {
+                log.answer(id, false, None, Vec::new());
+            }
+            log.answer("refused", true, None, Vec::new());
+            let kept: Vec<_> = log
+                .entries
+                .iter()
+                .map(|entry| (entry.request_id.as_str(), entry.answered))
+                .collect();
+            assert_eq!(
+                kept,
+                [
+                    ("open first", false),
+                    ("init", true),
+                    ("settings", true),
+                    ("accepted", true),
+                    ("open last", false)
+                ],
+                "{answers:?}"
+            );
         }
-        for id in ["init", "accepted", "settings", "replaced"] {
-            log.answer(id, false, None, Vec::new());
-        }
-        log.answer("refused", true, None, Vec::new());
-        let kept: Vec<_> = log
-            .entries
-            .iter()
-            .map(|entry| (entry.request_id.as_str(), entry.answered))
-            .collect();
-        assert_eq!(
-            kept,
-            [
-                ("open first", false),
-                ("init", true),
-                ("settings", true),
-                ("accepted", true),
-                ("open last", false)
-            ]
-        );
     }
 
     #[test]

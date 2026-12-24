@@ -150,13 +150,13 @@ pub fn witness() -> i32 {
 /// `start` comes before the CLI, so a failure leaves the choice to run it some other way.
 pub use imp::StandIn;
 
-/// The first argument of a start that is to become a CLI. Only `StandIn` starts one.
+/// The first argument of a start that is to become a CLI. Only `StandIn` and `ends_with_us` start one.
 #[cfg(unix)]
 pub const BECOME: &str = "__become";
 #[cfg(unix)]
 pub use imp::become_cli;
 
-/// The start of `check` through `become_check`, so that it ends when this process does, even by SIGKILL. The thread that
+/// The start of `check` through `become_cli`, so that it ends when this process does, even by SIGKILL. The thread that
 /// starts it has to wait for it, because the check ends with that thread. Its stdio and folder are the caller's to set.
 /// Only Linux can do that, so elsewhere this is `check` itself.
 pub fn ends_with_us(check: Command) -> Command {
@@ -164,12 +164,6 @@ pub fn ends_with_us(check: Command) -> Command {
     let check = imp::ends_with_us(&check);
     check
 }
-
-/// The first argument of a start that is to become a check. Only `ends_with_us` starts one.
-#[cfg(target_os = "linux")]
-pub const BECOME_CHECK: &str = "__become-check";
-#[cfg(target_os = "linux")]
-pub use imp::become_check;
 
 /// Ends this process by the signal that ended the CLI, or returns the exit code to use.
 pub fn end_as(cli: ExitStatus) -> i32 {
@@ -179,27 +173,35 @@ pub fn end_as(cli: ExitStatus) -> i32 {
 #[cfg(unix)]
 mod imp {
     use std::ffi::OsString;
-    use std::fs::{File, OpenOptions};
+    use std::fs::File;
+    #[cfg(not(target_os = "linux"))]
+    use std::fs::OpenOptions;
     use std::io::{self, PipeReader, Read, Write};
-    use std::os::fd::{AsFd, AsRawFd, RawFd};
+    use std::os::fd::AsFd;
+    #[cfg(not(target_os = "linux"))]
+    use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::process::{CommandExt, ExitStatusExt, parent_id};
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
+    #[cfg(not(target_os = "linux"))]
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use nix::errno::Errno;
-    use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+    #[cfg(not(target_os = "linux"))]
+    use nix::fcntl::FdFlag;
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::pthread::{pthread_kill, pthread_self};
     use nix::sys::signal::{SigSet, SigmaskHow, Signal, kill};
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-    use nix::unistd::{Pid, close};
+    use nix::unistd::Pid;
+    #[cfg(not(target_os = "linux"))]
+    use nix::unistd::close;
 
     use super::BECOME;
-    #[cfg(target_os = "linux")]
-    use super::BECOME_CHECK;
 
     const GRACE: Duration = Duration::from_secs(3);
     const POLL: Duration = Duration::from_millis(20);
@@ -257,16 +259,20 @@ mod imp {
     }
 
     pub fn wait_unreaped(child: &mut Child) {
-        let pid = i32::try_from(child.id()).unwrap_or_default();
-        let ended = loop {
+        if wait_ended(child.id()).is_err() {
+            // This reaps it. An observed CLI's `StandIn` has let go before, and no other CLI has one, so only signal
+            // forwarding in this process may still have the pid.
+            let _ = child.wait();
+        }
+    }
+
+    fn wait_ended(pid: u32) -> nix::Result<()> {
+        let pid = i32::try_from(pid).map_err(|_| Errno::EINVAL)?;
+        loop {
             match ended(pid) {
                 Err(Errno::EINTR) => {}
-                ended => break ended,
+                ended => return ended,
             }
-        };
-        if ended.is_err() {
-            // The watcher must not let go of a CLI at work, so this waits all the same.
-            let _ = child.wait();
         }
     }
 
@@ -817,6 +823,7 @@ mod imp {
 
     /// Reads the CLI's pid, then a line that says the CLI has ended. Its input ends without that line when this process is
     /// killed: SIGKILL leaves this process no time to act itself.
+    #[cfg(not(target_os = "linux"))]
     const WATCH: &str = r#"read -r pid && ! read -r ended && kill -9 "$pid""#;
 
     /// The start of `cli` through this program at `exe`, which `run` tells with `mode` and `with` what to do first.
@@ -836,13 +843,48 @@ mod imp {
         command
     }
 
+    /// With SIGCHLD ignored, which a caller can pass on, the system reaps each child as it ends: its pid is free at once
+    /// and its status lost. Any handler ends that.
+    fn keep_ended_children() -> io::Result<()> {
+        signal_hook::flag::register(Signal::SIGCHLD as i32, Arc::default()).map(drop)
+    }
+
+    /// The kernel ends the CLI with this process. It knows the CLI itself, not its pid, so there is nothing to let go of.
+    #[cfg(target_os = "linux")]
+    pub struct StandIn;
+
+    #[cfg(target_os = "linux")]
+    impl StandIn {
+        pub fn start() -> io::Result<Self> {
+            keep_ended_children().map(|()| Self)
+        }
+
+        /// The caller sets its stdio, starts it from the thread that waits for it, and ends with that thread.
+        pub fn command(&self, cli: Command) -> io::Result<Command> {
+            Ok(ends_with_us(&cli))
+        }
+
+        pub fn follow(self, _cli: &Child) -> Self {
+            self
+        }
+
+        pub fn release(self) {}
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub struct StandIn {
         watcher: Child,
         line: ChildStdin,
     }
 
+    /// A stand-in whose watcher lets go by itself once the CLI has ended.
+    #[cfg(not(target_os = "linux"))]
+    pub struct Following(JoinHandle<()>);
+
+    #[cfg(not(target_os = "linux"))]
     impl StandIn {
         pub fn start() -> io::Result<Self> {
+            keep_ended_children()?;
             // In a group of its own, so that a signal to the caller's group does not end it first.
             let mut watcher = Command::new("/bin/sh")
                 .args(["-c", WATCH])
@@ -864,13 +906,35 @@ mod imp {
             Ok(through(&std::env::current_exe()?, BECOME, &line, &cli))
         }
 
-        /// The CLI has ended, so there is nothing left to kill. Comes before the CLI is reaped (`wait_unreaped`): until this
-        /// returns, the watcher may still kill its pid.
-        pub fn release(mut self) {
+        /// Has the watcher let go as soon as `cli` has ended, also while a process it left behind holds its stdout open. Once
+        /// this process is gone too, the pid can be another process's.
+        pub fn follow(self, cli: &Child) -> Following {
+            let pid = cli.id();
+            Following(std::thread::spawn(move || {
+                // It can fail for want of a descriptor. If it keeps failing, a CLI that may outlive a killed wrapper is better
+                // than a signal to another process.
+                let mut tries = 0..GRACE.as_millis() / POLL.as_millis();
+                while wait_ended(pid).is_err() && tries.next().is_some() {
+                    std::thread::sleep(POLL);
+                }
+                self.let_go();
+            }))
+        }
+
+        pub(super) fn let_go(mut self) {
             let _ = self.line.write_all(b"ended\n");
             // A CLI that ended before it told its pid leaves the watcher waiting for one more line.
             drop(self.line);
             let _ = self.watcher.wait();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    impl Following {
+        /// Waits until the watcher has let go. Comes before the CLI is reaped: until this returns, the watcher may still kill
+        /// its pid.
+        pub fn release(self) {
+            let _ = self.0.join();
         }
     }
 
@@ -882,6 +946,7 @@ mod imp {
     }
 
     /// Tells the watcher at the other end of the inherited descriptor `line` this process's pid, then becomes the CLI.
+    #[cfg(not(target_os = "linux"))]
     pub fn become_cli(line: RawFd, cli: &[OsString]) -> i32 {
         let told = OpenOptions::new()
             .write(true)
@@ -895,18 +960,18 @@ mod imp {
     pub fn ends_with_us(check: &Command) -> Command {
         // The program that runs now, also when an update has replaced its file.
         let exe = Path::new("/proc/self/exe");
-        through(exe, BECOME_CHECK, &std::process::id().to_string(), check)
+        through(exe, BECOME, &std::process::id().to_string(), check)
     }
 
-    /// Has the system kill this process once the wrapper `parent` is gone, then becomes the check.
+    /// Has the system kill this process once the wrapper `parent` is gone, then becomes the CLI.
     #[cfg(target_os = "linux")]
-    pub fn become_check(parent: u32, check: &[OsString]) -> i32 {
+    pub fn become_cli(parent: u32, cli: &[OsString]) -> i32 {
         let bound = nix::sys::prctl::set_pdeathsig(Signal::SIGKILL);
         // The signal does not come for a parent that was gone before.
         if parent_id() != parent {
             return 1;
         }
-        exec(bound.map_err(io::Error::from), check)
+        exec(bound.map_err(io::Error::from), cli)
     }
 
     /// Becomes the CLI if this process is `ready`. Returns the exit code of a start that failed.
@@ -1157,6 +1222,10 @@ mod imp {
             Ok(cli)
         }
 
+        pub fn follow(self, _cli: &Child) -> Self {
+            self
+        }
+
         pub fn release(self) {}
     }
 
@@ -1181,7 +1250,7 @@ mod imp {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, not(target_os = "linux")))]
 mod tests {
     use super::*;
 
@@ -1191,7 +1260,7 @@ mod tests {
         let stand_in = StandIn::start().expect("watcher");
         let (done, released) = mpsc::channel();
         std::thread::spawn(move || {
-            stand_in.release();
+            stand_in.let_go();
             let _ = done.send(());
         });
         let released = released.recv_timeout(Duration::from_secs(5));

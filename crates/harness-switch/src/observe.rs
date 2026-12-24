@@ -231,6 +231,7 @@ pub fn run(
             return proc::NOT_STARTED;
         }
     };
+    let stand_in = stand_in.follow(&child);
     let Some(stdout) = child.stdout.take() else {
         proc::terminate(&mut child);
         return 1;
@@ -304,10 +305,10 @@ pub fn run(
     }
     // A CLI that still writes finds its stdout closed, as it would without this process between.
     drop(reader);
+    stand_in.release();
     proc::wait_unreaped(&mut child);
     // Reaped, its pid can become another process's, and the check below can take a while.
     pid.store(0, Ordering::SeqCst);
-    stand_in.release();
     let status = child.wait();
     let code = status.as_ref().map_or(1, |&status| proc::exit_code(status));
     // `codex exec` without a sign-in says so on stderr only, which is the host's. Claude Code says it on stdout.

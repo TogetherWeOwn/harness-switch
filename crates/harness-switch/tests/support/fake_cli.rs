@@ -14,7 +14,8 @@
 //! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
 //! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
 //! `<name>.left`), `stuck` (the same, but at `initialize`), `working` (says so and works on for ten seconds, with a lock on
-//! `$FAKE_DIR/<name>.working` while it lives), `held` (ends with the lines of `$FAKE_DIR/end` once that exists), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
+//! `$FAKE_DIR/<name>.working` while it lives), `held` (ends with the lines of `$FAKE_DIR/end` once that exists), `outlived`
+//! (the same, but a process it leaves behind holds its stdout until `$FAKE_DIR/drain` exists), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
 //! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation;
 //! `refusing` refuses every permission mode, every MCP server and the request `open`; `repeating` gives each of its answers
 //! twice until its first turn; `asking` asks the host something before it answers
@@ -718,7 +719,15 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 }
                 "partway" => stop_at_limit(name, &mut input),
                 "working" => work(name, dir),
-                "held" => {
+                "held" | "outlived" => {
+                    if behavior == "outlived" {
+                        let _ = env::current_exe().and_then(|exe| {
+                            Command::new(exe)
+                                .env("FAKE_LEFT_BY", name)
+                                .stdin(Stdio::null())
+                                .spawn()
+                        });
+                    }
                     let end = (0..3000).find_map(|_| {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                         fs::read_to_string(dir.join("end")).ok()
