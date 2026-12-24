@@ -1910,3 +1910,74 @@ fn the_callers_own_config_reaches_every_account() {
         }
     }
 }
+
+fn weekly_block(sandbox: &Sandbox, until: i64, used: f64) {
+    let file = sandbox.store().file(&AccountId::new("acctA"));
+    std::fs::create_dir_all(file.parent().expect("state")).expect("state");
+    let usage = serde_json::json!({
+        "windows": {
+            "seven_day": {"used": used, "resets_at": until},
+            "seven_day_sonnet": {"used": 1.0, "resets_at": until}
+        },
+        "blocked_until": until, "updated_at": harness_switch::clock::now() - 60
+    });
+    std::fs::write(file, usage.to_string()).expect("weekly block");
+}
+
+fn open_week(now: i64) -> Value {
+    serde_json::json!({"type":"rate_limit_event","rate_limit_info":{
+        "status":"allowed","resetsAt":now + 3600,"rateLimitType":"five_hour",
+        "overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,
+        "unifiedWindows":{
+            "five_hour":{"utilization":0.02,"resetsAt":now + 3600,"status":"allowed"},
+            "seven_day":{"utilization":0.31,"resetsAt":now + 5 * 86400,"status":"allowed"}
+        }
+    }})
+}
+
+#[test]
+fn an_open_week_in_a_running_turn_lifts_only_its_weekly_block() {
+    for used in [0.0, 1.0] {
+        let sandbox = Sandbox::new("early-week");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args()).args([
+            "--setting-sources",
+            "project",
+            "--strict-mcp-config",
+        ]);
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.read_until_type("control_response");
+        let now = harness_switch::clock::now();
+        let until = now + 3 * 86400;
+        weekly_block(&sandbox, until, used);
+        sandbox.seed("acctB", &[("seven_day", 0.9, until)], None);
+        let done = r#"{"type":"result","subtype":"success","is_error":false}"#;
+        sandbox.set_script("acctA", &[open_week(now).to_string(), done.into()]);
+        let prompt = user_message("once");
+        host.send(&prompt);
+        host.read_until_type("result");
+        let (lines, status) = host.finish();
+        assert!(status.success());
+        assert_eq!(lines.last().expect("result"), done);
+        assert_eq!(
+            sandbox.fake_note("acctA.stdin").lines().last(),
+            Some(prompt.as_str())
+        );
+        assert_eq!(sandbox.fake_note("acctA.stdin").lines().count(), 2);
+        assert!(sandbox.fake_note("acctB.args").is_empty());
+        let sessions = Sessions::new(&sandbox.state, "claude");
+        assert_eq!(
+            sessions.get(SESSION).expect("bound").account.as_str(),
+            "acctA"
+        );
+        let after = sandbox.usage_of("acctA");
+        assert_eq!(after.blocked_until, None);
+        assert_eq!(
+            after.windows["seven_day"],
+            Window::new(0.31, now + 5 * 86400)
+        );
+        assert_eq!(after.windows["seven_day_sonnet"], Window::new(1.0, until));
+    }
+}
