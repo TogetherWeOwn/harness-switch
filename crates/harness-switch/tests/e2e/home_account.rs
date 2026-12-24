@@ -1170,6 +1170,89 @@ fn one_fg_brings_a_stopped_cli_back_however_it_was_stopped() {
     }
 }
 
+/// No program can hold a SIGSTOP. The shell has its prompt back then, and a CLI that still waits in `read` would take the
+/// next command.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_typed_after_a_stop_of_the_wrapper_alone_goes_to_the_shell() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::{Pid, getpgid};
+    for resume in [&CLAUDE_INTERACTIVE, &CODEX_INTERACTIVE] {
+        let name = resume.name;
+        let chat = a_is_out(resume, "home-shell-input");
+        let mut shell = Shell::open(&chat);
+        shell.resumes(&chat, "");
+        wrapper_is_ready(&chat);
+        let cli = chat.busy_on_b().expect("pid");
+        // The wrapper leads the terminal's foreground group.
+        let wrapper = getpgid(Some(Pid::from_raw(cli))).expect("group");
+        for round in 1..=5 {
+            kill(wrapper, Signal::SIGSTOP).expect("stop the wrapper");
+            shell.waits_for("Stopped", round);
+            // Nobody types faster than this.
+            std::thread::sleep(Duration::from_millis(200));
+            shell.types(&format!("echo shell-$((100+{round}))\n"));
+            shell.waits_for(&format!("shell-{}", 100 + round), 1);
+            assert!(is_stopped(cli), "{name} {round}");
+            shell.types(&format!("fg\nline-{round}\n"));
+            shell.waits_for(&format!("acctB got line-{round}\r"), 1);
+        }
+        assert_eq!(shell.times("acctB got echo"), 0, "{name}");
+        shell.types("quit 0\necho end-$?\n");
+        shell.waits_for("end-0", 1);
+        assert_eq!(chat.home(), "acctB", "{name}");
+    }
+}
+
+/// Somebody who stops or continues one of the two means the run.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_wrapper_and_the_cli_stop_and_go_on_together_whichever_of_them_was_told() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    use std::os::unix::process::CommandExt;
+    for resume in plain_resumes() {
+        let chat = a_is_out(resume, "home-together");
+        chat.sandbox.set_behavior("acctB", "busy");
+        let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
+        wait_until(resume.name, || chat.busy_on_b().is_some());
+        wrapper_is_ready(&chat);
+        let cli = chat.busy_on_b().expect("pid");
+        let wrapper = i32::try_from(run.id()).expect("pid");
+        let (the_wrapper, the_cli, the_group) =
+            (("wrapper", wrapper), ("CLI", cli), ("group", -wrapper));
+        for (stops, goes_on) in [
+            (the_wrapper, the_wrapper),
+            (the_wrapper, the_group),
+            (the_cli, the_cli),
+            (the_cli, the_wrapper),
+            (the_cli, the_group),
+            (the_group, the_wrapper),
+        ] {
+            let case = format!("{} {} {}", resume.name, stops.0, goes_on.0);
+            for (signal, (_, told), stopped) in [
+                (Signal::SIGSTOP, stops, true),
+                (Signal::SIGCONT, goes_on, false),
+            ] {
+                kill(Pid::from_raw(told), signal).expect("signal");
+                let both = || is_stopped(wrapper) == stopped && is_stopped(cli) == stopped;
+                wait_until(&format!("{case} {signal}"), both);
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(both(), "{case} {signal}");
+            }
+        }
+        chat.sandbox.set_behavior("acctB", "ok");
+        assert!(run.wait().expect("wait").success(), "{}", resume.name);
+        assert_eq!(chat.home(), "acctB", "{}", resume.name);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_stopped(pid: i32) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+    status.contains("\nState:\tT")
+}
+
 /// Somebody starts a long run with `nohup`, closes the terminal and reads the answer later.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1210,24 +1293,29 @@ fn a_nohup_run_away_from_home_outlives_its_terminal() {
     }
 }
 
+/// The CLI runs at once, which can be before the wrapper holds what the terminal stops a group with. While it starts the CLI,
+/// it holds every signal.
+#[cfg(target_os = "linux")]
+fn wrapper_is_ready(chat: &Chat) {
+    let field = |pid: &str, name: &str| {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+        Some(line.trim().to_owned())
+    };
+    wait_until("the wrapper holds only those", || {
+        let wrapper = field(&chat.sandbox.fake_note("acctB.pid"), "PPid:");
+        let held = wrapper.and_then(|wrapper| field(&wrapper, "SigBlk:"));
+        held.is_some_and(|mask| mask == "0000000000380000")
+    });
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cli_that_ctrl_z_does_not_stop_keeps_the_terminal() {
     let chat = a_is_out(&CLAUDE_INTERACTIVE, "home-hold");
     let mut shell = Shell::open(&chat);
     shell.resumes(&chat, "");
-    // This CLI is there at once, which can be before the wrapper holds what the terminal stops a group with. While it starts
-    // the CLI, it holds every signal.
-    wait_until("the wrapper holds only those", || {
-        let field = |pid: &str, name: &str| {
-            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-            let line = status.lines().find_map(|line| line.strip_prefix(name))?;
-            Some(line.trim().to_owned())
-        };
-        let wrapper = field(&chat.sandbox.fake_note("acctB.pid"), "PPid:");
-        let held = wrapper.and_then(|wrapper| field(&wrapper, "SigBlk:"));
-        held.is_some_and(|mask| mask == "0000000000380000")
-    });
+    wrapper_is_ready(&chat);
     shell.types("hold\n");
     shell.waits_for("acctB got hold", 1);
     for round in 1..=5 {
