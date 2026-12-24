@@ -93,6 +93,15 @@ impl Sandbox {
         ));
     }
 
+    pub fn prefer(&self, name: &str) {
+        let status = self
+            .wrapper(&[])
+            .args(["account", "prefer", self.cli, name])
+            .status()
+            .expect("prefer");
+        assert!(status.success());
+    }
+
     pub fn write_raw_config(&self, text: &str) {
         fs::write(&self.config, text).expect("write config");
     }

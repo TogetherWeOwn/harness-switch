@@ -388,3 +388,124 @@ fn a_bots_own_config_dir_stays_its_default_home_and_keeps_its_transcripts() {
     assert_eq!(transcript.lines().count(), 2, "{transcript}");
     assert!(!sandbox.home.join(".claude").join("projects").exists());
 }
+
+fn report(sandbox: &Sandbox, cli: &str) -> serde_json::Value {
+    let output = run(sandbox, &["status", cli, "--json"]);
+    let mut doc: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status");
+    doc["clis"][0].take()
+}
+
+#[test]
+fn preference_is_per_cli_and_only_a_valid_replacement_changes_it() {
+    let sandbox = Sandbox::new("prefer-cli");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let config = fs::read_to_string(&sandbox.config).expect("config");
+    let config = format!("{config}{}", config.replace("[claude]", "[codex]"));
+    sandbox.write_raw_config(&config);
+    let ok = |args: &[&str]| run(&sandbox, args).status.success();
+    assert!(ok(&["account", "prefer", "claude", "acctA"]));
+    assert!(ok(&["account", "prefer", "codex", "acctB"]));
+    assert!(ok(&[
+        "account",
+        "prefer",
+        "claude",
+        "acctB",
+        "--until",
+        "2099-12-01T04:05:06+01:00"
+    ]));
+    for bad in [
+        "yesterday",
+        "2099-02-29T05:00:00Z",
+        "2099-02-01T12:00:00",
+        "2099-02-01T12:00:60Z",
+        "2099-02-01 12:00:00Z",
+        "2000-01-01T00:00:00Z",
+    ] {
+        assert!(!ok(&[
+            "account", "prefer", "claude", "acctA", "--until", bad
+        ]));
+    }
+    assert!(!ok(&["account", "prefer", "claude"]));
+    assert!(!ok(&["account", "prefer", "claude", "missing"]));
+    assert!(!ok(&["account", "prefer", "claude", "acctA", "--until"]));
+    assert!(!ok(&["account", "unprefer", "claude", "acctB"]));
+    let status = report(&sandbox, "claude");
+    assert_eq!(
+        status["preference"],
+        serde_json::json!({
+            "account":"acctB", "expires_at":"2099-12-01T03:05:06Z",
+            "effective":true, "skipped_reason":null
+        })
+    );
+    assert_eq!(status["next"]["reason"], "preference");
+    assert!(
+        run(&sandbox, &["claude", "-p", "hi"])
+            .stdout
+            .starts_with(b"acct=acctB\n")
+    );
+    for _ in 0..2 {
+        assert!(ok(&["account", "unprefer", "claude"]));
+    }
+    assert!(report(&sandbox, "claude")["preference"].is_null());
+    assert!(
+        run(&sandbox, &["claude", "-p", "hi"])
+            .stdout
+            .starts_with(b"acct=acctA\n")
+    );
+    assert!(report(&sandbox, "codex")["preference"]["expires_at"].is_null());
+    assert!(
+        run(&sandbox, &["codex", "exec", "hi"])
+            .stdout
+            .starts_with(b"acct=acctB\n")
+    );
+    assert_eq!(fs::read_to_string(&sandbox.config).expect("config"), config);
+}
+
+#[test]
+fn preference_yields_to_usage_and_recovers_without_being_set_again() {
+    let sandbox = Sandbox::new("prefer-usage");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let config = fs::read_to_string(&sandbox.config).expect("config");
+    sandbox.write_raw_config(&format!("{config}new_session_max_used = 0.8\nstorm_starts_per_minute = 0\n[claude.accounts.acctB]\npriority = 1\n"));
+    sandbox.prefer("acctB");
+    let now = harness_switch::clock::now();
+    for (used, reset, expected, skipped) in [
+        (0.79, now + 3600, "acctB", None),
+        (0.80, now + 3600, "acctA", Some("new_session_max_used")),
+        (1.0, now + 3600, "acctA", Some("usage limit reached")),
+        (1.0, now - 1, "acctB", None),
+    ] {
+        sandbox.seed("acctB", &[("five_hour", used, reset)], None);
+        let status = report(&sandbox, "claude");
+        assert_eq!(status["next"]["account"], expected);
+        assert_eq!(status["preference"]["effective"], skipped.is_none());
+        assert_eq!(status["preference"]["skipped_reason"].as_str(), skipped);
+        let output = run(&sandbox, &["claude", "-p", "hi"]);
+        assert!(
+            output
+                .stdout
+                .starts_with(format!("acct={expected}\n").as_bytes())
+        );
+    }
+    assert!(
+        run(&sandbox, &["account", "disable", "claude", "acctB"])
+            .status
+            .success()
+    );
+    let text = run(&sandbox, &["status", "claude"]).stdout;
+    let text = String::from_utf8_lossy(&text);
+    assert!(
+        text.contains("acctB until cleared, skipped (disabled by you)"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("acctA") && line.contains("<- next"))
+    );
+    assert!(
+        run(&sandbox, &["account", "enable", "claude", "acctB"])
+            .status
+            .success()
+    );
+    assert_eq!(report(&sandbox, "claude")["next"]["account"], "acctB");
+}

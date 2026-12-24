@@ -1910,3 +1910,20 @@ fn the_callers_own_config_reaches_every_account() {
         }
     }
 }
+
+#[test]
+fn a_preferred_account_that_hits_a_limit_is_tried_only_once() {
+    let sandbox = Sandbox::new("prefer-switch");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.prefer("acctB");
+    sandbox.set_behavior("acctB", "limited");
+    sandbox.set_behavior("acctA", "limited");
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    let (lines, _) = host.finish();
+    assert_eq!(count_type(&lines, "result"), 1);
+    let log = sandbox.decision_log();
+    assert!(log.contains("switch from=acctB to=acctA"), "{log}");
+    assert_eq!(log.matches(" switch from=").count(), 1, "{log}");
+    assert_eq!(log.matches("no-account-left").count(), 1, "{log}");
+}
