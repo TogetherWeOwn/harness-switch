@@ -6,7 +6,7 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harness_switch::store::Store;
 use harness_switch::usage::{AccountId, Usage, UsageUpdate, Window};
@@ -245,6 +245,23 @@ impl Sandbox {
     }
 }
 
+impl Drop for Sandbox {
+    /// A CLI whose wrapper was killed can write here until it ends too, and a folder that gets a new file stays.
+    fn drop(&mut self) {
+        let started = Instant::now();
+        let mut removed = fs::remove_dir_all(&self.root);
+        while removed.is_err() && self.root.exists() && started.elapsed() < TIMEOUT {
+            thread::sleep(Duration::from_millis(10));
+            removed = fs::remove_dir_all(&self.root);
+        }
+        assert!(
+            !self.root.exists() || thread::panicking(),
+            "{} is left: {removed:?}",
+            self.root.display()
+        );
+    }
+}
+
 pub fn line_of(fixture: &str) -> String {
     fixture.trim_end().to_owned()
 }
@@ -453,5 +470,26 @@ fn a_sandbox_of_a_test_that_panics_leaves_no_folder_behind() {
     });
     let panic = std::panic::catch_unwind(test).expect_err("a panic");
     assert_eq!(panic.downcast_ref(), Some(&"the test failed"));
+    assert!(!root.exists(), "{} is left", root.display());
+}
+
+#[test]
+fn a_sandbox_a_cli_still_writes_to_leaves_no_folder_behind() {
+    let sandbox = Sandbox::new("sandbox-busy");
+    let (root, busy) = (sandbox.root.clone(), sandbox.fake_dir.clone());
+    let (tx, writing) = mpsc::channel();
+    let cli = thread::spawn(move || {
+        let started = Instant::now();
+        for n in 0.. {
+            let _ = fs::write(busy.join(n.to_string()), "");
+            let _ = tx.send(());
+            if started.elapsed() > Duration::from_millis(200) {
+                break;
+            }
+        }
+    });
+    writing.recv().expect("the CLI at work");
+    drop(sandbox);
+    cli.join().expect("the CLI ends");
     assert!(!root.exists(), "{} is left", root.display());
 }

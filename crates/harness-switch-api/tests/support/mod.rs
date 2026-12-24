@@ -33,29 +33,33 @@ impl World {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("api-{name}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
+        let paths = Paths::resolve(Overrides {
+            config_file: Some(root.join("config.toml")),
+            data_dir: Some(root.join("data")),
+            state_dir: Some(root.join("state")),
+        })
+        .expect("paths");
+        let world = Self {
+            ui_file: root.join("ui").join("management.html"),
+            root,
+            paths,
+        };
         let mut homes = Vec::new();
         for account in ["alice@example.com", "bob@example.com"] {
-            let home = root.join("homes").join(account);
+            let home = world.root.join("homes").join(account);
             fs::create_dir_all(&home).expect("create home");
             fs::write(home.join("notes.txt"), HOME_SENTINEL).expect("write sentinel");
             homes.push(format!("'{}'", home.display()));
         }
-        let config_file = root.join("config.toml");
         fs::write(
-            &config_file,
+            &world.paths.config_file,
             format!(
                 "[claude]\nbinary = '/nonexistent/claude'\nhomes = [{}]\n\n[codex]\ndefault_account = false\n\n[antigravity]\ndefault_account = false\n",
                 homes.join(", ")
             ),
         )
         .expect("write config");
-        let paths = Paths::resolve(Overrides {
-            config_file: Some(config_file),
-            data_dir: Some(root.join("data")),
-            state_dir: Some(root.join("state")),
-        })
-        .expect("paths");
-        let store = Store::new(&paths.state_dir, "claude");
+        let store = Store::new(&world.paths.state_dir, "claude");
         let windows = [
             ("five_hour", 0.42, 1_796_693_400),
             ("seven_day", 0.53, 1_797_035_400),
@@ -71,14 +75,9 @@ impl World {
                 NOW - 2,
             )
             .expect("record usage");
-        let ui_file = root.join("ui").join("management.html");
-        fs::create_dir_all(ui_file.parent().expect("parent")).expect("mkdir");
-        fs::write(&ui_file, UI_HTML).expect("write ui");
-        Self {
-            root,
-            paths,
-            ui_file,
-        }
+        fs::create_dir_all(world.ui_file.parent().expect("parent")).expect("mkdir");
+        fs::write(&world.ui_file, UI_HTML).expect("write ui");
+        world
     }
 
     pub fn api(&self, key: Option<&str>) -> Api {
@@ -95,6 +94,17 @@ impl World {
         Store::new(&self.paths.state_dir, "claude")
             .update(&AccountId::new(account), update, at)
             .expect("record usage");
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let removed = fs::remove_dir_all(&self.root);
+        assert!(
+            removed.is_ok() || std::thread::panicking(),
+            "{} is left: {removed:?}",
+            self.root.display()
+        );
     }
 }
 
