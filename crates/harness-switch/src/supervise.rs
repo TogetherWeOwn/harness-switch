@@ -291,13 +291,16 @@ fn spawn(mut command: Command) -> io::Result<Spawned> {
     }
 }
 
-/// Stops the CLI. Signal forwarding lets go of its `pid` first: once the CLI is reaped, another process can have that pid.
+/// Stops the CLI. Clears `pid` first, so signal forwarding does not load it again once another process can have it. A
+/// signal whose pid was loaded before that can still go out.
 fn stop(cli: &mut Child, pid: &AtomicU32) {
     pid.store(0, Ordering::SeqCst);
     proc::terminate(cli);
 }
 
-/// Waits for the CLI to end by itself, with signals forwarded until then. It is still unreaped when forwarding lets go.
+/// Waits for the CLI to end by itself, with signals forwarded until then, and clears `pid`. The CLI is still unreaped at
+/// that point, unless `proc::wait_unreaped` had to fall back to a wait that reaps. As in `stop`, a pid loaded before is not
+/// taken back.
 fn wait_until_ended(cli: &mut Child, pid: &AtomicU32) {
     // A CLI that `stop` ended is reaped, so a wait for its pid could be for another process.
     if pid.load(Ordering::SeqCst) != 0 {
