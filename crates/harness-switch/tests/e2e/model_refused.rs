@@ -3,6 +3,7 @@
 
 use std::fs;
 
+use harness_switch::clock;
 use harness_switch::sessions::Sessions;
 use harness_switch::usage::AccountId;
 
@@ -12,52 +13,74 @@ use crate::model_access::{
 };
 use crate::sandbox::Sandbox;
 
-/// One way to resume a chat, and how its `acctA` can be without a list of models.
+/// One way to resume a chat, and what harness-switch knows of the models of its `acctA`.
 struct Resume {
     name: &'static str,
     cli: &'static str,
     start: &'static [&'static str],
-    /// Codex with an API key lists the models it ships with, which are not the account's.
-    api_key: bool,
-    /// A home from `homes`, so harness-switch saw no login, and `agy` has no quota numbers that would show there was one.
-    no_quota: bool,
+    list: List,
 }
 
-const RESUMES: [Resume; 8] = [
+#[derive(PartialEq)]
+enum List {
+    /// The CLI could list none.
+    None,
+    /// The list names the model that the account refuses all the same.
+    Wrong,
+    /// Codex with an API key lists the models it ships with, which are not the account's.
+    ApiKey,
+    /// A home from `homes`, so harness-switch saw no login, and `agy` has no quota numbers that would show there was one.
+    NoQuota,
+}
+
+const RESUMES: [Resume; 11] = [
     Resume {
         name: "codex-json",
         cli: "codex",
         start: &["codex", "exec", "--json", "resume", CONVERSATION],
-        api_key: false,
-        no_quota: false,
+        list: List::None,
     },
     Resume {
         name: "codex-text",
         cli: "codex",
         start: &["codex", "exec", "resume", CONVERSATION],
-        api_key: false,
-        no_quota: false,
+        list: List::None,
     },
     Resume {
         name: "codex-key-json",
         cli: "codex",
         start: &["codex", "exec", "--json", "resume", CONVERSATION],
-        api_key: true,
-        no_quota: false,
+        list: List::ApiKey,
     },
     Resume {
         name: "codex-key-text",
         cli: "codex",
         start: &["codex", "exec", "resume", CONVERSATION],
-        api_key: true,
-        no_quota: false,
+        list: List::ApiKey,
     },
     Resume {
         name: "codex-interactive",
         cli: "codex",
         start: &["codex", "resume", CONVERSATION],
-        api_key: false,
-        no_quota: false,
+        list: List::None,
+    },
+    Resume {
+        name: "codex-wrong-json",
+        cli: "codex",
+        start: &["codex", "exec", "--json", "resume", CONVERSATION],
+        list: List::Wrong,
+    },
+    Resume {
+        name: "codex-wrong-text",
+        cli: "codex",
+        start: &["codex", "exec", "resume", CONVERSATION],
+        list: List::Wrong,
+    },
+    Resume {
+        name: "codex-wrong-interactive",
+        cli: "codex",
+        start: &["codex", "resume", CONVERSATION],
+        list: List::Wrong,
     },
     Resume {
         name: "agy-json",
@@ -71,22 +94,19 @@ const RESUMES: [Resume; 8] = [
             "--conversation",
             CONVERSATION,
         ],
-        api_key: false,
-        no_quota: false,
+        list: List::None,
     },
     Resume {
         name: "agy-text",
         cli: "antigravity",
         start: &["agy", "-p", "hi", "--conversation", CONVERSATION],
-        api_key: false,
-        no_quota: false,
+        list: List::None,
     },
     Resume {
         name: "agy-no-quota-text",
         cli: "antigravity",
         start: &["agy", "-p", "hi", "--conversation", CONVERSATION],
-        api_key: false,
-        no_quota: true,
+        list: List::NoQuota,
     },
 ];
 
@@ -98,6 +118,11 @@ struct Chat {
 impl Resume {
     fn is_agy(&self) -> bool {
         self.cli == "antigravity"
+    }
+
+    /// Whether harness-switch reads what the CLI prints.
+    fn is_read(&self) -> bool {
+        self.name.ends_with("json")
     }
 
     /// The model that `acctA` refuses, as this CLI names it.
@@ -128,16 +153,17 @@ impl Resume {
 }
 
 impl Chat {
-    /// A chat that lives on `acctA`, which has not listed its models and refuses one that `acctB` has.
+    /// A chat that lives on `acctA`, which refuses a model that `acctB` has.
     fn refused_on_a(resume: &'static Resume, test: &str) -> Self {
         let (_, large) = resume.lists();
-        let own = resume.api_key.then_some(large);
+        let own = [List::ApiKey, List::Wrong].contains(&resume.list);
+        let own = own.then_some(large);
         let plans = [("acctA", own), ("acctB", Some(large))];
         let sandbox = sandbox(&format!("{test}-{}", resume.name), resume.cli, &plans);
-        if resume.api_key {
+        if resume.list == List::ApiKey {
             fs::write(sandbox.fake_dir.join("acctA.api-key"), "").expect("key");
         }
-        if resume.no_quota {
+        if resume.list == List::NoQuota {
             fs::write(sandbox.fake_dir.join("acctA.no-quota"), "").expect("no quota");
             let record = sandbox.store().file(&AccountId::new("acctA"));
             fs::remove_file(record).expect("a record of its login");
@@ -226,6 +252,20 @@ impl Chat {
         let name = self.resume.name;
         assert_eq!(ran.served_by, Some(account), "{name}: {}", ran.said);
         assert_eq!(ran.got_by, [account], "{name}: {}", ran.said);
+    }
+
+    /// Makes the next start list the models of both accounts again. What an account refused stays on file.
+    fn lists_are_due(&self) {
+        for account in ["acctA", "acctB"] {
+            let account = AccountId::new(account);
+            let due = self.sandbox.store().list_again(&account);
+            due.expect("list again");
+        }
+    }
+
+    /// How often harness-switch had Codex say how the chat's last turn on `acctA` ended.
+    fn asked_a(&self) -> usize {
+        self.sandbox.fake_note("acctA.asked").lines().count()
     }
 
     /// Puts what the wrapper noted of refused models an hour and more back.
@@ -351,13 +391,18 @@ fn an_account_that_gets_a_refused_model_later_serves_the_chat_again() {
             chat.a_refuses(false);
             let account = AccountId::new("acctA");
             match how {
-                "a list" if resume.api_key => continue,
+                "a list" if resume.list == List::ApiKey => continue,
+                // It gets the model, so its list has it now and did not before.
                 "a list" => {
-                    set_models(&chat.sandbox, "acctA", large);
-                    ask_again(&chat.sandbox, "acctA");
+                    let (small, _) = resume.lists();
+                    for models in [small, large] {
+                        set_models(&chat.sandbox, "acctA", models);
+                        chat.lists_are_due();
+                        run(&chat.sandbox, &["status", resume.cli]);
+                    }
                 }
                 "a sign-in" => {
-                    let now = harness_switch::clock::now();
+                    let now = clock::now();
                     chat.sandbox
                         .store()
                         .sign_in(&account, now)
@@ -380,10 +425,7 @@ fn an_account_that_gets_a_refused_model_later_serves_the_chat_again() {
 /// once it serves the model it counts as before.
 #[test]
 fn an_old_refusal_comes_last_and_ends_once_the_account_serves_the_model() {
-    for resume in RESUMES
-        .iter()
-        .filter(|resume| resume.name.ends_with("json"))
-    {
+    for resume in RESUMES.iter().filter(|resume| resume.is_read()) {
         let chat = Chat::refused_on_a(resume, "refused-old");
         chat.is_refused_on_a();
         chat.an_hour_later();
@@ -391,7 +433,7 @@ fn an_old_refusal_comes_last_and_ends_once_the_account_serves_the_model() {
         let ran = chat.resume_on(Some(resume.refused()));
         assert_eq!(ran.got_by, ["acctB"], "{}: {}", resume.name, ran.said);
 
-        let later = harness_switch::clock::now() + 9_000;
+        let later = clock::now() + 9_000;
         chat.sandbox
             .seed("acctB", &[("seven_day", 1.0, later)], None);
         chat.a_refuses(false);
@@ -406,10 +448,7 @@ fn an_old_refusal_comes_last_and_ends_once_the_account_serves_the_model() {
 /// Nobody has the model, so the chat stays and its CLI says so.
 #[test]
 fn a_model_that_every_account_refuses_leaves_the_chat_at_home() {
-    for resume in RESUMES
-        .iter()
-        .filter(|resume| resume.name.ends_with("json"))
-    {
+    for resume in RESUMES.iter().filter(|resume| resume.is_read()) {
         let chat = Chat::refused_on_a(resume, "refused-all");
         let b = chat.sandbox.fake_dir.join("acctB.refuses");
         fs::write(b, resume.refused()).expect("refuses");
@@ -426,7 +465,7 @@ fn a_model_that_every_account_refuses_leaves_the_chat_at_home() {
 /// The list is from before the plan changed, and the CLI cannot list the models now.
 #[test]
 fn a_refusal_counts_for_more_than_an_older_list() {
-    for resume in RESUMES.iter().filter(|resume| !resume.api_key) {
+    for resume in RESUMES.iter().filter(|resume| resume.list != List::ApiKey) {
         let (_, large) = resume.lists();
         let chat = Chat::refused_on_a(resume, "refused-older-list");
         set_models(&chat.sandbox, "acctA", large);
@@ -442,22 +481,79 @@ fn a_refusal_counts_for_more_than_an_older_list() {
     }
 }
 
-/// Codex keeps a turn from before the last start, which can have failed before it began one.
+/// The list that names the model can be a new one. Then the account refused what its CLI goes on to list.
+#[test]
+fn a_renewed_list_does_not_hide_a_refusal() {
+    for resume in RESUMES
+        .iter()
+        .filter(|resume| !resume.is_agy() && resume.list != List::ApiKey)
+    {
+        for named in [Some(resume.refused()), None] {
+            let chat = Chat::refused_on_a(resume, "refused-renewed");
+            chat.is_refused_on_a();
+            set_models(&chat.sandbox, "acctA", CODEX_LARGE);
+            chat.sandbox.set_behavior("acctB", "failing");
+            for _ in 0..3 {
+                chat.lists_are_due();
+                let ran = chat.resume_on(named);
+                assert_eq!(ran.got_by, ["acctB"], "{}: {}", resume.name, ran.said);
+                assert_eq!(chat.home(), "acctA", "{}", resume.name);
+            }
+            chat.sandbox.set_behavior("acctB", "ok");
+            chat.lists_are_due();
+            chat.is_served_by("acctB", named);
+            assert_eq!(chat.home(), "acctB", "{}", resume.name);
+        }
+    }
+}
+
+/// Codex takes a moment to say how a turn ended, so it is asked only when the chat could go elsewhere for it.
+#[test]
+fn codex_is_not_asked_for_a_turn_when_the_chat_has_nowhere_else_to_go() {
+    for resume in RESUMES
+        .iter()
+        .filter(|resume| !resume.is_agy() && !resume.is_read())
+    {
+        let chat = Chat::refused_on_a(resume, "refused-asks");
+        chat.a_refuses(false);
+        let serves = |asked: usize, why: &str| {
+            for _ in 0..2 {
+                chat.is_served_by("acctA", Some(resume.refused()));
+            }
+            assert_eq!(chat.asked_a(), asked, "{} {why}", resume.name);
+        };
+        serves(1, "acctB may have the model");
+        set_models(&chat.sandbox, "acctB", CODEX_SMALL);
+        chat.lists_are_due();
+        run(&chat.sandbox, &["status", "codex"]);
+        serves(1, "acctB lacks the model");
+        set_models(&chat.sandbox, "acctB", CODEX_LARGE);
+        chat.lists_are_due();
+        run(&chat.sandbox, &["account", "disable", "codex", "acctB"]);
+        serves(1, "acctB is disabled");
+    }
+}
+
+/// Codex keeps the turn from before the last start, which can have failed before it began one. That turn can be a moment old
+/// and another account's.
 #[test]
 fn an_earlier_refused_turn_says_nothing_of_the_last_start() {
     for resume in RESUMES
         .iter()
-        .filter(|resume| resume.name.ends_with("-text") && !resume.is_agy())
+        .filter(|resume| !resume.is_agy() && !resume.is_read())
     {
         let chat = Chat::refused_on_a(resume, "refused-earlier");
         chat.is_refused_on_a();
-        let turn = chat.sandbox.fake_dir.join(format!("{CONVERSATION}.turn"));
-        let kept = fs::read_to_string(&turn).expect("a turn");
-        let mut kept: serde_json::Value = serde_json::from_str(&kept).expect("json");
-        kept["startedAt"] = (kept["startedAt"].as_i64().expect("a time") - 60).into();
-        fs::write(&turn, kept.to_string()).expect("write");
-        chat.a_refuses(false);
-        chat.is_served_by("acctA", Some(resume.refused()));
+        chat.sandbox.set_behavior("acctB", "failing");
+        for _ in 0..2 {
+            let ran = chat.resume_on(Some(resume.refused()));
+            assert_eq!(ran.got_by, ["acctB"], "{}: {}", resume.name, ran.said);
+        }
+        let b = chat.sandbox.store().load(&AccountId::new("acctB"));
+        let refused = b.models.refused_at(resume.refused());
+        assert_eq!(refused, None, "{}", resume.name);
+        chat.sandbox.set_behavior("acctB", "ok");
+        chat.is_served_by("acctB", Some(resume.refused()));
     }
 }
 
@@ -485,6 +581,7 @@ fn a_refused_model_of_an_app_server_turn_counts_for_the_next_start() {
 #[test]
 fn a_refusal_that_nobody_read_away_from_home_counts_for_the_account_that_refused() {
     let resume = &RESUMES[3];
+    assert_eq!(resume.name, "codex-key-text");
     let plans = [("acctA", None), ("acctB", None), ("acctC", None)];
     let sandbox = sandbox("refused-away", resume.cli, &plans);
     lives_on_a(&sandbox);

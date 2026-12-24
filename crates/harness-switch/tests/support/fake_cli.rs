@@ -63,7 +63,7 @@
 //! every turn of Codex fails with. `listless` is `agy` while its own model list fails: it refuses every model then.
 //! What both print for a refused model was captured from codex 0.180.0 and agy 1.6.3 with a server of our own. As Codex
 //! does, the stand-in keeps each session's last turn, in `$FAKE_DIR/<session>.turn`, and resumes a session on the model of
-//! that turn unless its arguments name another.
+//! that turn unless its arguments name another. Each time it is asked for that turn it notes so in `<name>.asked`.
 //! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
 //! `FAKE_LOGIN_OPEN` keeps `auth login` and `login` open until `$FAKE_DIR/login-done` exists. While `$FAKE_DIR/<name>.hold`
 //! exists, `auth status` and `account/read` hold back the answer they have. They keep a lock on `<name>.working`, write
@@ -529,10 +529,13 @@ impl CodexTurn {
     }
 
     fn keep(&self, dir: &Path, failure: Option<&str>) {
-        let now = std::time::SystemTime::now()
+        let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
+            .map_or(0, |since| since.as_millis());
+        let now = millis / 1000;
+        let id = format!("{millis:012x}");
         let turn = serde_json::json!({
+            "id": format!("{}-{}-7000-8000-000000000001", &id[..8], &id[8..]),
             "status": if failure.is_some() { "failed" } else { "completed" },
             "error": failure.map(|message| serde_json::json!({"message": message, "codexErrorInfo": "other"})),
             "startedAt": now, "completedAt": now, "model": self.model,
