@@ -642,6 +642,35 @@ fn a_waiting_wrapper_does_not_pass_ctrl_c_on_to_the_cli() {
     assert_eq!(left, 0);
 }
 
+/// The system would otherwise free the CLI's pid, which signals still go to, as the CLI ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_waiting_wrapper_keeps_its_ended_cli_when_the_caller_ignores_sigchld() {
+    use crate::sandbox::Host;
+    let sandbox = Sandbox::new("waiting-sigchld");
+    sandbox.write_config(&["acctA"]);
+    let file = sandbox.root.join("bot-settings.json");
+    std::fs::write(&file, "{}").expect("file");
+    let command = || {
+        let ignoring = ["/usr/bin/env", "--ignore-signal=CHLD"];
+        let mut command = sandbox.wrapper(&ignoring.map(Into::into));
+        command
+            .args(["claude", "-p", "hi", "--settings"])
+            .arg(&file);
+        command
+    };
+    let ended = command().env("FAKE_EXIT", "3").output().expect("run");
+    assert_eq!(ended.status.code(), Some(3));
+
+    let mut working = command();
+    working.env("FAKE_COUNT_SIGINT", "1");
+    let mut host = Host::start(working);
+    host.read_until("the CLI at work", |line| line == "ready");
+    host.terminate_wrapper();
+    let (_, status) = host.wait();
+    assert_eq!(status.code(), Some(128 + 15));
+}
+
 #[test]
 fn only_an_old_private_copy_no_run_holds_is_swept() {
     let (sandbox, callers) = routed_caller("settings-sweep");

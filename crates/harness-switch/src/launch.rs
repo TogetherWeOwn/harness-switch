@@ -374,17 +374,13 @@ fn passthrough(adapter: &Adapter, setup: &CliSetup, account: &Account, args: &[O
 }
 
 fn run_and_wait(command: &mut Command, setup: &CliSetup) -> i32 {
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            eprintln!(
-                "harness-switch: cannot start {}: {error}",
-                setup.binary.display()
-            );
-            return 127;
-        }
-    };
-    crate::proc::wait_in_foreground(&mut child)
+    crate::proc::run_in_foreground(command).unwrap_or_else(|error| {
+        eprintln!(
+            "harness-switch: cannot start {}: {error}",
+            setup.binary.display()
+        );
+        127
+    })
 }
 
 /// Unix replaces this process, so bytes, signals and exit code are the CLI's own.

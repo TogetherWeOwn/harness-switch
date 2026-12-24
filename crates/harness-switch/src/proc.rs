@@ -1,6 +1,6 @@
 //! The parts of child-process handling that differ between Unix and Windows.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -185,10 +185,10 @@ pub fn ends_with_us(check: Command) -> Command {
     check
 }
 
-/// Waits for a child that shares our terminal and returns its exit code. Ctrl-C already reaches the whole
-/// foreground group, so it only keeps this process alive; a termination signal is passed on.
-pub fn wait_in_foreground(child: &mut Child) -> i32 {
-    imp::wait_in_foreground(child)
+/// Runs a child that shares our terminal and returns its exit code, or the error of a start that failed. Ctrl-C already
+/// reaches the whole foreground group, so it only keeps this process alive; a termination signal is passed on.
+pub fn run_in_foreground(command: &mut Command) -> io::Result<i32> {
+    imp::run_in_foreground(command)
 }
 
 #[cfg(unix)]
@@ -343,16 +343,18 @@ mod imp {
         }
     }
 
-    pub fn wait_in_foreground(child: &mut Child) -> i32 {
+    pub fn run_in_foreground(command: &mut Command) -> io::Result<i32> {
+        keep_ended_children()?;
+        let mut child = command.spawn()?;
         let swallowed = Arc::new(AtomicBool::new(false));
         for signal in [Signal::SIGINT, Signal::SIGQUIT] {
             let _ = signal_hook::flag::register(signal as i32, Arc::clone(&swallowed));
         }
         let target = Arc::new(Target::default());
-        target.set(child);
+        target.set(&child);
         forward(Arc::clone(&target), &[Signal::SIGTERM, Signal::SIGHUP]);
-        target.wait_until_ended(child);
-        child.wait().map_or(1, exit_code)
+        target.wait_until_ended(&mut child);
+        Ok(child.wait().map_or(1, exit_code))
     }
 
     /// Reads the CLI's pid, then a line that says the CLI has ended. Its input ends without that line when this process is
@@ -739,9 +741,10 @@ mod imp {
     }
 
     /// Ctrl-C and Ctrl-Break reach every process on the console; the handler keeps this one alive for the child.
-    pub fn wait_in_foreground(child: &mut Child) -> i32 {
+    pub fn run_in_foreground(command: &mut Command) -> io::Result<i32> {
+        let mut child = command.spawn()?;
         let _ = ctrlc::set_handler(|| {});
-        child.wait().map_or(1, exit_code)
+        Ok(child.wait().map_or(1, exit_code))
     }
 }
 
