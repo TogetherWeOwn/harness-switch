@@ -639,9 +639,8 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                         usage_answer(name, dir, &next).unwrap_or_else(|| receipt.to_string());
                     let mut lines = vec![REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT];
                     lines.insert(if behavior == "confirming" { 0 } else { 3 }, &receipt);
-                    for line in lines {
-                        emit(line);
-                    }
+                    let lines: Vec<_> = lines.into_iter().map(str::trim_end).collect();
+                    emit(&lines.join("\n"));
                 }
                 #[cfg(unix)]
                 "stopping" => {
