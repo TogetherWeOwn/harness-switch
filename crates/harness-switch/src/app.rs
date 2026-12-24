@@ -211,18 +211,11 @@ fn restore(cli: &str, name: &str) -> Result<i32, i32> {
 
 pub fn run(argv: &[OsString]) -> i32 {
     #[cfg(unix)]
-    if let [_, first, line, cli @ ..] = argv
+    if let [_, first, with, cli @ ..] = argv
         && first == crate::proc::BECOME
-        && let Some(line) = line.to_str().and_then(|line| line.parse().ok())
+        && let Some(with) = with.to_str().and_then(|with| with.parse().ok())
     {
-        return crate::proc::become_cli(line, cli);
-    }
-    #[cfg(target_os = "linux")]
-    if let [_, first, parent, check @ ..] = argv
-        && first == crate::proc::BECOME_CHECK
-        && let Some(parent) = parent.to_str().and_then(|parent| parent.parse().ok())
-    {
-        return crate::proc::become_check(parent, check);
+        return crate::proc::become_cli(with, cli);
     }
     match cli::parse(argv) {
         Ok(command) => dispatch(command).unwrap_or_else(|code| code),
