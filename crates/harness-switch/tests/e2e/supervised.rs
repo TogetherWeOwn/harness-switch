@@ -335,6 +335,36 @@ fn a_temporary_429_in_the_test_of_an_unpaid_account_leaves_its_mark_and_wait() {
     assert_eq!(unpaid.wait, 7_200);
 }
 
+/// The events are those of Claude Code 2.1.356 for a 429 and for an answer, both without usage headers, and for an answer
+/// with them.
+#[test]
+fn after_a_temporary_429_only_a_print_run_that_reports_usage_brings_an_unpaid_account_back() {
+    let sandbox = after_the_wait("billing-print");
+    let event = |info: &str| format!(r#"{{"type":"rate_limit_event","rate_limit_info":{info}}}"#);
+    let result = |text: &str| format!(r#"{{"type":"result","is_error":false,"result":"{text}"}}"#);
+    let marked = sandbox.usage_of("acctA").unpaid;
+    assert!(marked.is_some());
+    for (text, info) in [
+        ("busy", r#"{"status":"rejected","isUsingOverage":false}"#),
+        ("no usage", r#"{"status":"allowed","isUsingOverage":false}"#),
+    ] {
+        sandbox.set_script("acctA", &[event(info), result(text)]);
+        assert_eq!(result_text(&print_run(&sandbox).0), text);
+        assert_eq!(sandbox.usage_of("acctA").unpaid, marked, "{text}");
+        assert_eq!(result_text(&ask(open(&sandbox))), "ok from acctB", "{text}");
+        end_wait(&sandbox);
+    }
+
+    let window = format!(
+        r#"{{"status":"allowed","resetsAt":{FAR},"rateLimitType":"five_hour","isUsingOverage":false,"unifiedWindows":{{"five_hour":{{"utilization":0.1,"resetsAt":{FAR},"status":"allowed"}}}}}}"#
+    );
+    sandbox.set_script("acctA", &[event(&window), result("paid")]);
+    assert_eq!(result_text(&print_run(&sandbox).0), "paid");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!((usage.unpaid, usage.blocked_until), (None, None));
+    assert_eq!(result_text(&ask(open(&sandbox))), "paid");
+}
+
 /// Claude Code can answer from what another account cached, so an answer proves neither a sign-in nor a payment.
 #[test]
 fn a_usage_answer_brings_back_neither_a_signed_out_nor_an_unpaid_account() {
