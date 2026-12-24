@@ -3,7 +3,8 @@
 //! line shows the pool across accounts; every other byte is the CLI's own. The session it names is bound to the
 //! account, again when the run ends, so the next start of that session comes back to it.
 //! Stderr, signals and the exit code are the CLI's own. So is stdin, unless the host's prompts come there:
-//! then its bytes are copied unchanged, and the first prompt makes the start count.
+//! then its bytes are copied unchanged, and the first prompt makes the start count. So does a turn that the CLI starts by
+//! itself, as Codex does for a goal.
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
@@ -236,6 +237,10 @@ pub fn run(
         }
         silent = false;
         let signal = (adapter.classify)(&line);
+        if signal == Signal::TurnStart {
+            let mut start = start.lock().unwrap_or_else(PoisonError::into_inner);
+            start.prompted(clock::now());
+        }
         if let Signal::SessionId(named) = &signal {
             sessions.bind_or_warn(named, &account.id);
             session = Some(named.clone());

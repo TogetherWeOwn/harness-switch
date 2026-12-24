@@ -57,6 +57,8 @@ use std::process::{Command, Stdio};
 const REJECTED: &str = include_str!("../fixtures/rate_limit_rejected.json");
 const ASSISTANT_LIMIT: &str = include_str!("../fixtures/assistant_limit.json");
 const RESULT_LIMIT: &str = include_str!("../fixtures/result_limit.json");
+const CODEX_TURN_STARTED: &str = r#"{"method":"turn/started","params":{"threadId":"t","turn":{"id":"u","items":[],"status":"inProgress"}}}"#;
+const CODEX_TURN_COMPLETED: &str = r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"completed"}}}"#;
 const CODEX_UPDATED: &str = include_str!("../fixtures/codex_rate_limits_updated.json");
 const CODEX_REACHED: &str = include_str!("../fixtures/codex_rate_limits_reached.json");
 const CODEX_ERROR_LIMIT: &str = include_str!("../fixtures/codex_error_usage_limit.json");
@@ -310,7 +312,26 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                 dir,
                 &serde_json::json!({"id": request["id"], "result": {"rateLimits": {}}}).to_string(),
             ),
+            Some("thread/goal/get") => put_line(
+                name,
+                dir,
+                &serde_json::json!({"id": request["id"], "result": {"goal": null}}).to_string(),
+            ),
+            Some("thread/goal/set") => {
+                let status = request["params"]["status"].as_str().unwrap_or("active");
+                let goal = serde_json::json!({"threadId": "t", "objective": "o", "status": status});
+                let answer = serde_json::json!({"id": request["id"], "result": {"goal": goal}});
+                put_line(name, dir, &answer.to_string());
+                if status == "active" {
+                    // Codex goes on with a goal in another turn until it is reached.
+                    for _ in 0..2 {
+                        put_line(name, dir, CODEX_TURN_STARTED);
+                        put_line(name, dir, CODEX_TURN_COMPLETED);
+                    }
+                }
+            }
             Some("turn/start") => {
+                put_line(name, dir, CODEX_TURN_STARTED);
                 let failure = match behavior.as_str() {
                     "signed-out" | "keyless" => Some((
                         CODEX_NO_CREDENTIAL,
@@ -341,11 +362,7 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                         ),
                     );
                 }
-                put_line(
-                    name,
-                    dir,
-                    r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"completed"}}}"#,
-                );
+                put_line(name, dir, CODEX_TURN_COMPLETED);
             }
             _ => {}
         }
