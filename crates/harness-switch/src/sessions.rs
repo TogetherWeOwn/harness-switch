@@ -196,7 +196,8 @@ impl Sessions {
         counts
     }
 
-    fn pending_until(&self, now: i64) -> BTreeMap<AccountId, i64> {
+    /// Per account: until when a start there without a prompt counts.
+    pub fn pending_until(&self, now: i64) -> BTreeMap<AccountId, i64> {
         let mut latest = BTreeMap::new();
         for start in self.pending(now) {
             let until = latest.entry(start.account).or_insert(0);

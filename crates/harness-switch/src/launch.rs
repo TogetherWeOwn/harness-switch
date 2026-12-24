@@ -9,8 +9,8 @@ use std::time::Duration;
 use crate::adapter::{self, Adapter, Switching};
 use crate::clock;
 use crate::config::{Account, CliSetup};
-use crate::rank::{self, Candidate, Closed};
-use crate::sessions::{Home, Picking, Primes, Sessions, Start};
+use crate::rank::{self, Candidate, Closed, NextReason};
+use crate::sessions::{Home, Picking, Sessions, Start};
 use crate::store::Store;
 use crate::usage::{AccountId, Usage};
 use crate::{accounts, observe, private, proc, refresh, supervise};
@@ -21,11 +21,15 @@ const SETTLED: Duration = Duration::from_secs(60);
 
 /// The usage a pick goes by. A start that has yet to get a prompt may still test an unpaid account, so that one stays blocked
 /// for the others until then.
-pub fn usages(setup: &CliSetup, store: &Store, picking: &Picking<'_>) -> Vec<(AccountId, Usage)> {
+pub fn usages(
+    setup: &CliSetup,
+    store: &Store,
+    pending_until: &BTreeMap<AccountId, i64>,
+) -> Vec<(AccountId, Usage)> {
     let mut usages = store.load_all(&setup.accounts);
     for (id, usage) in &mut usages {
         if usage.unpaid.is_some() {
-            let pending = picking.pending_until.get(id).copied();
+            let pending = pending_until.get(id).copied();
             usage.blocked_until = usage.blocked_until.max(pending);
         }
     }
@@ -100,20 +104,6 @@ fn facts(
     format!("headroom={room} deadline={}", when(due))
 }
 
-pub fn prime_candidate(
-    setup: &CliSetup,
-    cands: &[Candidate<'_>],
-    primes: &Primes,
-    model: Option<&str>,
-    now: i64,
-) -> Option<usize> {
-    if !setup.rules.prime_idle_windows || !primes.slot_free {
-        return None;
-    }
-    let recent: Vec<_> = primes.accounts.keys().cloned().collect();
-    rank::prime(cands, &setup.rules, model, now, &recent)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Priming {
     Off,
@@ -144,9 +134,8 @@ fn choose<'a>(
     now: i64,
 ) -> Option<Picked<'a>> {
     let picking = sessions.pick(now);
-    let usages = usages(setup, store, &picking);
+    let usages = usages(setup, store, &picking.pending_until);
     let cands = candidates(setup, &usages, &picking.recent_starts);
-    let best = rank::pick(&cands, &setup.rules, model, now, &[]).cloned();
     let label = session.unwrap_or("-");
 
     let home = session.map(|session| sessions.home(session));
@@ -161,8 +150,7 @@ fn choose<'a>(
             Some(index) if !rank::can_continue(&usages[index].1, model, now) => "account-spent",
             Some(index) => {
                 let account = &setup.accounts[index];
-                let other = best
-                    .as_ref()
+                let other = rank::pick(&cands, &setup.rules, model, now, &[])
                     .filter(|best| *best != &account.id)
                     .map_or_else(String::new, |best| {
                         format!(
@@ -187,56 +175,64 @@ fn choose<'a>(
         },
     };
 
-    if priming == Priming::On && reason == "new" {
-        let primes = sessions.primes(now);
-        if let Some(index) = prime_candidate(setup, &cands, &primes, model, now) {
-            let account = &setup.accounts[index];
-            store.log(
-                now,
-                &format!(
-                    "prime account={} reason={reason} session={label} short-window=idle instead-of={} {}",
-                    account.id,
-                    best.as_ref().map_or("-", AccountId::as_str),
-                    facts(setup, &usages, &account.id, model, now),
-                ),
-            );
-            return Some(Picked {
-                home,
-                ..Picked::new(&picking, store, account, true, now)
-            });
-        }
-    }
+    // Priming and a preference are for new sessions. An existing one gets here only when its home cannot serve it.
+    let is_new = reason == "new";
+    let primes = (is_new && priming == Priming::On).then(|| sessions.primes(now));
+    let preference = is_new.then(|| store.preference()).flatten();
+    let selection = rank::select(
+        &cands,
+        &setup.rules,
+        model,
+        now,
+        preference.as_ref(),
+        primes.as_ref(),
+    );
+    let mut next = selection.next;
     // With no account free, a start only makes the CLI show its own limit or sign-in message. That is no reason to move a
     // session, so it starts at home. A new one starts on the account that frees up first.
-    let (id, why) = match best {
-        Some(id) => (id, String::new()),
-        None => {
-            store.log(now, "no-account-left");
-            let home = binding
-                .filter(|_| ["account-spent", "account-signed-out"].contains(&reason))
-                .and_then(|home| cands.iter().position(|cand| cand.id == &home.account));
-            let (index, at) = match home {
-                Some(index) => (
-                    index,
-                    rank::free_at(cands[index].usage, model, now).unwrap_or(now),
-                ),
-                None => rank::soonest_free(&cands, model, now)?,
-            };
-            let why = match cands[index].usage.signed_out_at {
-                Some(since) => format!(" signed-out-since={}", clock::rfc3339(since)),
-                None => format!(" free-at={}", clock::rfc3339(at)),
-            };
-            (cands[index].id.clone(), why)
-        }
+    if selection.order.is_empty() {
+        store.log(now, "no-account-left");
+        let at_home = binding
+            .filter(|_| ["account-spent", "account-signed-out"].contains(&reason))
+            .and_then(|home| cands.iter().position(|cand| cand.id == &home.account))
+            .map(|index| (index, NextReason::Fallback));
+        next = at_home.or(next);
+    }
+    let (index, selected_by) = next?;
+    let account = &setup.accounts[index];
+    let id = &account.id;
+    if selected_by == NextReason::Prime {
+        let best = cands[selection.order[0]].id;
+        store.log(
+            now,
+            &format!(
+                "prime account={id} reason={reason} session={label} short-window=idle instead-of={best} {}",
+                facts(setup, &usages, id, model, now),
+            ),
+        );
+        return Some(Picked {
+            home,
+            ..Picked::new(&picking, store, account, true, now)
+        });
+    }
+    let why = match selected_by {
+        NextReason::Preference => " preferred".to_owned(),
+        NextReason::Fallback => match cands[index].usage.signed_out_at {
+            Some(since) => format!(" signed-out-since={}", clock::rfc3339(since)),
+            None => format!(
+                " free-at={}",
+                when(rank::free_at(cands[index].usage, model, now))
+            ),
+        },
+        _ => String::new(),
     };
-    let account = setup.accounts.iter().find(|account| account.id == id)?;
     store.log(
         now,
         &format!(
             "pick account={} reason={reason} strategy={} session={label} {}{why}",
             account.id,
             setup.rules.strategy.name(),
-            facts(setup, &usages, &account.id, model, now),
+            facts(setup, &usages, id, model, now),
         ),
     );
     Some(Picked {
@@ -534,6 +530,28 @@ mod tests {
                 picked.account.id.as_str()
             })
         }
+    }
+
+    #[test]
+    fn a_preference_is_for_new_sessions_and_stops_at_expiry() {
+        let world = world("preference", true);
+        world
+            .sessions
+            .bind(S1, &AccountId::new("busy"), NOW - DAY)
+            .expect("bind");
+        world
+            .store
+            .prefer(&crate::store::Preference {
+                account: AccountId::new("spare"),
+                expires_at: Some(NOW + 1),
+            })
+            .expect("prefer");
+        assert_eq!(world.start(Some(S1), Priming::On, NOW), "busy");
+        assert_eq!(world.start(Some(S2), Priming::On, NOW), "spare");
+        assert_eq!(world.start(None, Priming::On, NOW + 1), "idle");
+        let spent = [("five_hour", 1.0, NOW + 3600)];
+        seen(&world.store, "busy", &spent, NOW);
+        assert_eq!(world.start(Some(S1), Priming::On, NOW), "idle");
     }
 
     fn args(items: &[&str]) -> Vec<OsString> {
