@@ -733,6 +733,7 @@ fn verbose_json(name: &str, dir: &Path, args: &[String]) -> i32 {
         "signed-out" => NO_CREDENTIAL.to_owned(),
         "revoked" => LOGIN_EXPIRED.to_owned(),
         "unauthorized" => UNAUTHORIZED.to_owned(),
+        "limited" => [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].concat(),
         _ => answer(name, &session, &[]),
     });
     let events: Vec<_> = script.lines().collect();

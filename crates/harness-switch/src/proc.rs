@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+/// The exit code for a CLI that cannot be started, as in a shell.
+pub const NOT_STARTED: i32 = 127;
+
 /// Exit code to report for a child that ended: its own code, or 128 plus the signal that killed it.
 pub fn exit_code(status: ExitStatus) -> i32 {
     imp::exit_code(status)
@@ -815,7 +818,7 @@ mod imp {
             "harness-switch: cannot start {}: {error}",
             program.display()
         );
-        127
+        super::NOT_STARTED
     }
 
     pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {

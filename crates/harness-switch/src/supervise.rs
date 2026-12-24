@@ -778,7 +778,7 @@ pub fn run(
                 "harness-switch: cannot start {}: {error}",
                 setup.binary.display()
             );
-            return 127;
+            return proc::NOT_STARTED;
         }
     };
     let mut link = Link::new(Some(spawned.stdin));

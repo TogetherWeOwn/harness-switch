@@ -220,7 +220,7 @@ pub fn run(
                 "harness-switch: cannot start {}: {error}",
                 setup.binary.display()
             );
-            return 127;
+            return proc::NOT_STARTED;
         }
     };
     let Some(stdout) = child.stdout.take() else {
@@ -240,6 +240,7 @@ pub fn run(
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
     let mut served = false;
+    let is_first = home.as_ref().is_some_and(|home| home.known.is_none());
     if let Some(home) = &mut home {
         home.ran_on(&account.id, served);
     }
@@ -303,7 +304,12 @@ pub fn run(
         refresh::account_now(adapter, setup, store, account);
     }
     if let Some(home) = &mut home {
-        home.ran_on(&account.id, served);
+        // The stand-in starts well when the CLI then does not.
+        if is_first && silent && code == proc::NOT_STARTED {
+            home.never_ran();
+        } else {
+            home.ran_on(&account.id, served);
+        }
     }
     // `end_as` may not return, so what this process leaves behind goes first.
     drop(start);

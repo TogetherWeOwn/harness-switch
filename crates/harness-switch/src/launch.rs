@@ -383,7 +383,7 @@ fn passthrough(
 fn cannot_start(setup: &CliSetup, error: &io::Error) -> i32 {
     let binary = setup.binary.display();
     eprintln!("harness-switch: cannot start {binary}: {error}");
-    127
+    proc::NOT_STARTED
 }
 
 /// Runs the CLI as a child and ends as it did, for a start `away` from the session's home or one with a private file to
