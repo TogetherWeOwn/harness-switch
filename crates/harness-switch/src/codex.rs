@@ -42,13 +42,15 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::adapter::{Adapter, Check, HomeVia, IsPrompt, SignIn, Signal};
+use crate::adapter::{
+    self, Adapter, Check, HomeVia, IsPrompt, ModelList, SignIn, Signal, named_model,
+};
 use crate::clock::{self, MONTHS};
 use crate::proc::Output;
 use crate::rank;
 use crate::rewrite::{LazyView, Line, View, field, number_field, string, string_field};
 use crate::sessions::is_session_id;
-use crate::usage::{UsageUpdate, Window};
+use crate::usage::{Quota, UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
     name: "codex",
@@ -65,6 +67,9 @@ pub static ADAPTER: Adapter = Adapter {
     supervise,
     session_id_arg,
     prompts,
+    model_arg,
+    quota: |_| Quota::Main,
+    shows_usage: |_| false,
     classify,
     rewrite,
     switching: None,
@@ -82,15 +87,58 @@ pub static ADAPTER: Adapter = Adapter {
         reports_usage: false,
         sign_in,
     },
+    models: Some(ModelList {
+        args: &["app-server"],
+        stdin: concat!(
+            r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"harness-switch","version":"1"}}}"#,
+            "\n",
+            r#"{"method":"initialized"}"#,
+            "\n",
+            r#"{"id":3,"method":"model/list","params":{"includeHidden":true}}"#,
+            "\n",
+            r#"{"id":2,"method":"account/read","params":{}}"#,
+            "\n",
+        ),
+        listed,
+    }),
 };
 
-fn sign_in(output: &Output) -> Option<SignIn> {
-    let answer = output
+/// The app server's answer to the request `id`, once all of it is there.
+fn answer_to(output: &Output, id: i64) -> Option<Value> {
+    output
         .stdout
         .split_inclusive(|&byte| byte == b'\n')
         .filter(|line| line.ends_with(b"\n"))
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .find(|line| line["id"] == 2 && line["method"].is_null())?;
+        .find(|line| line["id"] == id && line["method"].is_null())
+}
+
+/// When Codex cannot ask its service, as without a network or with an API key, it lists the models it ships with, which say
+/// nothing about the plan (`models-manager/src/manager.rs` at `rust-v0.179.0`). Without a network it cannot read the account
+/// either.
+fn listed(output: &Output) -> Option<BTreeMap<String, String>> {
+    let (account, models) = (answer_to(output, 2)?, answer_to(output, 3)?);
+    let from_plan = account["result"]["account"]["type"] == "chatgpt";
+    let models = models["result"]["data"]
+        .as_array()
+        .filter(|_| from_plan)
+        .into_iter()
+        .flatten();
+    let ids = models.filter_map(|model| model["model"].as_str());
+    Some(ids.map(|id| (id.to_owned(), id.to_owned())).collect())
+}
+
+/// `-m` outranks a `-c model=`.
+fn model_arg(args: &[OsString]) -> Option<String> {
+    let mut settings = toml::Table::new();
+    for setting in option_values(args, "-c", "--config") {
+        set(&mut settings, setting);
+    }
+    adapter::model_arg(args).or_else(|| settings.get("model")?.as_str().and_then(named_model))
+}
+
+fn sign_in(output: &Output) -> Option<SignIn> {
+    let answer = answer_to(output, 2)?;
     let result = &answer["result"];
     Some(
         // A check goes to Codex's own service, so there both mean the same.
@@ -581,11 +629,12 @@ fn sign_in_failure(message: &str) -> Option<Signal> {
     }
 }
 
-const PARSE_MARKERS: [&[u8]; 7] = [
+const PARSE_MARKERS: [&[u8]; 8] = [
     b"rateLimits",
     b"usageLimitExceeded",
     b"usage limit",
     b"thread.started",
+    b"turn/started",
     b"requiresOpenaiAuth",
     REVOKED.as_bytes(),
     NO_CREDENTIAL.as_bytes(),
@@ -600,6 +649,7 @@ fn classify(line: &[u8]) -> Signal {
     };
     match (value["method"].as_str(), value["type"].as_str()) {
         (Some("account/rateLimits/updated"), _) => snapshot_signal(&value["params"]["rateLimits"]),
+        (Some("turn/started"), _) => Signal::TurnStart,
         (Some("error"), _) if value["params"]["willRetry"] != true => {
             app_server_error(&value["params"]["error"])
         }
@@ -1372,6 +1422,20 @@ mod tests {
     }
 
     #[test]
+    fn only_codexs_own_notification_says_that_a_turn_began() {
+        let began = json!({"method": "turn/started", "params": {"threadId": "t", "turn": {}}});
+        assert_eq!(classify(began.to_string().as_bytes()), Signal::TurnStart);
+        for other in [
+            json!({"id": "turn/started", "result": {}}),
+            json!({"method": "item/agentMessage/delta", "params": {"delta": "turn/started"}}),
+            json!({"method": "thread/goal/updated", "params": {"goal": {"objective": "turn/started"}}}),
+        ] {
+            let signal = classify(other.to_string().as_bytes());
+            assert_eq!(signal, Signal::Pass, "{other}");
+        }
+    }
+
+    #[test]
     fn only_a_sign_in_that_is_gone_for_good_signs_the_account_out() {
         const NO_LOGIN: &str = "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: x";
         const TEMPORARY: &str =
@@ -1395,6 +1459,29 @@ mod tests {
                 let passing = line.to_string().replace(message, TEMPORARY);
                 assert_eq!(classify(passing.as_bytes()), Signal::Pass, "{passing}");
             }
+        }
+    }
+
+    #[test]
+    fn a_model_list_counts_only_when_codex_could_read_a_plan() {
+        let list = json!({"id": 3, "result": {"data": [{"id": "a", "model": "gpt-a"}]}});
+        let offline = json!({"error": {"message": "workspace routing discovery failed"}});
+        let account = |kind: &str| json!({"result": {"account": {"type": kind}}});
+        for (account, expected) in [
+            (account("chatgpt"), &["gpt-a"][..]),
+            (account("apiKey"), &[]),
+            (offline, &[]),
+        ] {
+            let mut account = account;
+            account["id"] = 2.into();
+            let mut output = Output {
+                stdout: format!("{list}\n").into_bytes(),
+                ..Output::default()
+            };
+            assert_eq!(listed(&output), None, "the account is not there yet");
+            output.stdout.extend(format!("{account}\n").into_bytes());
+            let models = listed(&output).expect("an answer");
+            assert_eq!(models.into_keys().collect::<Vec<_>>(), expected);
         }
     }
 

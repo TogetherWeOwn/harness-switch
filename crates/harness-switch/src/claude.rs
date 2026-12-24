@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 
 use crate::adapter::{
     Adapter, Cancels, Check, HomeVia, IsPrompt, Opens, Replay, SignIn, Signal, Switching,
-    named_model,
+    model_arg, named_model,
 };
 use crate::clock::{self, MONTHS};
 use crate::plan_usage;
@@ -23,7 +23,7 @@ use crate::rank;
 use crate::rewrite::{
     LazyView, Line, View, entries, field, items, number_field, string, string_field,
 };
-use crate::usage::{OpenWeek, UsageUpdate, Window};
+use crate::usage::{OpenWeek, Quota, UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
     name: "claude",
@@ -49,6 +49,9 @@ pub static ADAPTER: Adapter = Adapter {
     supervise,
     session_id_arg,
     prompts,
+    model_arg,
+    quota: |_| Quota::Main,
+    shows_usage: |_| false,
     classify,
     rewrite,
     switching: Some(Switching {
@@ -79,6 +82,8 @@ pub static ADAPTER: Adapter = Adapter {
         reports_usage: false,
         sign_in,
     },
+    // `initialize` lists every model for an account whose plan has ended too.
+    models: None,
 };
 
 /// `claude auth status` finds no sign-in either once a refresh was refused for good, because Claude Code then clears it.
@@ -257,8 +262,15 @@ fn is_stream_json(args: &[OsString], flag: &str) -> bool {
 
 /// Claude Code ignores both formats outside print mode, where its stdout has to stay the terminal.
 fn supervise(args: &[OsString]) -> bool {
-    is_stream_json(args, "--output-format")
-        && (moves(args) || prints(args, io::stdout().is_terminal()))
+    let printed = || prints(args, io::stdout().is_terminal());
+    is_stream_json(args, "--output-format") && (moves(args) || printed())
+        || is_verbose_json(args) && !moves(args) && printed()
+}
+
+/// Without `--verbose` this format has only the result, which reports no usage.
+fn is_verbose_json(args: &[OsString]) -> bool {
+    flag_value(args, "--output-format") == Some(OsStr::new("json"))
+        && args.iter().any(|arg| arg == "--verbose")
 }
 
 /// Claude Code also prints when its stdout is no terminal. `-c` is the only other short flag that takes no value.
@@ -1255,7 +1267,7 @@ mod tests {
     }
 
     #[test]
-    fn supervises_stream_json_output_and_moves_only_with_stream_json_input() {
+    fn supervises_output_with_usage_and_moves_only_with_stream_json_input() {
         let both = args(&[
             "--output-format",
             "stream-json",
@@ -1270,12 +1282,13 @@ mod tests {
         }
         let no_flag = args(&["hello", "--output-format=stream-json"]);
         assert!(prints(&no_flag, false) && !prints(&no_flag, true));
-        assert!(!supervise(&args(&[
-            "-p",
-            "hello",
-            "--output-format",
-            "json"
-        ])));
+        let mut json = args(&["-p", "hello", "--output-format", "json"]);
+        assert!(!supervise(&json));
+        json.push("--verbose".into());
+        assert!(supervise(&json));
+        // Claude Code refuses this pair, so nothing can move.
+        json.push("--input-format=stream-json".into());
+        assert!(!supervise(&json));
         assert!(!supervise(&args(&["-p", "hello"])));
         assert!(!supervise(&args(&[])));
     }

@@ -9,11 +9,14 @@
 //! clears. No reading or reset clears either. An account whose sign-in is gone has `"signed_out_at":<when it was seen>`,
 //! which a reading, a check that finds it signed in and `harness-switch account add` clear. `"doubted_at"` is when a
 //! session last failed without saying whether the sign-in is gone. It only limits how often that leads to a check.
+//! `"signed_in_at"` is when a finished login or a check last showed a sign-in.
 //! An account whose plan has ended or whose payment is past due has
 //! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports a usage window or a limit's
-//! reset time.
+//! reset time. The windows that limit only Antigravity's Claude and GPT models end in `_3p`, and `"blocked_until_3p"` is
+//! their `blocked_until`. `"models":{"known":{"<id>":"<name>"},"ask_again_at":<unix seconds>}` is what the account's CLI last
+//! listed as its models.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +46,7 @@ const WEEK_MINUTES: i64 = 7 * 24 * 60;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Window {
     pub used: f64,
+    /// 0 while nothing has used the window, because its time starts with the first use.
     pub resets_at: i64,
     /// The window's length, from a CLI that reports it. [`rank::kind`] reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +62,50 @@ impl Window {
             minutes: None,
         }
     }
+
+    pub fn is_unused(&self) -> bool {
+        self.resets_at == 0
+    }
+}
+
+/// The limits a model counts against. `agy` has the same two windows twice: for the Gemini models, which are its default,
+/// and for the Claude and GPT ones, which it calls `3p`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quota {
+    Main,
+    ThirdParty,
+}
+
+const THIRD_PARTY: &str = "_3p";
+
+impl Quota {
+    pub const ALL: [Self; 2] = [Self::Main, Self::ThirdParty];
+
+    /// The name its `window`, such as `seven_day`, is recorded under.
+    pub fn recorded_as(self, window: &str) -> String {
+        match self {
+            Self::Main => window.to_owned(),
+            Self::ThirdParty => format!("{window}{THIRD_PARTY}"),
+        }
+    }
+
+    /// The quota that a `recorded` name belongs to, and the name every quota shares.
+    pub fn of_recorded(recorded: &str) -> (Self, &str) {
+        match recorded.strip_suffix(THIRD_PARTY) {
+            Some(window) => (Self::ThirdParty, window),
+            None => (Self::Main, recorded),
+        }
+    }
+
+    /// Its own among the `recorded` windows, under the names every quota shares.
+    pub(crate) fn windows(self, recorded: &BTreeMap<String, Window>) -> BTreeMap<String, Window> {
+        recorded
+            .iter()
+            .map(|(name, window)| (Self::of_recorded(name), *window))
+            .filter(|((quota, _), _)| *quota == self)
+            .map(|((_, name), window)| (name.to_owned(), window))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -66,6 +114,8 @@ pub struct Usage {
     pub windows: BTreeMap<String, Window>,
     pub blocked_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_until_3p: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub weekly_blocked_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_at: Option<i64>,
@@ -73,13 +123,82 @@ pub struct Usage {
     pub signed_out_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doubted_at: Option<i64>,
+    /// When a finished login or a check last showed that the account has a sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signed_in_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unpaid: Option<Unpaid>,
+    #[serde(skip_serializing_if = "Models::never_asked")]
+    pub models: Models,
     /// 0 when no reading or check has come in since the account was last signed in.
     pub updated_at: i64,
     /// Set by `account disable`, cleared only by `account enable`. No session starts or resumes here meanwhile.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub disabled_by_user: bool,
+    /// Set by [`Usage::of`] alone: the account's plan does not have the models of that quota.
+    #[serde(skip)]
+    pub lacks_model: bool,
+}
+
+/// The models an account's plan has, as its CLI lists them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Models {
+    /// Each id with the name the CLI shows for it. `None` until the CLI has listed some.
+    pub known: Option<BTreeMap<String, String>>,
+    /// 0 makes the next start ask, as after a sign-in.
+    pub ask_again_at: i64,
+}
+
+/// How long a list counts. A new plan or a new model shows up once it is over.
+const LISTED_FOR: i64 = 3600;
+/// When a CLI that could not list any is asked again.
+const LIST_AGAIN_AFTER: i64 = 600;
+
+/// What `agy` puts behind a model's id. Hosts also name the model without it.
+const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+impl Models {
+    fn never_asked(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Asks again at the next start. The known ones count until then.
+    #[must_use]
+    pub fn expired(self) -> Self {
+        Self {
+            ask_again_at: 0,
+            ..self
+        }
+    }
+
+    /// Puts the `listed` ones in place of the known ones, unless the CLI listed none because it could not tell.
+    #[must_use]
+    pub fn replaced(self, listed: BTreeMap<String, String>, now: i64) -> Self {
+        if listed.is_empty() {
+            return Self {
+                ask_again_at: now + LIST_AGAIN_AFTER,
+                ..self
+            };
+        }
+        Self {
+            known: Some(listed),
+            ask_again_at: now + LISTED_FOR,
+        }
+    }
+
+    /// Whether `model` is one of them, by its id, its name or its id without the effort. `None` while none are known.
+    pub fn include(&self, model: &str) -> Option<bool> {
+        let model = model.to_ascii_lowercase();
+        let is_it = |(id, name): (&String, &String)| {
+            let id = id.to_ascii_lowercase();
+            let effort = id.strip_prefix(&model).and_then(|it| it.strip_prefix('-'));
+            id == model
+                || name.eq_ignore_ascii_case(&model)
+                || effort.is_some_and(|effort| EFFORTS.contains(&effort))
+        };
+        Some(self.known.as_ref()?.iter().any(is_it))
+    }
 }
 
 /// The wait of an account whose plan has ended or whose payment is past due. Nothing says when it is paid for, so after the
@@ -131,9 +250,35 @@ impl Usage {
         self
     }
 
+    /// What of this limits a model that counts against `quota`: that quota's windows, under the names every quota shares, and
+    /// its block. An account with limits but none of these has a plan without such models.
+    #[must_use]
+    pub fn of(&self, quota: Quota) -> Self {
+        let windows = quota.windows(&self.windows);
+        Self {
+            lacks_model: windows.is_empty() && !self.windows.is_empty(),
+            windows,
+            blocked_until: match quota {
+                Quota::Main => self.blocked_until,
+                Quota::ThirdParty => self.blocked_until_3p,
+            },
+            blocked_until_3p: None,
+            ..self.clone()
+        }
+    }
+
     /// Disabled by its provider or by the user: nothing starts or resumes here, and it is no part of the pool.
     pub fn disabled(&self) -> bool {
         self.disabled_at.is_some() || self.disabled_by_user
+    }
+
+    /// Nothing has shown yet that the account ever had a sign-in, as after `account add` when its login was not finished.
+    /// Only a CLI that is signed in reports usage or a limit.
+    pub fn never_signed_in(&self) -> bool {
+        self.signed_in_at.is_none()
+            && self.windows.is_empty()
+            && self.blocked_until.is_none()
+            && self.blocked_until_3p.is_none()
     }
 
     /// A session failed without saying whether the sign-in is gone, and no reading or check has come in since.
@@ -310,8 +455,11 @@ pub fn replace(usage: Usage, full: UsageUpdate, confirmed_usable: bool, now: i64
         let over = confirmed_usable && waited_for_a_gone_window(until, &full.windows, now);
         until > now && !over
     });
+    let block_3p = usage.blocked_until_3p.filter(|&until| until > now);
+    let spent_3p = full_until(&Quota::ThirdParty.windows(&full.windows), now);
     Usage {
         blocked_until: full.blocked_until.or(block),
+        blocked_until_3p: spent_3p.or(block_3p),
         windows: full.windows,
         // As in [`apply`].
         signed_out_at: None,
@@ -322,47 +470,74 @@ pub fn replace(usage: Usage, full: UsageUpdate, confirmed_usable: bool, now: i64
 
 const UNKNOWN_RESET_WAIT: i64 = 3600;
 
+/// The latest reset among the windows that are full.
+fn full_until(windows: &BTreeMap<String, Window>, now: i64) -> Option<i64> {
+    windows
+        .values()
+        .filter(|window| window.used >= 1.0 && window.resets_at > now)
+        .map(|window| window.resets_at)
+        .max()
+}
+
 /// When a limit lifts: the reset time the CLI reported, else the latest reset among windows that are full,
 /// else a short wait, so a limit never blocks an account for ever.
 pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now: i64) -> i64 {
     reported
-        .or_else(|| {
-            windows
-                .values()
-                .filter(|window| window.used >= 1.0 && window.resets_at > now)
-                .map(|window| window.resets_at)
-                .max()
-        })
+        .or_else(|| full_until(windows, now))
         .unwrap_or(now + UNKNOWN_RESET_WAIT)
 }
+
+/// The most a window shows while an account can still take the work it limits. Apps stop at 100, also when they round.
+const NOT_FULL: f64 = 0.99;
 
 /// Every account of one CLI that new work can go to, taken together. A disabled, signed-out, cordoned or ended account
 /// neither adds usage nor keeps the pool from being out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pool {
-    /// Per [`rank::kind`] of window: the mean use over the accounts that report it, and its soonest reset still ahead.
+    /// Per [`rank::kind`] of window: the mean use over the accounts that report it, and its soonest reset still ahead. A
+    /// share that an account cannot use counts as used ([`rank::spent_until`]). A window is full only when no account can
+    /// take the work it limits, and then its reset is when the first one can again.
     pub windows: BTreeMap<String, Window>,
     /// When no account can take `model`'s work: when the first one can again, as [`crate::rank::free_at`] says.
     pub all_out_until: Option<i64>,
 }
 
-pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
-    let open: Vec<_> = cands
+/// The usage of the accounts that new work can go to, also while they are out.
+fn open<'a>(cands: &[Candidate<'a>], now: i64) -> Vec<&'a Usage> {
+    cands
         .iter()
         .filter(|cand| rank::takes_new_sessions(cand, now) && cand.usage.signed_out_at.is_none())
         .map(|cand| cand.usage)
-        .collect();
+        .collect()
+}
+
+pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
+    let open = open(cands, now);
+    let out_until = |model: Option<&str>| {
+        open.iter()
+            .map(|usage| rank::free_at(usage, model, now))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|until| until.into_iter().min())
+    };
     let mut seen = BTreeMap::<&str, Vec<Window>>::new();
+    // A CLI's line has only the windows of its own account, so a full pool shows in the shortest one of every account.
+    let mut shortest = BTreeSet::new();
     for usage in &open {
         for (name, window) in &usage.windows {
-            seen.entry(rank::kind(name, window.minutes))
+            let kind = rank::kind(name, window.minutes);
+            let spent = rank::spent_until(usage, kind, now);
+            seen.entry(kind)
                 .or_default()
-                .push(*window);
+                .push(spent.map_or(*window, |until| Window::new(1.0, until)));
+            if rank::is_shortest(usage, kind) {
+                shortest.insert(kind);
+            }
         }
     }
+    let others_out = out_until(Some(rank::OTHER_MODEL)).is_some();
     let windows = seen
         .into_iter()
-        .filter_map(|(name, windows)| {
+        .filter_map(|(kind, windows)| {
             let ahead: Vec<_> = windows.iter().filter(|w| w.resets_at > now).collect();
             let used = ahead.iter().map(|w| w.used).sum::<f64>() / windows.len() as f64;
             let soonest = |used_only: bool| {
@@ -372,19 +547,56 @@ pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
                     .map(|w| w.resets_at)
                     .min()
             };
-            let resets_at = soonest(true).or_else(|| soonest(false))?;
-            Some((name.to_owned(), Window::new(used, resets_at)))
+            // A model's own week shows that only this model has no account left.
+            let shows_full = match rank::family(kind) {
+                Some(_) => !others_out,
+                None => shortest.contains(kind),
+            };
+            let shown = match out_until(Some(rank::limited_model(kind))) {
+                Some(until) if used >= 1.0 || shows_full => Window::new(1.0, until),
+                _ => {
+                    let resets_at = soonest(true).or_else(|| soonest(false))?;
+                    Window::new(used.min(NOT_FULL), resets_at)
+                }
+            };
+            Some((kind.to_owned(), shown))
         })
         .collect();
-    let all_out_until = open
-        .iter()
-        .map(|usage| rank::free_at(usage, model, now))
-        .collect::<Option<Vec<_>>>()
-        .and_then(|until| until.into_iter().min());
     Pool {
         windows,
-        all_out_until,
+        all_out_until: out_until(model),
     }
+}
+
+/// What the accounts of a [`Pool`] have left in one kind of window, added up.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Left {
+    /// 1.0 for each account with an unused window.
+    pub share: f64,
+    /// The accounts that report the window.
+    pub accounts: u32,
+}
+
+/// Per [`rank::kind`] of window. What an account cannot use counts as gone: all it has left in a window shorter than a
+/// full one, and in its shortest window while it is blocked.
+pub fn left(cands: &[Candidate<'_>], now: i64) -> BTreeMap<String, Left> {
+    let mut total = BTreeMap::<String, Left>::new();
+    for usage in open(cands, now) {
+        let blocked = usage.blocked_until.is_some_and(|until| until > now);
+        for (name, window) in &usage.windows {
+            let kind = rank::kind(name, window.minutes);
+            let gone = rank::spent_until(usage, kind, now).is_some()
+                || blocked && rank::is_shortest(usage, kind);
+            let left = total.entry(kind.to_owned()).or_default();
+            left.accounts += 1;
+            left.share += match window.resets_at > now {
+                _ if gone => 0.0,
+                true => 1.0 - window.used.clamp(0.0, 1.0),
+                false => 1.0,
+            };
+        }
+    }
+    total
 }
 
 #[cfg(test)]
@@ -479,8 +691,26 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_has_a_model_under_its_id_its_name_or_its_id_without_the_effort() {
+        let listed = [
+            ("gemini-4-neon-low", "Gemini Neon (Low)"),
+            ("gpt-6-luna", "gpt-6-luna"),
+        ]
+        .map(|(id, name)| (id.to_owned(), name.to_owned()));
+        let models = Models::default().replaced(listed.into(), NOW);
+        for name in ["Gemini-4-Neon-Low", "gemini neon (low)", "gemini-4-neon"] {
+            assert_eq!(models.include(name), Some(true), "{name}");
+        }
+        for name in ["gemini-4-neon-high", "gemini-4", "gpt-6"] {
+            assert_eq!(models.include(name), Some(false), "{name}");
+        }
+        assert_eq!(Models::default().include("gpt-6"), None);
+        let asked_offline = models.clone().replaced(BTreeMap::new(), NOW);
+        assert_eq!(asked_offline.known, models.known);
+    }
+
+    #[test]
     fn a_week_with_another_reset_takes_only_the_model_weeks_that_end_with_the_old_one_along() {
-        const DAY: i64 = 86_400;
         let recorded = || {
             usage_with(
                 &[
@@ -539,7 +769,7 @@ mod tests {
         assert_eq!(expired.blocked_until, None);
     }
 
-    fn pooled(usages: &[Usage]) -> Pool {
+    fn with_cands<T>(usages: &[Usage], of: impl Fn(&[Candidate<'_>]) -> T) -> T {
         let id = id("any");
         let cands: Vec<_> = usages
             .iter()
@@ -552,7 +782,11 @@ mod tests {
                 recent_starts: 0,
             })
             .collect();
-        pool(&cands, None, NOW)
+        of(&cands)
+    }
+
+    fn pooled(usages: &[Usage]) -> Pool {
+        with_cands(usages, |cands| pool(cands, None, NOW))
     }
 
     #[test]
@@ -579,9 +813,213 @@ mod tests {
         assert_eq!(pooled.all_out_until, None);
     }
 
+    const HOUR: i64 = 3_600;
+    const DAY: i64 = 24 * HOUR;
+
+    #[test]
+    fn a_full_week_fills_the_shorter_window_and_the_reset_is_when_an_account_can_work_again() {
+        let week_is_full = usage_with(
+            &[
+                ("five_hour", window(0.0, NOW + HOUR)),
+                ("seven_day", window(1.0, NOW + 2 * DAY)),
+            ],
+            None,
+        );
+        let with_five_hours = |used| {
+            usage_with(
+                &[
+                    ("five_hour", window(used, NOW + 3 * HOUR)),
+                    ("seven_day", window(0.0, NOW + 5 * DAY)),
+                ],
+                None,
+            )
+        };
+        let full = pooled(&[week_is_full.clone(), with_five_hours(1.0)]).windows;
+        assert_eq!(full["five_hour"], window(1.0, NOW + 3 * HOUR));
+        assert_eq!(full["seven_day"], window(0.5, NOW + 2 * DAY));
+        let both_full = |hours, days| {
+            let hours = ("five_hour", window(1.0, NOW + hours * HOUR));
+            let days = ("seven_day", window(1.0, NOW + days * DAY));
+            pooled(&[usage_with(&[hours, days], None), week_is_full.clone()]).windows
+        };
+        for windows in [both_full(1, 1), both_full(30, 1)] {
+            let until = windows["five_hour"].resets_at;
+            assert_eq!(windows["five_hour"].used, 1.0);
+            assert_eq!(windows["seven_day"], window(1.0, until));
+        }
+        let open = pooled(&[week_is_full, with_five_hours(0.4)]).windows;
+        assert_eq!(open["five_hour"], window(0.7, NOW + 3 * HOUR));
+        assert_eq!(open["seven_day"], window(0.5, NOW + 2 * DAY));
+    }
+
+    #[test]
+    fn a_lone_account_keeps_its_own_figures_beside_a_full_window() {
+        let own = [
+            ("five_hour", window(1.0, NOW + HOUR)),
+            ("seven_day", window(0.3, NOW + DAY)),
+            ("seven_day_opus", window(0.1, NOW + DAY)),
+        ];
+        let usage = usage_with(&own, None);
+        assert_eq!(pooled(std::slice::from_ref(&usage)).windows, usage.windows);
+    }
+
+    #[test]
+    fn a_thirty_day_window_stays_out_of_the_weekly_average() {
+        let week = |used| usage_with(&[("seven_day", window(used, NOW + DAY))], None);
+        let free_plan = usage_with(&[("thirty_day", window(0.0, NOW + 20 * DAY))], None);
+        let shown = |usages: &[Usage]| pooled(usages).windows["seven_day"].used;
+        assert_eq!(shown(&[week(0.25), week(0.99)]), 0.62);
+        assert_eq!(shown(&[week(0.25), week(0.99), free_plan.clone()]), 0.62);
+        assert_eq!(shown(&[week(0.76), week(0.45), free_plan]), 0.605);
+    }
+
+    /// Every mix of three accounts in these states, against the ranking that picks the account of a start.
+    #[test]
+    fn a_window_is_full_exactly_when_no_account_can_take_the_work_it_limits() {
+        let states: Vec<Usage> = [
+            (vec![], None),
+            (vec![], Some(6 * HOUR)),
+            (
+                vec![("five_hour", 0.2, HOUR), ("seven_day", 0.3, DAY)],
+                None,
+            ),
+            (
+                vec![("five_hour", 1.0, HOUR), ("seven_day", 0.3, DAY)],
+                None,
+            ),
+            (
+                vec![("five_hour", 0.2, HOUR), ("seven_day", 1.0, DAY)],
+                None,
+            ),
+            (
+                vec![("five_hour", 1.0, HOUR), ("seven_day", 1.0, DAY)],
+                None,
+            ),
+            (vec![("five_hour", 0.2, -1), ("seven_day", 1.0, DAY)], None),
+            (
+                vec![("five_hour", 0.2, HOUR), ("seven_day", 0.97, DAY)],
+                Some(2 * HOUR),
+            ),
+            (vec![("seven_day", 0.996, 2 * DAY)], None),
+            (vec![("seven_day", 1.0, 2 * DAY)], None),
+            (vec![("five_hour", 0.2, -1)], Some(2 * HOUR)),
+            (
+                vec![("five_hour", 1.0, HOUR), ("seven_day_opus", 0.1, DAY)],
+                None,
+            ),
+            (vec![("thirty_day", 0.1, 9 * DAY)], None),
+            (vec![("thirty_day", 1.0, 9 * DAY)], None),
+            (
+                vec![
+                    ("five_hour", 0.2, HOUR),
+                    ("seven_day", 0.3, DAY),
+                    ("seven_day_opus", 1.0, DAY),
+                ],
+                None,
+            ),
+        ]
+        .into_iter()
+        .map(|(windows, blocked)| {
+            let windows: Vec<_> = windows
+                .into_iter()
+                .map(|(name, used, left)| (name, window(used, NOW + left)))
+                .collect();
+            usage_with(&windows, blocked.map(|left| NOW + left))
+        })
+        .collect();
+        let count = states.len();
+        for mix in 0..count.pow(3) {
+            let usages = [0, 1, 2].map(|place| states[mix / count.pow(place) % count].clone());
+            let shown = pooled(&usages).windows;
+            let check = |model: &str, line: &mut dyn Iterator<Item = &String>| {
+                let free: Option<Vec<_>> = usages
+                    .iter()
+                    .map(|usage| rank::free_at(usage, Some(model), NOW))
+                    .collect();
+                let out_until = free.and_then(|free| free.into_iter().min());
+                let resets: Vec<_> = line
+                    .filter_map(|name| shown.get(name))
+                    .filter(|window| (window.used * 100.0).round() >= 100.0)
+                    .map(|window| window.resets_at)
+                    .collect();
+                assert_eq!(
+                    !resets.is_empty(),
+                    out_until.is_some(),
+                    "{model}: {usages:#?}"
+                );
+                assert!(
+                    resets.iter().all(|&at| Some(at) == out_until),
+                    "{usages:#?}"
+                );
+            };
+            // A line has only the windows of the account it came from.
+            for own in usages.iter().filter(|usage| !usage.windows.is_empty()) {
+                let names = own.windows.keys();
+                check(
+                    "sonnet",
+                    &mut names.filter(|name| rank::family(name).is_none()),
+                );
+            }
+            if usages.iter().any(|usage| !usage.windows.is_empty()) {
+                check("opus", &mut shown.keys());
+            }
+        }
+    }
+
+    #[test]
+    fn what_an_account_cannot_use_is_not_left() {
+        let hours = |used, resets_in| ("five_hour", window(used, NOW + resets_in));
+        let week = |used| ("seven_day", window(used, NOW + DAY));
+        for (why, windows, blocked, expected) in [
+            (
+                "both open",
+                [hours(0.25, HOUR), week(0.5)],
+                None,
+                [0.75, 0.5],
+            ),
+            (
+                "the week is full",
+                [hours(0.25, HOUR), week(1.0)],
+                None,
+                [0.0; 2],
+            ),
+            (
+                "the hours are full",
+                [hours(1.0, HOUR), week(0.5)],
+                None,
+                [0.0, 0.5],
+            ),
+            (
+                "the hours are over",
+                [hours(1.0, -1), week(0.5)],
+                None,
+                [1.0, 0.5],
+            ),
+            (
+                "blocked",
+                [hours(0.25, HOUR), week(0.5)],
+                Some(NOW + HOUR),
+                [0.0, 0.5],
+            ),
+        ] {
+            let usage = usage_with(&windows, blocked);
+            let total = with_cands(&[usage, Usage::default()], |cands| left(cands, NOW));
+            let one = |share| Left { share, accounts: 1 };
+            assert_eq!(total["five_hour"], one(expected[0]), "{why}");
+            assert_eq!(total["seven_day"], one(expected[1]), "{why}");
+        }
+        let closed = Usage {
+            signed_out_at: Some(NOW),
+            ..usage_with(&[week(0.0)], None)
+        };
+        assert_eq!(
+            with_cands(&[closed], |cands| left(cands, NOW)),
+            BTreeMap::new()
+        );
+    }
+
     #[test]
     fn a_codex_record_from_before_lengths_were_kept_gets_them() {
-        const DAY: i64 = 86_400;
         let (short, week) = (Some(300), Some(10_080));
         for (why, windows, expected) in [
             ("a week alone", vec![("primary", 6 * DAY)], vec![week]),

@@ -13,6 +13,7 @@
 //! `agy acp` speaks JSON-RPC on stdio. A move there resumes the session on the next account with `session/resume`,
 //! which `agy` 1.5.27 advertises and which restores a session without replaying its history.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -24,11 +25,12 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::adapter::{
-    Adapter, Cancels, Check, HomeVia, IsPrompt, Opens, Replay, SignIn, Signal, Switching,
+    Adapter, Cancels, Check, HomeVia, IsPrompt, ModelList, Opens, Replay, SignIn, Signal,
+    Switching, model_arg,
 };
 use crate::proc::Output;
 use crate::rewrite::{LazyView, Line, entries, field, items, string, string_field};
-use crate::usage::{UsageUpdate, Window};
+use crate::usage::{Quota, UsageUpdate, Window};
 use crate::{clock, proc};
 
 pub static ADAPTER: Adapter = Adapter {
@@ -48,6 +50,9 @@ pub static ADAPTER: Adapter = Adapter {
     supervise,
     session_id_arg,
     prompts,
+    model_arg,
+    quota,
+    shows_usage,
     classify,
     rewrite,
     switching: Some(Switching {
@@ -68,8 +73,7 @@ pub static ADAPTER: Adapter = Adapter {
         dismissed,
         withdrawn,
         reopen,
-        // Its windows are not per model, so the model never changes the ranking.
-        chosen_model: |_, model| model,
+        chosen_model,
         unanswered,
         cancelled,
     }),
@@ -79,7 +83,24 @@ pub static ADAPTER: Adapter = Adapter {
         reports_usage: true,
         sign_in,
     },
+    models: Some(ModelList {
+        args: &["models"],
+        stdin: "",
+        listed,
+    }),
 };
+
+/// One `id<TAB>name` per line. Without a sign-in or a network `agy` prints only an error, and that to stderr.
+fn listed(output: &Output) -> Option<BTreeMap<String, String>> {
+    let text = String::from_utf8_lossy(&output.stdout);
+    let models = text.lines().filter_map(|line| line.split_once('\t'));
+    let trimmed = |text: &str| text.trim().to_owned();
+    Some(
+        models
+            .map(|(id, name)| (trimmed(id), trimmed(name)))
+            .collect(),
+    )
+}
 
 /// The log goes to stderr, because only there does `agy` say why it has no sign-in.
 #[cfg(not(windows))]
@@ -315,10 +336,23 @@ fn supervise(args: &[OsString]) -> bool {
 fn prompts(args: &[OsString]) -> Option<IsPrompt> {
     if is_acp(args) {
         Some(|line| matches!(replay(line), Replay::Prompt { .. }))
-    } else if args.first().is_some_and(|arg| arg == "usage") {
+    } else if shows_usage(args) {
         Some(|_| false)
     } else {
         None
+    }
+}
+
+fn shows_usage(args: &[OsString]) -> bool {
+    args.first().is_some_and(|arg| arg == "usage")
+}
+
+fn quota(model: &str) -> Quota {
+    let model = model.to_ascii_lowercase();
+    if model.starts_with("claude") || model.starts_with("gpt") {
+        Quota::ThirdParty
+    } else {
+        Quota::Main
     }
 }
 
@@ -655,6 +689,23 @@ fn reopen(line: &[u8], session: &str) -> Vec<u8> {
     reopened
 }
 
+/// A session starts on the CLI's own default model, also when it is resumed.
+fn chosen_model(line: &[u8], model: Option<String>) -> Option<String> {
+    let Some(line) = Line::new(line) else {
+        return model;
+    };
+    let message = entries(line.root);
+    let named = |key| string_field(message.get("params")?, key);
+    match message.get("method").and_then(|it| string(it)).as_deref() {
+        Some("session/set_model") => named("modelId"),
+        Some("session/set_config_option") if named("configId").as_deref() == Some("model") => {
+            named("value")
+        }
+        Some("session/new" | "session/load" | "session/resume") => None,
+        _ => model,
+    }
+}
+
 fn unanswered(id: &str, error: &str) -> Vec<u8> {
     let message = Value::from(error);
     let error = format!(r#"{{"code":-32603,"message":{message}}}"#);
@@ -672,20 +723,22 @@ fn cancelled(id: &str, prompt: bool) -> Vec<u8> {
     format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},{outcome}}}\n").into_bytes()
 }
 
-/// The window a Gemini bucket counts toward, which gates `agy`'s default models. Other buckets are not ranked on.
-fn gemini_window(id: Option<&str>, window: Option<&str>) -> Option<&'static str> {
-    if !id.is_some_and(|id| id.starts_with("gemini-")) {
-        return None;
-    }
+/// The name a bucket is recorded under.
+fn bucket_window(id: Option<&str>, window: Option<&str>) -> Option<String> {
+    let quota = match id?.split_once('-')?.0 {
+        "gemini" => Quota::Main,
+        "3p" => Quota::ThirdParty,
+        _ => return None,
+    };
     match window? {
-        "5h" => Some("five_hour"),
-        "weekly" => Some("seven_day"),
+        "5h" => Some(quota.recorded_as("five_hour")),
+        "weekly" => Some(quota.recorded_as("seven_day")),
         _ => None,
     }
 }
 
-/// `agy usage --json` shows the pool in its Gemini buckets. agy's quota message names no reset time, so this is
-/// where the soonest reset shows when every account is out.
+/// `agy usage --json` shows the pool in its buckets. agy's quota message names no reset time, so this is where the soonest
+/// reset shows when every account is out.
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     if !contains(bytes, b"remaining_fraction") {
         return None;
@@ -705,24 +758,29 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
         .flat_map(items)
         .filter(|bucket| field(bucket, "disabled").map(|d| d.get()) != Some("true"))
     {
-        let name = gemini_window(
+        let name = bucket_window(
             string_field(bucket, "id").as_deref(),
             string_field(bucket, "window").as_deref(),
         );
-        let Some(pooled) = name.and_then(|name| view.pool.windows.get(name)) else {
+        let Some(pooled) = name.and_then(|name| view.pool.windows.get(&name)) else {
             continue;
         };
-        line.set_fraction(field(bucket, "remaining_fraction"), 1.0 - pooled.used);
-        line.set_string(
-            field(bucket, "reset_time"),
-            &clock::rfc3339(pooled.resets_at),
-            |old| clock::parse_rfc3339_utc(old) == Some(pooled.resets_at),
-        );
+        let left = field(bucket, "remaining_fraction");
+        let resets_at = clock::rfc3339(pooled.resets_at);
+        line.set_fraction(left, 1.0 - pooled.used);
+        match (field(bucket, "reset_time"), left) {
+            (None, Some(left)) => {
+                line.insert_after(left, format!(r#","reset_time":"{resets_at}""#))
+            }
+            (reset, _) => line.set_string(reset, &resets_at, |old| {
+                clock::parse_rfc3339_utc(old) == Some(pooled.resets_at)
+            }),
+        }
     }
     line.finish()
 }
 
-/// The Gemini buckets, which gate `agy`'s default models, as `five_hour` and `seven_day`.
+/// Every bucket the account has. One that nothing has used yet has no `reset_time`.
 fn usage_signal(groups: &Value) -> Signal {
     let buckets = groups
         .as_array()
@@ -731,36 +789,37 @@ fn usage_signal(groups: &Value) -> Signal {
         .filter_map(|group| group["buckets"].as_array())
         .flatten()
         .filter(|bucket| bucket["disabled"] != true);
-    let mut windows = std::collections::BTreeMap::<String, Window>::new();
+    let mut windows = BTreeMap::<String, Window>::new();
     for bucket in buckets {
-        let Some(name) = gemini_window(bucket["id"].as_str(), bucket["window"].as_str()) else {
-            continue;
+        let name = bucket_window(bucket["id"].as_str(), bucket["window"].as_str());
+        let remaining = bucket["remaining_fraction"].as_f64();
+        let reset = &bucket["reset_time"];
+        let resets_at = match reset.as_str() {
+            Some(reset) => clock::parse_rfc3339_utc(reset),
+            None => (reset.is_null() && remaining == Some(1.0)).then_some(0),
         };
-        let (Some(remaining), Some(resets_at)) = (
-            bucket["remaining_fraction"].as_f64(),
-            bucket["reset_time"]
-                .as_str()
-                .and_then(clock::parse_rfc3339_utc),
-        ) else {
+        let (Some(name), Some(remaining), Some(resets_at)) = (name, remaining, resets_at) else {
             continue;
         };
         let window = Window::new((1.0 - remaining).clamp(0.0, 1.0), resets_at);
-        let fuller = windows.get(name).is_none_or(|seen| window.used > seen.used);
+        let fuller = windows
+            .get(&name)
+            .is_none_or(|seen| window.used > seen.used);
         if fuller {
-            windows.insert(name.to_owned(), window);
+            windows.insert(name, window);
         }
     }
-    let spent = windows.values().any(|window| window.used >= 1.0);
-    let update = UsageUpdate {
-        windows,
-        blocked_until: None,
-    };
-    if update.windows.is_empty() {
-        Signal::Pass
-    } else if spent {
-        Signal::Rejected(update)
-    } else {
-        Signal::Usage(update)
+    if windows.is_empty() {
+        return Signal::Pass;
+    }
+    let mut main = Quota::Main.windows(&windows).into_values();
+    Signal::FullUsage {
+        limited: main.any(|window| window.used >= 1.0),
+        update: UsageUpdate {
+            windows,
+            blocked_until: None,
+        },
+        confirmed_usable: false,
     }
 }
 
@@ -781,45 +840,75 @@ mod tests {
         items.iter().map(OsString::from).collect()
     }
 
-    fn windows(five_hour: f64, seven_day: f64) -> UsageUpdate {
-        UsageUpdate {
-            windows: [
-                ("five_hour".to_owned(), Window::new(five_hour, FAR_RESET)),
-                ("seven_day".to_owned(), Window::new(seven_day, FAR_WEEK)),
-            ]
-            .into(),
-            blocked_until: None,
-        }
-    }
-
-    fn close(signal: Signal, expected: &UsageUpdate) -> bool {
-        let (Signal::Usage(update) | Signal::Rejected(update)) = signal else {
-            return false;
+    /// What a usage answer records, with each window's use in percent, and whether it says that the Gemini limits are out.
+    fn recorded(answer: &str) -> (Vec<(String, f64, i64)>, bool) {
+        let signal = classify(answer.as_bytes());
+        let Signal::FullUsage {
+            update, limited, ..
+        } = signal
+        else {
+            panic!("{signal:?}");
         };
-        update.windows.len() == expected.windows.len()
-            && update.windows.iter().all(|(name, window)| {
-                let want = expected.windows[name];
-                (window.used - want.used).abs() < 1e-9 && window.resets_at == want.resets_at
-            })
+        let percent = |used: f64| (used * 100.0).round();
+        let windows = update.windows.into_iter();
+        let windows = windows.map(|(name, it)| (name, percent(it.used), it.resets_at));
+        (windows.collect(), limited)
     }
 
     #[test]
-    fn usage_json_records_the_gemini_buckets_as_used_fractions() {
-        let signal = classify(USAGE.as_bytes());
-        assert!(matches!(signal, Signal::Usage(_)), "{signal:?}");
-        assert!(close(signal, &windows(0.42, 0.61)));
+    fn usage_json_records_every_bucket_and_only_a_spent_gemini_one_is_a_limit() {
+        let buckets = |five_hour: f64, week_3p: f64| {
+            [
+                ("five_hour".to_owned(), five_hour, FAR_RESET),
+                ("five_hour_3p".to_owned(), 0.0, 0),
+                ("seven_day".to_owned(), 61.0, FAR_WEEK),
+                ("seven_day_3p".to_owned(), week_3p, FAR_WEEK),
+            ]
+            .to_vec()
+        };
+        assert_eq!(recorded(USAGE), (buckets(42.0, 90.0), false));
+        let spent = |left: &str| USAGE.replacen(left, r#""remaining_fraction":0,"#, 1);
+        let gemini = recorded(&spent(r#""remaining_fraction":0.58,"#));
+        assert_eq!(gemini, (buckets(100.0, 90.0), true));
+        let third_party = recorded(&spent(r#""remaining_fraction":0.1,"#));
+        assert_eq!(third_party, (buckets(42.0, 100.0), false));
     }
 
     #[test]
-    fn a_spent_gemini_bucket_is_rejected() {
-        let spent = USAGE.replacen(
-            r#""remaining_fraction":0.58"#,
-            r#""remaining_fraction":0"#,
-            1,
-        );
-        let signal = classify(spent.as_bytes());
-        assert!(matches!(signal, Signal::Rejected(_)), "{signal:?}");
-        assert!(close(signal, &windows(1.0, 0.61)));
+    fn a_bucket_without_a_reset_time_counts_only_while_it_is_unused() {
+        let used = USAGE.replace(r#""remaining_fraction":1}"#, r#""remaining_fraction":0.9}"#);
+        let (windows, _) = recorded(&used);
+        assert!(windows.iter().all(|(name, ..)| name != "five_hour_3p"));
+    }
+
+    #[test]
+    fn an_acp_session_has_the_model_its_host_chose_last() {
+        let line = |method: &str, params: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"sessionId":"s",{params}}}}}"#
+            )
+        };
+        let option = |id: &str, value: &str| {
+            let params = format!(r#""configId":"{id}","value":"{value}""#);
+            line("session/set_config_option", &params)
+        };
+        let before = || Some("before".to_owned());
+        for (line, expected) in [
+            (option("model", "claude-opus-5-5"), Some("claude-opus-5-5")),
+            (option("mode", "plan"), Some("before")),
+            (
+                line("session/set_model", r#""modelId":"gemini-4-neon""#),
+                Some("gemini-4-neon"),
+            ),
+            (line("session/load", r#""cwd":"/w""#), None),
+            (
+                line("session/set_mode", r#""modeId":"plan""#),
+                Some("before"),
+            ),
+        ] {
+            let model = chosen_model(line.as_bytes(), before());
+            assert_eq!(model.as_deref(), expected, "{line}");
+        }
     }
 
     #[test]
@@ -1219,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_json_shows_the_pool_in_its_gemini_buckets_only() {
+    fn usage_json_shows_the_pool_and_keeps_a_bucket_the_pool_has_no_reading_of() {
         let early = FAR_RESET - 5 * 3600;
         let pool = || crate::rewrite::View {
             pool: crate::usage::Pool {

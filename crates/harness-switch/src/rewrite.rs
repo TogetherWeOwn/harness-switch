@@ -82,6 +82,12 @@ impl<'a> Line<'a> {
         self.edits.push((self.span(raw.get()), value));
     }
 
+    /// Puts `text` right behind `raw`.
+    pub fn insert_after(&mut self, raw: &RawValue, text: String) {
+        let end = self.span(raw.get()).end;
+        self.edits.push((end..end, text));
+    }
+
     /// Replaces the first `old` inside the string value `raw` with `new`, leaving the rest of the string as written.
     pub fn replace_within(&mut self, raw: &RawValue, old: &str, new: &str) {
         let token = raw.get();

@@ -139,7 +139,11 @@ fn app_server_limit_blocks_the_account_without_switching_and_the_next_launch_use
     sandbox.set_behavior("acctA", "limited");
     let lines = run_app_server(&sandbox, &[]);
 
-    let expected = String::from_utf8(written_by(&sandbox, "acctA")).expect("utf-8");
+    let printed = String::from_utf8(written_by(&sandbox, "acctA")).expect("utf-8");
+    let full = r#""usedPercent":100"#;
+    assert!(printed.contains(full));
+    // acctB can still take work, although it has no reading.
+    let expected = printed.replace(full, r#""usedPercent":99"#);
     assert_eq!(format!("{}\n", lines.join("\n")), expected);
     assert!(expected.contains("usageLimitExceeded"));
     assert!(sandbox.fake_note("acctB.args").is_empty());
@@ -173,6 +177,53 @@ fn exec_json_output_is_copied_byte_for_byte_and_the_exit_code_is_the_clis() {
     assert!(output.stdout.ends_with(b"tail"));
     assert!(output.stdout.windows(5).any(|window| window == b"\xff not"));
     assert_eq!(sandbox.usage_of("acctA").blocked_until, None);
+}
+
+/// A `codex exec --json` run whose CLI is at work.
+#[cfg(unix)]
+fn exec_at_work(sandbox: &Sandbox) -> Host {
+    sandbox.set_behavior("acctA", "working");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["codex", "exec", "--json", "hi"]);
+    let mut host = Host::start(command);
+    host.read_until("the CLI at work", |line| line == "working");
+    host
+}
+
+#[cfg(unix)]
+#[test]
+fn killing_an_exec_json_run_kills_its_cli() {
+    let sandbox = sandbox("exec-killed");
+    exec_at_work(&sandbox).kill_wrapper();
+    assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
+    assert_eq!(crate::starts::starts(&sandbox), [1, 0]);
+}
+
+/// Its stdin comes through the wrapper, so it ends too. Codex 0.179.0 then ends by itself, but this CLI does not look.
+#[cfg(unix)]
+#[test]
+fn killing_an_app_server_in_a_turn_kills_its_cli() {
+    let sandbox = sandbox("app-server-killed");
+    sandbox.set_behavior("acctA", "working");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["codex", "app-server"]);
+    let mut host = Host::start(command);
+    host.send(INITIALIZE);
+    host.send(TURN_START);
+    host.read_until("the CLI at work", |line| line == "working");
+    host.kill_wrapper();
+    assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
+    assert_eq!(crate::starts::starts(&sandbox), [1, 0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exec_json_run_ends_by_the_signal_that_ended_its_cli() {
+    use std::os::unix::process::ExitStatusExt;
+    let sandbox = sandbox("exec-signal");
+    let host = exec_at_work(&sandbox);
+    host.terminate_wrapper();
+    assert_eq!(host.wait().1.signal(), Some(15));
 }
 
 #[test]
@@ -284,6 +335,7 @@ fn an_exec_session_counts_as_active_until_its_run_ends() {
 #[test]
 fn modes_that_are_not_json_lines_keep_their_stdio_and_record_nothing() {
     let sandbox = sandbox("codex-plain");
+    let before = sandbox.usage_of("acctA");
     sandbox.set_behavior("acctA", "limited");
     let output = sandbox
         .wrapper(&[])
@@ -296,12 +348,7 @@ fn modes_that_are_not_json_lines_keep_their_stdio_and_record_nothing() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("to-stderr"));
     assert_eq!(output.status.code(), Some(7));
     assert!(written_by(&sandbox, "acctA").is_empty());
-    assert!(
-        !sandbox
-            .store()
-            .file(&harness_switch::usage::AccountId::new("acctA"))
-            .exists()
-    );
+    assert_eq!(sandbox.usage_of("acctA"), before);
 }
 
 /// The caller's `~/.codex` with a config file, global instructions and a skills folder, as a user has it.
@@ -663,6 +710,40 @@ fn the_pool_averages_windows_of_one_length_wherever_codex_puts_them() {
     assert_eq!(snapshot["primary"]["usedPercent"], 80);
     assert_eq!(snapshot["primary"]["windowDurationMins"], FIVE_HOURS);
     assert_eq!(snapshot["secondary"]["usedPercent"], 30);
+}
+
+#[test]
+fn the_five_hour_window_is_full_when_the_account_with_room_in_it_has_no_week_left() {
+    let sandbox = sandbox("pool-full");
+    let spent_week = answer((0, FIVE_HOURS, HOUR), Some((100, WEEK, 2 * DAY)));
+    session_on(&sandbox, "acctA", spent_week);
+    let spent_hours = answer((100, FIVE_HOURS, 3 * HOUR), Some((0, WEEK, 5 * DAY)));
+    let seen = session_on(&sandbox, "acctB", spent_hours);
+    let frees_up = sandbox.usage_of("acctB").windows["primary"].resets_at;
+    for snapshot in ["/rateLimits", "/rateLimitsByLimitId/codex"] {
+        let snapshot = seen["result"].pointer(snapshot).expect("snapshot");
+        assert_eq!(snapshot["primary"]["usedPercent"], 100);
+        assert_eq!(snapshot["primary"]["resetsAt"], frees_up);
+        assert_eq!(snapshot["secondary"]["usedPercent"], 50);
+    }
+}
+
+#[test]
+fn a_free_plans_thirty_days_leave_the_paid_weeks_as_they_are() {
+    let sandbox = sandbox("pool-free-plan");
+    sandbox.write_config(&["acctA", "acctB", "free"]);
+    let shown = |used: i64| {
+        let seen = session_on(&sandbox, "acctB", answer((used, WEEK, DAY), None));
+        seen["result"]["rateLimits"]["primary"]["usedPercent"].clone()
+    };
+    session_on(&sandbox, "acctA", answer((25, WEEK, 6 * DAY), None));
+    assert_eq!(shown(99), 62, "without it");
+    session_on(&sandbox, "free", answer((0, THIRTY_DAYS, 20 * DAY), None));
+    assert_eq!(shown(99), 62, "with it");
+    session_on(&sandbox, "acctA", answer((76, WEEK, 6 * DAY), None));
+    assert_eq!(shown(45), 61);
+    session_on(&sandbox, "acctA", answer((100, WEEK, 6 * DAY), None));
+    assert_eq!(shown(100), 99, "the free account can still take work");
 }
 
 const ADDRESS: &str = "http://127.0.0.1:9/v1";

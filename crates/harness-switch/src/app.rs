@@ -8,7 +8,7 @@ use crate::paths::Paths;
 use crate::sessions::Sessions;
 use crate::status::{AccountReport, Report};
 use crate::store::{Preference, Store};
-use crate::usage::AccountId;
+use crate::usage::{AccountId, Quota};
 use crate::{accounts, clock, help, launch, refresh, status};
 
 fn fail(message: impl std::fmt::Display, code: i32) -> i32 {
@@ -163,7 +163,7 @@ fn set_disabled(cli: &str, name: &str, disabled: bool) -> Result<i32, i32> {
                 usage.disabled_at.is_some()
             )
         );
-        let usages = store.load_all(&setup.accounts);
+        let usages = store.load_all(&setup.accounts, Quota::Main);
         let cands = launch::candidates(&setup, &usages, &Default::default());
         if !cands
             .iter()
@@ -216,6 +216,13 @@ pub fn run(argv: &[OsString]) -> i32 {
         && let Some(line) = line.to_str().and_then(|line| line.parse().ok())
     {
         return crate::proc::become_cli(line, cli);
+    }
+    #[cfg(target_os = "linux")]
+    if let [_, first, parent, check @ ..] = argv
+        && first == crate::proc::BECOME_CHECK
+        && let Some(parent) = parent.to_str().and_then(|parent| parent.parse().ok())
+    {
+        return crate::proc::become_check(parent, check);
     }
     match cli::parse(argv) {
         Ok(command) => dispatch(command).unwrap_or_else(|code| code),
@@ -303,7 +310,8 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let store = Store::new(&paths.state_dir, adapter.name);
             let id = AccountId::new(name.as_str());
             let checked = adapter.check.reports_usage;
-            if checked || store.load(&id).signed_out_at.is_some() {
+            let usage = store.load(&id);
+            if checked || usage.signed_out_at.is_some() || usage.never_signed_in() {
                 // `agy` left with Ctrl-C may still have signed in, so the next start checks after any exit code.
                 let recorded = match code {
                     0 => store.sign_in(&id, clock::now()),

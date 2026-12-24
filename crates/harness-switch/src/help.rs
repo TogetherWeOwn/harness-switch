@@ -13,6 +13,8 @@ Usage: harness-switch status [<cli>] [--json]
   --json    the same report as JSON (fields may be added; a renamed or
             removed field raises `version`)
 
+Above the table is what is left in total per window, 100% for each account that
+has a reading and takes new sessions. What an account cannot use counts as gone.
 If a preference is set, status shows its expiry and why a start may skip it.
 The table lists, per account: its rank for a new session (- when it takes
 none: blocked, provider-disabled, signed out, full, disabled, cordoned or
@@ -20,13 +22,15 @@ ended), headroom on its tightest window (or blocked, signed out, disabled or
 provider-disabled), deadline (weekly reset or ends_at), sessions bound to it,
 options (disabled, priority, cordoned, ends), and the short window's state
 (running, idle or unknown). Below it is the command that signs in each account
-whose sign-in is gone. Starts use the other accounts until then.
+whose sign-in is gone. Starts use the other accounts until then. A line there
+also names each Codex or Antigravity account whose plan lacks models that
+another account has, and so why starts pass it over.
 `disabled` is your `account disable`; `provider-disabled` is the provider's.
 Usage is known only for accounts that ran through harness-switch with
-machine-readable output (Claude Code stream-json; Codex `exec --json` or
-`app-server`). For Antigravity, harness-switch runs `agy usage --json` on
-each account whose reading is over 10 minutes old, before a start and for
-status.
+machine-readable output (Claude Code stream-json or `-p` with json and
+--verbose; Codex `exec --json` or `app-server`). For Antigravity,
+harness-switch runs `agy usage --json` on each account whose reading is over
+10 minutes old, before a start and for status.
 
 Examples:
   harness-switch status
@@ -340,7 +344,8 @@ Config file (TOML; every key is optional):
                                which sends no prompt, is no start
   prime_idle_windows = true    send a new session to an account whose
                                5-hour window is idle, so it starts counting
-                               (Claude Code stream-json sessions only)
+                               (Claude Code only: stream-json sessions, and
+                               -p with json and --verbose)
 
   [claude.accounts.work]       options for one account, by name
   priority = 0                 lower is preferred

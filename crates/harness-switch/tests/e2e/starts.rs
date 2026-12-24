@@ -126,7 +126,7 @@ fn configure(sandbox: &Sandbox, options: &str) {
 }
 
 /// The recent starts on acctA and acctB.
-fn starts(sandbox: &Sandbox) -> [u32; 2] {
+pub(crate) fn starts(sandbox: &Sandbox) -> [u32; 2] {
     let census = Sessions::new(&sandbox.state, sandbox.cli).census(clock::now(), 3_600);
     ["acctA", "acctB"].map(|name| {
         let id = harness_switch::usage::AccountId::new(name);
@@ -204,6 +204,22 @@ fn a_killed_status_check_counts_no_start() {
     }
 }
 
+/// The wrapper then ends by that signal too, and still tidies up first.
+#[cfg(unix)]
+#[test]
+fn a_status_check_that_a_signal_ends_leaves_no_marker() {
+    for cli in driven() {
+        let sandbox = cli.sandbox("signalled", 1);
+        let host = cli.open(&sandbox);
+        let pending = sandbox.state.join(format!("{}-sessions/pending", cli.cli));
+        let markers = || std::fs::read_dir(&pending).expect("markers").count();
+        assert_eq!(markers(), 1, "{}: while it runs", cli.cli);
+        host.terminate_wrapper();
+        host.wait();
+        assert_eq!(markers(), 0, "{}", cli.cli);
+    }
+}
+
 #[test]
 fn a_start_whose_prompt_is_in_its_arguments_counts_at_once() {
     let mut launches: Vec<(&'static str, &[&str])> = vec![
@@ -241,6 +257,43 @@ fn a_codex_review_counts_as_a_prompt() {
     });
     host.finish();
     assert_eq!(starts(&sandbox), [1, 0]);
+}
+
+#[test]
+fn a_codex_goal_that_starts_no_turn_counts_no_start() {
+    let cli = codex();
+    let sandbox = cli.sandbox("goal-paused", 1);
+    let mut host = cli.open(&sandbox);
+    host.send(r#"{"id":3,"method":"thread/goal/get","params":{"threadId":"t"}}"#);
+    host.send(
+        r#"{"id":4,"method":"thread/goal/set","params":{"threadId":"t","objective":"o","status":"paused"}}"#,
+    );
+    host.read_until("the paused goal", |line| line.contains(r#""id":4"#));
+    host.finish();
+    assert_eq!(starts(&sandbox), [0, 0]);
+}
+
+/// Codex starts the turns of an active goal by itself, without a `turn/start` from the app.
+#[test]
+fn a_codex_goal_that_starts_turns_counts_once() {
+    for prompts_too in [false, true] {
+        let cli = codex();
+        let sandbox = cli.sandbox("goal", 1);
+        let mut chat = cli.open(&sandbox);
+        chat.send(
+            r#"{"id":3,"method":"thread/goal/set","params":{"threadId":"t","objective":"o"}}"#,
+        );
+        for _ in 0..2 {
+            chat.read_until("the end of the goal's turn", |line| line.contains(cli.done));
+        }
+        if prompts_too {
+            cli.prompt(&mut chat);
+        }
+        chat.finish();
+        assert_eq!(starts(&sandbox), [1, 0], "prompts too: {prompts_too}");
+        cli.check_status(&sandbox);
+        assert_eq!(logged(&sandbox, " pick account=acctB "), 1);
+    }
 }
 
 /// Then the host's requests come over the socket or go through another program, so nobody sees a prompt.

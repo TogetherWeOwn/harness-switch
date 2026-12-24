@@ -78,8 +78,14 @@ fn signals(cli: &str, usage: &Usage, now: i64) -> BTreeMap<String, String> {
             }
         }
         "antigravity" => {
-            for (window, suffix) in [("five_hour", "5h"), ("seven_day", "7d")] {
-                let Some(recorded) = live(window) else {
+            for (window, suffix) in [
+                ("five_hour", "5h"),
+                ("seven_day", "7d"),
+                ("five_hour_3p", "3p-5h"),
+                ("seven_day_3p", "3p-7d"),
+            ] {
+                let unused = usage.windows.get(window).filter(|w| w.is_unused());
+                let Some(recorded) = live(window).or(unused) else {
                     continue;
                 };
                 let prefix = format!("Antigravity-Quota-{suffix}");
@@ -87,7 +93,9 @@ fn signals(cli: &str, usage: &Usage, now: i64) -> BTreeMap<String, String> {
                     format!("{prefix}-Remaining-Fraction"),
                     (1.0 - recorded.used.clamp(0.0, 1.0)).to_string(),
                 );
-                signals.insert(format!("{prefix}-Reset"), recorded.resets_at.to_string());
+                if !recorded.is_unused() {
+                    signals.insert(format!("{prefix}-Reset"), recorded.resets_at.to_string());
+                }
             }
         }
         _ => {}
@@ -247,6 +255,22 @@ mod tests {
         assert_eq!(signals["Antigravity-Quota-5h-Remaining-Fraction"], "0.75");
         assert_eq!(signals["Antigravity-Quota-7d-Reset"], "300");
         assert_eq!(signals.len(), 4);
+    }
+
+    #[test]
+    fn antigravitys_claude_and_gpt_limits_become_signals_and_an_unused_one_has_no_reset() {
+        let usage = usage(
+            &[("five_hour_3p", 0.0, 0), ("seven_day_3p", 0.75, 300)],
+            None,
+        );
+        let signals = signals("antigravity", &usage, 100);
+        let expected = [
+            ("Antigravity-Quota-3p-5h-Remaining-Fraction", "1"),
+            ("Antigravity-Quota-3p-7d-Remaining-Fraction", "0.25"),
+            ("Antigravity-Quota-3p-7d-Reset", "300"),
+        ];
+        let expected = expected.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        assert_eq!(signals.into_iter().collect::<Vec<_>>(), expected);
     }
 
     #[test]
