@@ -227,7 +227,8 @@ mod imp {
 
     pub fn wait_unreaped(child: &mut Child) {
         if wait_ended(child.id()).is_err() {
-            // This reaps it. `StandIn` has let go before, so no process outside this one still has the pid.
+            // This reaps it. An observed CLI's `StandIn` has let go before, and no other CLI has one, so only signal
+            // forwarding in this process may still have the pid.
             let _ = child.wait();
         }
     }
