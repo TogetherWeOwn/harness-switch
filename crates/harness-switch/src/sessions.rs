@@ -2,8 +2,8 @@
 //! and it is the only one where some models can read the reasoning of its earlier turns.
 //!
 //! One small JSON file per session in `<state>/<cli>-sessions/<session-id>.json`:
-//! `{"account":"a","bound_at":1796700000,"seen_at":1796700300}`. Only session ids that are UUIDs are stored, so a
-//! file name never holds anything else. Files are replaced by rename, like the usage files. A launch reads only the file of
+//! `{"account":"a","bound_at":1796700000,"seen_at":1796700300,"moves":0}`. Only session ids that are UUIDs are stored, so
+//! a file name never holds anything else. Files are replaced by rename, like the usage files. A launch reads only the file of
 //! its own session, so it takes no longer with thousands of them. A run on another account than the one on file changes
 //! that only once the account has served the session ([`Home`]).
 //!
@@ -52,6 +52,19 @@ pub struct Binding {
     pub bound_at: i64,
     /// The session's latest activity there, such as a usage reading or the end of a turn.
     pub seen_at: i64,
+    /// How often the session changed its account. A session can leave and come back within one second, and then `bound_at`
+    /// is the same. Files of older versions have no count.
+    #[serde(default)]
+    pub moves: u64,
+}
+
+impl Binding {
+    /// Whether the session has stayed on its account from `earlier` to this binding.
+    fn continues(&self, earlier: &Self) -> bool {
+        self.account == earlier.account
+            && self.bound_at == earlier.bound_at
+            && self.moves == earlier.moves
+    }
 }
 
 #[derive(Clone)]
@@ -137,9 +150,10 @@ impl Sessions {
         let Some(target) = self.file(session) else {
             return Ok(());
         };
-        let bound_at = match self.get(session) {
-            Some(old) if &old.account == account => old.bound_at,
-            _ => now,
+        let (bound_at, moves) = match self.get(session) {
+            Some(old) if &old.account == account => (old.bound_at, old.moves),
+            Some(old) => (now, old.moves.wrapping_add(1)),
+            None => (now, 0),
         };
         self.save(
             session,
@@ -148,6 +162,7 @@ impl Sessions {
                 account: account.clone(),
                 bound_at,
                 seen_at: now,
+                moves,
             },
         )
     }
@@ -422,18 +437,21 @@ impl Home {
     }
 
     /// The session runs on `account`, which has `served` it or not. That refreshes the home, makes `account` the home of a
-    /// session without one, and moves the session there once `account` has served it. A session that is on a third account by
-    /// now, because another run took it there, stays there. Only the accounts are compared, so one that went to a third account
-    /// and is back on the home known here moves all the same. A file that cannot be written costs at most a move to another
-    /// account, so the CLI goes on.
+    /// session without one, and moves the session there once `account` has served it. A session that another run has moved
+    /// since stays where it is now, also when it is back on the home known here. A file that cannot be written costs at most
+    /// a move to another account, so the CLI goes on.
     pub fn ran_on(&mut self, account: &AccountId, served: bool) {
         if self.is_not(account) && !served {
             return;
         }
         let _lock = self.sessions.lock_picks();
-        let on_file = self.sessions.get(&self.session).map(|now| now.account);
-        let known = self.known.as_ref().map(|known| &known.account);
-        if on_file.is_some() && on_file.as_ref() != Some(account) && on_file.as_ref() != known {
+        if let Some(now) = self.sessions.get(&self.session)
+            && &now.account != account
+            && !self
+                .known
+                .as_ref()
+                .is_some_and(|known| now.continues(known))
+        {
             return;
         }
         match self.sessions.bind(&self.session, account, clock::now()) {
@@ -558,11 +576,13 @@ mod tests {
             Some(Binding {
                 account: a,
                 bound_at: 10,
-                seen_at: 30
+                seen_at: 30,
+                moves: 0,
             })
         );
         sessions.bind(S1, &b, 40).expect("move");
-        assert_eq!(sessions.get(S1).map(|binding| binding.bound_at), Some(40));
+        let moved = sessions.get(S1).expect("a home");
+        assert_eq!((moved.bound_at, moved.moves), (40, 1));
     }
 
     #[test]
