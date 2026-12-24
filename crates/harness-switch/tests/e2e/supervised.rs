@@ -1976,6 +1976,37 @@ fn killing_a_print_run_kills_its_cli() {
     assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
 }
 
+/// While the watcher can still kill the CLI's pid, no other process may get that pid.
+#[cfg(unix)]
+#[test]
+fn a_print_runs_cli_keeps_its_pid_until_the_watcher_lets_go() {
+    use nix::sys::signal::{Signal, kill};
+    use std::time::Duration;
+    let sandbox = Sandbox::new("print-pid");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "held");
+    let mut host = Host::start(print_command(&sandbox));
+    host.read_until_type("system");
+    let watcher = host.child_pid("sh");
+    let cli = host.child_pid("hs-fake-cli");
+
+    kill(watcher, Signal::SIGSTOP).expect("hold the watcher");
+    std::fs::write(sandbox.fake_dir.join("end"), "").expect("let the CLI end");
+    let state = || host.child_state(cli);
+    let ended = (0..1000).any(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        state().is_none_or(|state| state.starts_with('Z'))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let after = state();
+    kill(watcher, Signal::SIGCONT).expect("let the watcher go on");
+
+    assert!(ended, "the CLI goes on");
+    assert!(after.is_some(), "the pid is free while the watcher has it");
+    let (_, status) = host.wait();
+    assert_eq!(status.code(), Some(0));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_print_run_ends_by_the_signal_that_ended_its_cli() {
