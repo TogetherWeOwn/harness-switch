@@ -47,6 +47,7 @@ pub static ADAPTER: Adapter = Adapter {
     login_args: &["auth", "login"],
     account_free,
     supervise,
+    settings_decide,
     session_id_arg,
     prompts,
     model_arg,
@@ -267,13 +268,18 @@ fn is_stream_json(args: &[OsString], flag: &str) -> bool {
 fn supervise(args: &[OsString]) -> bool {
     let printed = || prints(args, io::stdout().is_terminal());
     is_stream_json(args, "--output-format") && (moves(args) || printed())
-        || is_verbose_json(args) && !moves(args) && printed()
+        || is_json(args) && !moves(args) && printed()
 }
 
-/// Without `--verbose` this format has only the result, which reports no usage.
-fn is_verbose_json(args: &[OsString]) -> bool {
+fn is_json(args: &[OsString]) -> bool {
     flag_value(args, "--output-format") == Some(OsStr::new("json"))
-        && args.iter().any(|arg| arg == "--verbose")
+}
+
+/// With verbose output this format has every event of the run, else only the result, which reports no usage. `--verbose`
+/// turns it on, and so do Claude Code's settings: `verbose` in `.claude.json`, `verbose` or `viewMode` in `settings.json`, and
+/// `--settings`.
+fn settings_decide(args: &[OsString]) -> bool {
+    is_json(args) && !args.iter().any(|arg| arg == "--verbose")
 }
 
 /// Claude Code also prints when its stdout is no terminal. `-c` is the only other short flag that takes no value.
@@ -1346,9 +1352,10 @@ mod tests {
         let no_flag = args(&["hello", "--output-format=stream-json"]);
         assert!(prints(&no_flag, false) && !prints(&no_flag, true));
         let mut json = args(&["-p", "hello", "--output-format", "json"]);
-        assert!(!supervise(&json));
+        assert!(supervise(&json) && settings_decide(&json));
+        assert!(prints(&json, true));
         json.push("--verbose".into());
-        assert!(supervise(&json));
+        assert!(supervise(&json) && !settings_decide(&json));
         // Claude Code refuses this pair, so nothing can move.
         json.push("--input-format=stream-json".into());
         assert!(!supervise(&json));

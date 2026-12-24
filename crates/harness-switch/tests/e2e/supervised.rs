@@ -5,8 +5,8 @@ use harness_switch::usage::{AccountId, Window};
 use serde_json::Value;
 
 use crate::sandbox::{
-    ASSISTANT_LIMIT, Host, INITIALIZE, REJECTED, RESULT_LIMIT, SESSION, Sandbox, line_of, type_of,
-    user_message,
+    ASSISTANT_LIMIT, Host, INITIALIZE, REJECTED, RESULT_LIMIT, Running, SESSION, Sandbox, line_of,
+    type_of, user_message,
 };
 
 fn start(sandbox: &Sandbox) -> Host {
@@ -358,6 +358,11 @@ fn paid() -> [String; 2] {
 
 const STREAM_OUTPUT: &[&str] = &["--output-format", "stream-json", "--verbose"];
 const VERBOSE_JSON: &[&str] = &["--output-format", "json", "--verbose"];
+const JSON: &[&str] = &["--output-format", "json"];
+
+fn turn_verbose_on(sandbox: &Sandbox) {
+    std::fs::write(sandbox.home.join(".claude.json"), r#"{"verbose": true}"#).expect("write");
+}
 
 fn print_as(sandbox: &Sandbox, format: &[&str]) -> std::process::Command {
     let mut command = sandbox.wrapper(&[]);
@@ -366,10 +371,10 @@ fn print_as(sandbox: &Sandbox, format: &[&str]) -> std::process::Command {
     command
 }
 
-/// What the CLI prints for `events`, byte for byte.
+/// What the CLI prints for `events`, byte for byte. `JSON` stands for the format with verbose output from the settings.
 fn printed(events: &[String], format: &[&str]) -> String {
     let init = r#"{"type":"system","subtype":"init","session_id":"""#;
-    match format == VERBOSE_JSON {
+    match format != STREAM_OUTPUT {
         true => format!("[{init}}},{}]\n", events.join(",")),
         false => format!("{init},\"model\":\"fake\"}}\n{}\n", events.join("\n")),
     }
@@ -380,8 +385,12 @@ fn after_a_temporary_429_only_a_print_run_that_reports_usage_brings_an_unpaid_ac
     for (name, format) in [
         ("billing-print-stream", STREAM_OUTPUT),
         ("billing-print-json", VERBOSE_JSON),
+        ("billing-print-settings", JSON),
     ] {
         let sandbox = after_the_wait(name);
+        if format == JSON {
+            turn_verbose_on(&sandbox);
+        }
         let run = |events: &[String]| {
             sandbox.set_script("acctA", events);
             let output = print_as(&sandbox, format).output().expect("run");
@@ -405,6 +414,73 @@ fn after_a_temporary_429_only_a_print_run_that_reports_usage_brings_an_unpaid_ac
         let usage = sandbox.usage_of("acctA");
         assert_eq!((usage.unpaid, usage.blocked_until), (None, None), "{name}");
         assert_eq!(result_text(&ask(open(&sandbox))), "paid", "{name}");
+    }
+}
+
+/// Its one result reports no usage, so it neither ends nor lengthens a wait.
+#[test]
+fn a_json_print_run_without_verbose_output_is_passed_on_unread() {
+    let sandbox = after_the_wait("billing-print-plain");
+    for (events, code) in [
+        (BUSY.map(str::to_owned).to_vec(), 1),
+        (paid().to_vec(), 0),
+        (unpaid(PLAN_ENDED).to_vec(), 1),
+    ] {
+        let marked = sandbox.usage_of("acctA").unpaid;
+        sandbox.set_script("acctA", &events);
+        let output = print_as(&sandbox, JSON).output().expect("run");
+        let result = events.last().expect("a result");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{result}\n")
+        );
+        assert_eq!(output.status.code(), Some(code), "{result}");
+        let after = sandbox.usage_of("acctA");
+        assert_eq!(after.unpaid, marked, "{result}");
+        assert!(after.blocked_until.is_some(), "{result}");
+        end_wait(&sandbox);
+    }
+}
+
+/// Only then does harness-switch learn the session's id, unless the start names it.
+#[test]
+fn a_verbose_json_print_run_counts_for_its_session_when_it_ends() {
+    for (name, format, verbose_in_settings, counts) in [
+        ("json-session-flag", VERBOSE_JSON, false, true),
+        ("json-session-settings", JSON, true, true),
+        ("json-session-plain", JSON, false, false),
+    ] {
+        let sandbox = Sandbox::new(name);
+        sandbox.write_config(&["acctA"]);
+        if verbose_in_settings {
+            turn_verbose_on(&sandbox);
+        }
+        let init = format!(r#"{{"type":"system","subtype":"init","session_id":"{SESSION}"}}"#);
+        let [_, result] = NO_USAGE.map(str::to_owned);
+        sandbox.set_script("acctA", &[init, result]);
+        let seen_at = || {
+            let binding = Sessions::new(&sandbox.state, "claude").get(SESSION);
+            binding.map(|binding| binding.seen_at)
+        };
+        assert!(print_as(&sandbox, format).status().expect("run").success());
+        assert_eq!(seen_at().is_some(), counts, "{name}");
+
+        let old = harness_switch::clock::now() - 1_000;
+        let sessions = Sessions::new(&sandbox.state, "claude");
+        let bind = sessions.bind(SESSION, &AccountId::new("acctA"), old);
+        bind.expect("bind");
+        let mut named = print_as(&sandbox, format);
+        assert!(
+            named
+                .args(["--resume", SESSION])
+                .status()
+                .expect("run")
+                .success()
+        );
+        assert!(
+            seen_at() > Some(old),
+            "{name}: a start that names it counts"
+        );
     }
 }
 
@@ -1554,6 +1630,31 @@ fn when_every_account_is_out_the_host_sees_the_soonest_reset_of_any_account() {
     assert!(sandbox.decision_log().contains("no-account-left"));
 }
 
+/// Both accounts run out while the CLI is about to start.
+#[test]
+fn a_json_print_run_without_verbose_output_keeps_the_reset_time_of_its_result() {
+    let sandbox = Sandbox::new("all-out-plain-json");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let result = line_of(RESULT_LIMIT).replace("Dec 11, 6am", "Jan 1, 2100, 12am");
+    sandbox.set_script("acctA", std::slice::from_ref(&result));
+    let gate = sandbox.root.join("version");
+    let run = print_as(&sandbox, JSON)
+        .env("FAKE_VERSION_GATE", &gate)
+        .spawn()
+        .expect("run");
+    assert!(comes_true(|| gate.with_extension("asked").exists()));
+    let sooner = FAR - 19_800;
+    sandbox.seed("acctA", &[("seven_day", 1.0, FAR)], Some(FAR));
+    sandbox.seed("acctB", &[("seven_day", 1.0, sooner)], Some(sooner));
+    std::fs::write(gate.with_extension("open"), "").expect("let the CLI start");
+    let output = run.wait_with_output().expect("run");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{result}\n")
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
 #[test]
 fn rate_limit_events_show_the_pool_across_accounts() {
     let sandbox = Sandbox::new("pooled-usage");
@@ -2129,6 +2230,47 @@ fn supervised_exit_code_is_the_childs() {
     assert_eq!(status.code(), Some(3));
 }
 
+/// As for a print run: with SIGCHLD ignored, the system would free the pid, which signals still go to, as the CLI ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_keeps_its_ended_cli_when_the_caller_ignores_sigchld() {
+    let sandbox = Sandbox::new("session-sigchld");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "exit3");
+    let ignoring = ["/usr/bin/env", "--ignore-signal=CHLD"];
+    let start = || {
+        let mut command = sandbox.wrapper(&ignoring.map(Into::into));
+        command.args(sandbox.stream_args());
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.send(&user_message("hi"));
+        host
+    };
+    let mut host = start();
+    host.read_until_type("result");
+    let (_, status) = host.finish();
+    assert_eq!(status.code(), Some(3));
+
+    // A process that holds the CLI's stdout keeps the wrapper at work after the CLI has ended.
+    sandbox.set_behavior("acctA", "outlived");
+    let mut host = start();
+    host.read_until_type("control_response");
+    let cli = host.child_pid("hs-fake-cli");
+    host.send_all_and_close(Vec::new());
+    std::fs::write(sandbox.fake_dir.join("end"), "").expect("let the CLI end");
+    let state = || host.child_state(cli);
+    let ended = (0..300).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        state().is_none_or(|state| state.starts_with('Z'))
+    });
+    let after = state();
+    std::fs::write(sandbox.fake_dir.join("drain"), "").expect("let the stdout go");
+    assert!(ended, "the CLI goes on");
+    assert!(after.is_some(), "another process can get the pid");
+    let (_, status) = host.wait();
+    assert_eq!(status.code(), Some(0));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_child_killed_by_a_signal_exits_128_plus_the_signal() {
@@ -2460,10 +2602,10 @@ fn the_scheduled_check_uses_a_fresh_config_and_only_the_blocked_account() {
     }
 }
 
-fn waiting_check(sandbox: &Sandbox, now: i64) -> std::process::Child {
+fn waiting_check(sandbox: &Sandbox, now: i64) -> Running {
     sandbox.set_behavior("acctA", "wait");
     std::fs::write(sandbox.fake_dir.join("acctA.usage"), check_answer(now)).expect("answer");
-    let mut first = check_week(sandbox).spawn().expect("check");
+    let mut first = Running(check_week(sandbox).spawn().expect("check"));
     let started = std::time::Instant::now();
     while sandbox.fake_note("acctA.checks").is_empty() {
         assert!(
@@ -2516,6 +2658,99 @@ fn a_slow_weekly_check_neither_holds_chat_starts_nor_overwrites_a_new_limit() {
         sessions.get(SESSION).expect("binding").account.as_str(),
         "acctB"
     );
+}
+
+/// The fake CLIs that `wrapper` started, with those that they started.
+#[cfg(unix)]
+fn fake_clis(wrapper: u32) -> Vec<nix::unistd::Pid> {
+    let all = crate::sandbox::processes();
+    let mut family = vec![wrapper];
+    let mut clis = Vec::new();
+    while let Some(parent) = family.pop() {
+        for child in all.iter().filter(|process| process.parent == parent) {
+            family.push(child.pid.as_raw().unsigned_abs());
+            if child.program == "hs-fake-cli" && !child.state.starts_with('Z') {
+                clis.push(child.pid);
+            }
+        }
+    }
+    clis
+}
+
+/// Each case leaves a fake CLI waiting for something that a failed test no longer gives it.
+#[cfg(unix)]
+#[test]
+fn a_test_that_panics_leaves_no_waiting_cli_and_no_folder_behind() {
+    type Start = fn(&Sandbox) -> Running;
+    fn stream(sandbox: &Sandbox, behavior: &str) -> Running {
+        sandbox.set_behavior("acctA", behavior);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args());
+        command.stdin(std::process::Stdio::piped());
+        command.stdout(std::process::Stdio::null());
+        let mut wrapper = Running(command.spawn().expect("run"));
+        // `partway` waits for the start of the line after its turn.
+        let input = [&line_of(INITIALIZE), &user_message("hi"), "more\n"].join("\n");
+        let stdin = wrapper.stdin.as_mut().expect("stdin");
+        std::io::Write::write_all(stdin, input.as_bytes()).expect("send");
+        wrapper
+    }
+    let cases: [(&str, usize, Start); 7] = [
+        ("a weekly check", 1, |sandbox| {
+            let now = harness_switch::clock::now();
+            weekly_block(sandbox, now + 86400, 1.0);
+            waiting_check(sandbox, now)
+        }),
+        ("--version", 1, |sandbox| {
+            let mut command = print_command(sandbox);
+            command.env("FAKE_VERSION_GATE", sandbox.root.join("version"));
+            Running(command.spawn().expect("run"))
+        }),
+        ("a login", 1, |sandbox| {
+            let mut command = sandbox.wrapper(&[]);
+            command.args(["account", "add", "claude", "acctB"]);
+            command.env("FAKE_LOGIN_OPEN", "1");
+            Running(command.spawn().expect("run"))
+        }),
+        ("held", 1, |sandbox| stream(sandbox, "held")),
+        ("stopping", 1, |sandbox| stream(sandbox, "stopping")),
+        ("partway", 2, |sandbox| stream(sandbox, "partway")),
+        ("outlived", 2, |sandbox| stream(sandbox, "outlived")),
+    ];
+    for (case, count, start) in cases {
+        let (mut root, mut clis) = (PathBuf::new(), Vec::new());
+        let test = std::panic::AssertUnwindSafe(|| {
+            let sandbox = Sandbox::new("panic-waiting");
+            root.clone_from(&sandbox.root);
+            sandbox.write_config(&["acctA"]);
+            let wrapper = start(&sandbox);
+            let started = std::time::Instant::now();
+            // The CLI answers `--version` before it starts, so only one that stays is waiting.
+            let mut before = Vec::new();
+            while clis.len() != count || clis != before {
+                assert!(
+                    started.elapsed() < crate::sandbox::TIMEOUT,
+                    "{case}: {clis:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                before = std::mem::replace(&mut clis, fake_clis(wrapper.id()));
+            }
+            std::panic::resume_unwind(Box::new("the test failed"));
+        });
+        let panic = std::panic::catch_unwind(test).expect_err("a panic");
+        assert_eq!(panic.downcast_ref(), Some(&"the test failed"), "{case}");
+        assert!(!root.exists(), "{case}: {} is left", root.display());
+        let alive = || {
+            let mut all = crate::sandbox::processes();
+            all.retain(|process| clis.contains(&process.pid) && !process.state.starts_with('Z'));
+            all.len()
+        };
+        let ended = (0..60).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            alive() == 0
+        });
+        assert!(ended, "{case}: {} of {clis:?} still wait", alive());
+    }
 }
 
 #[test]

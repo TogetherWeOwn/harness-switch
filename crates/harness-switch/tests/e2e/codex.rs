@@ -4,7 +4,7 @@ use std::io::Read;
 
 use harness_switch::sessions::Sessions;
 
-use crate::sandbox::{Host, Sandbox};
+use crate::sandbox::{Host, Running, Sandbox};
 
 const FAR_RESET: i64 = 4_102_444_800;
 const FAR_WEEK: i64 = 4_103_049_600;
@@ -115,13 +115,15 @@ fn app_server_gets_a_prompt_from_a_socket_before_the_host_sends_more() {
     // Sent before the start, so the wrapper has passed it on and waits for more before the CLI reads.
     let sent = format!("{INITIALIZE}\n{TURN_START}\n");
     std::io::Write::write_all(&mut host, sent.as_bytes()).expect("send");
-    let mut child = sandbox
-        .wrapper(&[])
-        .args(["codex", "app-server"])
-        .stdin(std::os::fd::OwnedFd::from(stdin))
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .expect("run wrapper");
+    let mut child = Running(
+        sandbox
+            .wrapper(&[])
+            .args(["codex", "app-server"])
+            .stdin(std::os::fd::OwnedFd::from(stdin))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("run wrapper"),
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut got = String::new();
     while got != sent && std::time::Instant::now() < deadline {
@@ -308,12 +310,14 @@ fn a_resumed_exec_session_stays_on_its_account_until_that_account_is_out() {
 fn an_exec_session_counts_as_active_until_its_run_ends() {
     let sandbox = sandbox("exec-active");
     sandbox.set_behavior("acctA", "busy");
-    let mut run = sandbox
-        .wrapper(&[])
-        .args(["codex", "exec", "--json", "hi"])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("start wrapper");
+    let mut run = Running(
+        sandbox
+            .wrapper(&[])
+            .args(["codex", "exec", "--json", "hi"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start wrapper"),
+    );
     let binding = sandbox
         .state
         .join("codex-sessions")

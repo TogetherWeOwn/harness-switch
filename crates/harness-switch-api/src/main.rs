@@ -160,10 +160,9 @@ mod tests {
         }
         let file = std::env::temp_dir().join(format!("hs-api-help-{}.toml", std::process::id()));
         std::fs::write(&file, "[api]\nnot_a_key = 1\n").expect("write");
-        let error = config::load_file(&file)
-            .expect_err("unknown key")
-            .to_string();
+        let loaded = config::load_file(&file);
         let _ = std::fs::remove_file(&file);
+        let error = loaded.expect_err("unknown key").to_string();
         let expected = error.split_once("expected").expect("a list").1;
         let keys: Vec<_> = expected.split('`').skip(1).step_by(2).collect();
         assert!(!keys.is_empty(), "{error}");

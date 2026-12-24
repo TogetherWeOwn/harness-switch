@@ -10,5 +10,8 @@ pub mod api_call;
 pub mod entries;
 pub mod http;
 pub mod routes;
+#[cfg(test)]
+#[path = "../../harness-switch/src/scratch.rs"]
+mod scratch;
 pub mod server;
 pub mod settings;

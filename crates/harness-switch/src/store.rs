@@ -443,17 +443,12 @@ fn write_json(target: &Path, value: &impl serde::Serialize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use crate::usage::{Models, Window};
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hs-store-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
 
     #[test]
     fn unknown_and_corrupt_accounts_read_as_empty_usage() {
-        let dir = scratch("corrupt");
+        let dir = Scratch::new("store-corrupt");
         let store = Store::new(&dir, "claude");
         let id = AccountId::new("a");
         assert_eq!(store.load(&id), Usage::default());
@@ -464,7 +459,7 @@ mod tests {
 
     #[test]
     fn updates_accumulate_per_account_and_leave_no_temp_files() {
-        let dir = scratch("update");
+        let dir = Scratch::new("store-update");
         let store = Store::new(&dir, "claude");
         let (a, b) = (AccountId::new("a"), AccountId::new("b"));
         let five_hour = |used| UsageUpdate {
@@ -486,7 +481,7 @@ mod tests {
 
     #[test]
     fn expiring_a_reading_amid_other_writers_loses_no_flag_limit_or_window() {
-        let dir = scratch("expire");
+        let dir = Scratch::new("store-expire");
         let store = Store::new(&dir, "antigravity");
         let id = AccountId::new("a");
         let limit = UsageUpdate {
@@ -522,7 +517,7 @@ mod tests {
 
     #[test]
     fn a_repeated_weekly_limit_wins_over_a_turn_that_started_before_it() {
-        let dir = scratch("new-weekly-limit");
+        let dir = Scratch::new("store-new-weekly-limit");
         let store = Store::new(&dir, "claude");
         let id = AccountId::new("a");
         let started = clock::now() - 10;
@@ -560,7 +555,7 @@ mod tests {
 
     #[test]
     fn concurrent_updates_to_one_account_keep_every_window() {
-        let dir = scratch("concurrent");
+        let dir = Scratch::new("store-concurrent");
         let store = Store::new(&dir, "claude");
         let id = AccountId::new("a");
         let writers = 8;
@@ -599,7 +594,7 @@ mod tests {
 
     #[test]
     fn log_appends_one_timestamped_line_per_decision() {
-        let dir = scratch("log");
+        let dir = Scratch::new("store-log");
         let store = Store::new(&dir, "claude");
         store.log(0, "pick account=a headroom=1.00");
         store.log(0, "no-account-left");
@@ -612,8 +607,7 @@ mod tests {
 
     #[test]
     fn a_signed_out_account_keeps_its_first_time_until_a_reading_or_a_sign_in() {
-        let dir = std::env::temp_dir().join(format!("hs-store-signed-out-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = Scratch::new("store-signed-out");
         let (store, a) = (Store::new(&dir, "claude"), AccountId::new("a"));
         let since = || store.load(&a).signed_out_at;
         assert!(store.sign_out(&a, 10).expect("sign out"));
@@ -629,13 +623,11 @@ mod tests {
         assert_eq!((since(), store.load(&a).updated_at), (None, 0));
         let log = fs::read_to_string(dir.join("claude.log")).expect("log");
         assert_eq!(log.matches("signed-in account=a").count(), 2, "{log}");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_doubt_leads_to_one_check_a_minute_whatever_the_check_says() {
-        let dir = std::env::temp_dir().join(format!("hs-store-doubt-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = Scratch::new("store-doubt");
         let (store, a) = (Store::new(&dir, "antigravity"), AccountId::new("a"));
         let doubt = |now| {
             store.doubt(&a, now).expect("doubt");
@@ -651,13 +643,11 @@ mod tests {
 
         store.sign_out(&a, 166).expect("sign out");
         assert_eq!(doubt(1_000), 166);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn an_unpaid_account_waits_until_a_turn_reports_usage() {
-        let dir = std::env::temp_dir().join(format!("hs-store-unpaid-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = Scratch::new("store-unpaid");
         let (store, a) = (Store::new(&dir, "claude"), AccountId::new("a"));
         let reading = || UsageUpdate {
             windows: [("five_hour".to_owned(), Window::new(0.5, 9_999))].into(),
@@ -676,6 +666,5 @@ mod tests {
         store.update(&a, reading(), until + 1).expect("turn");
         let usage = store.load(&a);
         assert_eq!((usage.unpaid, usage.blocked_until), (None, None));
-        let _ = fs::remove_dir_all(&dir);
     }
 }

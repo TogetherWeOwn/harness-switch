@@ -623,19 +623,20 @@ pub struct Primes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     const S1: &str = "0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30";
     const S2: &str = "1c9f7b63-4e8f-4b2a-9d35-7a2f0e8c6b41";
 
-    fn scratch(name: &str) -> Sessions {
-        let dir = std::env::temp_dir().join(format!("hs-sessions-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        Sessions::new(&dir, "claude")
+    fn scratch(name: &str) -> (Scratch, Sessions) {
+        let dir = Scratch::new(&format!("sessions-{name}"));
+        let sessions = Sessions::new(&dir, "claude");
+        (dir, sessions)
     }
 
     #[test]
     fn a_binding_keeps_its_start_on_the_same_account_and_restarts_on_another() {
-        let sessions = scratch("bind");
+        let (_dir, sessions) = scratch("bind");
         let (a, b) = (AccountId::new("a"), AccountId::new("b"));
         sessions.bind(S1, &a, 10).expect("bind");
         sessions.bind(S1, &a, 20).expect("rebind");
@@ -657,7 +658,7 @@ mod tests {
 
     #[test]
     fn a_run_away_from_home_moves_the_session_only_once_it_was_served() {
-        let sessions = scratch("away");
+        let (_dir, sessions) = scratch("away");
         let (a, b) = (AccountId::new("a"), AccountId::new("b"));
         let on_file = || sessions.get(S1).map(|binding| binding.account);
         sessions.bind(S1, &a, 10).expect("bind");
@@ -670,7 +671,7 @@ mod tests {
 
     #[test]
     fn a_run_leaves_the_session_where_another_run_took_it_meanwhile() {
-        let sessions = scratch("meanwhile");
+        let (_dir, sessions) = scratch("meanwhile");
         let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
         let on_file = || sessions.get(S1).map(|binding| binding.account);
         sessions.bind(S1, &a, 10).expect("bind");
@@ -684,7 +685,7 @@ mod tests {
 
     #[test]
     fn a_late_answer_leaves_a_session_that_went_away_and_came_back() {
-        let sessions = scratch("back");
+        let (_dir, sessions) = scratch("back");
         let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
         let on_file = || sessions.get(S1).expect("a home").account;
         sessions.bind(S1, &a, 10).expect("bind");
@@ -704,7 +705,7 @@ mod tests {
 
     #[test]
     fn activity_on_the_home_does_not_stop_a_move() {
-        let sessions = scratch("activity");
+        let (_dir, sessions) = scratch("activity");
         let (a, b) = (AccountId::new("a"), AccountId::new("b"));
         sessions.bind(S1, &a, 10).expect("bind");
         let mut away = sessions.home(S1);
@@ -718,7 +719,7 @@ mod tests {
         const OLD: &str = r#"{"account":"a","bound_at":10,"seen_at":20}"#;
         let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
         for (between, home) in [(vec![], &b), (vec![&a], &b), (vec![&c, &a], &a)] {
-            let sessions = scratch("older");
+            let (_dir, sessions) = scratch("older");
             fs::create_dir_all(&sessions.dir).expect("folder");
             fs::write(sessions.file(S1).expect("file"), OLD).expect("old file");
             let mut away = sessions.home(S1);
@@ -737,7 +738,7 @@ mod tests {
 
     #[test]
     fn a_first_run_that_never_ran_takes_back_only_its_own_record() {
-        let sessions = scratch("never");
+        let (_dir, sessions) = scratch("never");
         let (a, b) = (AccountId::new("a"), AccountId::new("b"));
         let mut run = sessions.home(S1);
         run.ran_on(&a, false);
@@ -752,7 +753,7 @@ mod tests {
 
     #[test]
     fn ids_that_are_not_uuids_are_never_stored() {
-        let sessions = scratch("ids");
+        let (_dir, sessions) = scratch("ids");
         sessions
             .bind("../../escape", &AccountId::new("a"), 1)
             .expect("ignored");
@@ -766,7 +767,7 @@ mod tests {
 
     #[test]
     fn starts_count_for_a_minute_and_sessions_for_the_period_asked() {
-        let sessions = scratch("counts");
+        let (_dir, sessions) = scratch("counts");
         let a = AccountId::new("a");
         sessions.bind(S1, &a, 1_000).expect("bind");
         let start = |now| {
@@ -785,7 +786,7 @@ mod tests {
 
     #[test]
     fn a_sweep_deletes_only_what_is_past_a_month_and_runs_once_a_day() {
-        let sessions = scratch("sweep");
+        let (_dir, sessions) = scratch("sweep");
         let a = AccountId::new("a");
         sessions.sweep(0);
         assert!(!sessions.dir.exists(), "nothing to sweep");
@@ -802,7 +803,7 @@ mod tests {
 
     #[test]
     fn only_one_start_per_minute_primes_and_old_claims_expire() {
-        let sessions = scratch("primes");
+        let (_dir, sessions) = scratch("primes");
         let (a, b) = (AccountId::new("a"), AccountId::new("b"));
         assert!(sessions.claim_prime(&a, 6_000).expect("claim"));
         assert!(
@@ -820,7 +821,7 @@ mod tests {
 
     #[test]
     fn a_start_counts_for_a_short_while_without_a_prompt_and_anew_from_its_first_one() {
-        let sessions = scratch("pending");
+        let (_dir, sessions) = scratch("pending");
         let a = AccountId::new("a");
         let counted = |now| {
             let starts = sessions.recent_starts(now);
@@ -844,7 +845,7 @@ mod tests {
 
     #[test]
     fn a_start_counts_once_for_its_account_while_its_prompt_is_being_recorded() {
-        let sessions = scratch("recording");
+        let (_dir, sessions) = scratch("recording");
         let a = AccountId::new("a");
         let start = sessions
             .pick(6_000)
@@ -860,7 +861,7 @@ mod tests {
 
     #[test]
     fn the_marker_a_killed_wrapper_left_counts_nothing_and_is_removed() {
-        let sessions = scratch("left-behind");
+        let (_dir, sessions) = scratch("left-behind");
         let a = AccountId::new("a");
         let mut start = sessions
             .pick(6_000)

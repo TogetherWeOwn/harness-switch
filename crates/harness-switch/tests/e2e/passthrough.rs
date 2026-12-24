@@ -610,6 +610,7 @@ fn a_settings_value_that_is_not_utf8_is_refused_on_an_added_account() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_waiting_wrapper_passes_on_no_ctrl_c_but_what_only_it_got() {
+    use crate::sandbox::Running;
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::{Pid, getpgid};
     use std::io::Write;
@@ -619,13 +620,15 @@ fn a_waiting_wrapper_passes_on_no_ctrl_c_but_what_only_it_got() {
     let file = sandbox.root.join("bot-settings.json");
     std::fs::write(&file, "{}").expect("file");
     let file = file.to_str().expect("path");
-    let mut child = sandbox
-        .wrapper_at_a_terminal(&["claude", "--settings", file, "-p", "hi"])
-        .env("CLAUDE_CONFIG_DIR", &callers)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .expect("run wrapper");
+    let mut child = Running(
+        sandbox
+            .wrapper_at_a_terminal(&["claude", "--settings", file, "-p", "hi"])
+            .env("CLAUDE_CONFIG_DIR", &callers)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("run wrapper"),
+    );
     let interrupts = |expected: usize| {
         let started = Instant::now();
         while sandbox.signals_of("acctA").get(1) != Some(&expected) {
@@ -650,6 +653,36 @@ fn a_waiting_wrapper_passes_on_no_ctrl_c_but_what_only_it_got() {
     assert_eq!(child.wait().expect("wait").code(), Some(0));
     let left = std::fs::read_dir(sandbox.state.join("private")).map_or(0, |dir| dir.count());
     assert_eq!(left, 0);
+}
+
+/// The system would otherwise free the CLI's pid, which signals still go to, as the CLI ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_waiting_wrapper_keeps_its_ended_cli_when_the_caller_ignores_sigchld() {
+    use crate::sandbox::Host;
+    use std::os::unix::process::ExitStatusExt;
+    let sandbox = Sandbox::new("waiting-sigchld");
+    sandbox.write_config(&["acctA"]);
+    let file = sandbox.root.join("bot-settings.json");
+    std::fs::write(&file, "{}").expect("file");
+    let command = || {
+        let ignoring = ["/usr/bin/env", "--ignore-signal=CHLD"];
+        let mut command = sandbox.wrapper(&ignoring.map(Into::into));
+        command
+            .args(["claude", "-p", "hi", "--settings"])
+            .arg(&file);
+        command
+    };
+    let ended = command().env("FAKE_EXIT", "3").output().expect("run");
+    assert_eq!(ended.status.code(), Some(3));
+
+    sandbox.set_behavior("acctA", "busy");
+    let host = Host::start(command());
+    let pid = sandbox.fake_dir.join("acctA.pid");
+    crate::home_account::wait_until("the CLI at work", || pid.exists());
+    host.terminate_wrapper();
+    let (_, status) = host.wait();
+    assert_eq!(status.signal(), Some(15));
 }
 
 #[test]

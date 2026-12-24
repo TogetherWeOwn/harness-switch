@@ -343,6 +343,10 @@ pub struct Adapter {
     pub account_free: fn(&[OsString]) -> bool,
     /// Whether this invocation's stdout is a JSON-lines stream that `classify` can read.
     pub supervise: fn(&[OsString]) -> bool,
+    /// Whether the user's settings decide if this supervised start prints its events, in one array, or only a result. Then
+    /// only such an array is read, and a lone result only by `served`. The output is passed on as it is, and the start never
+    /// primes.
+    pub settings_decide: fn(&[OsString]) -> bool,
     /// The id of the session a start goes on with, when its arguments name one.
     pub session_id_arg: fn(&[OsString]) -> Option<String>,
     /// How to see the prompts of a supervised start on its stdin. `None` when they are not there or cannot be told: then

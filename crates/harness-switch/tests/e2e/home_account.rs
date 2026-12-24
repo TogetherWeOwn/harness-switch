@@ -61,6 +61,14 @@ const CLAUDE_PRINT_JSON_ARRAY: Resume = Resume {
     on_stdin: false,
 };
 
+/// It prints only a result.
+const CLAUDE_PRINT_JSON_RESULT: Resume = Resume {
+    name: "claude-print-json-result",
+    cli: "claude",
+    args: &["claude", "-p", "hi", "--output-format", "json", "--resume"],
+    on_stdin: false,
+};
+
 const CLAUDE_INTERACTIVE: Resume = Resume {
     name: "claude-interactive",
     cli: "claude",
@@ -161,6 +169,7 @@ fn resumes() -> impl Iterator<Item = &'static Resume> {
         &CLAUDE_PRINT,
         &CLAUDE_PRINT_JSON,
         &CLAUDE_PRINT_JSON_ARRAY,
+        &CLAUDE_PRINT_JSON_RESULT,
         &CLAUDE_INTERACTIVE,
         &CLAUDE_STREAM,
         &CODEX_EXEC_JSON,
@@ -703,7 +712,7 @@ fn a_start_that_ends_later_does_not_take_a_chat_that_came_back_to_its_account() 
     }
 }
 
-fn wait_until(what: &str, done: impl Fn() -> bool) {
+pub fn wait_until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done() {
         assert!(Instant::now() < deadline, "{what}");

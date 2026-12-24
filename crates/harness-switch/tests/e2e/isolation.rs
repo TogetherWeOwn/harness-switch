@@ -7,10 +7,13 @@ use crate::codex::run_app_server;
 use crate::sandbox::{Host, INITIALIZE, Sandbox, line_of, user_message};
 
 const STRACE: &str = "/usr/bin/strace";
+/// Without it a wrapper outlives the strace that a failed test kills, and puts the sandbox's folder back.
+const KILL_ON_EXIT: &str = "--kill-on-exit";
 
 fn strace_works() -> bool {
     let works = Command::new(STRACE)
-        .args(["-qq", "-o", "/dev/null", "-e", "trace=%network", "true"])
+        .args([KILL_ON_EXIT, "-qq", "-o", "/dev/null"])
+        .args(["-e", "trace=%network", "true"])
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success());
@@ -25,7 +28,9 @@ fn strace_works() -> bool {
 }
 
 fn prefix(syscalls: &str, trace: &Path) -> Vec<OsString> {
-    let mut prefix: Vec<OsString> = [STRACE, "-f", "-qq", "-e"].map(OsString::from).to_vec();
+    let mut prefix: Vec<OsString> = [STRACE, KILL_ON_EXIT, "-f", "-qq", "-e"]
+        .map(OsString::from)
+        .to_vec();
     prefix.push(format!("trace={syscalls}").into());
     prefix.extend(["-e", "signal=none", "-o"].map(OsString::from));
     prefix.push(trace.into());

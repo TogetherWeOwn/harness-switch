@@ -118,7 +118,9 @@ enum Priming {
 
 /// An earlier conversation never primes: it has an account already, even when its start does not name the session.
 fn priming(adapter: &Adapter, args: &[OsString]) -> Priming {
-    let supervised = adapter.switching.is_some() && (adapter.supervise)(args);
+    let supervised = adapter.switching.is_some()
+        && (adapter.supervise)(args)
+        && !(adapter.settings_decide)(args);
     let continues = adapter
         .switching
         .as_ref()
@@ -530,6 +532,7 @@ mod tests {
 
     use super::*;
     use crate::rank::Rules;
+    use crate::scratch::Scratch;
     use crate::usage::{UsageUpdate, Window};
 
     const NOW: i64 = 30_000_000 * crate::sessions::PRIME_SPACING;
@@ -541,6 +544,7 @@ mod tests {
         setup: CliSetup,
         store: Store,
         sessions: Sessions,
+        _dir: Scratch,
     }
 
     fn account(name: &str) -> Account {
@@ -568,8 +572,7 @@ mod tests {
     }
 
     fn world(name: &str, prime_idle_windows: bool) -> World {
-        let dir = std::env::temp_dir().join(format!("hs-launch-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = Scratch::new(&format!("launch-{name}"));
         let setup = CliSetup {
             binary: PathBuf::from("claude"),
             accounts: ["busy", "idle", "spare"].map(account).to_vec(),
@@ -601,6 +604,7 @@ mod tests {
             setup,
             store,
             sessions: Sessions::new(&dir, "claude"),
+            _dir: dir,
         }
     }
 
@@ -678,6 +682,10 @@ mod tests {
             assert_eq!(priming(claude, &run), expected, "{print}");
         }
         assert_eq!(priming(claude, &args(&["-p", "hi"])), Priming::Off);
+        let mut json = args(&["-p", "hi", "--output-format", "json"]);
+        assert_eq!(priming(claude, &json), Priming::Off);
+        json.push("--verbose".into());
+        assert_eq!(priming(claude, &json), Priming::On);
         assert_eq!(
             priming(&crate::codex::ADAPTER, &args(&["app-server"])),
             Priming::Off

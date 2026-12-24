@@ -8,7 +8,7 @@ use harness_switch::sessions::Sessions;
 use harness_switch::usage::AccountId;
 use serde_json::Value;
 
-use crate::sandbox::{SESSION, Sandbox, fake_exe, user_message};
+use crate::sandbox::{Running, SESSION, Sandbox, fake_exe, user_message};
 
 const PRINT: &[&str] = &["claude", "-p", "hi", "--output-format", "stream-json"];
 
@@ -593,12 +593,14 @@ fn a_check_from_before_the_login_finished_does_not_take_the_account_out() {
     sandbox.set_behavior(NEW, "signed-out");
     let hold = sandbox.fake_dir.join(format!("{NEW}.hold"));
     fs::write(&hold, "").expect("hold the check");
-    let mut status = sandbox
-        .wrapper(&[])
-        .args(["status", "claude"])
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("status");
+    let mut status = Running(
+        sandbox
+            .wrapper(&[])
+            .args(["status", "claude"])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("status"),
+    );
     wait_until("check", || checks(&sandbox, NEW) == 1);
     sandbox.set_behavior(NEW, "ok");
     run(&sandbox, &["account", "add", "claude", NEW], "");

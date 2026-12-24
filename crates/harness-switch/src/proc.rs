@@ -2,9 +2,9 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The exit code for a CLI that cannot be started, as in a shell.
@@ -115,16 +115,53 @@ fn read_into(
     });
 }
 
-/// Waits until a child has ended, and leaves it unreaped where the system can: only then is its pid sure to be its own, so
-/// this is the time to make everything that may signal that pid let go. `Child::wait` still has its status.
-pub fn wait_unreaped(child: &mut Child) {
-    imp::wait_unreaped(child);
+/// The pid of the child that termination signals are forwarded to, or `None` while there is none. A signal goes out only
+/// under this lock, and the pid leaves it before the child is reaped, so no signal reaches a later process with that pid.
+#[derive(Default)]
+pub struct Target(Mutex<Option<u32>>);
+
+impl Target {
+    fn pid(&self) -> MutexGuard<'_, Option<u32>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set(&self, child: &Child) {
+        *self.pid() = Some(child.id());
+    }
+
+    /// Comes before the child is stopped, because that reaps it.
+    pub fn clear(&self) {
+        *self.pid() = None;
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.pid().is_some()
+    }
+
+    /// Waits until the child has ended, with signals forwarded until then. `Child::wait` still has its status.
+    pub fn wait_until_ended(&self, child: &mut Child) {
+        const POLL: Duration = Duration::from_millis(20);
+        if imp::wait_unreaped(child) {
+            return self.clear();
+        }
+        // Each look can reap it, so none may overlap a signal.
+        loop {
+            let mut pid = self.pid();
+            if !matches!(child.try_wait(), Ok(None)) {
+                *pid = None;
+                return;
+            }
+            drop(pid);
+            std::thread::sleep(POLL);
+        }
+    }
 }
 
-/// Forwards termination signals to the process whose id is in `pid` (0 means none yet). The flag is true once one came.
-/// A no-op on Windows, where the child shares our console group.
-pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
-    imp::forward_signals(pid)
+/// Forwards termination signals to `target`. The flag is true once one came. It also has ended children keep their pid
+/// until they are reaped, so without a `StandIn` it comes before the child starts. A no-op on Windows, where the child
+/// shares our console group.
+pub fn forward_signals(target: Arc<Target>) -> Arc<AtomicBool> {
+    imp::forward_signals(target)
 }
 
 /// Runs a child that has our stdio, as if it had taken our place: it gets each signal that comes to us once, and we stop when it
@@ -183,7 +220,7 @@ mod imp {
     use std::os::unix::process::{CommandExt, ExitStatusExt, parent_id};
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     #[cfg(not(target_os = "linux"))]
     use std::thread::JoinHandle;
@@ -201,7 +238,7 @@ mod imp {
     #[cfg(not(target_os = "linux"))]
     use nix::unistd::close;
 
-    use super::BECOME;
+    use super::{BECOME, Target};
 
     const GRACE: Duration = Duration::from_secs(3);
     const POLL: Duration = Duration::from_millis(20);
@@ -258,12 +295,9 @@ mod imp {
         Ok(())
     }
 
-    pub fn wait_unreaped(child: &mut Child) {
-        if wait_ended(child.id()).is_err() {
-            // This reaps it. An observed CLI's `StandIn` has let go before, and no other CLI has one, so only signal
-            // forwarding in this process may still have the pid.
-            let _ = child.wait();
-        }
+    /// Waits until the child has ended and leaves it unreaped. Returns false when the system cannot do that.
+    pub fn wait_unreaped(child: &Child) -> bool {
+        wait_ended(child.id()).is_ok()
     }
 
     fn wait_ended(pid: u32) -> nix::Result<()> {
@@ -389,9 +423,9 @@ mod imp {
         command: &mut Command,
         started: impl FnOnce(),
     ) -> io::Result<ExitStatus> {
-        let _ = keep_ended_children();
+        keep_ended_children()?;
         // First, so it notes whatever we get to pass on.
-        let witness = Witness::start();
+        let mut witness = Witness::start();
         let watched = [&FORWARDED[..], &OTHERS].concat();
         // A handler ends in the CLI as the default action, which would end what `nohup` keeps alive. So a signal that our
         // caller ignores gets its handler only once the CLI has the same from us.
@@ -415,8 +449,14 @@ mod imp {
         signals.extend(watch_stops());
         started();
         let signals = Arc::new(signals);
-        pass_on_ours(child.id(), Arc::clone(&signals), Arc::clone(&witness.notes));
-        Ok(wait(&child, &witness, &signals))
+        let target = Arc::new(Target::default());
+        target.set(&child);
+        pass_on_ours(
+            Arc::clone(&target),
+            Arc::clone(&signals),
+            Arc::clone(&witness.notes),
+        );
+        Ok(wait(&child, &mut witness, &signals, &target))
     }
 
     /// A process of this program in our process group that only counts signals. One for the whole group, as a key at the
@@ -490,6 +530,14 @@ mod imp {
                 > Some(0)
         }
 
+        /// It sends the CLI no signal from here on.
+        fn end(&mut self) {
+            if let Some(mut process) = self.process.take() {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+        }
+
         /// Takes each of these signals that has come so far as done with.
         fn forget(&self, done: &[Signal], signals: &Came) {
             let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -510,10 +558,7 @@ mod imp {
 
     impl Drop for Witness {
         fn drop(&mut self) {
-            if let Some(process) = &mut self.process {
-                let _ = process.kill();
-                let _ = process.wait();
-            }
+            self.end();
         }
     }
 
@@ -668,11 +713,14 @@ mod imp {
     }
 
     /// Sends the CLI each signal that came to us and not to it.
-    fn pass_on_ours(cli: u32, signals: Arc<Came>, notes: Arc<Mutex<Option<Notes>>>) {
+    fn pass_on_ours(cli: Arc<Target>, signals: Arc<Came>, notes: Arc<Mutex<Option<Notes>>>) {
         std::thread::spawn(move || {
             loop {
                 for (signal, came) in signals.iter() {
-                    if came.load(Ordering::SeqCst) && was_for_us(*signal, came, &notes) {
+                    if came.load(Ordering::SeqCst)
+                        && was_for_us(*signal, came, &notes)
+                        && let Some(cli) = *cli.pid()
+                    {
                         send(cli, *signal);
                     }
                 }
@@ -766,19 +814,68 @@ mod imp {
         signals.iter().copied().filter(is_ignored).collect()
     }
 
-    fn wait(child: &Child, witness: &Witness, signals: &Came) -> ExitStatus {
+    /// The CLI's next news. Without any this waits, or if it does not `wait`, returns `StillAlive`. To take the news of its end
+    /// frees its pid, so nobody may send that a signal from then on: the witness ends first, and `target` is cleared.
+    fn news(
+        pid: Pid,
+        wait: bool,
+        witness: &mut Witness,
+        target: &Target,
+    ) -> nix::Result<WaitStatus> {
+        let any = WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED | WaitPidFlag::WNOHANG;
+        loop {
+            let ahead = look_ahead(pid, wait);
+            if let Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) = ahead {
+                witness.end();
+            }
+            let mut cli = target.pid();
+            let news = waitpid(pid, Some(any));
+            match news {
+                Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) => *cli = None,
+                Err(error) if error != Errno::EINTR => *cli = None,
+                _ => {}
+            }
+            drop(cli);
+            if !wait || news != Ok(WaitStatus::StillAlive) {
+                return news;
+            }
+            // Else the news was over by now, as a stop is once the CLI goes on, or the system cannot tell ahead.
+            if ahead.is_err() {
+                std::thread::sleep(POLL);
+            }
+        }
+    }
+
+    /// The next news, left for `waitpid` to take.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn look_ahead(pid: Pid, wait: bool) -> nix::Result<WaitStatus> {
+        use nix::sys::wait::{Id, waitid};
+        let mut flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
+        flags |= WaitPidFlag::WSTOPPED | WaitPidFlag::WCONTINUED;
+        flags.set(WaitPidFlag::WNOHANG, !wait);
+        loop {
+            match waitid(Id::Pid(pid), flags) {
+                Err(Errno::EINTR) => {}
+                news => return news,
+            }
+        }
+    }
+
+    /// nix has no `waitid` for macOS.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn look_ahead(_pid: Pid, _wait: bool) -> nix::Result<WaitStatus> {
+        Err(Errno::ENOSYS)
+    }
+
+    fn wait(child: &Child, witness: &mut Witness, signals: &Came, target: &Target) -> ExitStatus {
         let pid = i32::try_from(child.id()).map_or(Pid::this(), Pid::from_raw);
-        let news = WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED;
         let mut cli = Cli::Runs;
         loop {
             // By the time we act on a stop it can be over: a signal to the group also stops and continues us, between any two
             // steps. To stop for an old one would leave the shell and a running CLI both reading the terminal. So each step
             // first asks for later news.
-            let wait = match cli {
-                Cli::Runs => news,
-                Cli::Stopped(_) | Cli::WeGoOn => news | WaitPidFlag::WNOHANG,
-            };
-            match (waitpid(pid, Some(wait)), &cli) {
+            let wait = matches!(cli, Cli::Runs);
+            match (news(pid, wait, witness, target), &cli) {
                 (Ok(WaitStatus::Exited(_, code)), _) => return ExitStatus::from_raw(code << 8),
                 (Ok(WaitStatus::Signaled(_, signal, _)), _) => {
                     return ExitStatus::from_raw(signal as i32);
@@ -990,12 +1087,13 @@ mod imp {
         super::NOT_STARTED
     }
 
-    pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
+    pub fn forward_signals(target: Arc<Target>) -> Arc<AtomicBool> {
+        let _ = keep_ended_children();
         let came = Arc::new(AtomicBool::new(false));
         for signal in FORWARDED {
             let _ = signal_hook::flag::register(signal as i32, Arc::clone(&came));
         }
-        forward(pid, watch(FORWARDED));
+        forward(target, watch(FORWARDED));
         came
     }
 
@@ -1011,19 +1109,20 @@ mod imp {
             .collect()
     }
 
-    fn forward(pid: Arc<AtomicU32>, pending: Came) {
+    fn forward(target: Arc<Target>, pending: Came) {
         // This thread does the forwarding. A signal that arrives while
         // no child is running stays pending until the next child exists.
         std::thread::spawn(move || {
             loop {
-                let target = pid.load(Ordering::SeqCst);
-                if target != 0 {
+                let pid = target.pid();
+                if let Some(pid) = *pid {
                     for (signal, flag) in &pending {
                         if flag.swap(false, Ordering::SeqCst) {
-                            send(target, *signal);
+                            send(pid, *signal);
                         }
                     }
                 }
+                drop(pid);
                 std::thread::sleep(POLL);
             }
         });
@@ -1031,6 +1130,30 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn nobody_has_the_pid_of_a_cli_whose_end_was_taken() {
+            let sleep = || Command::new("/bin/sleep").arg("60").spawn();
+            let mut witness = Witness {
+                process: sleep().ok(),
+                notes: Arc::default(),
+            };
+            let mut cli = sleep().expect("a CLI");
+            let target = Target::default();
+            target.set(&cli);
+            let pid = Pid::from_raw(i32::try_from(cli.id()).expect("a pid"));
+            let mut next = |wait| news(pid, wait, &mut witness, &target);
+            assert_eq!(next(false), Ok(WaitStatus::StillAlive));
+            send(cli.id(), Signal::SIGSTOP);
+            assert_eq!(next(true), Ok(WaitStatus::Stopped(pid, Signal::SIGSTOP)));
+            assert!(target.is_set());
+            send(cli.id(), Signal::SIGKILL);
+            let killed = WaitStatus::Signaled(pid, Signal::SIGKILL, false);
+            assert_eq!(next(true), Ok(killed));
+            assert!(!target.is_set() && witness.process.is_none());
+            assert!(cli.wait().is_err(), "it was reaped");
+        }
 
         #[test]
         fn a_shell_finds_the_signals_that_our_caller_ignores() {
@@ -1066,10 +1189,12 @@ mod imp {
     use std::os::windows::process::ExitStatusExt;
     use std::path::PathBuf;
     use std::process::{Child, ChildStdin, Command, ExitStatus};
-    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
+
+    use super::Target;
 
     const POLL: Duration = Duration::from_millis(20);
     /// What a child's stdin pipe holds.
@@ -1085,8 +1210,8 @@ mod imp {
     }
 
     /// Nothing here signals a pid, and a process keeps its own as long as `Child` has it open.
-    pub fn wait_unreaped(child: &mut Child) {
-        let _ = child.wait();
+    pub fn wait_unreaped(child: &mut Child) -> bool {
+        child.wait().is_ok()
     }
 
     /// Windows has no write that gives up when the pipe is full, so each one waits on a thread of its own. When a process
@@ -1207,7 +1332,7 @@ mod imp {
         Some(PathBuf::from(held)).filter(|held| held.exists())
     }
 
-    pub fn forward_signals(_pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
+    pub fn forward_signals(_target: Arc<Target>) -> Arc<AtomicBool> {
         Arc::default()
     }
 
@@ -1266,5 +1391,30 @@ mod tests {
         });
         let released = released.recv_timeout(Duration::from_secs(5));
         released.expect("the watcher still waits");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod target_tests {
+    use super::*;
+
+    /// A caller reaps the child once this returns, and then the signal under way could reach another process.
+    #[test]
+    fn a_target_is_not_let_go_while_a_signal_is_under_way() {
+        let target = Arc::new(Target::default());
+        *target.pid() = Some(1);
+        let under_way = target.pid();
+        let (done, let_go) = mpsc::channel();
+        let reaping = Arc::clone(&target);
+        std::thread::spawn(move || {
+            reaping.clear();
+            let _ = done.send(());
+        });
+        let early = let_go.recv_timeout(Duration::from_millis(200));
+        assert_eq!(early, Err(RecvTimeoutError::Timeout));
+        drop(under_way);
+        let after = let_go.recv_timeout(Duration::from_secs(5));
+        after.expect("let go once the signal is out");
+        assert!(!target.is_set());
     }
 }

@@ -365,6 +365,7 @@ fn same_folder_key(home: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::claude;
+    use crate::scratch::Scratch;
 
     fn section(text: &str) -> CliSection {
         let mut config: Config = toml::from_str(text).expect("config");
@@ -402,8 +403,7 @@ homes = ["/a/x", "/b/x"]"#,
     #[cfg(unix)]
     #[test]
     fn two_homes_that_are_one_folder_are_rejected() {
-        let dir = std::env::temp_dir().join(format!("hs-config-alias-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = Scratch::new("config-alias");
         fs::create_dir_all(dir.join("work")).expect("home");
         std::os::unix::fs::symlink(dir.join("work"), dir.join("alias")).expect("link");
         let section = section(&format!(
@@ -413,7 +413,6 @@ homes = ["/a/x", "/b/x"]"#,
         ));
         let err = resolve(&claude::ADAPTER, Some(&section), Path::new("/nowhere"))
             .expect_err("one folder");
-        fs::remove_dir_all(&dir).expect("clean up");
         assert!(matches!(err, ConfigError::Invalid(text) if text.contains("same folder")));
     }
 
@@ -430,8 +429,8 @@ homes = ["/a/x", "/b/x"]"#,
 
     #[test]
     fn the_api_table_is_not_a_cli_and_is_parsed_on_its_own() {
-        let dir = std::env::temp_dir().join(format!("hs-config-api-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("mkdir");
+        let dir = Scratch::new("config-api");
+        fs::create_dir_all(&*dir).expect("mkdir");
         let file = dir.join("config.toml");
         fs::write(
             &file,

@@ -10,7 +10,6 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{ChildStdin, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 
@@ -20,7 +19,7 @@ use crate::adapter::{Adapter, IsPrompt, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch::Picked;
-use crate::proc::{self, StandIn};
+use crate::proc::{self, StandIn, Target};
 use crate::sessions::{Sessions, Start};
 use crate::store::{Store, WeekSource};
 use crate::usage::{self, AccountId, Quota, Usage, UsageUpdate};
@@ -179,10 +178,12 @@ pub fn doubt(store: &Store, account: &Account, now: i64) {
     }
 }
 
-/// The events in a stdout line. `claude -p --output-format json --verbose` prints all of a run's in one array as it ends.
-fn events(line: &[u8]) -> Vec<&[u8]> {
+/// The events in a stdout line. `claude -p --output-format json` with verbose output prints all of a run's in one array as
+/// it ends.
+fn events(line: &[u8], only_array: bool) -> Vec<&[u8]> {
     match serde_json::from_slice::<Vec<&RawValue>>(line) {
         Ok(events) => events.iter().map(|event| event.get().as_bytes()).collect(),
+        Err(_) if only_array => Vec::new(),
         Err(_) => vec![line],
     }
 }
@@ -266,8 +267,9 @@ pub fn run(
         proc::terminate(&mut child);
         return 1;
     };
-    let pid = Arc::new(AtomicU32::new(child.id()));
-    proc::forward_signals(Arc::clone(&pid));
+    let target = Arc::new(Target::default());
+    target.set(&child);
+    proc::forward_signals(Arc::clone(&target));
     // Only this function keeps the start, so it ends with the CLI while the thread may still wait for the host.
     let start = Arc::new(Mutex::new(start));
     if let Some((stdin, is_prompt)) = child.stdin.take().zip(prompts) {
@@ -277,6 +279,7 @@ pub fn run(
 
     let quota = store.quota(model.as_deref());
     let mut was_refused = has_refused(store, &account.id, model.as_deref());
+    let settings_decide = (adapter.settings_decide)(args);
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
@@ -292,7 +295,9 @@ pub fn run(
             break;
         }
         silent = false;
-        for event in events(&line) {
+        // A lone result is read for nothing else.
+        served |= settings_decide && (adapter.served)(&line);
+        for event in events(&line, settings_decide) {
             let signal = (adapter.classify)(event);
             if signal == Signal::TurnStart {
                 let mut start = start.lock().unwrap_or_else(PoisonError::into_inner);
@@ -334,8 +339,10 @@ pub fn run(
                 signal => record(store, account, signal, quota),
             }
         }
-        let rewritten =
-            (adapter.rewrite)(&line, &|| store.view(setup, &account.id, model.as_deref()));
+        let view = || store.view(setup, &account.id, model.as_deref());
+        let rewritten = (!settings_decide)
+            .then(|| (adapter.rewrite)(&line, &view))
+            .flatten();
         let shown = rewritten.as_deref().unwrap_or(&line);
         if out.write_all(shown).and_then(|()| out.flush()).is_err() {
             break;
@@ -344,9 +351,7 @@ pub fn run(
     // A CLI that still writes finds its stdout closed, as it would without this process between.
     drop(reader);
     stand_in.release();
-    proc::wait_unreaped(&mut child);
-    // Reaped, its pid can become another process's, and the check below can take a while.
-    pid.store(0, Ordering::SeqCst);
+    target.wait_until_ended(&mut child);
     let status = child.wait();
     let code = status.as_ref().map_or(1, |&status| proc::exit_code(status));
     // `codex exec` without a sign-in says so on stderr only, which is the host's. Claude Code says it on stdout.
