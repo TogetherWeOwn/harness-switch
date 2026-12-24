@@ -6,7 +6,7 @@ It never reads your sign-in, never sends anything, and never logs a token. It on
 
 ## Does it make network connections?
 
-No. The wrapper opens no sockets and no connections. Only the official CLI talks to its vendor, including when harness-switch runs `agy usage --json` to learn an Antigravity account's quota, or asks a CLI whether a signed-out account is signed in again.
+No. The wrapper opens no sockets and no connections. Only the official CLI talks to its vendor, including when harness-switch runs `agy usage --json` to learn an Antigravity account's quota, or asks a CLI whether a new or signed-out account is signed in.
 
 ## Which CLIs does it support?
 

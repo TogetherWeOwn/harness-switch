@@ -76,12 +76,19 @@ impl Sandbox {
         self.root.join("homes").join(name)
     }
 
+    /// Puts accounts in the pool whose login finished, unless the sandbox has a record of them already.
     pub fn write_config(&self, accounts: &[&str]) {
         let homes: Vec<String> = accounts
             .iter()
             .map(|name| {
                 let home = self.home_of(name);
                 fs::create_dir_all(&home).expect("create home");
+                let label = home.file_name().and_then(|label| label.to_str());
+                let id = AccountId::new(label.expect("account name"));
+                if !self.store().file(&id).exists() {
+                    let now = harness_switch::clock::now();
+                    self.store().sign_in(&id, now).expect("finished login");
+                }
                 format!("'{}'", home.display())
             })
             .collect();

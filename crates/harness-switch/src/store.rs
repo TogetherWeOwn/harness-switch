@@ -251,6 +251,7 @@ impl Store {
         self.change_signed_in(id, now, |usage| Usage {
             signed_out_at: None,
             doubted_at: None,
+            signed_in_at: Some(now),
             updated_at: 0,
             ..usage
         })
@@ -436,6 +437,7 @@ mod tests {
                 disabled_at: Some(10),
                 signed_out_at: None,
                 doubted_at: None,
+                signed_in_at: None,
                 unpaid: None,
                 updated_at: 0,
                 disabled_by_user: true,

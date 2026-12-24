@@ -284,6 +284,7 @@ fn an_exec_session_counts_as_active_until_its_run_ends() {
 #[test]
 fn modes_that_are_not_json_lines_keep_their_stdio_and_record_nothing() {
     let sandbox = sandbox("codex-plain");
+    let before = sandbox.usage_of("acctA");
     sandbox.set_behavior("acctA", "limited");
     let output = sandbox
         .wrapper(&[])
@@ -296,12 +297,7 @@ fn modes_that_are_not_json_lines_keep_their_stdio_and_record_nothing() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("to-stderr"));
     assert_eq!(output.status.code(), Some(7));
     assert!(written_by(&sandbox, "acctA").is_empty());
-    assert!(
-        !sandbox
-            .store()
-            .file(&harness_switch::usage::AccountId::new("acctA"))
-            .exists()
-    );
+    assert_eq!(sandbox.usage_of("acctA"), before);
 }
 
 /// The caller's `~/.codex` with a config file, global instructions and a skills folder, as a user has it.

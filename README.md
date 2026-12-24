@@ -90,6 +90,8 @@ Two CLIs can fail in the same words while the account is signed in: `agy` when i
 
 `harness-switch status` shows `signed out` as the account's headroom, and below the table the command that signs it in. `account list` ends its line with `signed-out`. After `account add` the account is back at once. If you signed it in with the CLI itself, harness-switch has to find that out: before a start and for `status`, it asks the CLI of each signed-out account, at most every 10 minutes (`claude auth status`, `account/read` of `codex app-server`, `agy usage --json`). The account is back once a check finds it signed in. For Antigravity only a usage reading shows that. While `agy` cannot read the quota, the account stays out, however long that takes, and `account add` brings it back.
 
+The same holds for a Claude or Codex account whose first login never finished, such as an `account add` with its login page still open. Before the first start on an added account that has shown neither a finished login nor a usage reading, and for `status`, harness-switch asks its CLI once whether it is signed in. If it is not, the account is `signed out` and gets no sessions while another account can take them. When the `account add` finishes its login, the next start can use the account. If that first check cannot tell, the account stays in use and is asked again after 10 minutes.
+
 No network, a sign-in service that is down and a 401 that can pass take no account out. When every account is signed out, a start still runs the CLI, so your tool gets its own error.
 
 ### Antigravity accounts

@@ -1,6 +1,6 @@
 //! Runs a CLI's own check (`Adapter::check`) on the accounts that need one and records what it says: on all of them for a CLI
-//! whose sessions do not report usage, else on those that are signed out or in doubt. The CLI does the asking; the wrapper only reads its
-//! output.
+//! whose sessions do not report usage, else on those that are signed out, in doubt or never seen signed in. The CLI does the
+//! asking; the wrapper only reads its output.
 
 use std::ffi::OsString;
 use std::thread;
@@ -24,7 +24,9 @@ pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store) {
         .iter()
         .filter(|account| {
             let usage = store.load(&account.id);
-            let unsure = usage.signed_out_at.is_some() || usage.in_doubt();
+            let unsure = usage.signed_out_at.is_some()
+                || usage.in_doubt()
+                || (usage.never_signed_in() && account.is_added(adapter));
             (adapter.check.reports_usage || unsure)
                 && !usage.disabled()
                 && now - usage.updated_at >= STALE_AFTER
@@ -41,6 +43,7 @@ pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store) {
 /// reading, so an account that is signed out or offline is not asked again on every launch.
 pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: &Account) -> bool {
     let check = &adapter.check;
+    let signed_in_at = store.load(&account.id).signed_in_at;
     let args: Vec<OsString> = check.args.iter().map(OsString::from).collect();
     let answered = |output: &Output| (check.sign_in)(output).is_some();
     let output = match adapter.command(&setup.binary, account, &args) {
@@ -64,12 +67,20 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
     let before = store.load(&account.id);
     let was_signed_out = before.signed_out_at.is_some();
     let recorded = match (check.sign_in)(&output) {
+        // A login finished while the CLI answered, so the answer can be from before it.
+        Some(SignIn::Gone) if before.signed_in_at != signed_in_at => Ok(()),
         Some(SignIn::Gone) => {
             observe::record(store, account, Signal::SignedOut { session: None });
             Ok(())
         }
-        Some(SignIn::Works) if was_signed_out => store.sign_in(&account.id, clock::now()),
-        _ if was_signed_out || before.in_doubt() || check.reports_usage => {
+        Some(SignIn::Works) if was_signed_out || before.never_signed_in() => {
+            store.sign_in(&account.id, clock::now())
+        }
+        _ if was_signed_out
+            || before.in_doubt()
+            || before.never_signed_in()
+            || check.reports_usage =>
+        {
             store.checked(&account.id, clock::now())
         }
         _ => Ok(()),
