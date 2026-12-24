@@ -527,3 +527,81 @@ fn observed_runs_under_sigchld_ign_forward_and_die_cleanly() {
         );
     }
 }
+
+/// Verify that Linux `__become` leaks no extra pipe file descriptors into the exec'd CLI and that
+/// parallel child spawns (`status` refreshing multiple accounts at once) do not block each other.
+#[test]
+fn linux_become_leaks_no_extra_fds_and_parallel_spawns_do_not_hang() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn read_sorted_fds(path: &Path) -> Vec<u32> {
+        let mut fds: Vec<u32> = fs::read_to_string(path)
+            .expect("read recorded fds")
+            .split_whitespace()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        fds.sort_unstable();
+        fds
+    }
+
+    let scratch = Scratch::new("fd-and-parallel");
+    let fd_dir = scratch.root.join("fds");
+    fs::create_dir_all(&fd_dir).expect("create fd record dir");
+    let probe = scratch.root.join("stub-fd-probe.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then echo \"2.1.144 (Claude Code)\"; exit 0; fi\n\
+         ls /proc/$$/fd > \"{}/$$.txt\"\n\
+         sleep 0.2\n\
+         echo '{{\"loggedIn\":true}}'\n",
+        fd_dir.display()
+    );
+    fs::write(&probe, script).expect("write fd probe");
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("chmod fd probe");
+
+    // Measure the baseline fds seen by a direct spawn of the same shell script (accounts for
+    // `/bin/sh`'s own script/redirection fds such as dash's 10/11 and any runner-inherited fds).
+    let direct = Command::new(&probe)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run direct fd baseline");
+    assert!(direct.status.success(), "direct probe failed");
+    let baseline_files: Vec<PathBuf> = fs::read_dir(&fd_dir)
+        .expect("read fd dir")
+        .filter_map(|e| Some(e.ok()?.path()))
+        .collect();
+    assert_eq!(baseline_files.len(), 1, "expected one baseline record");
+    let baseline = read_sorted_fds(&baseline_files[0]);
+    fs::remove_file(&baseline_files[0]).expect("remove baseline record");
+
+    scratch.write_config_with_binary("claude", &probe, &["acctA", "acctB", "acctC", "acctD"]);
+
+    let output = scratch
+        .wrapper_cmd(&[])
+        .args(["status", "claude"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run parallel status refresh");
+    assert!(
+        output.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let records: Vec<PathBuf> = fs::read_dir(&fd_dir)
+        .expect("read wrapped fd dir")
+        .filter_map(|e| Some(e.ok()?.path()))
+        .collect();
+    assert_eq!(
+        records.len(),
+        4,
+        "expected all four parallel accounts to run the probe"
+    );
+    for record in records {
+        let fds = read_sorted_fds(&record);
+        assert_eq!(
+            fds, baseline,
+            "unexpected inherited fds leaked into CLI (baseline {baseline:?}, got {fds:?})"
+        );
+    }
+}

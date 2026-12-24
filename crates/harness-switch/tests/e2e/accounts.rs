@@ -509,3 +509,165 @@ fn preference_yields_to_usage_and_recovers_without_being_set_again() {
     );
     assert_eq!(report(&sandbox, "claude")["next"]["account"], "acctB");
 }
+
+#[cfg(unix)]
+#[test]
+fn account_add_reports_missing_unexecutable_and_bad_interpreter_clis_as_failed_starts() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn run_clean(home: &std::path::Path, path_env: &std::ffi::OsStr, cli: &str) -> Output {
+        Command::new(crate::sandbox::wrapper_exe())
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", path_env)
+            .args(["account", "add", cli, "work"])
+            .output()
+            .expect("run wrapper")
+    }
+
+    let cases: &[(&str, Option<(&str, u32)>)] = &[
+        ("missing", None),
+        (
+            "permission-denied",
+            Some(("#!/bin/sh\necho 2.1.144\n", 0o644)),
+        ),
+        (
+            "missing-interpreter",
+            Some(("#!/nonexistent-hs-interpreter-check\necho 2.1.144\n", 0o755)),
+        ),
+    ];
+
+    for (label, script) in cases {
+        let sandbox = Sandbox::new(&format!("add-fail-start-{label}"));
+        if let Some((body, mode)) = script {
+            for bin in ["claude", "agy", "codex"] {
+                let path = sandbox.bin.join(bin);
+                fs::write(&path, body).expect("write broken cli");
+                fs::set_permissions(&path, fs::Permissions::from_mode(*mode))
+                    .expect("chmod broken cli");
+            }
+        }
+        let path_env = sandbox.bin.as_os_str();
+
+        let claude = run_clean(&sandbox.home.join("claude"), path_env, "claude");
+        let claude_err = String::from_utf8_lossy(&claude.stderr);
+        assert_eq!(
+            claude.status.code(),
+            Some(1),
+            "{label} claude: {claude_err}"
+        );
+        assert!(
+            claude_err.contains("claude --version did not answer"),
+            "{label} claude: {claude_err}"
+        );
+        assert!(
+            !claude_err.contains("added accounts need Claude Code"),
+            "{label} claude misdiagnosed missing/unstartable CLI: {claude_err}"
+        );
+
+        let codex = run_clean(&sandbox.home.join("codex"), path_env, "codex");
+        let codex_err = String::from_utf8_lossy(&codex.stderr);
+        assert_eq!(codex.status.code(), Some(1), "{label} codex: {codex_err}");
+        assert!(
+            codex_err.contains("cannot start codex:"),
+            "{label} codex: {codex_err}"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let agy = run_clean(&sandbox.home.join("agy"), path_env, "antigravity");
+            let agy_err = String::from_utf8_lossy(&agy.stderr);
+            assert_eq!(agy.status.code(), Some(1), "{label} agy: {agy_err}");
+            assert!(
+                agy_err.contains(
+                    "cannot check agy's per-account home: agy conversations list did not answer"
+                ),
+                "{label} agy: {agy_err}"
+            );
+            assert!(
+                !agy_err.contains("ignores --app_data_dir"),
+                "{label} agy misdiagnosed missing/unstartable CLI: {agy_err}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn account_add_keeps_real_cli_empty_output_and_nonzero_exit_distinct_from_failed_exec() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    for exit_code in [0, 1, 127] {
+        let sandbox = Sandbox::new(&format!("add-real-empty-{exit_code}"));
+        let body = format!("#!/bin/sh\nexit {exit_code}\n");
+        for bin in ["claude", "agy", "codex"] {
+            let path = sandbox.bin.join(bin);
+            fs::write(&path, &body).expect("write stub cli");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod stub cli");
+        }
+        let path_env = format!("{}:/usr/bin:/bin", sandbox.bin.display());
+
+        let claude = Command::new(crate::sandbox::wrapper_exe())
+            .env_clear()
+            .env("HOME", sandbox.home.join("claude"))
+            .env("PATH", &path_env)
+            .args(["account", "add", "claude", "work"])
+            .output()
+            .expect("run claude add");
+        let claude_err = String::from_utf8_lossy(&claude.stderr);
+        assert_eq!(
+            claude.status.code(),
+            Some(1),
+            "exit {exit_code}: {claude_err}"
+        );
+        assert!(
+            claude_err.contains("added accounts need Claude Code"),
+            "exit {exit_code}: real claude with empty output must not look like failed exec: {claude_err}"
+        );
+        assert!(
+            !claude_err.contains("did not answer"),
+            "exit {exit_code}: {claude_err}"
+        );
+
+        let codex = Command::new(crate::sandbox::wrapper_exe())
+            .env_clear()
+            .env("HOME", sandbox.home.join("codex"))
+            .env("PATH", &path_env)
+            .args(["account", "add", "codex", "work"])
+            .output()
+            .expect("run codex add");
+        let codex_err = String::from_utf8_lossy(&codex.stderr);
+        assert_eq!(
+            codex.status.code(),
+            Some(exit_code),
+            "exit {exit_code}: real codex exit code must pass through: {codex_err}"
+        );
+        assert!(
+            !codex_err.contains("cannot start codex:"),
+            "exit {exit_code}: {codex_err}"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let agy = Command::new(crate::sandbox::wrapper_exe())
+                .env_clear()
+                .env("HOME", sandbox.home.join("agy"))
+                .env("PATH", &path_env)
+                .args(["account", "add", "antigravity", "work"])
+                .output()
+                .expect("run agy add");
+            let agy_err = String::from_utf8_lossy(&agy.stderr);
+            assert_eq!(agy.status.code(), Some(1), "exit {exit_code}: {agy_err}");
+            assert!(
+                agy_err.contains("this agy version ignores --app_data_dir"),
+                "exit {exit_code}: real agy with empty output must not look like failed exec: {agy_err}"
+            );
+            assert!(
+                !agy_err.contains("did not answer"),
+                "exit {exit_code}: {agy_err}"
+            );
+        }
+    }
+}
