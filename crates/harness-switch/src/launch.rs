@@ -7,19 +7,23 @@ use crate::adapter::{self, Adapter, Switching};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::proc::StandIn;
-use crate::rank::{self, Candidate, Closed};
-use crate::sessions::{Census, Picking, Primes, Sessions, Start};
+use crate::rank::{self, Candidate, Closed, NextReason};
+use crate::sessions::{Census, Picking, Sessions, Start};
 use crate::store::Store;
 use crate::usage::{AccountId, Usage};
 use crate::{accounts, observe, refresh, supervise};
 
 /// The usage a pick goes by. A start that has yet to get a prompt may still test an unpaid account, so that one stays blocked
 /// for the others until then.
-pub fn usages(setup: &CliSetup, store: &Store, picking: &Picking<'_>) -> Vec<(AccountId, Usage)> {
+pub fn usages(
+    setup: &CliSetup,
+    store: &Store,
+    census: &BTreeMap<AccountId, Census>,
+) -> Vec<(AccountId, Usage)> {
     let mut usages = store.load_all(&setup.accounts);
     for (id, usage) in &mut usages {
         if usage.unpaid.is_some() {
-            let pending = picking.census.get(id).and_then(|count| count.pending_until);
+            let pending = census.get(id).and_then(|count| count.pending_until);
             usage.blocked_until = usage.blocked_until.max(pending);
         }
     }
@@ -88,20 +92,6 @@ fn facts(
     format!("headroom={room} deadline={}", when(due))
 }
 
-pub fn prime_candidate(
-    setup: &CliSetup,
-    cands: &[Candidate<'_>],
-    primes: &Primes,
-    model: Option<&str>,
-    now: i64,
-) -> Option<usize> {
-    if !setup.rules.prime_idle_windows || !primes.slot_free {
-        return None;
-    }
-    let recent: Vec<_> = primes.accounts.keys().cloned().collect();
-    rank::prime(cands, &setup.rules, model, now, &recent)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Priming {
     Off,
@@ -132,9 +122,8 @@ fn choose<'a>(
     now: i64,
 ) -> Option<Picked<'a>> {
     let picking = sessions.pick(now, setup.sticky_seconds);
-    let usages = usages(setup, store, &picking);
+    let usages = usages(setup, store, &picking.census);
     let cands = candidates(setup, &usages, &picking.census);
-    let best = rank::pick(&cands, &setup.rules, model, now, &[]).cloned();
     let label = session.unwrap_or("-");
 
     let binding = session.and_then(|session| sessions.get(session));
@@ -148,8 +137,7 @@ fn choose<'a>(
             Some(index) if !rank::can_continue(&usages[index].1, model, now) => "account-spent",
             Some(index) => {
                 let account = &setup.accounts[index];
-                let other = best
-                    .as_ref()
+                let other = rank::pick(&cands, &setup.rules, model, now, &[])
                     .filter(|best| *best != &account.id)
                     .map_or_else(String::new, |best| {
                         format!(
@@ -171,48 +159,61 @@ fn choose<'a>(
         },
     };
 
+    let new_or_cold = matches!(reason, "new" | "cache-cold");
     let may_prime = match priming {
-        Priming::On => matches!(reason, "new" | "cache-cold"),
+        Priming::On => new_or_cold,
         Priming::ColdOnly => reason == "cache-cold",
         Priming::Off => false,
     };
-    if may_prime {
-        let primes = sessions.primes(now);
-        if let Some(index) = prime_candidate(setup, &cands, &primes, model, now) {
-            let account = &setup.accounts[index];
-            store.log(
-                now,
-                &format!(
-                    "prime account={} reason={reason} session={label} short-window=idle instead-of={} {}",
-                    account.id,
-                    best.as_ref().map_or("-", AccountId::as_str),
-                    facts(setup, &usages, &account.id, model, now),
-                ),
-            );
-            return Some(Picked::new(&picking, store, account, true, now));
-        }
-    }
-    // With no account free, the one that frees up first starts, so the CLI shows its own limit or sign-in message.
-    let (id, why) = match best {
-        Some(id) => (id, String::new()),
-        None => {
-            store.log(now, "no-account-left");
-            let (index, at) = rank::soonest_free(&cands, model, now)?;
-            let why = match cands[index].usage.signed_out_at {
-                Some(since) => format!(" signed-out-since={}", clock::rfc3339(since)),
-                None => format!(" free-at={}", clock::rfc3339(at)),
-            };
-            (cands[index].id.clone(), why)
-        }
+    let primes = may_prime.then(|| sessions.primes(now));
+    let preference = if new_or_cold {
+        store.preference()
+    } else {
+        None
     };
-    let account = setup.accounts.iter().find(|account| account.id == id)?;
+    let selection = rank::select(
+        &cands,
+        &setup.rules,
+        model,
+        now,
+        preference.as_ref(),
+        primes.as_ref(),
+    );
+    if selection.order.is_empty() {
+        store.log(now, "no-account-left");
+    }
+    let (index, selected_by) = selection.next?;
+    let account = &setup.accounts[index];
+    let id = &account.id;
+    if selected_by == NextReason::Prime {
+        let best = cands[selection.order[0]].id;
+        store.log(
+            now,
+            &format!(
+                "prime account={id} reason={reason} session={label} short-window=idle instead-of={best} {}",
+                facts(setup, &usages, id, model, now),
+            ),
+        );
+        return Some(Picked::new(&picking, store, account, true, now));
+    }
+    let why = match selected_by {
+        NextReason::Preference => " preferred".to_owned(),
+        NextReason::Fallback => match cands[index].usage.signed_out_at {
+            Some(since) => format!(" signed-out-since={}", clock::rfc3339(since)),
+            None => format!(
+                " free-at={}",
+                when(rank::free_at(cands[index].usage, model, now))
+            ),
+        },
+        _ => String::new(),
+    };
     store.log(
         now,
         &format!(
             "pick account={} reason={reason} strategy={} session={label} {}{why}",
             account.id,
             setup.rules.strategy.name(),
-            facts(setup, &usages, &account.id, model, now),
+            facts(setup, &usages, id, model, now),
         ),
     );
     Some(Picked::new(&picking, store, account, false, now))
@@ -220,7 +221,7 @@ fn choose<'a>(
 
 /// Where `binary` resolves the way a spawn finds it: as given when it names a folder, else the first match on `PATH`.
 /// Windows looks in the running program's own folder before `PATH`.
-fn resolve(binary: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve(binary: &Path) -> Option<PathBuf> {
     if binary.components().count() > 1 {
         return Some(binary.to_path_buf());
     }
@@ -238,7 +239,7 @@ fn resolve(binary: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn is_self(binary: &Path) -> bool {
+pub(crate) fn is_self(binary: &Path) -> bool {
     let canonical = |path: &Path| std::fs::canonicalize(path).ok();
     let me = std::env::current_exe().ok().and_then(|exe| canonical(&exe));
     me.is_some() && resolve(binary).and_then(|found| canonical(&found)) == me
@@ -321,7 +322,7 @@ pub fn launch(
 }
 
 fn passthrough(adapter: &Adapter, setup: &CliSetup, account: &Account, args: &[OsString]) -> i32 {
-    match adapter.command(&setup.binary, &account.home, args) {
+    match adapter.command(&setup.binary, account, args) {
         Ok(mut command) if crate::private::held() => run_and_wait(&mut command, setup),
         Ok(mut command) => run_in_place(&mut command, setup),
         Err(error) => {
@@ -468,6 +469,25 @@ mod tests {
                 picked.account.id.as_str()
             })
         }
+    }
+
+    #[test]
+    fn preference_applies_at_the_cold_boundary_and_stops_at_expiry() {
+        let world = world("preference", true);
+        world
+            .sessions
+            .bind(S1, &AccountId::new("busy"), NOW - 3600)
+            .expect("bind");
+        world
+            .store
+            .prefer(&crate::store::Preference {
+                account: AccountId::new("spare"),
+                expires_at: Some(NOW + 1),
+            })
+            .expect("prefer");
+        assert_eq!(world.start(Some(S1), Priming::On, NOW - 1), "busy");
+        assert_eq!(world.start(Some(S1), Priming::On, NOW), "spare");
+        assert_eq!(world.start(None, Priming::On, NOW + 1), "idle");
     }
 
     fn args(items: &[&str]) -> Vec<OsString> {

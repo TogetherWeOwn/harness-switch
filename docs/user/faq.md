@@ -2,7 +2,7 @@
 
 ## Does Harness Switch read or send my token?
 
-It never reads your sign-in, never sends anything, and never logs a token. It only chooses which per-account CLI home folder the official CLI starts with, and the CLI does its own sign-in. One exception: on an added Claude Code account it reads a `--settings` file you pass, which may hold a key, and hands Claude Code a merged copy only you can read, removed when the CLI exits.
+It never reads your sign-in, never sends anything, and never logs a token. It only chooses which per-account CLI home folder the official CLI starts with, and the CLI does its own sign-in. There are two exceptions. On an added Claude Code account it reads a `--settings` file you pass, which may hold a key, and hands Claude Code a merged copy only you can read, removed when the CLI exits. On an added Codex account it reads your Codex config and the machine's Codex policy, which may hold a key, to find addresses that would get the account's sign-in.
 
 ## Does it make network connections?
 
@@ -30,4 +30,4 @@ In stream-json mode (T3 Code, the Agent SDK) the session moves to the next accou
 
 ## Which usage does my tool see?
 
-All of that CLI's accounts together. The usage lines your tool reads (Claude Code's rate-limit events and `get_usage` answers, Codex's rate-limit updates, `agy usage --json`) keep the CLI's exact shape, but each window shows the average use across your accounts and the soonest reset. To see one account on its own, run `harness-switch status <cli>` or read it from the usage API, where each account is its own entry ([details](../../README.md#what-your-tool-sees)).
+All of that CLI's accounts together. The usage lines your tool reads (Claude Code's rate-limit events and `get_usage` answers, Codex's rate-limit updates, `agy usage --json`) keep the CLI's exact shape, but each window shows the average use across your accounts and the soonest reset. To see one account on its own, run `harness-switch status <cli>` or read it from the usage API, where each account is its own entry ([details](../../README.md#what-your-tool-sees)). A `get_usage` answer shows no numbers until a turn on one of your accounts has reported usage.

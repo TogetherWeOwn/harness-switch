@@ -4,7 +4,7 @@ One entry per AI harness CLI that starts the official CLI on the best subscripti
 
 | CLI | Entry | Account is chosen | Usage comes from | When the account hits its limit |
 | --- | --- | --- | --- | --- |
-| Claude Code | `harness-switch claude` | at launch | `rate_limit_event` lines and `get_usage` answers in stream-json output | the session moves to the next account |
+| Claude Code | `harness-switch claude` | at launch | `rate_limit_event` lines in stream-json output | the session moves to the next account |
 | Codex | `harness-switch codex` | at launch | `account/rateLimits/updated` from `codex app-server` | the account is marked blocked until its reset, so the next launch uses another one; the running session is not moved |
 | Antigravity | `harness-switch antigravity` (or `agy`) | at launch | `agy usage --json`, which harness-switch runs on each account whose record is over 10 minutes old before a launch | an `agy acp` session moves to the next account and the prompt that hit the limit ends; a print run (`-p`) ends, and the next start uses another account |
 
@@ -12,7 +12,7 @@ A Codex session can go on on another account: with Codex 0.179.0, a session resu
 
 Antigravity sessions report no quota, so harness-switch asks `agy` itself: `agy usage --json` prints each account's Gemini five-hour and weekly quota, and harness-switch records it. It never asks Google itself; only `agy` does. See [Antigravity accounts](#antigravity-accounts) for how its accounts are kept apart.
 
-harness-switch is a process wrapper, not a proxy. The wrapper never reads, copies, logs or passes a token, never touches a request, and opens no sockets. It only picks which account home folder the official CLI starts with. The CLI signs in, refreshes its login and talks to its vendor by itself. One exception: on an added Claude Code account, harness-switch reads a `--settings` file you pass, which may hold a key, to turn off the routes and keys in it. It hands Claude Code a merged copy that only you can read and removes it when the CLI exits, and never logs it.
+harness-switch is a process wrapper, not a proxy. The wrapper never reads, copies, logs or passes a token, never touches a request, and opens no sockets. It only picks which account home folder the official CLI starts with. The CLI signs in, refreshes its login and talks to its vendor by itself. Two exceptions: on an added Claude Code account, harness-switch reads a `--settings` file you pass, which may hold a key, to turn off the routes and keys in it. It hands Claude Code a merged copy that only you can read and removes it when the CLI exits, and never logs it. On an added Codex account, it reads the `config.toml` files Codex will read and the machine's Codex policy, to find addresses that would get the account's sign-in. It copies nothing out of them and never logs their values.
 
 ## Install
 
@@ -22,9 +22,26 @@ Download the archive for your platform from the [releases page](https://github.c
 
 With no setup at all, harness-switch knows one account: the CLI's own default home, found the way the CLI finds it (for Claude Code, `$CLAUDE_CONFIG_DIR`, else `~/.claude`; for Codex, `$CODEX_HOME`, else `~/.codex`; for Antigravity, `~/.gemini/antigravity-cli`).
 
-When it starts a CLI on an account it removes, by name and without reading them, the variables that would send that CLI to another endpoint or credential instead (for Claude Code `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, and an inherited `CLAUDE_SECURESTORAGE_CONFIG_DIR`; for Codex `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `CODEX_API_KEY`; for Antigravity `GEMINI_API_KEY`, `AGY_ADC_AUTH`, `CLOUD_CODE_URL`), so the account it picked is the one that runs.
+When it starts a CLI on an account it removes, by name and without reading them, the variables that would send that CLI to another endpoint or credential instead (for Claude Code `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, and an inherited `CLAUDE_SECURESTORAGE_CONFIG_DIR`; for Codex `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `CODEX_API_KEY`; for Antigravity `GEMINI_API_KEY`, `AGY_ADC_AUTH`, `CLOUD_CODE_URL`), so the account it picked is the one that runs. On an added Codex account it also removes `CODEX_ACCESS_TOKEN`, `CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL`, `CODEX_AUTHAPI_BASE_URL`, `CODEX_REFRESH_TOKEN_URL_OVERRIDE` and `CODEX_REVOKE_TOKEN_URL_OVERRIDE`.
 
 A Claude Code account changes only the sign-in. Settings, hooks, plugins, skills, `CLAUDE.md`, MCP servers and session transcripts come from your own config (`$CLAUDE_CONFIG_DIR`, else `~/.claude`), exactly as without harness-switch, so a bot with its own config folder and flags keeps them on every account. On an added account harness-switch sets `CLAUDE_SECURESTORAGE_CONFIG_DIR` to that account's home, where Claude Code 2.1.144 and newer look for the sign-in and nothing else; with an older Claude Code it refuses to start an added account rather than run it on your own sign-in. Your settings can still set those variables and `apiKeyHelper`, which would override the account's sign-in, so on an added account harness-switch also passes `--settings` with each of them empty. Your own `--settings`, inline or a file, gets the same empty values merged in: a file goes to Claude Code as a private merged copy. A value that is not a JSON object, or a file it cannot read, is refused on an added account. Codex reads its sign-in and its config from one home and has no setting that moves only the sign-in, so an added Codex account's home links `config.toml`, `AGENTS.md`, `AGENTS.override.md`, `hooks.json`, `rules/`, `skills/`, `agents/`, `plugins/` and `environments.toml` to those in `~/.codex` (even when `CODEX_HOME` points elsewhere). Each start on an added account links any your `~/.codex` has and the account lacks, so a home made by an older harness-switch is repaired without signing in again. An entry the account already has is kept. `.env` is not linked, since it can set the routes above. Codex's own state (its databases, history and logs) stays per account. On Windows a file link needs Developer Mode; without it harness-switch says so and starts the account without your files.
+
+Your Codex config can send every request, sign-in included, to another address. That stays so on your own account (`~/.codex`, or `CODEX_HOME`). The sign-in of an added account goes only to Codex's own service:
+
+- **Turned off for that start**, with a line on stderr that names each one: `openai_base_url`, a `model_provider` other than `openai`, and `requires_openai_auth` of each entry in `[model_providers]`. harness-switch puts `-c` arguments that do this before yours. Your other settings, MCP servers and `-c` arguments stay.
+- **Refused, with an error that names the setting**, because Codex has no value that turns it off: `chatgpt_base_url`, `experimental_realtime_ws_base_url` and `experimental_realtime_webrtc_call_base_url`, whatever address they hold. So is any of these settings in your own `-c` argument, a config file harness-switch cannot read, and Codex's background server (`codex app-server daemon start`, `codex remote-control start`) while there is something to turn off, because it ignores `-c`.
+- **Refused under a machine policy** (`/etc/codex/requirements.toml`) that would send the account elsewhere or does not allow Codex's own service: `chatgpt_base_url`, `gateway`, `config_server`, a `model_provider` other than `openai`, `requires_openai_auth` in `[model_providers]`, or `allowed_model_providers` without `openai`. A policy outranks `-c`, and harness-switch does not change it. Your own account still starts under it. A policy about other things, such as sandbox modes or approvals, changes nothing. One harness-switch cannot read is refused.
+
+This covers `config.toml`, the file of a `-p` profile in the account's home and, on Linux and macOS, `/etc/codex`. Not covered:
+
+- An address you add while `codex app-server` runs holds for its next thread, until you restart it.
+- An address that your tool sends inside its own requests to `codex app-server` stays, because harness-switch never touches a request.
+- A Codex policy that does not come from `/etc/codex`: one set by device management on macOS, the machine-wide settings on Windows, and one that the account's organization keeps in the cloud.
+
+Codex does not let a saved session change its provider. So a session saved on another provider goes on there, but without the added account's sign-in: that provider needs a key of its own, or it turns the request down. This holds for `codex exec resume <id or name>`, `codex resume` and `codex app-server`. A new session that Codex starts from such a resume uses the provider in your config, also without the sign-in. There are two limits:
+
+- `codex exec resume --last` looks only among the sessions on Codex's own service, and starts a new one there when it finds none. Name the session to go on with another one.
+- With a `-p` profile that picks a provider, only sessions on Codex's own service resume. For others, leave out `-p` or use your own account.
 
 Add more accounts with the CLI's own login:
 
@@ -48,11 +65,28 @@ harness-switch account enable claude work
 
 A disabled account takes no new session, and a session bound to it resumes on another account. Sessions already running there keep going. harness-switch starts nothing on it, usage checks included, until `account enable`. Its home, sign-in and config options stay as they are, so enabling needs no new sign-in, and a usage limit it is under still holds afterwards. Both commands work for every CLI and every account in the pool, `default` included, and repeating either one changes nothing. The choice is kept in the account's state file (`<state folder>/<cli>/<account>.json`), so it survives restarts. `account list` ends a disabled account's line with `disabled`, and `harness-switch status` shows `disabled` as its headroom and in its options. An account its provider disabled is a separate case, shown as `provider-disabled` and undone only by `account restore`: `account enable` never lifts the provider's disable, and `account restore` never lifts yours. When every account of a CLI is disabled, a start fails with an error rather than use one. `cordon = true` in the config is the gentler setting: it keeps new sessions off an account, but sessions bound to it still resume there.
 
+### Prefer an account temporarily
+
+Use a name from `harness-switch account list <cli>`. Each CLI keeps one preference in `<state folder>/<cli>-preference.json`, separate from usage and config.
+
+```sh
+harness-switch account prefer claude work
+harness-switch account prefer claude personal --until 2030-01-02T15:00:00Z
+harness-switch status claude
+harness-switch account unprefer claude
+```
+
+The second command replaces the first preference. Without `--until`, the choice lasts until you replace or clear it. Use a future RFC 3339 timestamp with a time zone. Expiry takes effect at that second. An invalid command leaves the previous choice intact. Clearing twice is safe.
+
+For new chats and resumes idle for at least `sticky_seconds`, the preference takes precedence over priority, strategy and idle priming. A warm chat stays on its usable account. A cold move can lose account-bound Claude reasoning. To keep a chat on its account longer, increase `sticky_seconds` before its binding expires.
+
+The account must be in the pool and able to take the session. A full window that applies to the model rules it out. If another usable account is below the usage or burst threshold that the preferred account reached, the wrapper skips the preference. Normal selection and mid-run switching still apply. The preference takes effect again when the account recovers, until expiry.
+
 ### When an account needs a sign-in
 
 An account can lose its sign-in: it was signed out, or its provider took the sign-in back. Once its CLI says so, harness-switch leaves the account out of every start and switch while another account can take the session. A running Claude Code session moves to the next account, as at a limit. A Codex or Antigravity session ends with its CLI's own error, and the next start uses another account. harness-switch learns this from sessions with machine-readable output and from the checks below.
 
-`agy` fails in the same words when it has no network. So after such a failure the next start first runs `agy usage --json`, whose log names the reason, on that account. Failed sessions lead to at most one such check a minute per account. If the check cannot tell, because the network or Google's sign-in service is down, the account stays in use. If its sign-in is lost right after that, starts can keep failing on it for about a minute, until the next check.
+Two CLIs can fail in the same words while the account is signed in: `agy` when it has no network, and Codex when a resumed session is on another provider that wants a key. So after such a failure the next start first asks the CLI about that account (`agy usage --json`, whose log names the reason, or `account/read` of `codex app-server`). Failed sessions lead to at most one such check a minute per account. If the check cannot tell, because the network or Google's sign-in service is down, the account stays in use. If its sign-in is lost right after that, starts can keep failing on it for about a minute, until the next check.
 
 `harness-switch status` shows `signed out` as the account's headroom, and below the table the command that signs it in. `account list` ends its line with `signed-out`. After `account add` the account is back at once. If you signed it in with the CLI itself, harness-switch has to find that out: before a start and for `status`, it asks the CLI of each signed-out account, at most every 10 minutes (`claude auth status`, `account/read` of `codex app-server`, `agy usage --json`). The account is back once a check finds it signed in. For Antigravity only a usage reading shows that. While `agy` cannot read the quota, the account stays out, however long that takes, and `account add` brings it back.
 
@@ -130,7 +164,7 @@ Without a `--model`, a full model-family bucket (`seven_day_sonnet`) does not mo
 
 A short throttle or an overloaded error never moves a session: only a spent usage window does. Claude Code retries those by itself.
 
-**A new session goes to the best account.** Accounts that are blocked, disabled, signed out, cordoned or past their `ends_at` are left out; the rest are ordered by:
+**The normal ranking applies when no preference takes effect.** Accounts that are blocked, disabled, signed out, cordoned or past their `ends_at` are left out; the rest are ordered by:
 
 1. `priority`, lowest first;
 2. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. A running session that harness-switch cannot move to another account stops when any window runs out, so for it the weekly window must be under it too. That is every Codex session and every Antigravity one except `agy acp`, for which `harness-switch status` shows the ranks. Claude Code always goes by the short window alone. When every account is over it, this step is skipped;
@@ -190,7 +224,8 @@ Each pick, stay, priming pick and switch is one line in `<state folder>/claude.l
     "cli": "claude", "binary": "/usr/local/bin/claude", "strategy": "drain-soonest",
     "sticky_seconds": 3600, "new_session_max_used_percent": 95.0, "storm_starts_per_minute": 4,
     "prime_idle_windows": true,
-    "next": {"account": "work", "reason": "prime"},
+    "preference": {"account": "work", "expires_at": null, "effective": true, "skipped_reason": null},
+    "next": {"account": "work", "reason": "preference"},
     "accounts": [{
       "account": "work", "rank": 2, "headroom_percent": 80.0,
       "windows": [{"name": "five_hour", "used_percent": 20.0, "resets_at": "2026-12-08T10:00:00Z", "rolled_over": true}],
@@ -203,11 +238,26 @@ Each pick, stay, priming pick and switch is one line in `<state folder>/claude.l
 }
 ```
 
+When set, `preference` shows the chosen account, its expiry, whether it applies and why it was skipped. An expired preference stays visible until cleared or replaced. The account ranks show the configured order. `next` shows the actual pick for a new session with no model specified, assuming a stream-json start for Claude and ACP for Antigravity. `next.reason` is `preference` when the preference wins. With a preference on file and no account free, `fallback` identifies the account that will show the CLI's own error.
+
 `next.reason` is `rank` for the strategy's own pick. It is `prime` when the next new stream-json Claude session would prime that account; other starts still get the first-ranked account. `rank` is `null` for an account that takes no new session: blocked, disabled, signed out, full, cordoned or ended. `headroom_percent` is `null` while an account is blocked, signed out or disabled, whoever disabled it; its `windows` still show the last reading. `disabled_since` is when the provider disabled the account, and `signed_out_since` when its CLI was first seen without a sign-in; `disabled` is `true` for an account `harness-switch account disable` took out of rotation. When no CLI is named and one CLI's setup fails, its entry is left out of `clis`, the error goes to stderr, and the exit code is not 0.
 
-The numbers come only from the CLI's own output. When Claude Code runs with `--output-format stream-json`, it prints `rate_limit_event` lines with a window's used share and reset time, and it answers a `get_usage` request from your tool with every window. harness-switch copies those numbers to `<state folder>/claude/<account>.json` and passes the lines on with the numbers of all accounts together ([What your tool sees](#what-your-tool-sees)). It never asks a vendor for usage. Each start and switch is logged, without any stream content, to `<state folder>/claude.log`.
+The numbers come only from the CLI's own output. When Claude Code runs with `--output-format stream-json`, it prints `rate_limit_event` lines with a window's used share and reset time. harness-switch copies those numbers to `<state folder>/claude/<account>.json` and passes the lines on with the numbers of all accounts together ([What your tool sees](#what-your-tool-sees)). It records nothing from the answer to your tool's `get_usage` request because that answer names no account, and Claude Code can give the usage that another account cached in the config folder they share. It never asks a vendor for usage. Each start and switch is logged, without any stream content, to `<state folder>/claude.log`.
 
 Codex prints the same facts in two places harness-switch reads: `codex app-server` sends `account/rateLimits/updated` notifications (used percent, length and reset time of its primary and secondary windows) and an `error` notification with `usageLimitExceeded` when the limit is hit, and `codex exec --json` prints the limit message as an `error` or `turn.failed` line. harness-switch copies stdout to your tool line for line, in both modes, with only the usage numbers and reset times changed ([What your tool sees](#what-your-tool-sees)), and records the numbers in `<state folder>/codex/<account>.json`. The answer to `account/rateLimits/read`, which your tool can ask `codex app-server` for, names every window the account has. So it replaces what was recorded, and nothing of an old plan stays behind. A notification can leave windows out, so it only updates the ones it names. A limit blocks the account until its window resets. When the limit line gives no reset time (`codex exec --json`), harness-switch uses the reset of a window it already saw at 100 percent, else one hour. Codex's other modes (the interactive UI, `codex exec` without `--json`) pass straight through and record nothing.
+
+### Check for early Claude weekly resets
+
+A running Claude Code turn can report that the subscription has weekly room again. Harness Switch lifts the block when its deadline matches the recorded weekly reset. A five-hour reading alone or a turn using extra usage cannot lift it. Other limits and session bindings stay in place.
+
+To recover while no session runs on the account, schedule `harness-switch check-week claude` as the same user, with the same config, data and state folders. For example, this crontab entry checks every 15 minutes. Set the paths to the folders that contain both binaries.
+
+```cron
+PATH=/usr/local/bin:/usr/bin:/bin
+*/15 * * * * harness-switch check-week claude
+```
+
+The command checks each eligible weekly block once. It asks Claude Code for usage in a fresh config folder and sends no prompt. Chat starts and `status` never run this command. Overlapping checks exit without waiting. A timeout, missing or stale weekly breakdown, enabled extra usage or a change to the account record or configuration leaves the block in place. After saving a recovery, Harness Switch tries to log `weekly-reset` and the account label in `claude.log`. If logging fails, the account stays unblocked.
 
 ## How switching works
 
@@ -243,9 +293,9 @@ To avoid a missing or repeated prompt:
 
 Your tool talks to harness-switch as it would to the CLI: the same commands, flags, lines and fields. Only the usage numbers and reset times in them describe all of that CLI's accounts together.
 
-- **A usage reading shows the pool.** Each window's use is the average over the accounts harness-switch has a reading for, and its reset is the soonest one that gives usage back. That covers Claude Code's `rate_limit_event` lines and its answers to `get_usage`, Codex's `account/rateLimits/updated` notifications and `account/rateLimits/read` answers, and the Gemini buckets of `agy usage --json`. Codex windows are averaged by length, so one account's 5-hour `primary` never mixes with another's weekly one. An account with no reading yet does not count, so with one known account your tool sees exactly what the CLI printed. A `get_usage` answer that shows the pool also lists the windows only another account has, and has `null` for `seven_day_breakdown` and `weekly_scoped_shares`: they split one account's week, and no other account's split is known.
+- **A usage reading shows the pool.** Each window's use is the average over the accounts harness-switch has a reading for, and its reset is the soonest one that gives usage back. That covers Claude Code's `rate_limit_event` lines and its answers to `get_usage`, Codex's `account/rateLimits/updated` notifications and `account/rateLimits/read` answers, and the Gemini buckets of `agy usage --json`. Codex windows are averaged by length, so one account's 5-hour `primary` never mixes with another's weekly one. An account with no reading yet does not count, so with one known account your tool sees that account's own numbers. A Claude Code `get_usage` answer shows only the pool, because its own numbers can be another account's. Every window an account has a reading for is in it, also when Claude Code answers without limits. The 5-hour, weekly, Opus and Sonnet windows are `null` without a reading. Extra usage, spend and the splits of a week (`seven_day_breakdown`, `weekly_scoped_shares`) become `null` where Claude Code's answer has them. When it answers with `rate_limits: null`, harness-switch builds the object from the readings alone, so those fields are missing. With no reading either, `rate_limits` stays `null`. Only when your one account is the CLI's own default home does the answer stay Claude Code's.
 - **When every account is out, the limit shows the soonest reset.** Claude Code's limit event and its "resets Dec 11, 6am" text, and Codex's "Try again at …" text, name the time the first account comes back, not the reset of the account that ran out last. The time keeps the CLI's own format and time zone. Antigravity's quota message names no time; there `agy usage --json` shows the soonest reset.
-- **One account on its own:** `harness-switch status <cli>` lists each account, and in the [usage API](#usage-api) each account is its own entry, so a usage read there is for that account only. There is no option to start a CLI on a chosen account.
+- **One account on its own:** `harness-switch status <cli>` lists each account, and in the [usage API](#usage-api) each account is its own entry, so a usage read there is for that account only. `account prefer` requests an account while it is usable. It does not force the CLI to use it.
 
 ## Known limits
 
@@ -262,8 +312,8 @@ Your tool talks to harness-switch as it would to the CLI: the same commands, fla
 - A lost sign-in shows only in the modes above and in Antigravity's usage check. The interactive terminal UI and text output say it to you alone, so harness-switch goes on picking the account. For Antigravity it is found on Linux and macOS, from what `agy` 1.6.3 writes to its log, because without a network `agy` asks for a sign-in in the same words.
 - Antigravity ranks only on the Gemini quota. A session on a Claude or GPT model in `agy` is ranked by the Gemini buckets, and its own quota message still blocks the account.
 - Antigravity's per-account folders rely on `agy`'s undocumented `--app_data_dir` until [#155](https://github.com/google-antigravity/antigravity-cli/issues/155) ships a supported way.
-- An account blocked by a limit stays skipped until the reset time the CLI reported, even if the limit lifts earlier. One case is different: the block ends when an `account/rateLimits/read` answer says that the Codex account can be used and no longer names the window that ran out, as after a change of plan. A block with an hour or less to go stays. harness-switch sees such an answer only when `codex app-server` still runs on that account and your tool asks for it.
-- The pool is only as fresh as the readings harness-switch has. In a Claude Code `get_usage` answer, extra usage and spend, windows that do not limit Claude Code (such as `seven_day_cowork`) and models harness-switch does not know by name are the picked account's. `agy usage --json` shows Antigravity's Claude and GPT buckets for the picked account only, because harness-switch does not record them. A `codex exec --json` limit message keeps Codex's own time, because the reset it names is not known.
+- Most blocks last until the reset time the CLI reported. A [Claude weekly block](#check-for-early-claude-weekly-resets) can lift early. A Codex block ends when an `account/rateLimits/read` answer says that the Codex account can be used and no longer names the window that ran out, as after a change of plan. A block with an hour or less to go stays. harness-switch sees such an answer only when `codex app-server` still runs on that account and your tool asks for it.
+- The pool is only as fresh as the readings harness-switch has. A Claude Code `get_usage` answer has no numbers until a turn on some account has reported usage, and a model's own week only once a turn has named it. `agy usage --json` shows Antigravity's Claude and GPT buckets for the picked account only, because harness-switch does not record them. A `codex exec --json` limit message keeps Codex's own time, because the reset it names is not known.
 - Windows: Ctrl-C reaches both harness-switch and the CLI; signal forwarding is Unix-only.
 - Claude Code reads auth environment variables before its home folder, so a token in the environment overrides the account harness-switch picked.
 

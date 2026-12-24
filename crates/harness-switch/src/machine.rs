@@ -254,7 +254,6 @@ mod tests {
             unauthenticated: false,
             ends_turn: false,
             left_out: left_out.iter().map(|&name| name.to_owned()).collect(),
-            usage: None,
         }
     }
 

@@ -126,7 +126,7 @@ fn configure(sandbox: &Sandbox, options: &str) {
 }
 
 /// The recent starts on acctA and acctB.
-fn starts(sandbox: &Sandbox) -> [u32; 2] {
+pub(crate) fn starts(sandbox: &Sandbox) -> [u32; 2] {
     let census = Sessions::new(&sandbox.state, sandbox.cli).census(clock::now(), 3_600);
     ["acctA", "acctB"].map(|name| {
         let id = harness_switch::usage::AccountId::new(name);
@@ -355,4 +355,49 @@ fn an_acp_session_that_moved_counts_on_its_new_account_with_its_next_prompt() {
         assert_eq!(starts(&sandbox), [1, u32::from(prompts_again)]);
         assert_eq!(logged(&sandbox, " switch from=acctA to=acctB "), 1);
     }
+}
+
+#[test]
+fn preference_spreads_pending_chats_across_priorities_for_every_cli() {
+    for cli in driven() {
+        let sandbox = cli.sandbox("prefer-storm", 1);
+        sandbox.prefer("acctB");
+        let first = cli.open(&sandbox);
+        assert_eq!(starts(&sandbox), [0, 1], "{}", cli.cli);
+        configure(
+            &sandbox,
+            &format!("[{}.accounts.acctB]\npriority = -1\n", cli.cli),
+        );
+        let second = cli.open(&sandbox);
+        assert_eq!(starts(&sandbox), [1, 1], "{}", cli.cli);
+        first.finish();
+        second.finish();
+        let third = cli.open(&sandbox);
+        assert_eq!(starts(&sandbox), [0, 1], "{}", cli.cli);
+        third.finish();
+    }
+}
+
+#[test]
+fn preference_beats_idle_priming_without_taking_its_slot() {
+    let sandbox = priming("prefer-prime");
+    sandbox.prefer("acctA");
+    let cli = claude();
+    let mut chat = cli.open(&sandbox);
+    cli.prompt(&mut chat);
+    chat.finish();
+    assert_eq!(starts(&sandbox), [1, 0]);
+    assert!(primed(&sandbox).is_empty());
+    assert!(
+        sandbox
+            .wrapper(&[])
+            .args(["account", "unprefer", "claude"])
+            .status()
+            .expect("clear")
+            .success()
+    );
+    let mut chat = cli.open(&sandbox);
+    cli.prompt(&mut chat);
+    chat.finish();
+    assert_eq!(primed(&sandbox), ["acctB"]);
 }
