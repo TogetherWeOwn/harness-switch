@@ -2,9 +2,9 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Exit code to report for a child that ended: its own code, or 128 plus the signal that killed it.
@@ -112,16 +112,53 @@ fn read_into(
     });
 }
 
-/// Waits until a child has ended, and leaves it unreaped where the system can: only then is its pid sure to be its own, so
-/// this is the time to make everything that may signal that pid let go. `Child::wait` still has its status.
-pub fn wait_unreaped(child: &mut Child) {
-    imp::wait_unreaped(child);
+/// The pid of the child that termination signals are forwarded to, or `None` while there is none. A signal goes out only
+/// under this lock, and the pid leaves it before the child is reaped, so no signal reaches a later process with that pid.
+#[derive(Default)]
+pub struct Target(Mutex<Option<u32>>);
+
+impl Target {
+    fn pid(&self) -> MutexGuard<'_, Option<u32>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set(&self, child: &Child) {
+        *self.pid() = Some(child.id());
+    }
+
+    /// Comes before the child is stopped, because that reaps it.
+    pub fn clear(&self) {
+        *self.pid() = None;
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.pid().is_some()
+    }
+
+    /// Waits until the child has ended, with signals forwarded until then. `Child::wait` still has its status.
+    pub fn wait_until_ended(&self, child: &mut Child) {
+        const POLL: Duration = Duration::from_millis(20);
+        if imp::wait_unreaped(child) {
+            return self.clear();
+        }
+        // Each look can reap it, so none may overlap a signal.
+        loop {
+            let mut pid = self.pid();
+            if !matches!(child.try_wait(), Ok(None)) {
+                *pid = None;
+                return;
+            }
+            drop(pid);
+            std::thread::sleep(POLL);
+        }
+    }
 }
 
-/// Forwards termination signals to the process whose id is in `pid` (0 means none yet). The flag is true once one came.
-/// A no-op on Windows, where the child shares our console group.
-pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
-    imp::forward_signals(pid)
+/// Forwards termination signals to `target`. The flag is true once one came. It also has ended children keep their pid
+/// until they are reaped, so without a `StandIn` it comes before the child starts. A no-op on Windows, where the child
+/// shares our console group.
+pub fn forward_signals(target: Arc<Target>) -> Arc<AtomicBool> {
+    imp::forward_signals(target)
 }
 
 /// Stands in for a CLI that the caller takes this process for: what ends one of the two ends the other the same way.
@@ -169,7 +206,7 @@ mod imp {
     use std::process::Stdio;
     use std::process::{Child, ChildStdin, Command, ExitStatus};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(not(target_os = "linux"))]
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
@@ -184,7 +221,7 @@ mod imp {
     #[cfg(not(target_os = "linux"))]
     use nix::unistd::close;
 
-    use super::BECOME;
+    use super::{BECOME, Target};
 
     const GRACE: Duration = Duration::from_secs(3);
     const POLL: Duration = Duration::from_millis(20);
@@ -225,12 +262,9 @@ mod imp {
         let _ = child.wait();
     }
 
-    pub fn wait_unreaped(child: &mut Child) {
-        if wait_ended(child.id()).is_err() {
-            // This reaps it. An observed CLI's `StandIn` has let go before, and no other CLI has one, so only signal
-            // forwarding in this process may still have the pid.
-            let _ = child.wait();
-        }
+    /// Waits until the child has ended and leaves it unreaped. Returns false when the system cannot do that.
+    pub fn wait_unreaped(child: &Child) -> bool {
+        wait_ended(child.id()).is_ok()
     }
 
     fn wait_ended(pid: u32) -> nix::Result<()> {
@@ -314,10 +348,10 @@ mod imp {
         for signal in [Signal::SIGINT, Signal::SIGQUIT] {
             let _ = signal_hook::flag::register(signal as i32, Arc::clone(&swallowed));
         }
-        forward(
-            Arc::new(AtomicU32::new(child.id())),
-            &[Signal::SIGTERM, Signal::SIGHUP],
-        );
+        let target = Arc::new(Target::default());
+        target.set(child);
+        forward(Arc::clone(&target), &[Signal::SIGTERM, Signal::SIGHUP]);
+        target.wait_until_ended(child);
         child.wait().map_or(1, exit_code)
     }
 
@@ -489,16 +523,17 @@ mod imp {
         127
     }
 
-    pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
+    pub fn forward_signals(target: Arc<Target>) -> Arc<AtomicBool> {
+        let _ = keep_ended_children();
         let came = Arc::new(AtomicBool::new(false));
         for signal in FORWARDED {
             let _ = signal_hook::flag::register(signal as i32, Arc::clone(&came));
         }
-        forward(pid, &FORWARDED);
+        forward(target, &FORWARDED);
         came
     }
 
-    fn forward(pid: Arc<AtomicU32>, signals: &[Signal]) {
+    fn forward(target: Arc<Target>, signals: &[Signal]) {
         // Handlers only set flags; this thread does the forwarding. A signal that arrives while
         // no child is running stays pending until the next child exists.
         let pending: Vec<(Signal, Arc<AtomicBool>)> = signals
@@ -511,14 +546,15 @@ mod imp {
             .collect();
         std::thread::spawn(move || {
             loop {
-                let target = pid.load(Ordering::SeqCst);
-                if target != 0 {
+                let pid = target.pid();
+                if let Some(pid) = *pid {
                     for (signal, flag) in &pending {
                         if flag.swap(false, Ordering::SeqCst) {
-                            send(target, *signal);
+                            send(pid, *signal);
                         }
                     }
                 }
+                drop(pid);
                 std::thread::sleep(POLL);
             }
         });
@@ -532,10 +568,12 @@ mod imp {
     use std::os::windows::io::AsHandle;
     use std::path::PathBuf;
     use std::process::{Child, ChildStdin, Command, ExitStatus};
-    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
+
+    use super::Target;
 
     const POLL: Duration = Duration::from_millis(20);
     /// What a child's stdin pipe holds.
@@ -551,8 +589,8 @@ mod imp {
     }
 
     /// Nothing here signals a pid, and a process keeps its own as long as `Child` has it open.
-    pub fn wait_unreaped(child: &mut Child) {
-        let _ = child.wait();
+    pub fn wait_unreaped(child: &mut Child) -> bool {
+        child.wait().is_ok()
     }
 
     /// Windows has no write that gives up when the pipe is full, so each one waits on a thread of its own. When a process
@@ -673,7 +711,7 @@ mod imp {
         Some(PathBuf::from(held)).filter(|held| held.exists())
     }
 
-    pub fn forward_signals(_pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
+    pub fn forward_signals(_target: Arc<Target>) -> Arc<AtomicBool> {
         Arc::default()
     }
 
@@ -722,5 +760,30 @@ mod tests {
         });
         let released = released.recv_timeout(Duration::from_secs(5));
         released.expect("the watcher still waits");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod target_tests {
+    use super::*;
+
+    /// A caller reaps the child once this returns, and then the signal under way could reach another process.
+    #[test]
+    fn a_target_is_not_let_go_while_a_signal_is_under_way() {
+        let target = Arc::new(Target::default());
+        *target.pid() = Some(1);
+        let under_way = target.pid();
+        let (done, let_go) = mpsc::channel();
+        let reaping = Arc::clone(&target);
+        std::thread::spawn(move || {
+            reaping.clear();
+            let _ = done.send(());
+        });
+        let early = let_go.recv_timeout(Duration::from_millis(200));
+        assert_eq!(early, Err(RecvTimeoutError::Timeout));
+        drop(under_way);
+        let after = let_go.recv_timeout(Duration::from_secs(5));
+        after.expect("let go once the signal is out");
+        assert!(!target.is_set());
     }
 }

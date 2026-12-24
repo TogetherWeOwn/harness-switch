@@ -9,7 +9,6 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{ChildStdin, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 
@@ -19,7 +18,7 @@ use crate::adapter::{Adapter, IsPrompt, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch::Picked;
-use crate::proc::{self, StandIn};
+use crate::proc::{self, StandIn, Target};
 use crate::sessions::{Sessions, Start};
 use crate::store::{Store, WeekSource};
 use crate::usage::{self, Quota, Usage, UsageUpdate};
@@ -231,8 +230,9 @@ pub fn run(
         proc::terminate(&mut child);
         return 1;
     };
-    let pid = Arc::new(AtomicU32::new(child.id()));
-    proc::forward_signals(Arc::clone(&pid));
+    let target = Arc::new(Target::default());
+    target.set(&child);
+    proc::forward_signals(Arc::clone(&target));
     // Only this function keeps the start, so it ends with the CLI while the thread may still wait for the host.
     let start = Arc::new(Mutex::new(start));
     if let Some((stdin, is_prompt)) = child.stdin.take().zip(prompts) {
@@ -284,9 +284,7 @@ pub fn run(
     // A CLI that still writes finds its stdout closed, as it would without this process between.
     drop(reader);
     stand_in.release();
-    proc::wait_unreaped(&mut child);
-    // Reaped, its pid can become another process's, and the check below can take a while.
-    pid.store(0, Ordering::SeqCst);
+    target.wait_until_ended(&mut child);
     let status = child.wait();
     let code = status.as_ref().map_or(1, |&status| proc::exit_code(status));
     // `codex exec` without a sign-in says so on stderr only, which is the host's. Claude Code says it on stdout.
