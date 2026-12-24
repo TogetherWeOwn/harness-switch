@@ -156,7 +156,7 @@ Keep that folder off your `PATH`, or set `binary` under `[antigravity]` to the r
 - the account is past its `ends_at` (`reason=account-ended`),
 - the account's sign-in is gone (`reason=account-signed-out`).
 
-Then the session moves like a new one, and the account it moves to is the one it returns to from then on. It does not go back when the old account has room again: that would be a second move, away from the reasoning since the first.
+Then the session moves to the account that the normal ranking puts first, also when you [prefer](#prefer-an-account-temporarily) another, and the account it moves to is the one it returns to from then on. It does not go back when the old account has room again: that would be a second move, away from the reasoning since the first.
 
 **A move counts once the other account has answered.** Until then the session still belongs to its old account and returns there as soon as that has room or is signed in again. So a start that fails elsewhere, such as on an account that is signed out or full, moves nothing. What counts as an answer depends on the start:
 
