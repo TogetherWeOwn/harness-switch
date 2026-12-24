@@ -410,14 +410,16 @@ const NEW: &str = "acct0";
 fn new_session(sandbox: &Sandbox, args: &[&str]) -> String {
     let picks = || {
         let log = sandbox.decision_log();
-        let picks = log.lines().filter_map(|line| line.split_once(" pick account="));
+        let picks = log
+            .lines()
+            .filter_map(|line| line.split_once(" pick account="));
         picks
             .map(|(_, pick)| pick.split(' ').next().unwrap_or_default().to_owned())
             .collect::<Vec<_>>()
     };
     let before = picks().len();
     let input = match args {
-        ["claude", "-p", ..] | ["codex", "exec", ..] => String::new(),
+        ["claude", "-p", "hi"] | ["codex", "exec", ..] => String::new(),
         ["codex", ..] => r#"{"id":2,"method":"turn/start","params":{}}"#.into(),
         _ => user_message("hi"),
     };
@@ -445,9 +447,7 @@ impl OpenLogin {
             add,
             done: sandbox.fake_dir.join("login-done"),
         };
-        wait_until("login", || {
-            sandbox.fake_note("login.txt").contains(account)
-        });
+        wait_until("login", || sandbox.fake_note("login.txt").contains(account));
         login
     }
 
@@ -476,7 +476,15 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
 fn an_account_whose_login_is_still_open_gets_no_session_until_it_finishes() {
     for (cli, args) in [
         ("claude", &["claude", "-p", "hi"][..]),
-        ("claude", &["claude", "-p", "--output-format=stream-json", "--input-format=stream-json"]),
+        (
+            "claude",
+            &[
+                "claude",
+                "-p",
+                "--output-format=stream-json",
+                "--input-format=stream-json",
+            ],
+        ),
         ("codex", &["codex", "exec", "--json", "hi"]),
         ("codex", &["codex", "app-server"]),
     ] {
@@ -491,7 +499,8 @@ fn an_account_whose_login_is_still_open_gets_no_session_until_it_finishes() {
         assert!(account["signed_out_since"].is_string(), "{args:?}");
         assert_eq!(account["rank"], Value::Null, "{args:?}");
         let table = run(&sandbox, &["status", cli], "");
-        let hint = format!("signed out, account {NEW}: run `harness-switch account add {cli} {NEW}`");
+        let hint =
+            format!("signed out, account {NEW}: run `harness-switch account add {cli} {NEW}`");
         assert!(table.contains(&hint), "{args:?}: {table}");
         assert_eq!(checks(&sandbox, NEW), 1, "{args:?}");
 
@@ -539,7 +548,11 @@ fn a_signed_in_account_with_no_reading_is_asked_once_and_stays_first() {
             aged(&sandbox, NEW, 700);
         }
         assert_eq!(checks(&sandbox, NEW), 1, "{cli}");
-        assert_eq!(checks(&sandbox, "acctA"), 0, "{cli}: `account add` saw its login finish");
+        assert_eq!(
+            checks(&sandbox, "acctA"),
+            0,
+            "{cli}: `account add` saw its login finish"
+        );
     }
 }
 

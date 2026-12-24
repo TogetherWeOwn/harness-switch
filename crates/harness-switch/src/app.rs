@@ -296,7 +296,8 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let store = Store::new(&paths.state_dir, adapter.name);
             let id = AccountId::new(name.as_str());
             let checked = adapter.check.reports_usage;
-            if checked || store.load(&id).signed_out_at.is_some() {
+            let usage = store.load(&id);
+            if checked || usage.signed_out_at.is_some() || usage.never_signed_in() {
                 // `agy` left with Ctrl-C may still have signed in, so the next start checks after any exit code.
                 let recorded = match code {
                     0 => store.sign_in(&id, clock::now()),
