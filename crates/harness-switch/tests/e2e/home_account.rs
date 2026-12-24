@@ -873,6 +873,43 @@ fn a_plain_start_at_a_terminal_gets_each_key_and_each_signal_once() {
     }
 }
 
+/// Between its handlers and the CLI's first moment, a signal comes to the wrapper only, also one for the group. In the
+/// wrapper's place it would end the start.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_signal_right_before_the_cli_runs_is_not_lost() {
+    use nix::sys::signal::{Signal, kill, killpg};
+    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+    use nix::unistd::Pid;
+    use std::os::unix::process::CommandExt;
+    let handles = |pid: Pid, signal: Signal| {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let mask = status.lines().find_map(|line| line.strip_prefix("SigCgt:"));
+        let mask = mask.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+        mask.is_some_and(|mask| mask >> (signal as i32 - 1) & 1 == 1)
+    };
+    for signal in [Signal::SIGINT, Signal::SIGTERM] {
+        for whom in ["group", "wrapper"] {
+            for _ in 0..12 {
+                let chat = a_is_out(&CODEX_EXEC, "home-early-signal");
+                chat.sandbox.set_behavior("acctB", "busy");
+                let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
+                let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
+                while !handles(wrapper, Signal::SIGUSR2) {
+                    std::hint::spin_loop();
+                }
+                let send = if whom == "group" { killpg } else { kill };
+                send(wrapper, signal).expect("signal");
+                let ended = WaitStatus::Signaled(wrapper, signal, false);
+                let news = || waitpid(wrapper, Some(WaitPidFlag::WNOHANG));
+                wait_until(&format!("{signal} for the {whom}"), || news() == Ok(ended));
+                let _ = run.wait();
+                assert_eq!(chat.home(), "acctA", "{signal} for the {whom}");
+            }
+        }
+    }
+}
+
 /// `kill -TSTP` on the start stopped the CLI when that was in the wrapper's place. SIGCONT is for the one it went to too.
 #[cfg(unix)]
 #[test]

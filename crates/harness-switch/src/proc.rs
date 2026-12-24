@@ -303,6 +303,12 @@ mod imp {
         // The others get it before the CLI runs, or a Ctrl-C right after its start would end us and leave it at the terminal.
         let mut signals = watch(early);
         let child = command.spawn()?;
+        // One that came before that is for the CLI too, whoever got it.
+        let missed = missed(&child, &signals);
+        for signal in &missed {
+            send(child.id(), *signal);
+        }
+        witness.forget(&missed, &signals);
         signals.extend(watch(late));
         // After that, because a child starts with the signals held that its parent holds.
         hold_stops();
@@ -351,10 +357,10 @@ mod imp {
             process
         }
 
-        /// Forgets each stop so far, for a CLI that is stopped or that somebody has let go on since.
-        fn forget_stops(&self, signals: &Came) {
+        /// Takes each of these signals that has come so far as done with.
+        fn forget(&self, done: &[Signal], signals: &Came) {
             let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
-            for (signal, came) in signals.iter().filter(|(signal, _)| STOPS.contains(signal)) {
+            for (signal, came) in signals.iter().filter(|(signal, _)| done.contains(signal)) {
                 let mut taken = || {
                     let count = notes.as_mut().and_then(|notes| notes.count(*signal));
                     (came.swap(false, Ordering::SeqCst), count > Some(0))
@@ -442,40 +448,60 @@ mod imp {
 
     /// Whether this signal came to us more often than to the whole group.
     fn was_for_us(signal: Signal, came: &AtomicBool, notes: &Mutex<Option<Notes>>) -> bool {
+        let mut notes = notes.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut ours, mut groups) = (0, 0);
-        while ours <= groups {
-            // The system signals the processes of a group one by one. So one can have come to us and not to the witness yet, or
-            // the other way round.
-            std::thread::sleep(POLL);
-            let mut notes = notes.lock().unwrap_or_else(PoisonError::into_inner);
-            if !came.swap(false, Ordering::SeqCst) {
-                return false;
-            }
+        while came.swap(false, Ordering::SeqCst) {
             ours += 1;
+            // The system signals the processes of a group one by one, so the witness may have yet to get it.
+            std::thread::sleep(POLL);
             let Some(count) = notes.as_mut().and_then(|notes| notes.count(signal)) else {
                 *notes = None;
-                // Most of these come from a terminal, and a CLI can take a second one for another request.
-                let keys = [Signal::SIGINT, Signal::SIGQUIT];
-                return !keys.contains(&signal) && !STOPS.contains(&signal);
+                return !from_keys(signal);
             };
             groups += count;
+            if ours > groups {
+                return true;
+            }
+            if ours < groups {
+                // And we may have yet to get the next one.
+                std::thread::sleep(POLL);
+            }
         }
-        true
+        false
     }
 
-    /// Which of these signals our caller had ignored when it started us. Linux tells in `/proc`. Elsewhere only a call that is
-    /// unsafe does.
-    fn ignored(signals: &[Signal]) -> Vec<Signal> {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        let mask = status
-            .lines()
-            .find_map(|line| line.strip_prefix("SigIgn:"))
-            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
-        let Some(mask) = mask else {
-            return ignored_by_a_shell(signals);
+    /// Most of these come from a terminal, so for the whole group, and a CLI can take a second one for another request.
+    fn from_keys(signal: Signal) -> bool {
+        [Signal::SIGINT, Signal::SIGQUIT].contains(&signal) || STOPS.contains(&signal)
+    }
+
+    /// Which signals came to us before the CLI ran. It never got those, also when they were for the whole group. A CLI that has
+    /// no handler for a signal would have ended on it. Only Linux tells whether it has one.
+    fn missed(child: &Child, signals: &Came) -> Vec<Signal> {
+        let came = signals
+            .iter()
+            .filter(|(_, came)| came.load(Ordering::SeqCst));
+        let came: Vec<_> = came.map(|(signal, _)| *signal).collect();
+        let handled = in_proc(&child.id().to_string(), "SigCgt:", &came);
+        let missed = |signal: &Signal| {
+            let handled = handled.as_ref().map(|handled| handled.contains(signal));
+            !handled.unwrap_or(from_keys(*signal))
         };
-        let is_ignored = |signal: &Signal| mask >> (*signal as i32 - 1) & 1 == 1;
-        signals.iter().copied().filter(is_ignored).collect()
+        came.iter().copied().filter(missed).collect()
+    }
+
+    /// Which of these signals are in that set of a process, as Linux tells in `/proc`.
+    fn in_proc(process: &str, set: &str, signals: &[Signal]) -> Option<Vec<Signal>> {
+        let status = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;
+        let mask = status.lines().find_map(|line| line.strip_prefix(set))?;
+        let mask = u64::from_str_radix(mask.trim(), 16).ok()?;
+        let is_in = |signal: &Signal| mask >> (*signal as i32 - 1) & 1 == 1;
+        Some(signals.iter().copied().filter(is_in).collect())
+    }
+
+    /// Which of these signals our caller had ignored when it started us. Without `/proc` only a call that is unsafe tells.
+    fn ignored(signals: &[Signal]) -> Vec<Signal> {
+        in_proc("self", "SigIgn:", signals).unwrap_or_else(|| ignored_by_a_shell(signals))
     }
 
     /// A shell starts with the same signals ignored as we did, and cannot trap those.
@@ -516,7 +542,7 @@ mod imp {
                     cli = Cli::Stopped(signal);
                     if STOPS.contains(&signal) {
                         // Now, because after our own stop this could take so long that it swallows a new one.
-                        witness.forget_stops(signals);
+                        witness.forget(&STOPS, signals);
                     } else {
                         // Nobody can hold a SIGSTOP. One for the group is about to stop us too, and if it did so between the
                         // next look and our own stop, we would stop once more after the shell let us go on.
@@ -530,7 +556,7 @@ mod imp {
                     if let Some(process) = &witness.process {
                         send(process.id(), Signal::SIGCONT);
                     }
-                    witness.forget_stops(signals);
+                    witness.forget(&STOPS, signals);
                     cli = Cli::WeGoOn;
                 }
                 // A shell continues the group. Whoever continued only us means the CLI.
