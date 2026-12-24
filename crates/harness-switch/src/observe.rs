@@ -4,7 +4,8 @@
 //! account, again when the run ends, so the next start of that session comes back to it. One that lives on another
 //! account is bound only once a line shows that this one serves it.
 //! Stderr, signals and the exit code are the CLI's own. So is stdin, unless the host's prompts come there:
-//! then its bytes are copied unchanged, and the first prompt makes the start count.
+//! then its bytes are copied unchanged, and the first prompt makes the start count. So does a turn that the CLI starts by
+//! itself, as Codex does for a goal.
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
@@ -244,6 +245,10 @@ pub fn run(
         }
         silent = false;
         let signal = (adapter.classify)(&line);
+        if signal == Signal::TurnStart {
+            let mut start = start.lock().unwrap_or_else(PoisonError::into_inner);
+            start.prompted(clock::now());
+        }
         let mut news = false;
         if let Signal::SessionId(named) = &signal {
             if home.as_ref().is_none_or(|home| !home.is_of(named)) {

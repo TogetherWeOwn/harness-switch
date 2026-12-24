@@ -207,7 +207,7 @@ cordon = true                     # no new sessions; sessions already here stay
 **A start counts from its first prompt.** Apps also start a CLI only to read usage, models or commands, and close it again. Such a status check takes no place in storm control and primes nothing. Until a start has its first prompt, it counts for at most 15 seconds and only while it runs, so several chats that start at once still spread out before any of them has sent anything. A start that waits longer counts again from its first prompt. The first prompt is:
 
 - for Claude Code with stream-json input, the first user message;
-- for a `codex app-server` that its app talks to over stdin, the first `turn/start` or `review/start`;
+- for a `codex app-server` that its app talks to over stdin, the first `turn/start` or `review/start`, or the first `turn/started` from Codex, which starts the turns of an active goal by itself. Reading a goal, or a change to it that starts no turn, does not count;
 - for `agy acp`, the first `session/prompt`. After a switch, a session counts on its new account from its next prompt there;
 - for a run with its prompt in the arguments (`claude -p`, `codex exec`, `agy -p`), the start itself. `agy usage --json` has none.
 

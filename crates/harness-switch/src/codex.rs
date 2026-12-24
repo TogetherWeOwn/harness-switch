@@ -583,11 +583,12 @@ fn sign_in_failure(message: &str) -> Option<Signal> {
     }
 }
 
-const PARSE_MARKERS: [&[u8]; 7] = [
+const PARSE_MARKERS: [&[u8]; 8] = [
     b"rateLimits",
     b"usageLimitExceeded",
     b"usage limit",
     b"thread.started",
+    b"turn/started",
     b"requiresOpenaiAuth",
     REVOKED.as_bytes(),
     NO_CREDENTIAL.as_bytes(),
@@ -602,6 +603,7 @@ fn classify(line: &[u8]) -> Signal {
     };
     match (value["method"].as_str(), value["type"].as_str()) {
         (Some("account/rateLimits/updated"), _) => snapshot_signal(&value["params"]["rateLimits"]),
+        (Some("turn/started"), _) => Signal::TurnStart,
         (Some("error"), _) if value["params"]["willRetry"] != true => {
             app_server_error(&value["params"]["error"])
         }
@@ -1408,6 +1410,20 @@ mod tests {
         let named = ["-c", "model_provider=\"px\"", "exec", "resume", SESSION];
         let error = added_under("", config, &named).expect_err("refused");
         assert!(error.contains("`model_provider`"), "{error}");
+    }
+
+    #[test]
+    fn only_codexs_own_notification_says_that_a_turn_began() {
+        let began = json!({"method": "turn/started", "params": {"threadId": "t", "turn": {}}});
+        assert_eq!(classify(began.to_string().as_bytes()), Signal::TurnStart);
+        for other in [
+            json!({"id": "turn/started", "result": {}}),
+            json!({"method": "item/agentMessage/delta", "params": {"delta": "turn/started"}}),
+            json!({"method": "thread/goal/updated", "params": {"goal": {"objective": "turn/started"}}}),
+        ] {
+            let signal = classify(other.to_string().as_bytes());
+            assert_eq!(signal, Signal::Pass, "{other}");
+        }
     }
 
     #[test]
