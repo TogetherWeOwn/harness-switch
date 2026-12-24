@@ -756,6 +756,8 @@ struct Supervisor<'a> {
     served: HashSet<String>,
     /// The model the account was picked for, at the start or by the last switch, or that the host chose there since.
     picked_for: Option<String>,
+    /// The account refused that model before, and this start has yet to show whether it still does.
+    was_refused: bool,
     machine: Machine,
     /// The account is out, but its CLI may be at work. The session moves once that is over.
     leaving: bool,
@@ -778,6 +780,7 @@ pub fn run(
         account: first,
         start,
         home,
+        ..
     } = first;
     let launch_files = (switching.launch_files)(&args);
     let command = adapter
@@ -815,6 +818,7 @@ pub fn run(
         store,
         sessions,
         session: (adapter.session_id_arg)(&args).filter(|_| !(switching.forks)(&args)),
+        was_refused: observe::has_refused(store, &first.id, (adapter.model_arg)(&args).as_deref()),
         picked_for: (adapter.model_arg)(&args),
         args,
         launch_files,
@@ -925,8 +929,14 @@ impl<'a> Supervisor<'a> {
             drop(guard);
             // The setup can wait for this answer.
             self.shared.changed.notify_all();
-            let serves = !setting_up && self.needs_proof() && (self.adapter.served)(&line);
+            let serves = !setting_up
+                && (self.was_refused || self.needs_proof())
+                && (self.adapter.served)(&line);
             self.record(&signal, started);
+            if serves && self.was_refused {
+                self.was_refused = false;
+                observe::serve_model(self.store, &self.account, self.picked_for.as_deref());
+            }
             if let Some(session) = self.session.clone().filter(|_| serves) {
                 self.served.insert(session);
                 self.bind();
@@ -1385,6 +1395,12 @@ impl<'a> Supervisor<'a> {
             | Signal::Unauthenticated => {
                 if let Some(current) = self.current() {
                     observe::doubt(self.store, current, clock::now());
+                }
+                return;
+            }
+            Signal::ModelRefused { model } => {
+                if let Some(current) = self.current() {
+                    observe::refuse_model(self.store, current, model, clock::now());
                 }
                 return;
             }

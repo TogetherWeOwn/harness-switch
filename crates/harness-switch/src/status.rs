@@ -79,6 +79,9 @@ pub struct AccountReport {
     pub priming: Priming,
     /// The models that another account has and this one does not. Nothing while its CLI has not listed its own.
     pub missing_models: Option<Vec<String>>,
+    /// The models that the account refused, whatever its CLI lists.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused_models: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -204,6 +207,7 @@ pub fn report(
             missing_models: missing[index]
                 .as_ref()
                 .map(|ids| ids.iter().map(|&id| id.to_owned()).collect()),
+            refused_models: usage.models.refused.keys().cloned().collect(),
         })
         .collect();
     Report {
@@ -464,6 +468,13 @@ pub fn table(report: &Report) -> String {
     for line in accounts.iter().filter_map(|it| models_text(it, listed)) {
         text.push_str(&line);
         text.push('\n');
+    }
+    for it in accounts.iter().filter(|it| !it.refused_models.is_empty()) {
+        text.push_str(&format!(
+            "{}: it refused {}, so a start that names one uses the other accounts first\n",
+            it.account,
+            it.refused_models.join(", ")
+        ));
     }
     text
 }

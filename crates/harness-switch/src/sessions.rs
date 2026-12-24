@@ -5,7 +5,8 @@
 //! `{"account":"a","bound_at":1796700000,"seen_at":1796700300,"moves":0}`. Only session ids that are UUIDs are stored, so
 //! a file name never holds anything else. Files are replaced by rename, like the usage files. A launch reads only the file of
 //! its own session, so it takes no longer with thousands of them. A run on another account than the one on file changes
-//! that only once the account has served the session ([`Home`]).
+//! that only once the account has served the session ([`Home`]). `"last_run"` holds what the next start has to know of a run
+//! whose output nobody read, or whose model an account refused ([`LastRun`]).
 //!
 //! A launch or switch drops a start marker in `<state>/<cli>-sessions/starts/`, holding just the account id, once its CLI
 //! gets a prompt. A priming pick then claims its minute in `<state>/<cli>-sessions/primes/<minute>.prime`, holding the
@@ -56,6 +57,32 @@ pub struct Binding {
     /// is the same. Files of older versions have no count.
     #[serde(default)]
     pub moves: u64,
+    #[serde(default, skip_serializing_if = "LastRun::is_plain")]
+    pub last_run: LastRun,
+}
+
+/// What the next start of a session has to know of its last run. Most runs leave nothing here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastRun {
+    /// The model that an account refused it, or may have.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<Unread>,
+}
+
+/// A run whose output nobody read, so its account may have refused the model without a word to us.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unread {
+    pub account: AccountId,
+    pub since: i64,
+}
+
+impl LastRun {
+    fn is_plain(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 impl Binding {
@@ -113,6 +140,8 @@ pub struct Home {
     session: String,
     /// What the file said when the run began, or what the run has written since.
     pub known: Option<Binding>,
+    /// What this run leaves for the next start. [`Home::ran_on`] writes it.
+    pub last_run: LastRun,
 }
 
 /// Claude and Codex session ids are UUIDs. Anything else is never used as a file name.
@@ -147,6 +176,16 @@ impl Sessions {
 
     /// Records that `session` now runs on `account`. Re-binding to the same account keeps its start time.
     pub fn bind(&self, session: &str, account: &AccountId, now: i64) -> io::Result<()> {
+        self.bind_after(session, account, now, LastRun::default())
+    }
+
+    fn bind_after(
+        &self,
+        session: &str,
+        account: &AccountId,
+        now: i64,
+        last_run: LastRun,
+    ) -> io::Result<()> {
         let Some(target) = self.file(session) else {
             return Ok(());
         };
@@ -163,6 +202,7 @@ impl Sessions {
                 bound_at,
                 seen_at: now,
                 moves,
+                last_run,
             },
         )
     }
@@ -173,6 +213,7 @@ impl Sessions {
             sessions: self.clone(),
             session: session.to_owned(),
             known: self.get(session),
+            last_run: LastRun::default(),
         }
     }
 
@@ -426,8 +467,8 @@ impl Sessions {
 }
 
 impl Home {
-    pub fn is_of(&self, session: &str) -> bool {
-        self.session == session
+    pub fn session(&self) -> &str {
+        &self.session
     }
 
     /// Whether a run on `account` is away from the session's home.
@@ -442,7 +483,7 @@ impl Home {
     /// a move to another account, so the CLI goes on.
     pub fn ran_on(&mut self, account: &AccountId, served: bool) {
         if self.is_not(account) && !served {
-            return;
+            return self.leave_word();
         }
         let _lock = self.sessions.lock_picks();
         if let Some(now) = self.sessions.get(&self.session)
@@ -454,7 +495,35 @@ impl Home {
         {
             return;
         }
-        match self.sessions.bind(&self.session, account, clock::now()) {
+        let last_run = self.last_run.clone();
+        let bound = self
+            .sessions
+            .bind_after(&self.session, account, clock::now(), last_run);
+        self.wrote(bound);
+    }
+
+    /// Writes only `last_run`, for a run that leaves the session where it lives.
+    pub fn leave_word(&mut self) {
+        let news = |known: &Binding| known.last_run != self.last_run;
+        if !self.known.as_ref().is_some_and(news) {
+            return;
+        }
+        let _lock = self.sessions.lock_picks();
+        let now = self.sessions.get(&self.session);
+        let known = self.known.as_ref();
+        if let Some((now, known)) = now.zip(known)
+            && now.continues(known)
+            && let Some(target) = self.sessions.file(&self.session)
+        {
+            let last_run = self.last_run.clone();
+            let binding = Binding { last_run, ..now };
+            let saved = self.sessions.save(&self.session, &target, &binding);
+            self.wrote(saved);
+        }
+    }
+
+    fn wrote(&mut self, written: io::Result<()>) {
+        match written {
             Ok(()) => self.known = self.sessions.get(&self.session),
             Err(error) => eprintln!("harness-switch: cannot record the session: {error}"),
         }
@@ -578,6 +647,7 @@ mod tests {
                 bound_at: 10,
                 seen_at: 30,
                 moves: 0,
+                last_run: LastRun::default(),
             })
         );
         sessions.bind(S1, &b, 40).expect("move");

@@ -12,7 +12,7 @@ use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::proc::StandIn;
 use crate::rank::{self, Candidate, Closed, NextReason};
-use crate::sessions::{Home, Picking, Sessions, Start};
+use crate::sessions::{Home, LastRun, Picking, Sessions, Start, Unread};
 use crate::store::Store;
 use crate::usage::{AccountId, Quota, Usage};
 use crate::{accounts, observe, private, proc, refresh, supervise};
@@ -66,6 +66,8 @@ pub struct Picked<'a> {
     pub start: Start,
     /// The home of the session the start names.
     pub home: Option<Home>,
+    /// The model it runs on, as far as anything says.
+    pub model: Option<String>,
 }
 
 impl<'a> Picked<'a> {
@@ -82,6 +84,7 @@ impl<'a> Picked<'a> {
             account,
             start,
             home: None,
+            model: None,
         }
     }
 }
@@ -141,8 +144,19 @@ fn choose<'a>(
     let cands = candidates(setup, &usages, &picking.recent_starts);
     let label = session.unwrap_or("-");
 
-    // An account that has not listed its models may well have this one, so that is no reason to leave it.
+    // An account that has not listed its models may well have this one, so that is no reason to leave it. One that refused it
+    // is left as long as an account that may have it has room.
     let access = rank::access(&cands, model, now);
+    let best = || {
+        rank::order(&cands, &setup.rules, model, now)
+            .first()
+            .copied()
+    };
+    let lacks_model = |index: usize| match access[index] {
+        rank::Access::Lacks => true,
+        rank::Access::Refused => best().is_some_and(|best| access[best] < access[index]),
+        _ => false,
+    };
     let home = session.map(|session| sessions.home(session));
     let binding = home.as_ref().and_then(|home| home.known.as_ref());
     let reason = match binding {
@@ -152,7 +166,7 @@ fn choose<'a>(
             Some(index) if usages[index].1.disabled() => "account-disabled",
             Some(index) if rank::ended(setup.accounts[index].ends_at, now) => "account-ended",
             Some(index) if usages[index].1.signed_out_at.is_some() => "account-signed-out",
-            Some(index) if access[index] == rank::Access::Lacks => "account-lacks-model",
+            Some(index) if lacks_model(index) => "account-lacks-model",
             Some(index) if !rank::can_continue(&usages[index].1, model, now) => "account-spent",
             Some(index) => {
                 let account = &setup.accounts[index];
@@ -317,15 +331,19 @@ pub fn launch(
         return 1;
     }
     let session = (adapter.session_id_arg)(&args);
+    let home = || Some(sessions.home(session.as_deref()?));
     if (adapter.account_free)(&args) {
         let ran = run_in_place(Command::new(&setup.binary).args(&args));
         return ran.unwrap_or_else(|error| cannot_start(setup, &error));
     }
-    refresh::stale(adapter, setup, store);
+    refresh::stale(adapter, setup, store, home().as_ref());
     let mut setup = setup.clone();
     setup.rules.needs_week_room = adapter.needs_week_room(&args);
     let setup = &setup;
-    let model = (adapter.model_arg)(&args);
+    // A session whose last run was refused goes on with that model.
+    let last = || home()?.known?.last_run.model;
+    let named = (adapter.model_arg)(&args);
+    let model = named.or_else(|| last().filter(|_| adapter.last_turn.is_some()));
     let for_usage = (adapter.shows_usage)(&args)
         .then(|| choose_for_usage(setup, store, sessions, clock::now()))
         .flatten();
@@ -361,6 +379,10 @@ pub fn launch(
     };
     sessions.sweep(clock::now());
     let account = picked.account;
+    if let Some(home) = picked.home.as_mut().filter(|home| home.is_not(&account.id)) {
+        home.last_run.model = model.clone().filter(|_| adapter.last_turn.is_some());
+    }
+    picked.model = model;
     accounts::prepare(adapter, account);
     let supervised = (adapter.supervise)(&args);
     if !supervised || (adapter.prompts)(&args).is_none() {
@@ -376,18 +398,25 @@ pub fn launch(
     }
     // Then nobody sees its prompts either.
     picked.start.prompted(clock::now());
-    passthrough(adapter, setup, account, &args, picked.home)
+    passthrough(adapter, setup, store, &args, picked)
 }
 
 /// Nothing here reads what the CLI prints. At home the start itself records the session. Away from home its end has to say
-/// whether the account served it, so the wrapper stays for that one start. It stays for one with a private file too.
+/// whether the account served it, so the wrapper stays for that one start. It stays for one with a private file too. Whether the
+/// account refused the model is left for the session's next start to ask.
 fn passthrough(
     adapter: &Adapter,
     setup: &CliSetup,
-    account: &Account,
+    store: &Store,
     args: &[OsString],
-    home: Option<Home>,
+    picked: Picked<'_>,
 ) -> i32 {
+    let Picked {
+        account,
+        mut home,
+        model,
+        ..
+    } = picked;
     let mut command = match adapter.command(&setup.binary, account, args) {
         Ok(command) => command,
         Err(error) => {
@@ -395,22 +424,38 @@ fn passthrough(
             return 1;
         }
     };
-    let (away, mut at_home) = match home {
-        Some(home) if home.is_not(&account.id) => (Some(home), None),
-        home => (None, home),
-    };
-    let is_first = at_home.as_ref().is_some_and(|home| home.known.is_none());
-    if let Some(home) = &mut at_home {
+    let is_first = home.as_ref().is_some_and(|home| home.known.is_none());
+    if let Some(home) = &mut home {
+        if adapter.models.is_some() {
+            let unread = Unread {
+                account: account.id.clone(),
+                since: clock::now(),
+            };
+            home.last_run = LastRun {
+                model: model.clone(),
+                unread: Some(unread),
+            };
+        }
         home.ran_on(&account.id, false);
     }
+    let away = home.clone().filter(|home| home.is_not(&account.id));
+    let one_shot = (adapter.one_shot)(args);
     let ran = if away.is_some() || private::held() {
-        let settles = !(adapter.one_shot)(args) && io::stdout().is_terminal();
-        run_and_wait(&mut command, account, away, settles)
+        let settles = !one_shot && io::stdout().is_terminal();
+        let served = |home: &mut Option<Home>| {
+            if one_shot {
+                observe::serve_model(store, &account.id, model.as_deref());
+                if let Some(home) = home {
+                    home.last_run.unread = None;
+                }
+            }
+        };
+        run_and_wait(&mut command, account, away, settles, served)
     } else {
         run_in_place(&mut command)
     };
     ran.unwrap_or_else(|error| {
-        if let Some(home) = at_home.as_mut().filter(|_| is_first) {
+        if let Some(home) = home.as_mut().filter(|_| is_first) {
             home.never_ran();
         }
         cannot_start(setup, &error)
@@ -424,12 +469,14 @@ fn cannot_start(setup: &CliSetup, error: &io::Error) -> i32 {
 }
 
 /// Runs the CLI as a child and ends as it did, for a start `away` from the session's home or one with a private file to
-/// remove. A session `away` from home moves to `account` when the CLI ends well or, if it `settles`, once it has lasted.
+/// remove. A session `away` from home moves to `account` when the CLI ends well, after `served`, or, if it `settles`, once it
+/// has lasted.
 fn run_and_wait(
     command: &mut Command,
     account: &Account,
     mut away: Option<Home>,
     settles: bool,
+    served: impl FnOnce(&mut Option<Home>),
 ) -> io::Result<i32> {
     let lasts = away.clone().filter(|_| settles);
     let into = account.id.clone();
@@ -445,8 +492,11 @@ fn run_and_wait(
             home.ran_on(&into, true);
         });
     })?;
-    if let Some(home) = away.as_mut().filter(|_| status.success()) {
-        home.ran_on(&account.id, true);
+    if status.success() {
+        served(&mut away);
+        if let Some(home) = &mut away {
+            home.ran_on(&account.id, true);
+        }
     }
     // The next line may not return.
     private::remove_all();

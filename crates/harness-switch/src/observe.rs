@@ -23,7 +23,7 @@ use crate::launch::Picked;
 use crate::proc::{self, StandIn};
 use crate::sessions::{Sessions, Start};
 use crate::store::{Store, WeekSource};
-use crate::usage::{self, Quota, Usage, UsageUpdate};
+use crate::usage::{self, AccountId, Quota, Usage, UsageUpdate};
 use crate::{claude, refresh};
 
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
@@ -70,6 +70,7 @@ pub fn record(store: &Store, account: &Account, signal: Signal, quota: Quota) {
         Signal::SignedOut { .. } => return sign_out(store, account, now),
         Signal::Unauthenticated => return doubt(store, account, now),
         Signal::BillingSuspended { .. } => return unpaid(store, account, now),
+        Signal::ModelRefused { model } => return refuse_model(store, account, &model, now),
         _ => {}
     }
     let full = match &signal {
@@ -99,6 +100,34 @@ pub fn record(store: &Store, account: &Account, signal: Signal, quota: Quota) {
     };
     if let Err(error) = recorded {
         eprintln!("harness-switch: cannot record usage: {error}");
+    }
+}
+
+/// A CLI can say it twice of one turn.
+pub fn refuse_model(store: &Store, account: &Account, model: &str, at: i64) {
+    let last = store.load(&account.id).models.refused_at(model);
+    if last.is_some_and(|last| at <= last + 1) {
+        return;
+    }
+    let entry = format!("model-refused account={} model={model}", account.id);
+    store.log(clock::now(), &entry);
+    if let Err(error) = store.refuse_model(&account.id, model, at) {
+        eprintln!("harness-switch: cannot record the refused model: {error}");
+    }
+}
+
+/// Whether the account refused `model` earlier, so that a run which it serves there is news.
+pub fn has_refused(store: &Store, account: &AccountId, model: Option<&str>) -> bool {
+    model.is_some_and(|model| store.load(account).models.refused_at(model).is_some())
+}
+
+/// The account served a run on `model`, if that was named.
+pub fn serve_model(store: &Store, account: &AccountId, model: Option<&str>) {
+    if !has_refused(store, account, model) {
+        return;
+    }
+    if let Err(error) = store.serve_model(account, model.unwrap_or_default()) {
+        eprintln!("harness-switch: cannot record the served model: {error}");
     }
 }
 
@@ -205,6 +234,7 @@ pub fn run(
         account,
         start,
         mut home,
+        model,
     } = picked;
     let command = match adapter.command(&setup.binary, account, args) {
         Ok(command) => command,
@@ -245,8 +275,8 @@ pub fn run(
         thread::spawn(move || relay(stdin, is_prompt, &start));
     }
 
-    let model = (adapter.model_arg)(args);
     let quota = store.quota(model.as_deref());
+    let mut was_refused = has_refused(store, &account.id, model.as_deref());
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
@@ -270,16 +300,24 @@ pub fn run(
             }
             let mut news = false;
             if let Signal::SessionId(named) = &signal {
-                if home.as_ref().is_none_or(|home| !home.is_of(named)) {
+                if home.as_ref().is_none_or(|home| home.session() != named) {
                     home = Some(sessions.home(named));
                     served = false;
                 }
                 news = true;
             }
+            let away = home.as_ref().is_some_and(|home| home.is_not(&account.id));
+            if (was_refused || away && !served) && (adapter.served)(event) {
+                served = true;
+                news = true;
+                was_refused = false;
+                serve_model(store, &account.id, model.as_deref());
+            }
             if let Some(home) = &mut home {
-                if !served && home.is_not(&account.id) && (adapter.served)(event) {
-                    served = true;
-                    news = true;
+                if let Signal::ModelRefused { model } = &signal
+                    && adapter.last_turn.is_some()
+                {
+                    home.last_run.model = Some(model.clone());
                 }
                 if news {
                     home.ran_on(&account.id, served);

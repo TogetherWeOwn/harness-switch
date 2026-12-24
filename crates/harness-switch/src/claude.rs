@@ -86,6 +86,7 @@ pub static ADAPTER: Adapter = Adapter {
     },
     // `initialize` lists every model for an account whose plan has ended too.
     models: None,
+    last_turn: None,
 };
 
 /// `claude auth status` finds no sign-in either once a refresh was refused for good, because Claude Code then clears it.

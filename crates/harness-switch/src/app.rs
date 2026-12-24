@@ -273,7 +273,7 @@ fn dispatch(command: Command) -> Result<i32, i32> {
                 match setup_for(adapter, &paths, &config) {
                     Ok(setup) => {
                         let store = Store::new(&paths.state_dir, adapter.name);
-                        refresh::stale(adapter, &setup, &store);
+                        refresh::stale(adapter, &setup, &store, None);
                         let sessions = Sessions::new(&paths.state_dir, adapter.name);
                         reports.push(status::report(
                             adapter,

@@ -277,9 +277,15 @@ pub enum Access {
     Unknown,
     /// Another account has more models. The start names none, so it can still run here.
     Fewer,
+    /// It refused the model the start names over [`REFUSED_FOR`] ago. It may have it by now, so it is asked again when no other
+    /// account has room.
+    Refused,
     /// It lacks the model the start names, and another account has it or may have it.
     Lacks,
 }
+
+/// How long an account that refused a model counts as one that lacks it. Nothing says when it gets the model.
+const REFUSED_FOR: i64 = 3600;
 
 fn in_pool(cand: &Candidate<'_>, now: i64) -> bool {
     takes_new_sessions(cand, now) && cand.usage.signed_out_at.is_none()
@@ -289,10 +295,14 @@ fn in_pool(cand: &Candidate<'_>, now: i64) -> bool {
 /// that model, so the start goes as one that names none, and the CLI itself says what it makes of the name.
 pub fn access(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Vec<Access> {
     if let Some(model) = model {
-        let has = |cand: &Candidate<'_>| match cand.usage.models.include(model) {
-            Some(true) => Access::Has,
-            None if !cand.usage.lacks_model => Access::Unknown,
-            _ => Access::Lacks,
+        let has = |cand: &Candidate<'_>| {
+            let models = &cand.usage.models;
+            match (models.refused_at(model), models.include(model)) {
+                (Some(at), _) if now - at >= REFUSED_FOR => Access::Refused,
+                (None, Some(true)) => Access::Has,
+                (None, None) if !cand.usage.lacks_model => Access::Unknown,
+                _ => Access::Lacks,
+            }
         };
         let of_plan = |cand| in_pool(cand, now) && has(cand) != Access::Lacks;
         if cands.iter().any(of_plan) {
@@ -325,11 +335,13 @@ pub fn missing_models<'a>(cands: &[Candidate<'a>], now: i64) -> Vec<Option<BTree
 }
 
 /// Whether a start that names `model` may not be given to this account: its plan lacks the model, or is not known to
-/// have it while an account that does is among the `ranked` ones.
+/// have it while an account that is more likely to is among the `ranked` ones.
 fn unfit(access: &[Access], index: usize, ranked: &[usize], model: Option<&str>) -> bool {
     match access[index] {
         Access::Lacks => true,
-        Access::Unknown => model.is_some() && ranked.iter().any(|&it| access[it] == Access::Has),
+        own @ (Access::Unknown | Access::Refused) => {
+            model.is_some() && ranked.iter().any(|&it| access[it] < own)
+        }
         Access::Has | Access::Fewer => false,
     }
 }

@@ -1522,7 +1522,10 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             "invalid model selection (--model \"{model}\" --effort \"\"): model {model} is not recognized as a known model or custom model in settings"
         );
         if behavior != "listless" {
-            let listed = models_of(name, dir).unwrap_or_default();
+            let listed = models_of(name, dir);
+            let listed = listed
+                .as_deref()
+                .unwrap_or("gemini-helium-low\tGemini Helium (Low)");
             let names = listed.lines().filter_map(|line| line.split_once('\t'));
             error.push_str("\nAvailable models:");
             names.for_each(|(_, shown)| error.push_str(&format!("\n  {shown}")));
@@ -1564,6 +1567,10 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
                 lines.iter().for_each(|line| eprintln!("{line}"));
             }
             eprintln!("{AGY_NO_LOGIN}");
+            1
+        }
+        Some("usage") if dir.join(format!("{name}.no-quota")).exists() => {
+            eprintln!("Error: no quota summary is available for this account");
             1
         }
         Some("usage") if behavior == "spent" => {

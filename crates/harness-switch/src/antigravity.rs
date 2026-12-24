@@ -93,6 +93,7 @@ pub static ADAPTER: Adapter = Adapter {
         stdin: "",
         listed,
     }),
+    last_turn: None,
 };
 
 /// One `id<TAB>name` per line. Without a sign-in or a network `agy` prints only an error, and that to stderr.
@@ -373,6 +374,9 @@ const DISABLED_MESSAGE: &str =
 /// `agy acp` and print mode say this with a sign-in too, while there is no network.
 const UNAUTHENTICATED: &str = "Authentication required";
 const UNAUTHENTICATED_PRINT: &str = "authentication failed or timed out";
+/// How `agy` refuses a `--model`. While it cannot list the account's models it says the same of every one, but then without the
+/// list (seen in 1.6.3).
+const MODEL_REFUSED: &str = "invalid model selection (--model \"";
 const PARSE_MARKERS: [&[u8]; 4] = [
     b"remaining_fraction",
     UNAUTHENTICATED_PRINT.as_bytes(),
@@ -384,6 +388,13 @@ const SESSION_PREFIXES: [&[u8]; 3] = [
     br#"{"event":"result""#,
     br#"{"conversation_id""#,
 ];
+
+fn refused_model(error: &str) -> Option<&str> {
+    let (model, why) = error.strip_prefix(MODEL_REFUSED)?.split_once('"')?;
+    let lacks = why.contains(" is not recognized as a known model")
+        && why.contains("\nAvailable models:\n");
+    lacks.then_some(model)
+}
 
 fn session_of(id: &Value) -> Option<String> {
     id.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
@@ -505,6 +516,13 @@ fn classify(line: &[u8]) -> Signal {
     }
     if failed_with(UNAUTHENTICATED_PRINT) {
         return Signal::Unauthenticated;
+    }
+    if failed_with(MODEL_REFUSED)
+        && let Some(model) = result["error"].as_str().and_then(refused_model)
+    {
+        return Signal::ModelRefused {
+            model: model.to_owned(),
+        };
     }
     conversation(result)
         .or_else(|| conversation(&value))
@@ -1432,5 +1450,19 @@ mod tests {
             };
             assert_eq!(sign_in(&output), Some(expected), "{stderr}");
         }
+    }
+
+    /// `agy` 1.6.3 printed both. The second is for a model that the account has, while the list of its models failed.
+    #[test]
+    fn a_model_is_refused_only_by_a_list_of_the_accounts_own() {
+        let refusal = r#"{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection (--model \"gemini-4-neon-low\" --effort \"\"): model gemini-4-neon-low is not recognized as a known model or custom model in settings\nAvailable models:\n  Gemini Helium (Low)","num_turns":0}"#;
+        let refused = Signal::ModelRefused {
+            model: "gemini-4-neon-low".to_owned(),
+        };
+        assert_eq!(classify(refusal.as_bytes()), refused);
+        let stream = format!(r#"{{"event":"result","result":{refusal}}}"#);
+        assert_eq!(classify(stream.as_bytes()), refused);
+        let listless = refusal.replace(r"\nAvailable models:\n  Gemini Helium (Low)", "");
+        assert_eq!(classify(listless.as_bytes()), Signal::Pass);
     }
 }

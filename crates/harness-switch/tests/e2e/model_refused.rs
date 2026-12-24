@@ -19,38 +19,45 @@ struct Resume {
     start: &'static [&'static str],
     /// Codex with an API key lists the models it ships with, which are not the account's.
     api_key: bool,
+    /// A home from `homes`, so harness-switch saw no login, and `agy` has no quota numbers that would show there was one.
+    no_quota: bool,
 }
 
-const RESUMES: [Resume; 7] = [
+const RESUMES: [Resume; 8] = [
     Resume {
         name: "codex-json",
         cli: "codex",
         start: &["codex", "exec", "--json", "resume", CONVERSATION],
         api_key: false,
+        no_quota: false,
     },
     Resume {
         name: "codex-text",
         cli: "codex",
         start: &["codex", "exec", "resume", CONVERSATION],
         api_key: false,
+        no_quota: false,
     },
     Resume {
         name: "codex-key-json",
         cli: "codex",
         start: &["codex", "exec", "--json", "resume", CONVERSATION],
         api_key: true,
+        no_quota: false,
     },
     Resume {
         name: "codex-key-text",
         cli: "codex",
         start: &["codex", "exec", "resume", CONVERSATION],
         api_key: true,
+        no_quota: false,
     },
     Resume {
         name: "codex-interactive",
         cli: "codex",
         start: &["codex", "resume", CONVERSATION],
         api_key: false,
+        no_quota: false,
     },
     Resume {
         name: "agy-json",
@@ -65,12 +72,21 @@ const RESUMES: [Resume; 7] = [
             CONVERSATION,
         ],
         api_key: false,
+        no_quota: false,
     },
     Resume {
         name: "agy-text",
         cli: "antigravity",
         start: &["agy", "-p", "hi", "--conversation", CONVERSATION],
         api_key: false,
+        no_quota: false,
+    },
+    Resume {
+        name: "agy-no-quota-text",
+        cli: "antigravity",
+        start: &["agy", "-p", "hi", "--conversation", CONVERSATION],
+        api_key: false,
+        no_quota: true,
     },
 ];
 
@@ -120,6 +136,11 @@ impl Chat {
         let sandbox = sandbox(&format!("{test}-{}", resume.name), resume.cli, &plans);
         if resume.api_key {
             fs::write(sandbox.fake_dir.join("acctA.api-key"), "").expect("key");
+        }
+        if resume.no_quota {
+            fs::write(sandbox.fake_dir.join("acctA.no-quota"), "").expect("no quota");
+            let record = sandbox.store().file(&AccountId::new("acctA"));
+            fs::remove_file(record).expect("a record of its login");
         }
         lives_on_a(&sandbox);
         let chat = Self { resume, sandbox };
@@ -194,7 +215,7 @@ impl Chat {
         assert!(words.iter().any(said), "{}: {}", self.resume.name, ran.said);
         assert_eq!(self.home(), "acctA", "{}", self.resume.name);
         // `agy` had a list to refuse the model by. Nobody read its text, but it still has the list.
-        if self.resume.name == "agy-text" {
+        if self.resume.is_agy() && self.resume.name.ends_with("-text") {
             set_models(&self.sandbox, "acctA", self.resume.lists().0);
         }
     }
@@ -458,4 +479,40 @@ fn a_refused_model_of_an_app_server_turn_counts_for_the_next_start() {
     host.finish();
     let state = fs::read_to_string(sandbox.store().file(&AccountId::new("acctA"))).expect("state");
     assert!(state.contains(r#""refused":{"gpt-6.3-astra":"#), "{state}");
+}
+
+/// A run that nobody read can also have been away from home. Then the account it ran on is the one to ask.
+#[test]
+fn a_refusal_that_nobody_read_away_from_home_counts_for_the_account_that_refused() {
+    let resume = &RESUMES[3];
+    let plans = [("acctA", None), ("acctB", None), ("acctC", None)];
+    let sandbox = sandbox("refused-away", resume.cli, &plans);
+    lives_on_a(&sandbox);
+    for account in ["acctA", "acctB"] {
+        let refuses = sandbox.fake_dir.join(format!("{account}.refuses"));
+        fs::write(refuses, resume.refused()).expect("refuses");
+    }
+    let mut args = resume.start.to_vec();
+    args.extend(["-m", resume.refused(), "hi"]);
+    let ran: Vec<_> = (0..4).map(|_| printed(&run(&sandbox, &args))).collect();
+    assert!(ran[0].contains("is not supported"), "{}", ran[0]);
+    assert!(ran[1].contains("is not supported"), "{}", ran[1]);
+    assert!(ran[2].contains("acct=acctC"), "{}", ran[2]);
+    assert!(ran[3].contains("acct=acctC"), "{}", ran[3]);
+}
+
+#[test]
+fn status_names_the_models_that_an_account_refused() {
+    let resume = &RESUMES[0];
+    let chat = Chat::refused_on_a(resume, "refused-status");
+    chat.is_refused_on_a();
+    let table = printed(&run(&chat.sandbox, &["status", "codex"]));
+    let line =
+        "acctA: it refused gpt-6.3-astra, so a start that names one uses the other accounts first";
+    assert!(table.lines().any(|it| it == line), "{table}");
+    let json = printed(&run(&chat.sandbox, &["status", "codex", "--json"]));
+    let json: serde_json::Value = serde_json::from_str(&json).expect("json");
+    let accounts = &json["clis"][0]["accounts"];
+    assert_eq!(accounts[0]["refused_models"][0], "gpt-6.3-astra");
+    assert!(accounts[1]["refused_models"].is_null());
 }

@@ -45,6 +45,10 @@ pub enum Signal {
         session: Option<String>,
         request_id: Option<String>,
     },
+    /// The account does not have this model. A failure that says less, such as that the model is busy, is no such signal.
+    ModelRefused {
+        model: String,
+    },
     /// The CLI has no sign-in, or one that its provider took back for good.
     SignedOut {
         session: Option<String>,
@@ -282,6 +286,16 @@ pub struct ModelList {
     pub listed: fn(&Output) -> Option<BTreeMap<String, String>>,
 }
 
+/// A run of the CLI that says how a session's last turn ended. It starts no turn.
+pub struct LastTurn {
+    pub args: &'static [&'static str],
+    /// As in [`Check::stdin`], for this session.
+    pub stdin: fn(&str) -> String,
+    /// When the turn began, and what its end says: [`Signal::TurnEnd`] when it ended well. `None` until the output has the
+    /// answer.
+    pub ended: fn(&Output) -> Option<(i64, Signal)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignIn {
     Works,
@@ -354,6 +368,9 @@ pub struct Adapter {
     pub check: Check,
     /// `None` for a CLI whose list does not depend on the account.
     pub models: Option<ModelList>,
+    /// For a CLI that keeps how a session's last turn ended. Such a session goes on with the model of that turn unless a start
+    /// names another.
+    pub last_turn: Option<LastTurn>,
 }
 
 impl Adapter {
