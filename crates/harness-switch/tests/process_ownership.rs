@@ -456,21 +456,193 @@ fn linux_wrapper_signals_only_via_pidfd_and_arms_pdeathsig() {
         .count();
     let raw_kills: Vec<&str> = log.lines().filter(|l| l.contains(" kill(")).collect();
 
+    let pidfd_enosys = log
+        .lines()
+        .any(|l| l.contains("pidfd_open(") && l.contains("= -1 ENOSYS"));
+
     assert!(
         pidfd_opens >= 2,
-        "expected pidfd_open for both switched CLIs, got {pidfd_opens}:\n{log}"
-    );
-    assert!(
-        pidfd_sends >= 2,
-        "expected pidfd_send_signal for switch terminate and SIGTERM forward, got {pidfd_sends}:\n{log}"
+        "expected pidfd_open attempts for both switched CLIs, got {pidfd_opens}:\n{log}"
     );
     assert!(
         pdeathsig_arms >= 2,
         "expected PR_SET_PDEATHSIG for switched CLIs, got {pdeathsig_arms}:\n{log}"
     );
+    if !pidfd_enosys {
+        assert!(
+            pidfd_sends >= 2,
+            "expected pidfd_send_signal for switch terminate and SIGTERM forward, got {pidfd_sends}:\n{log}"
+        );
+        assert!(
+            raw_kills.is_empty(),
+            "wrapper must not call raw kill(2) when pidfd_open succeeds:\n{raw_kills:#?}"
+        );
+    } else {
+        assert!(
+            raw_kills.len() >= 2,
+            "expected locked-PID fallback kill(2) calls when pidfd_open returns ENOSYS:\n{log}"
+        );
+    }
+}
+
+/// Under `strace` fault injection (`pidfd_open -> ENOSYS`), verify the supported locked-PID
+/// fallback still switches accounts, forwards `SIGTERM`, arms `PR_SET_PDEATHSIG`, and leaves no
+/// orphaned CLI.
+#[test]
+fn linux_pidfd_enosys_fallback_switches_and_forwards_cleanly() {
+    let inject_ok = Command::new(STRACE)
+        .args([
+            "-qq",
+            "-o",
+            "/dev/null",
+            "-e",
+            "inject=pidfd_open:error=ENOSYS",
+            "true",
+        ])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !inject_ok {
+        return;
+    }
+
+    let scratch = Scratch::new("strace-pidfd-enosys");
+    scratch.write_config("claude", &["acctA", "acctB"]);
+    scratch.set_behavior("acctA", "limited");
+    scratch.set_behavior("acctB", "ok");
+
+    let trace = scratch.root.join("enosys.trace");
+    let trace_arg = trace.display().to_string();
+    let prefix = [
+        STRACE,
+        "-f",
+        "-qq",
+        "-e",
+        "trace=pidfd_open,pidfd_send_signal,kill,prctl",
+        "-e",
+        "inject=pidfd_open:error=ENOSYS",
+        "-o",
+        &trace_arg,
+    ];
+    let mut child = scratch
+        .wrapper_cmd(&prefix)
+        .args([
+            "claude",
+            "-p",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ENOSYS traced switched session");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    writeln!(stdin, "{INITIALIZE}").expect("init");
+    writeln!(stdin, "{USER_MSG}").expect("prompt");
+    stdin.flush().expect("flush");
+    read_line_matching(&mut stdout, "ok from acctB");
+
+    let wrapper_pid = wait_for_child(child.id(), "harness-switch", Duration::from_secs(3))
+        .expect("traced harness-switch process");
+    send_sig(wrapper_pid, Signal::SIGTERM);
+    let status = child.wait().expect("wait for ENOSYS traced wrapper");
+    drop(stdin);
     assert!(
-        raw_kills.is_empty(),
-        "wrapper must not call raw kill(2) on Linux:\n{raw_kills:#?}"
+        status.code() == Some(143) || !status.success(),
+        "expected SIGTERM exit under ENOSYS fallback, got {status:?}"
+    );
+
+    let log = fs::read_to_string(&trace).expect("read ENOSYS trace log");
+    let enosys_hits = log
+        .lines()
+        .filter(|l| l.contains("pidfd_open(") && l.contains("ENOSYS"))
+        .count();
+    let pdeathsig_arms = log
+        .lines()
+        .filter(|l| l.contains("PR_SET_PDEATHSIG"))
+        .count();
+    let raw_kills = log.lines().filter(|l| l.contains(" kill(")).count();
+
+    assert!(
+        enosys_hits >= 2,
+        "expected injected ENOSYS on pidfd_open:\n{log}"
+    );
+    assert!(
+        pdeathsig_arms >= 2,
+        "expected PR_SET_PDEATHSIG under ENOSYS fallback:\n{log}"
+    );
+    assert!(
+        raw_kills >= 2,
+        "expected locked-PID fallback kill(2) under ENOSYS:\n{log}"
+    );
+}
+
+/// Under `strace` fault injection (`openat` on `/proc/self/fd/N -> EMFILE`), verify that a failed
+/// exec-status pipe reopen in Linux `__become` is reported as a failed start rather than empty
+/// output or exit 127.
+#[test]
+fn linux_status_pipe_reopen_emfile_is_reported_as_failed_start() {
+    let inject_ok = Command::new(STRACE)
+        .args([
+            "-qq",
+            "-o",
+            "/dev/null",
+            "-e",
+            "trace=openat",
+            "-e",
+            "inject=openat:error=EMFILE:when=1",
+            "true",
+        ])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !inject_ok {
+        return;
+    }
+
+    let scratch = Scratch::new("strace-pipe-emfile");
+    let trace = scratch.root.join("emfile.trace");
+    let mut cmd = Command::new(STRACE);
+    cmd.args([
+        "-f",
+        "-qq",
+        "-e",
+        "trace=openat",
+        "-e",
+        "inject=openat:error=EMFILE",
+        "-o",
+    ])
+    .arg(&trace);
+    for fd in 3..=12 {
+        cmd.arg("-P").arg(format!("/proc/self/fd/{fd}"));
+    }
+    cmd.arg(WRAPPER)
+        .args(["account", "add", "claude", "work"])
+        .env_clear()
+        .env("HOME", &scratch.home)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null());
+    let output = cmd.output().expect("run strace EMFILE fault injection");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let log = fs::read_to_string(&trace).expect("read emfile trace");
+    assert!(
+        log.contains("EMFILE") && log.contains("INJECTED"),
+        "expected EMFILE injection on /proc/self/fd/N:\n{log}\nstderr:\n{stderr}"
+    );
+    assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("claude --version did not answer"),
+        "reopen EMFILE must report failed start, not version error:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("added accounts need Claude Code"),
+        "reopen EMFILE misdiagnosed as outdated CLI:\n{stderr}"
     );
 }
 
