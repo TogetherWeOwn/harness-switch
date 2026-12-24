@@ -126,8 +126,11 @@ export function step(action, from, to) {
       return "forwarder loads target";
     case "FwdSendLoaded":
       if (to.foreignSignalled) return "forwarder signals unrelated process";
-      if (from.fwdLoadedKind === "cli" && from.cli === "reaped") return "pidfd_send_signal returns ESRCH (foreign untouched)";
       return "forwarder signals CLI";
+    case "FwdSendPidfdLocked":
+      if (to.foreignSignalled) return "forwarder signals unrelated process";
+      if (from.pidfdTarget === "cli" && from.cli === "reaped") return "pidfd_send_signal returns ESRCH (foreign untouched)";
+      return "forwarder signals CLI via pidfd";
     case "FwdSendLocked":
       return to.foreignSignalled ? "forwarder signals unrelated process" : "forwarder signals CLI under lock";
     case "WrapperBeginExit":

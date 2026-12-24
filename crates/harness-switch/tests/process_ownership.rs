@@ -777,3 +777,91 @@ fn linux_become_leaks_no_extra_fds_and_parallel_spawns_do_not_hang() {
         );
     }
 }
+
+/// Send `SIGTERM` to a switched wrapper right around the `acctA -> acctB` replacement window and
+/// verify the wrapper exits cleanly and leaves neither the old nor the new CLI running.
+#[test]
+fn switched_sigterm_during_replacement_reaches_new_cli() {
+    let scratch = Scratch::new("switch-term");
+    let pid_b = scratch.root.join("acctB.pid");
+    let stub = scratch.write_stub_cli(
+        "stub-switch-term.sh",
+        &format!(
+            "acct=$(basename \"$CLAUDE_SECURESTORAGE_CONFIG_DIR\")\n\
+             if [ \"$acct\" = \"acctA\" ]; then\n\
+               read -r _\n\
+               echo '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"r1\"}}}}'\n\
+               read -r _\n\
+               echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"11111111-2222-3333-4444-555555555555\"}}'\n\
+               echo '{{\"type\":\"assistant\",\"api_error\":\"usage_limit_reached\",\"session_id\":\"11111111-2222-3333-4444-555555555555\"}}'\n\
+               exec sleep 60\n\
+             else\n\
+               echo $$ > \"{}\"\n\
+               read -r _\n\
+               echo '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"r1\"}}}}'\n\
+               exec sleep 60\n\
+             fi",
+            pid_b.display()
+        ),
+    );
+    scratch.write_config_with_binary("claude", &stub, &["acctA", "acctB"]);
+
+    for round in 0..6 {
+        let _ = fs::remove_file(&pid_b);
+        let mut child = scratch
+            .wrapper_cmd(&[])
+            .args([
+                "claude",
+                "-p",
+                "--verbose",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn switched wrapper");
+
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        writeln!(stdin, "{INITIALIZE}").expect("init");
+        writeln!(stdin, "{USER_MSG}").expect("prompt");
+        stdin.flush().expect("flush");
+        read_line_matching(&mut stdout, "control_response");
+
+        let cli_b_pid = wait_for_pid_file(&pid_b, Duration::from_secs(5))
+            .expect("replacement CLI acctB should start");
+        assert!(process_alive(cli_b_pid));
+
+        // Deliver SIGTERM right as acctB replaces acctA (staggered 0..25ms).
+        if round > 0 {
+            std::thread::sleep(Duration::from_millis((round * 5) as u64));
+        }
+        send_sig(child.id(), Signal::SIGTERM);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll wrapper") {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                kill_and_reap(&mut child);
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(stdin);
+        let status = status.expect("round timed out: replacement CLI missed SIGTERM");
+        assert!(
+            status.code() == Some(143) || !status.success(),
+            "round {round}: expected SIGTERM exit, got {status:?}"
+        );
+        assert!(
+            wait_gone(cli_b_pid, Duration::from_secs(2)),
+            "round {round}: replacement CLI {cli_b_pid} survived SIGTERM"
+        );
+    }
+}

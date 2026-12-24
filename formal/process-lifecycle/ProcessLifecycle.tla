@@ -405,15 +405,15 @@ FollowGiveUpEarly ==
 (* 6. Signal-forwarder thread                                              *)
 (***************************************************************************)
 
-\* Unsynchronized load: AtomicU32 load on old main, OR unlocked cloned Arc<OwnedFd> on Linux.
+\* Unsynchronized load (old `main` with `AtomicU32`).
 FwdLoadTarget ==
-    /\ (SignalKind = "raw_pid" \/ (SignalKind = "pidfd" /\ pidfdTarget \in {"cli", "foreign"}))
+    /\ SignalKind = "raw_pid"
     /\ fwdPc = "idle"
     /\ wrapper \notin {"exited", "dead"}
     /\ targetSet
     /\ pendingTermSig
     /\ fwdPc' = "loaded"
-    /\ fwdLoadedKind' = IF SignalKind = "pidfd" THEN pidfdTarget ELSE "raw"
+    /\ fwdLoadedKind' = "raw"
     /\ pendingTermSig' = FALSE
     /\ UNCHANGED <<wrapper, cli, pidOwner, cliPdeathsig, sigchldIgnored,
                    grandchildHoldsStdout, watcher, wrapperPipeOpen, cliPipeOpen,
@@ -425,13 +425,26 @@ FwdSendLoaded ==
     /\ wrapper \notin {"exited", "dead"}
     /\ fwdPc' = "idle"
     /\ fwdLoadedKind' = "none"
-    /\ IF fwdLoadedKind \in {"cli", "foreign"} THEN
-           SignalPidfdKind(fwdLoadedKind, "forwarder")
-       ELSE
-           SignalRawPid("forwarder")
+    /\ SignalRawPid("forwarder")
     /\ UNCHANGED <<wrapper, cliPdeathsig, sigchldIgnored, grandchildHoldsStdout,
                    watcher, wrapperPipeOpen, watcherPipeMsg, followPc,
                    targetSet, pidfdTarget, pendingTermSig, switchesLeft,
+                   stoppingForSwitch>>
+
+\* Synchronized pidfd send: Linux SignalForwarder holds ForwardSlot lock across target
+\* lookup, pending-flag consumption, and pidfd_send_signal (preventing stale-target loss).
+FwdSendPidfdLocked ==
+    /\ SignalKind = "pidfd"
+    /\ pidfdTarget \in {"cli", "foreign"}
+    /\ fwdPc = "idle"
+    /\ wrapper \notin {"exited", "dead"}
+    /\ targetSet
+    /\ pendingTermSig
+    /\ pendingTermSig' = FALSE
+    /\ SignalPidfdKind(pidfdTarget, "forwarder")
+    /\ UNCHANGED <<wrapper, cliPdeathsig, sigchldIgnored, grandchildHoldsStdout,
+                   watcher, wrapperPipeOpen, watcherPipeMsg, followPc,
+                   targetSet, pidfdTarget, fwdPc, fwdLoadedKind, switchesLeft,
                    stoppingForSwitch>>
 
 \* Mutex-locked send: macOS single-owner, PR #108, or Linux pidfd_open ENOSYS/EMFILE fallback.
@@ -658,6 +671,7 @@ Next ==
     \/ FollowGiveUpEarly
     \/ FwdLoadTarget
     \/ FwdSendLoaded
+    \/ FwdSendPidfdLocked
     \/ FwdSendLocked
     \/ WrapperBeginExit
     \/ WrapperReleaseWatcher

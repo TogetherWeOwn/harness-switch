@@ -474,6 +474,8 @@ mod imp {
         }
     }
 
+    /// Lock order: always acquire `ForwardSlot` before `SignalHandle::LockedPid`; never acquire
+    /// `ForwardSlot` while holding `SignalHandle::LockedPid`.
     struct ForwardSlot {
         generation: u64,
         target: Option<SignalHandle>,
@@ -483,6 +485,8 @@ mod imp {
         slot: Arc<Mutex<ForwardSlot>>,
         came: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
+        #[cfg(test)]
+        test_pending: Option<(Signal, Arc<AtomicBool>)>,
     }
 
     impl SignalForwarder {
@@ -517,6 +521,17 @@ mod imp {
                     Some((signal, flag))
                 })
                 .collect();
+            Self::spawn_with_pending(came, pending, None)
+        }
+
+        fn spawn_with_pending(
+            came: Arc<AtomicBool>,
+            pending: Vec<(Signal, Arc<AtomicBool>)>,
+            #[cfg_attr(not(test), allow(unused_variables))] test_pending: Option<(
+                Signal,
+                Arc<AtomicBool>,
+            )>,
+        ) -> Self {
             let slot = Arc::new(Mutex::new(ForwardSlot {
                 generation: 0,
                 target: None,
@@ -526,22 +541,54 @@ mod imp {
             let worker_stop = Arc::clone(&stop);
             std::thread::spawn(move || {
                 while !worker_stop.load(Ordering::Relaxed) {
-                    let target = worker_slot
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .target
-                        .clone();
-                    if let Some(handle) = target {
-                        for (signal, flag) in &pending {
-                            if flag.swap(false, Ordering::SeqCst) {
-                                handle.send(*signal);
+                    {
+                        // Synchronize target lookup, pending-flag consumption, and signal send
+                        // with attach/detach so a switch cannot lose a pending signal to a stale
+                        // child. Lock order: ForwardSlot -> SignalHandle::LockedPid.
+                        let guard = worker_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(handle) = guard.target.as_ref() {
+                            for (signal, flag) in &pending {
+                                if flag.swap(false, Ordering::SeqCst) {
+                                    handle.send(*signal);
+                                }
                             }
                         }
                     }
                     std::thread::sleep(POLL);
                 }
             });
-            Self { slot, came, stop }
+            Self {
+                slot,
+                came,
+                stop,
+                #[cfg(test)]
+                test_pending,
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn start_manual_for_test(signal: Signal) -> Self {
+            let flag = Arc::new(AtomicBool::new(false));
+            let came = Arc::new(AtomicBool::new(false));
+            Self::spawn_with_pending(
+                came,
+                vec![(signal, Arc::clone(&flag))],
+                Some((signal, flag)),
+            )
+        }
+
+        #[cfg(test)]
+        pub(super) fn queue_for_test(&self) {
+            if let Some((_, flag)) = &self.test_pending {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn pending_for_test(&self) -> bool {
+            self.test_pending
+                .as_ref()
+                .is_some_and(|(_, flag)| flag.load(Ordering::SeqCst))
         }
 
         pub fn signalled(&self) -> Arc<AtomicBool> {
@@ -689,10 +736,43 @@ mod imp {
             }
         }
 
-        #[cfg(target_os = "linux")]
-        fn attach_forwarder(&mut self, forwarder: &SignalForwarder) {
+        #[cfg(test)]
+        #[allow(clippy::disallowed_methods)]
+        pub(super) fn spawn_locked_for_test(
+            command: &Command,
+            stdio: StdioConfig,
+            forwarder: Option<&SignalForwarder>,
+        ) -> io::Result<Self> {
+            keep_ended_children()?;
+            let mut cmd = copy_command(command, false);
+            apply_stdio(&mut cmd, stdio);
+            let child = {
+                let _guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+                cmd.spawn()?
+            };
+            let pid = i32::try_from(child.id()).ok().map(Pid::from_raw);
+            let handle = SignalHandle::LockedPid(Arc::new(Mutex::new(pid)));
+            let attached = forwarder.map(|f| f.attach(handle.clone()));
+            Ok(Self {
+                child,
+                handle,
+                attached,
+                #[cfg(not(target_os = "linux"))]
+                following: None,
+                reaped: false,
+                status: None,
+            })
+        }
+
+        #[cfg(any(test, target_os = "linux"))]
+        pub(super) fn attach_forwarder(&mut self, forwarder: &SignalForwarder) {
             self.detach_forwarder();
             self.attached = Some(forwarder.attach(self.handle.clone()));
+        }
+
+        #[cfg(test)]
+        pub(super) fn detach_forwarder_for_test(&mut self) {
+            self.detach_forwarder();
         }
 
         pub fn take_stdin(&mut self) -> Option<ChildStdin> {
@@ -811,9 +891,7 @@ mod imp {
                     let mut exited = false;
                     let deadline = Instant::now() + GRACE;
                     while Instant::now() < deadline {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        let timeout = PollTimeout::try_from(remaining).unwrap_or(PollTimeout::ZERO);
-                        match poll_pidfd(fd.as_fd(), timeout) {
+                        match poll_pidfd(fd.as_fd(), Some(deadline)) {
                             Ok(true) => {
                                 exited = true;
                                 break;
@@ -943,7 +1021,7 @@ mod imp {
         fn wait_unreaped_while_forwarded(&mut self) -> Option<io::Result<ExitStatus>> {
             #[cfg(target_os = "linux")]
             if let SignalHandle::PidFd(fd) = &self.handle {
-                if poll_pidfd(fd.as_fd(), PollTimeout::NONE).is_ok() {
+                if poll_pidfd(fd.as_fd(), None).is_ok() {
                     self.detach_forwarder();
                     return None;
                 }
@@ -1012,15 +1090,41 @@ mod imp {
     }
 
     #[cfg(target_os = "linux")]
-    fn poll_pidfd(fd: BorrowedFd<'_>, timeout: PollTimeout) -> nix::Result<bool> {
+    fn poll_pidfd(fd: BorrowedFd<'_>, deadline: Option<Instant>) -> nix::Result<bool> {
         loop {
+            let timeout = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        PollTimeout::ZERO
+                    } else {
+                        PollTimeout::try_from(remaining).unwrap_or(PollTimeout::ZERO)
+                    }
+                }
+                None => PollTimeout::NONE,
+            };
             let mut fds = [PollFd::new(fd, PollFlags::POLLIN)];
             match poll(&mut fds, timeout) {
-                Err(Errno::EINTR) => {}
+                Err(Errno::EINTR) => {
+                    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                        return Ok(false);
+                    }
+                }
                 Ok(0) => return Ok(false),
                 Ok(_) => return Ok(true),
                 Err(err) => return Err(err),
             }
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn poll_pidfd_for_test(
+        child: &OwnedChild,
+        deadline: Instant,
+    ) -> Option<nix::Result<bool>> {
+        match &child.handle {
+            SignalHandle::PidFd(fd) => Some(poll_pidfd(fd.as_fd(), Some(deadline))),
+            _ => None,
         }
     }
 
@@ -1846,13 +1950,30 @@ mod owner_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_owned_child_uses_pidfd_and_disarms_before_reap() {
+        let pidfd_supported = !matches!(
+            rustix::process::pidfd_open(
+                rustix::process::getpid(),
+                rustix::process::PidfdFlags::empty()
+            ),
+            Err(rustix::io::Errno::NOSYS)
+        );
         let forwarder = SignalForwarder::start();
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "read -r line; exit 0"]);
         let mut child =
             OwnedChild::spawn_direct(&cmd, StdioConfig::piped_inout(), Some(&forwarder))
                 .expect("spawn shell");
-        assert!(child.uses_pidfd(), "Linux child must bind a kernel pidfd");
+        if pidfd_supported {
+            assert!(
+                child.uses_pidfd(),
+                "Linux child must bind a kernel pidfd when pidfd_open is supported"
+            );
+        } else {
+            assert!(
+                !child.uses_pidfd(),
+                "Linux child should use the locked-PID fallback when pidfd_open returns ENOSYS"
+            );
+        }
         assert!(forwarder.has_target());
         let stdin = child.take_stdin();
         let releaser = std::thread::spawn(move || {
@@ -1866,5 +1987,128 @@ mod owner_tests {
         // Second wait and terminate are idempotent no-ops.
         child.terminate();
         assert_eq!(child.wait().expect("cached wait").code(), Some(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_locked_pid_fallback_forwards_and_disarms_before_reap() {
+        let forwarder = SignalForwarder::start();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "read -r line; exit 0"]);
+        let mut child = OwnedChild(
+            imp::OwnedChild::spawn_locked_for_test(
+                &cmd,
+                StdioConfig::piped_inout(),
+                Some(&forwarder.0),
+            )
+            .expect("spawn locked fallback child"),
+        );
+        assert!(!child.uses_pidfd());
+        assert!(forwarder.has_target());
+        assert_eq!(child.try_wait().expect("running"), None);
+        let stdin = child.take_stdin();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(stdin);
+        });
+        let status = child.wait().expect("wait");
+        releaser.join().expect("releaser");
+        assert!(status.success());
+        assert!(!forwarder.has_target());
+        child.terminate();
+        assert_eq!(child.wait().expect("cached wait").code(), Some(0));
+    }
+
+    #[test]
+    fn signal_forwarder_delivers_pending_signal_across_target_replacement() {
+        use nix::sys::signal::Signal;
+        use std::os::unix::process::ExitStatusExt;
+
+        let forwarder =
+            SignalForwarder(imp::SignalForwarder::start_manual_for_test(Signal::SIGTERM));
+        let mut cmd_a = Command::new("sh");
+        cmd_a.args(["-c", "read -r line; exit 0"]);
+        let mut child_a =
+            OwnedChild::spawn_direct(&cmd_a, StdioConfig::piped_inout(), Some(&forwarder))
+                .expect("spawn child A");
+
+        let mut cmd_b = Command::new("sh");
+        cmd_b.args(["-c", "exec sleep 60"]);
+        let mut child_b = OwnedChild::spawn_direct(&cmd_b, StdioConfig::piped_inout(), None)
+            .expect("spawn child B");
+
+        // Detach A (as switch does before stopping A), queue SIGTERM while no target is active,
+        // confirm the flag is not swallowed, then attach B and confirm B receives SIGTERM.
+        child_a.0.detach_forwarder_for_test();
+        forwarder.0.queue_for_test();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            forwarder.0.pending_for_test(),
+            "pending signal must wait while no target is attached"
+        );
+        child_b.0.attach_forwarder(&forwarder.0);
+
+        let status_b = child_b.wait().expect("wait child B");
+        assert_eq!(
+            status_b.signal(),
+            Some(Signal::SIGTERM as i32),
+            "replacement child B must receive pending SIGTERM, got {status_b:?}"
+        );
+        drop(child_a.take_stdin());
+        assert!(
+            child_a.wait().expect("wait child A").success(),
+            "detached child A must remain unaffected"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poll_pidfd_respects_deadline_under_repeated_eintr() {
+        use std::sync::atomic::Ordering;
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec sleep 60"]);
+        let mut child =
+            OwnedChild::spawn_direct(&cmd, StdioConfig::piped_inout(), None).expect("spawn sleep");
+        if !child.uses_pidfd() {
+            child.terminate();
+            return;
+        }
+        // Repeatedly spawn short-lived children so handled SIGCHLD interrupts poll() with EINTR.
+        let stop = Arc::new(AtomicBool::new(false));
+        let interrupter_stop = Arc::clone(&stop);
+        let interrupter = std::thread::spawn(move || {
+            let mut tick = Command::new("true");
+            while !interrupter_stop.load(Ordering::Relaxed) {
+                if let Ok(mut helper) = OwnedChild::spawn_direct(
+                    &tick,
+                    StdioConfig {
+                        stdin: Stdio::null(),
+                        stdout: Stdio::null(),
+                        stderr: Stdio::null(),
+                    },
+                    None,
+                ) {
+                    let _ = helper.wait();
+                }
+                std::thread::sleep(Duration::from_millis(15));
+                tick = Command::new("true");
+            }
+        });
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(150);
+        let result = imp::poll_pidfd_for_test(&child.0, deadline).expect("pidfd available");
+        let elapsed = started.elapsed();
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = interrupter.join();
+        child.terminate();
+
+        assert_eq!(result, Ok(false), "sleeping child should time out");
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "poll_pidfd exceeded grace deadline under repeated EINTR: {elapsed:?}"
+        );
     }
 }
