@@ -237,6 +237,7 @@ struct Link {
     cancelled: HashSet<String>,
     /// The host's messages whose turn has yet to end.
     turns: usize,
+    turn_started: Option<i64>,
     interrupts: Vec<Interrupt>,
     replay: ReplayLog,
 }
@@ -329,6 +330,7 @@ impl Link {
             questions: Ids::default(),
             cancelled: HashSet::new(),
             turns: 0,
+            turn_started: None,
             interrupts: Vec::new(),
             replay: ReplayLog::default(),
         }
@@ -385,6 +387,7 @@ impl Link {
             bytes = renamed;
         }
         if replay == Replay::Turn {
+            self.turn_started.get_or_insert_with(clock::now);
             self.turns += 1;
         }
         match replay.cancels() {
@@ -558,6 +561,7 @@ impl Link {
         self.turns = self.turns.saturating_sub(1);
         let mut interrupts = std::mem::take(&mut self.interrupts);
         if self.turns == 0 {
+            self.turn_started = None;
             return;
         }
         for interrupt in &mut interrupts {
@@ -890,8 +894,9 @@ impl<'a> Supervisor<'a> {
             if signal == Signal::TurnEnd {
                 link.end_turn();
             }
+            let started = link.turn_started;
             drop(guard);
-            self.record(&signal);
+            self.record(&signal, started);
             let answered = answered.filter(|session| !setting_up && self.opened.contains(session));
             if let Some(session) = answered {
                 self.bind_to(&session);
@@ -1194,8 +1199,18 @@ impl<'a> Supervisor<'a> {
         }
     }
 
-    fn record(&mut self, signal: &Signal) {
+    fn record(&mut self, signal: &Signal, started: Option<i64>) {
         let shown = match signal {
+            Signal::ClaudeWeek(week, update) => {
+                let source = crate::store::WeekSource::Turn(*week, update.clone());
+                if let Err(error) =
+                    self.store
+                        .record_week(&self.account, started.unwrap_or_default(), source)
+                {
+                    eprintln!("harness-switch: cannot record usage: {error}");
+                }
+                None
+            }
             Signal::Usage(update) => {
                 self.update_usage(&self.account, update.clone());
                 None

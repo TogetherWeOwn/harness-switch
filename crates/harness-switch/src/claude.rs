@@ -1,3 +1,5 @@
+pub(crate) mod check_week;
+
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -19,7 +21,7 @@ use crate::rank;
 use crate::rewrite::{
     LazyView, Line, View, entries, field, items, number_field, string, string_field,
 };
-use crate::usage::{UsageUpdate, Window};
+use crate::usage::{OpenWeek, UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
     name: "claude",
@@ -525,6 +527,8 @@ struct RateLimitInfo {
     status: Option<String>,
     resets_at: Option<i64>,
     rate_limit_type: Option<String>,
+    #[serde(default)]
+    is_using_overage: serde_json::Value,
     utilization: Option<f64>,
     #[serde(default)]
     unified_windows: BTreeMap<String, WindowInfo>,
@@ -558,6 +562,32 @@ fn window_of(utilization: Option<f64>, resets_at: Option<i64>, rejected: bool) -
 }
 
 impl RateLimitInfo {
+    fn open_week(&self) -> Option<OpenWeek> {
+        if self.is_using_overage != false || self.status.as_deref() != Some("allowed") {
+            return None;
+        }
+        let kind = self.rate_limit_type.as_deref()?;
+        if !matches!(kind, "five_hour" | "seven_day") {
+            return None;
+        }
+        let primary = self.unified_windows.get(kind)?;
+        if primary.resets_at? != self.resets_at?
+            || self
+                .utilization
+                .is_some_and(|used| Some(used) != primary.utilization)
+            || self.unified_windows.iter().any(|(name, w)| {
+                rank::family(name).is_none()
+                    && (w.status.as_deref() != Some("allowed")
+                        || w.resets_at.is_none()
+                        || !w.utilization.is_some_and(|used| (0.0..1.0).contains(&used)))
+            })
+        {
+            return None;
+        }
+        let week = self.unified_windows.get("seven_day")?;
+        OpenWeek::new(week.utilization?, week.resets_at?)
+    }
+
     fn windows(&self) -> BTreeMap<String, Window> {
         let mut windows: BTreeMap<String, Window> = self
             .unified_windows
@@ -725,10 +755,15 @@ fn classify_rate_limit(info: &RateLimitInfo) -> Signal {
     if windows.is_empty() {
         return Signal::Pass;
     }
-    Signal::Usage(UsageUpdate {
+    let update = UsageUpdate {
         windows,
         blocked_until: None,
-    })
+    };
+    if update.windows.contains_key("seven_day") {
+        Signal::ClaudeWeek(info.open_week(), update)
+    } else {
+        Signal::Usage(update)
+    }
 }
 
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
@@ -737,6 +772,7 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
         && !matches!(
             classify(bytes),
             Signal::Usage(_)
+                | Signal::ClaudeWeek(..)
                 | Signal::Rejected(_)
                 | Signal::LimitReached { .. }
                 | Signal::ModelLimitReached { .. }
@@ -927,7 +963,10 @@ mod tests {
             windows: [("seven_day".to_owned(), window(0.79, 1_797_069_600))].into(),
             blocked_until: None,
         };
-        assert_eq!(classify(WARNING.as_bytes()), Signal::Usage(expected));
+        assert_eq!(
+            classify(WARNING.as_bytes()),
+            Signal::ClaudeWeek(None, expected)
+        );
     }
 
     #[test]
@@ -940,7 +979,10 @@ mod tests {
             .into(),
             blocked_until: None,
         };
-        assert_eq!(classify(BOTH_WINDOWS.as_bytes()), Signal::Usage(expected));
+        assert_eq!(
+            classify(BOTH_WINDOWS.as_bytes()),
+            Signal::ClaudeWeek(None, expected)
+        );
     }
 
     #[test]

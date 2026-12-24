@@ -5,7 +5,7 @@ use std::process::Command;
 use crate::config::Account;
 use crate::proc::Output;
 use crate::rewrite::LazyView;
-use crate::usage::{UsageUpdate, Window};
+use crate::usage::{OpenWeek, UsageUpdate, Window};
 use crate::{antigravity, claude, codex};
 
 /// What one stdout line of a supervised CLI means to the switcher.
@@ -13,6 +13,8 @@ use crate::{antigravity, claude, codex};
 pub enum Signal {
     Pass,
     Usage(UsageUpdate),
+    /// An event can report weekly use without proving that the subscription has room.
+    ClaudeWeek(Option<OpenWeek>, UsageUpdate),
     Rejected(UsageUpdate),
     /// Every window the account has now. One recorded earlier that is not among them is gone.
     FullUsage {

@@ -172,6 +172,10 @@ again when the account recovers. See `status <cli>` for the next pick.
 
 pub const COMMANDS: &[(&str, &str)] = &[
     ("status", STATUS),
+    (
+        "check-week",
+        "Usage: harness-switch check-week claude\n\nCheck blocked Claude weeks once, without sending a prompt.\nSchedule this separately from chat starts.\n",
+    ),
     ("account", ACCOUNT),
     ("account add", ACCOUNT_ADD),
     ("account list", ACCOUNT_LIST),
@@ -281,6 +285,7 @@ Usage:
   harness-switch-<cli> [args...]          the same, through a link
   <cli> [args...]                         the same, through a link named <cli>
   harness-switch status [<cli>] [--json]  usage per account, next pick
+  harness-switch check-week claude        check weekly blocks once
   harness-switch account add <cli> <name> add an account, sign it in
   harness-switch account prefer <cli> <name> [--until <RFC3339>]
   harness-switch account unprefer <cli>        clear the preference
@@ -445,6 +450,7 @@ mod tests {
             Command::Status { .. } => "harness-switch status [<cli>] [--json]",
             Command::Help(_) => "harness-switch help [<command>]",
             Command::Version => "harness-switch --version",
+            Command::CheckClaudeWeek => "harness-switch check-week claude",
             Command::AccountAdd { .. } => "harness-switch account add <cli> <name>",
             Command::AccountPrefer { .. } => {
                 "harness-switch account prefer <cli> <name> [--until <RFC3339>]"
@@ -471,6 +477,7 @@ mod tests {
             },
             Command::Help(None),
             Command::Version,
+            Command::CheckClaudeWeek,
             Command::AccountAdd {
                 cli: String::new(),
                 name: String::new(),

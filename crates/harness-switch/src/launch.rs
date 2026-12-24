@@ -220,7 +220,7 @@ fn choose<'a>(
 
 /// Where `binary` resolves the way a spawn finds it: as given when it names a folder, else the first match on `PATH`.
 /// Windows looks in the running program's own folder before `PATH`.
-fn resolve(binary: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve(binary: &Path) -> Option<PathBuf> {
     if binary.components().count() > 1 {
         return Some(binary.to_path_buf());
     }
@@ -238,7 +238,7 @@ fn resolve(binary: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn is_self(binary: &Path) -> bool {
+pub(crate) fn is_self(binary: &Path) -> bool {
     let canonical = |path: &Path| std::fs::canonicalize(path).ok();
     let me = std::env::current_exe().ok().and_then(|exe| canonical(&exe));
     me.is_some() && resolve(binary).and_then(|found| canonical(&found)) == me

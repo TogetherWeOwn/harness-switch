@@ -17,6 +17,7 @@ pub enum Command {
     },
     Help(Option<&'static str>),
     Version,
+    CheckClaudeWeek,
     AccountAdd {
         cli: String,
         name: String,
@@ -46,7 +47,7 @@ pub enum Command {
     },
 }
 
-const USAGE: &str = "usage: harness-switch <cli> [args...] | status [<cli>] [--json] | account add|disable|enable|restore <cli> <name> | account prefer <cli> <name> [--until <RFC3339>] | account unprefer <cli> | account list [<cli>] | help [<command>] | --version";
+const USAGE: &str = "usage: harness-switch <cli> [args...] | check-week claude | status [<cli>] [--json] | account add|disable|enable|restore <cli> <name> | account prefer <cli> <name> [--until <RFC3339>] | account unprefer <cli> | account list [<cli>] | help [<command>] | --version";
 
 fn text(arg: Option<&OsString>) -> Result<Option<String>, String> {
     arg.map(|arg| {
@@ -147,6 +148,10 @@ pub fn parse(argv: &[OsString]) -> Result<Command, String> {
     match text(rest.first())?.as_deref() {
         None => Err(USAGE.to_owned()),
         Some("--version" | "-V") => Ok(Command::Version),
+        Some("check-week") if rest.len() == 2 && rest[1] == "claude" => {
+            Ok(Command::CheckClaudeWeek)
+        }
+        Some("check-week") => Err(USAGE.to_owned()),
         Some("status") => status(&rest[1..]),
         Some("account") => match text(rest.get(1))?.as_deref() {
             Some("add") => Ok(Command::AccountAdd {

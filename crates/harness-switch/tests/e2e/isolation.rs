@@ -121,12 +121,25 @@ fn run_agy_acp_switch(sandbox: &Sandbox, prefix: &[OsString]) {
     );
 }
 
+fn run_week_check(sandbox: &Sandbox, prefix: &[OsString]) {
+    let now = harness_switch::clock::now();
+    crate::supervised::weekly_block(sandbox, now + 86_400, 1.0);
+    let status = sandbox
+        .wrapper(prefix)
+        .args(["check-week", "claude"])
+        .status()
+        .expect("check");
+    assert!(status.success());
+    assert_eq!(sandbox.fake_note("acctA.checks").lines().count(), 1);
+}
+
 type Scenario = fn(&Sandbox, &[OsString]);
 
-fn scenarios() -> [(&'static str, &'static str, Scenario); 8] {
+fn scenarios() -> [(&'static str, &'static str, Scenario); 9] {
     [
         ("passthrough", "claude", run_passthrough),
         ("switch", "claude", run_switch),
+        ("check-week", "claude", run_week_check),
         ("codex-passthrough", "codex", run_codex_passthrough),
         ("codex-exec-json", "codex", run_codex_exec_json),
         ("codex-app-server", "codex", run_codex_app_server),
