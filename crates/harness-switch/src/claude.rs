@@ -17,6 +17,7 @@ use crate::adapter::{
 };
 use crate::clock::{self, MONTHS};
 use crate::plan_usage;
+use crate::private::{self, LaunchFile};
 use crate::proc::{self, Output};
 use crate::rank;
 use crate::rewrite::{
@@ -55,6 +56,7 @@ pub static ADAPTER: Adapter = Adapter {
         continues,
         forks: |args| args.iter().any(|arg| arg == "--fork-session"),
         resume_args,
+        launch_files,
         // `moves` takes only starts with `--input-format stream-json`.
         driven: |_| true,
         continue_line: Some(continue_line),
@@ -163,7 +165,7 @@ fn merged(value: Option<&str>) -> Result<String, String> {
     else {
         return Err(REFUSED.to_owned());
     };
-    let copy = crate::private::write(&unrouted(settings))
+    let copy = private::write(unrouted(settings).as_bytes())
         .map_err(|error| format!("cannot write the merged --settings file: {error}"))?;
     Ok(copy.to_string_lossy().into_owned())
 }
@@ -328,7 +330,7 @@ fn continues(args: &[OsString]) -> bool {
         "-r",
     ];
     args.iter().filter_map(|arg| arg.to_str()).any(|arg| {
-        arg == "-c"
+        matches!(arg, "-c" | "-cp" | "-pc")
             || FLAGS.iter().any(|flag| {
                 arg == *flag
                     || arg
@@ -347,6 +349,41 @@ fn resume_args(args: &[OsString], session_id: &str) -> Vec<OsString> {
     resumed.push("--resume".into());
     resumed.push(session_id.into());
     resumed
+}
+
+/// Claude Code reads these files once, as it starts. `--mcp-config` takes every argument up to the next flag. A value can be
+/// a JSON object instead of a path, and a path can start like one.
+fn launch_files(args: &[OsString]) -> Vec<LaunchFile> {
+    let read = |at, flag, value: &OsStr| {
+        let inline: Result<serde_json::Map<String, serde_json::Value>, _> =
+            serde_json::from_slice(value.as_encoded_bytes());
+        inline
+            .is_err()
+            .then(|| LaunchFile::read(at, flag, value))
+            .flatten()
+    };
+    let mut files = Vec::new();
+    let mut rest = args.iter().enumerate().peekable();
+    while let Some((at, arg)) = rest.next() {
+        let Some(arg) = arg.to_str() else {
+            continue;
+        };
+        if arg == "--settings" || arg == "--mcp-config" {
+            files.extend(rest.next().and_then(|(at, value)| read(at, "", value)));
+            while arg == "--mcp-config"
+                && let Some((at, value)) =
+                    rest.next_if(|(_, next)| !next.as_encoded_bytes().starts_with(b"-"))
+            {
+                files.extend(read(at, "", value));
+            }
+            continue;
+        }
+        for flag in ["--settings=", "--mcp-config="] {
+            let value = arg.strip_prefix(flag);
+            files.extend(value.and_then(|value| read(at, flag, value.as_ref())));
+        }
+    }
+    files
 }
 
 fn continue_line(session_id: &str) -> Vec<u8> {

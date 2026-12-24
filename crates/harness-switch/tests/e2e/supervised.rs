@@ -1209,19 +1209,19 @@ fn a_session_stays_when_no_other_account_can_start() {
         first,
         &[REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of),
     );
+    // The caller's own account gets the settings unread. An added one refuses them.
     let settings = sandbox.root.join("settings.json");
-    std::fs::write(&settings, "{}").expect("settings");
+    std::fs::write(&settings, "[]").expect("settings");
     let mut command = sandbox.wrapper(&[]);
     let errors = std::fs::File::create(sandbox.fake_dir.join("stderr")).expect("stderr");
     command
         .args(sandbox.stream_args())
+        .env("CLAUDE_CONFIG_DIR", sandbox.home_of(first))
         .arg("--settings")
         .arg(&settings)
         .stderr(errors);
     let mut host = Host::start(command);
     host.send(&line_of(INITIALIZE));
-    host.read_until_type("control_response");
-    std::fs::remove_file(&settings).expect("remove settings");
     host.send(&user_message("Reply with just: ok"));
     host.read_until_type("result");
     assert!(result_text(&host.seen).starts_with("You've hit your weekly limit"));
@@ -1847,15 +1847,19 @@ fn a_usage_answer_in_a_print_run_is_no_reading_but_a_usage_event_beside_it_is() 
     print_run(&sandbox);
     assert_eq!(sandbox.usage_of("acctA"), before);
 
-    let event = format!(
-        r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":{FAR},"rateLimitType":"seven_day","utilization":0.4}},"session_id":"{SESSION}"}}"#
-    );
-    for script in [[line_of(USAGE), event.clone()], [event, line_of(USAGE)]] {
+    for (used, answer_first) in [(0.4, true), (0.5, false)] {
+        let event = format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":{FAR},"rateLimitType":"seven_day","utilization":{used}}},"session_id":"{SESSION}"}}"#
+        );
+        let mut script = [event, line_of(USAGE)];
+        if answer_first {
+            script.reverse();
+        }
         sandbox.set_script("acctA", &script);
         print_run(&sandbox);
         let windows = sandbox.usage_of("acctA").windows;
         assert_eq!(windows.len(), 1, "{windows:?}");
-        assert_eq!(windows["seven_day"].used, 0.4);
+        assert_eq!(windows["seven_day"].used, used);
     }
 }
 
