@@ -1,9 +1,9 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -304,6 +304,31 @@ pub fn user_message(text: &str) -> String {
 /// A child that a failed test does not leave behind, not even one that hangs. It could put the test's folder back.
 pub struct Running(pub Child);
 
+impl Running {
+    /// `Child::wait_with_output`, with the child guarded until it has ended.
+    pub fn output(mut self) -> Output {
+        fn rest(pipe: Option<impl Read>) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut bytes).expect("read the output");
+            }
+            bytes
+        }
+        drop(self.stdin.take());
+        let (stdout, stderr) = (self.stdout.take(), self.stderr.take());
+        let (stdout, stderr) = thread::scope(|scope| {
+            let stderr = scope.spawn(|| rest(stderr));
+            (rest(stdout), stderr.join().expect("stderr"))
+        });
+        let status = self.wait().expect("wait");
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+}
+
 impl Deref for Running {
     type Target = Child;
 
@@ -572,4 +597,64 @@ fn a_cli_that_is_about_to_end_cannot_put_the_folder_back() {
     drop(sandbox);
     cli.join().expect("the CLI ends");
     assert!(!root.exists(), "{} is left", root.display());
+}
+
+/// Each start is as early as a panic can follow it, or a little later. The wrapper must end before its folder goes.
+#[test]
+fn a_test_that_panics_right_after_a_start_leaves_no_wrapper_and_no_folder_behind() {
+    let neighbour = Sandbox::new("panic-started");
+    fs::write(neighbour.root.join("kept"), "kept").expect("a file of another test");
+    let starts: [&[&str]; 4] = [
+        &["claude", "-p", "hi"],
+        &["claude", "-p", "hi", "--output-format", "stream-json"],
+        &["account", "add", "claude", "acctB"],
+        &["check-week", "claude"],
+    ];
+    let (mut roots, mut wrappers) = (Vec::new(), Vec::new());
+    for args in starts {
+        for delay in [0, 1, 2, 5, 10, 20, 50] {
+            let test = std::panic::AssertUnwindSafe(|| {
+                let sandbox = Sandbox::new("panic-started");
+                roots.push(sandbox.root.clone());
+                sandbox.write_config(&["acctA"]);
+                let mut command = sandbox.wrapper(&[]);
+                command.args(args).stdin(Stdio::piped());
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                let wrapper = Running(command.spawn().expect("run wrapper"));
+                wrappers.push(wrapper.id());
+                thread::sleep(Duration::from_millis(delay));
+                std::panic::resume_unwind(Box::new("the test failed"));
+            });
+            let panic = std::panic::catch_unwind(test).expect_err("a panic");
+            assert_eq!(panic.downcast_ref(), Some(&"the test failed"), "{args:?}");
+        }
+    }
+    // One that nobody waited for is listed even after it ended.
+    #[cfg(unix)]
+    {
+        let mut left = processes();
+        left.retain(|process| {
+            process.parent == std::process::id()
+                && wrappers.contains(&process.pid.as_raw().unsigned_abs())
+        });
+        assert!(left.is_empty(), "{} wrappers are left", left.len());
+    }
+    // Long enough for a wrapper that was left running to put its folder back.
+    thread::sleep(Duration::from_millis(500));
+    roots.retain(|root| root.exists());
+    assert!(roots.is_empty(), "left: {roots:?}");
+    let kept = fs::read_to_string(neighbour.root.join("kept"));
+    assert_eq!(kept.expect("the other test's file"), "kept");
+}
+
+#[test]
+fn a_guarded_child_gives_all_it_printed_and_its_exit_code() {
+    let sandbox = Sandbox::new("guarded-output");
+    let mut command = sandbox.wrapper(&[]);
+    command.arg("--help").stdin(Stdio::piped());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let plain = command.output().expect("run wrapper");
+    let guarded = Running(command.spawn().expect("run wrapper")).output();
+    assert!(!plain.stdout.is_empty());
+    assert_eq!(guarded, plain);
 }

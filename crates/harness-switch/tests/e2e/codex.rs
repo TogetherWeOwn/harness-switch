@@ -85,13 +85,15 @@ fn app_server_gets_the_hosts_bytes_unchanged_before_and_after_the_first_prompt()
         &long,
         "{\"id\":4",
     ];
-    let mut child = sandbox
-        .wrapper(&[])
-        .args(["codex", "app-server"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .expect("run wrapper");
+    let mut child = Running(
+        sandbox
+            .wrapper(&[])
+            .args(["codex", "app-server"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("run wrapper"),
+    );
     let mut stdin = child.stdin.take().expect("stdin");
     let sent = lines.join("\n");
     std::io::Write::write_all(&mut stdin, sent.as_bytes()).expect("send");

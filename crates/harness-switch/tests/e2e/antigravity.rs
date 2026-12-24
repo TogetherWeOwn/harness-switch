@@ -6,9 +6,9 @@ use std::process::{Output, Stdio};
 
 use harness_switch::usage::{AccountId, UsageUpdate, Window};
 
-#[cfg(target_os = "linux")]
-use crate::sandbox::Host;
 use crate::sandbox::Sandbox;
+#[cfg(target_os = "linux")]
+use crate::sandbox::{Host, Running};
 
 const FAR_RESET: i64 = 4_102_444_800;
 const FAR_WEEK: i64 = 4_103_049_600;
@@ -17,18 +17,20 @@ const USAGE: &str = include_str!("../fixtures/antigravity_usage.json");
 /// `run` with this on its stdin.
 #[cfg(target_os = "linux")]
 fn run_piped(sandbox: &Sandbox, args: &[&str], piped: &[u8]) -> Output {
-    let mut wrapper = sandbox
-        .wrapper(&[])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args(args)
-        .spawn()
-        .expect("run wrapper");
+    let mut wrapper = Running(
+        sandbox
+            .wrapper(&[])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(args)
+            .spawn()
+            .expect("run wrapper"),
+    );
     let mut stdin = wrapper.stdin.take().expect("stdin");
     stdin.write_all(piped).expect("pipe the input");
     drop(stdin);
-    wrapper.wait_with_output().expect("output")
+    wrapper.output()
 }
 
 fn run(sandbox: &Sandbox, args: &[&str]) -> Output {

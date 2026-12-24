@@ -42,19 +42,21 @@ fn sandbox(cli: &'static str) -> Sandbox {
 
 /// Everything the wrapper says, on stdout and stderr.
 fn run(sandbox: &Sandbox, args: &[&str], input: &str) -> String {
-    let mut wrapper = sandbox
-        .wrapper(&[])
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run wrapper");
+    let mut wrapper = Running(
+        sandbox
+            .wrapper(&[])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run wrapper"),
+    );
     let mut stdin = wrapper.stdin.take().expect("stdin");
     // A CLI that has ended already takes no more input.
     let _ = stdin.write_all(input.as_bytes());
     drop(stdin);
-    let output = wrapper.wait_with_output().expect("output");
+    let output = wrapper.output();
     String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned()
 }
 
@@ -444,18 +446,20 @@ fn new_session(sandbox: &Sandbox, args: &[&str]) -> String {
 
 /// An `account add` whose login page is open. A failed test closes it too.
 struct OpenLogin {
-    add: std::process::Child,
+    add: Running,
     done: std::path::PathBuf,
 }
 
 impl OpenLogin {
     fn start(sandbox: &Sandbox, account: &str) -> Self {
-        let add = sandbox
-            .wrapper(&[])
-            .args(["account", "add", sandbox.cli, account])
-            .env("FAKE_LOGIN_OPEN", "1")
-            .spawn()
-            .expect("account add");
+        let add = Running(
+            sandbox
+                .wrapper(&[])
+                .args(["account", "add", sandbox.cli, account])
+                .env("FAKE_LOGIN_OPEN", "1")
+                .spawn()
+                .expect("account add"),
+        );
         let login = Self {
             add,
             done: sandbox.fake_dir.join("login-done"),
@@ -467,13 +471,6 @@ impl OpenLogin {
     fn finish(&mut self) -> std::process::ExitStatus {
         fs::write(&self.done, "").expect("finish the login");
         self.add.wait().expect("add")
-    }
-}
-
-impl Drop for OpenLogin {
-    fn drop(&mut self) {
-        let _ = fs::write(&self.done, "");
-        let _ = self.add.wait();
     }
 }
 
