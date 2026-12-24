@@ -1,12 +1,13 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harness_switch::store::Store;
 use harness_switch::usage::{AccountId, Usage, UsageUpdate, Window};
@@ -44,6 +45,8 @@ pub struct Sandbox {
     pub state: PathBuf,
     pub fake_dir: PathBuf,
     pub bin: PathBuf,
+    pub temp: PathBuf,
+    alive: PathBuf,
 }
 
 impl Sandbox {
@@ -64,11 +67,19 @@ impl Sandbox {
             state: root.join("state"),
             fake_dir: root.join("fake"),
             bin: root.join("bin"),
+            temp: root.join("temp"),
+            alive: root.join("alive"),
             root,
         };
-        for dir in [&sandbox.home, &sandbox.fake_dir, &sandbox.bin] {
+        for dir in [
+            &sandbox.home,
+            &sandbox.fake_dir,
+            &sandbox.bin,
+            &sandbox.temp,
+        ] {
             fs::create_dir_all(dir).expect("create sandbox dir");
         }
+        fs::write(&sandbox.alive, "").expect("create the lock file");
         sandbox
     }
 
@@ -204,6 +215,9 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("PATH", &self.bin)
+            .env("TMPDIR", &self.temp)
+            .env("TMP", &self.temp)
+            .env("TEMP", &self.temp)
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR")
             .env_remove("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST")
@@ -245,6 +259,34 @@ impl Sandbox {
     }
 }
 
+impl Drop for Sandbox {
+    /// A fake CLI ends once `fake_dir` is gone and holds `alive` until then. After that none can put a folder back.
+    fn drop(&mut self) {
+        let done = [
+            retried(|| fs::remove_dir_all(&self.fake_dir)),
+            retried(|| Ok(fs::File::open(&self.alive)?.try_lock()?)),
+            retried(|| fs::remove_dir_all(&self.root)),
+        ];
+        let failed = done.into_iter().find_map(Result::err);
+        assert!(
+            failed.is_none() || thread::panicking(),
+            "{} is left: {failed:?}",
+            self.root.display()
+        );
+    }
+}
+
+fn retried(step: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    let started = Instant::now();
+    loop {
+        let done = step();
+        if done.is_ok() || started.elapsed() > TIMEOUT {
+            return done;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 pub fn line_of(fixture: &str) -> String {
     fixture.trim_end().to_owned()
 }
@@ -259,8 +301,60 @@ pub fn user_message(text: &str) -> String {
     .to_string()
 }
 
+/// A child that a failed test does not leave behind, not even one that hangs. It could put the test's folder back.
+pub struct Running(pub Child);
+
+impl Deref for Running {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for Running {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A process as `ps` shows it.
+#[cfg(unix)]
+pub struct Process {
+    pub pid: nix::unistd::Pid,
+    pub parent: u32,
+    pub state: String,
+    pub program: String,
+}
+
+#[cfg(unix)]
+pub fn processes() -> Vec<Process> {
+    let ps = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,stat=,comm="])
+        .output()
+        .expect("ps");
+    let process = |line: &str| {
+        let mut fields = line.split_whitespace();
+        Some(Process {
+            pid: nix::unistd::Pid::from_raw(fields.next()?.parse().ok()?),
+            parent: fields.next()?.parse().ok()?,
+            state: fields.next()?.to_owned(),
+            program: fields.next()?.rsplit('/').next()?.to_owned(),
+        })
+    };
+    let lines = String::from_utf8_lossy(&ps.stdout);
+    lines.lines().filter_map(process).collect()
+}
+
 pub struct Host {
-    child: Child,
+    child: Running,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
     pub seen: Vec<String>,
@@ -284,7 +378,7 @@ impl Host {
         });
         let stdin = child.stdin.take();
         Self {
-            child,
+            child: Running(child),
             stdin,
             lines,
             seen: Vec::new(),
@@ -337,21 +431,10 @@ impl Host {
     /// The wrapper's children, each with its state and its program as `ps` shows them.
     #[cfg(unix)]
     pub fn children(&self) -> Vec<(nix::unistd::Pid, String, String)> {
-        let ps = Command::new("ps")
-            .args(["-A", "-o", "pid=,ppid=,stat=,comm="])
-            .output()
-            .expect("ps");
-        let wrapper = self.child.id().to_string();
-        let child = |line: &str| {
-            let mut fields = line.split_whitespace();
-            let pid = fields.next()?.parse().ok()?;
-            fields.next().filter(|&parent| parent == wrapper)?;
-            let state = fields.next()?.to_owned();
-            let program = fields.next()?.rsplit('/').next()?.to_owned();
-            Some((nix::unistd::Pid::from_raw(pid), state, program))
-        };
-        let lines = String::from_utf8_lossy(&ps.stdout);
-        lines.lines().filter_map(child).collect()
+        let all = processes().into_iter();
+        all.filter(|process| process.parent == self.child.id())
+            .map(|process| (process.pid, process.state, process.program))
+            .collect()
     }
 
     #[cfg(unix)]
@@ -387,15 +470,7 @@ impl Host {
             self.seen.push(line);
         }
         let status = self.child.wait().expect("wait for wrapper");
-        (std::mem::take(&mut self.seen), status)
-    }
-}
-
-impl Drop for Host {
-    /// A failed test leaves no wrapper behind, not even one that hangs.
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        (self.seen, status)
     }
 }
 
@@ -420,6 +495,9 @@ fn a_sandboxed_command_finds_only_the_fake_cli_and_no_home_of_the_user() {
     for name in ["HOME", "USERPROFILE"] {
         assert_eq!(set(name), Some(sandbox.home.as_os_str()), "{name}");
     }
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        assert_eq!(set(name), Some(sandbox.temp.as_os_str()), "{name}");
+    }
     for name in harness_switch::adapter::ADAPTERS
         .iter()
         .filter_map(|adapter| adapter.home_env)
@@ -430,4 +508,68 @@ fn a_sandboxed_command_finds_only_the_fake_cli_and_no_home_of_the_user() {
             "the caller's {name} reaches the wrapper"
         );
     }
+}
+
+#[test]
+fn a_sandbox_leaves_no_folder_behind() {
+    let sandbox = Sandbox::new("sandbox-gone");
+    let root = sandbox.root.clone();
+    sandbox.write_config(&["acctA"]);
+    assert!(sandbox.home_of("acctA").is_dir());
+    drop(sandbox);
+    assert!(!root.exists(), "{} is left", root.display());
+}
+
+#[test]
+fn a_sandbox_of_a_test_that_panics_leaves_no_folder_behind() {
+    let mut root = PathBuf::new();
+    let test = std::panic::AssertUnwindSafe(|| {
+        let sandbox = Sandbox::new("sandbox-panic");
+        root.clone_from(&sandbox.root);
+        assert!(root.is_dir());
+        std::panic::resume_unwind(Box::new("the test failed"));
+    });
+    let panic = std::panic::catch_unwind(test).expect_err("a panic");
+    assert_eq!(panic.downcast_ref(), Some(&"the test failed"));
+    assert!(!root.exists(), "{} is left", root.display());
+}
+
+#[test]
+fn a_sandbox_a_cli_still_writes_to_leaves_no_folder_behind() {
+    let sandbox = Sandbox::new("sandbox-busy");
+    let (root, busy) = (sandbox.root.clone(), sandbox.fake_dir.clone());
+    let (tx, writing) = mpsc::channel();
+    let cli = thread::spawn(move || {
+        let started = Instant::now();
+        for n in 0.. {
+            let _ = fs::write(busy.join(n.to_string()), "");
+            let _ = tx.send(());
+            if started.elapsed() > Duration::from_millis(200) {
+                break;
+            }
+        }
+    });
+    writing.recv().expect("the CLI at work");
+    drop(sandbox);
+    cli.join().expect("the CLI ends");
+    assert!(!root.exists(), "{} is left", root.display());
+}
+
+#[test]
+fn a_cli_that_is_about_to_end_cannot_put_the_folder_back() {
+    let sandbox = Sandbox::new("sandbox-back");
+    let (root, fake) = (sandbox.root.clone(), sandbox.fake_dir.clone());
+    let alive = fs::File::open(&sandbox.alive).expect("open");
+    alive.lock_shared().expect("lock");
+    let cli = thread::spawn(move || {
+        while fake.exists() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(100));
+        let _ = fs::create_dir_all(fake.with_file_name("homes").join("acctA"));
+        drop(alive);
+    });
+    drop(sandbox);
+    cli.join().expect("the CLI ends");
+    assert!(!root.exists(), "{} is left", root.display());
 }

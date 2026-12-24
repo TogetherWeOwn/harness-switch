@@ -157,8 +157,7 @@ mod tests {
 
     #[test]
     fn the_server_id_is_a_uuid_that_persists() {
-        let dir = std::env::temp_dir().join(format!("hs-api-id-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("api-id");
         let id = server_id(&dir);
         let parts: Vec<_> = id.split('-').map(str::len).collect();
         assert_eq!(parts, [8, 4, 4, 4, 12]);

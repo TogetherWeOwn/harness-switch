@@ -611,21 +611,24 @@ fn a_settings_value_that_is_not_utf8_is_refused_on_an_added_account() {
 #[cfg(unix)]
 #[test]
 fn a_waiting_wrapper_does_not_pass_ctrl_c_on_to_the_cli() {
+    use crate::sandbox::Running;
     use std::io::{BufRead, BufReader};
     let (sandbox, callers) = routed_caller("settings-ctrl-c");
     let file = sandbox.root.join("bot-settings.json");
     std::fs::write(&file, "{}").expect("file");
-    let mut child = sandbox
-        .wrapper(&[])
-        .env("CLAUDE_CONFIG_DIR", &callers)
-        .env("FAKE_COUNT_SIGINT", "1")
-        .arg("claude")
-        .arg("--settings")
-        .arg(&file)
-        .args(["-p", "hi"])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("run wrapper");
+    let mut child = Running(
+        sandbox
+            .wrapper(&[])
+            .env("CLAUDE_CONFIG_DIR", &callers)
+            .env("FAKE_COUNT_SIGINT", "1")
+            .arg("claude")
+            .arg("--settings")
+            .arg(&file)
+            .args(["-p", "hi"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("run wrapper"),
+    );
     let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
     assert_eq!(lines.next().and_then(Result::ok).as_deref(), Some("ready"));
     let wrapper = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("pid"));
