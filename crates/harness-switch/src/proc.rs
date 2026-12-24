@@ -389,6 +389,7 @@ mod imp {
         command: &mut Command,
         started: impl FnOnce(),
     ) -> io::Result<ExitStatus> {
+        let _ = keep_ended_children();
         // First, so it notes whatever we get to pass on.
         let witness = Witness::start();
         let watched = [&FORWARDED[..], &OTHERS].concat();

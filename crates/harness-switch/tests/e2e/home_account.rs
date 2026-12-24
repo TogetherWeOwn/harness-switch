@@ -1475,7 +1475,7 @@ fn an_interactive_session_that_lasts_moves_the_chat_and_a_print_run_does_not() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_chat_away_from_home_ends_as_its_cli_did_when_the_caller_ignores_sigchld() {
-    for resume in resumes().filter(|resume| !resume.on_stdin) {
+    for resume in resumes().filter(|resume| !resume.printed_as_json()) {
         for (behavior, code, home) in [("ok", 0, "acctB"), ("failing", 3, "acctA")] {
             let chat = a_is_out(resume, "home-sigchld");
             chat.sandbox.set_behavior("acctB", behavior);
