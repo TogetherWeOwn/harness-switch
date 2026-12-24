@@ -8,8 +8,9 @@
 //! from its environment or, as Claude Code applies it, from `settings.json` in its config folder. Like Claude Code, a
 //! stream-json turn appends its user line to
 //! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. Without `--input-format stream-json` it runs one
-//! turn and reads no stdin, and exits 1 after a script that ends in an error result. With `--output-format json --verbose`
-//! it prints the events of that turn as one JSON array. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
+//! turn and reads no stdin, and exits 1 after a script that ends in an error result. With `--output-format json`
+//! it prints the script of that turn as one JSON array when `--verbose` or `"verbose": true` in `.claude.json` asks for
+//! verbose output, else only its last line. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `early` (limited before
 //! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
 //! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
@@ -788,15 +789,30 @@ fn ends_in_error(script: &str) -> bool {
     last.is_some_and(|event| event["type"] == "result" && event["is_error"] == true)
 }
 
-fn verbose_json(name: &str, dir: &Path, args: &[String]) -> i32 {
+fn json(name: &str, dir: &Path, args: &[String]) -> i32 {
     let session = flag_value(args, "--session-id").unwrap_or_default();
     let script = script_of(name, dir).expect("a script");
     let events: Vec<_> = script.lines().collect();
-    emit(&format!(
-        r#"[{{"type":"system","subtype":"init","session_id":"{session}"}},{}]"#,
-        events.join(",")
-    ));
+    if is_verbose(args) {
+        emit(&format!(
+            r#"[{{"type":"system","subtype":"init","session_id":"{session}"}},{}]"#,
+            events.join(",")
+        ));
+    } else {
+        emit(events.last().expect("a result"));
+    }
     i32::from(ends_in_error(&script))
+}
+
+/// `.claude.json` is in `CLAUDE_CONFIG_DIR`, else beside `~/.claude`.
+fn is_verbose(args: &[String]) -> bool {
+    let dir = env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty());
+    let saved = dir
+        .map(PathBuf::from)
+        .or_else(env::home_dir)
+        .and_then(|dir| fs::read_to_string(dir.join(".claude.json")).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    args.iter().any(|arg| arg == "--verbose") || saved.is_some_and(|saved| saved["verbose"] == true)
 }
 
 /// Works on for ten seconds whatever happens to its stdout, and holds a lock on `<name>.working` as long as it lives.
@@ -1515,10 +1531,8 @@ fn main() {
         codex_exec_json(&name, &dir, &args)
     } else if args.iter().any(|arg| arg.contains("stream-json")) {
         stream(&name, &dir, &args)
-    } else if flag_value(&args, "--output-format").as_deref() == Some("json")
-        && args.iter().any(|arg| arg == "--verbose")
-    {
-        verbose_json(&name, &dir, &args)
+    } else if flag_value(&args, "--output-format").as_deref() == Some("json") {
+        json(&name, &dir, &args)
     } else {
         plain(&name)
     };

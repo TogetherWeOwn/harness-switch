@@ -102,7 +102,9 @@ enum Priming {
 }
 
 fn priming(adapter: &Adapter, args: &[OsString]) -> Priming {
-    let supervised = adapter.switching.is_some() && (adapter.supervise)(args);
+    let supervised = adapter.switching.is_some()
+        && (adapter.supervise)(args)
+        && !(adapter.settings_decide)(args);
     let continues = adapter
         .switching
         .as_ref()
@@ -565,6 +567,10 @@ mod tests {
             assert_eq!(priming(claude, &run), expected, "{print}");
         }
         assert_eq!(priming(claude, &args(&["-p", "hi"])), Priming::Off);
+        let mut json = args(&["-p", "hi", "--output-format", "json"]);
+        assert_eq!(priming(claude, &json), Priming::Off);
+        json.push("--verbose".into());
+        assert_eq!(priming(claude, &json), Priming::On);
         assert_eq!(
             priming(&crate::codex::ADAPTER, &args(&["app-server"])),
             Priming::Off

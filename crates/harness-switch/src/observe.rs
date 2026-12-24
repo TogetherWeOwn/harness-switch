@@ -148,10 +148,12 @@ pub fn doubt(store: &Store, account: &Account, now: i64) {
     }
 }
 
-/// The events in a stdout line. `claude -p --output-format json --verbose` prints all of a run's in one array as it ends.
-fn events(line: &[u8]) -> Vec<&[u8]> {
+/// The events in a stdout line. `claude -p --output-format json` with verbose output prints all of a run's in one array as
+/// it ends.
+fn events(line: &[u8], only_array: bool) -> Vec<&[u8]> {
     match serde_json::from_slice::<Vec<&RawValue>>(line) {
         Ok(events) => events.iter().map(|event| event.get().as_bytes()).collect(),
+        Err(_) if only_array => Vec::new(),
         Err(_) => vec![line],
     }
 }
@@ -242,6 +244,7 @@ pub fn run(
 
     let model = (adapter.model_arg)(args);
     let quota = store.quota(model.as_deref());
+    let settings_decide = (adapter.settings_decide)(args);
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
@@ -253,7 +256,7 @@ pub fn run(
             break;
         }
         silent = false;
-        for event in events(&line) {
+        for event in events(&line, settings_decide) {
             let signal = (adapter.classify)(event);
             if signal == Signal::TurnStart {
                 let mut start = start.lock().unwrap_or_else(PoisonError::into_inner);
@@ -274,8 +277,10 @@ pub fn run(
                 signal => record(store, account, signal, quota),
             }
         }
-        let rewritten =
-            (adapter.rewrite)(&line, &|| store.view(setup, &account.id, model.as_deref()));
+        let view = || store.view(setup, &account.id, model.as_deref());
+        let rewritten = (!settings_decide)
+            .then(|| (adapter.rewrite)(&line, &view))
+            .flatten();
         let shown = rewritten.as_deref().unwrap_or(&line);
         if out.write_all(shown).and_then(|()| out.flush()).is_err() {
             break;

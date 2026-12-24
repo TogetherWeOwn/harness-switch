@@ -65,6 +65,7 @@ pub static ADAPTER: Adapter = Adapter {
     login_args: &["login"],
     account_free,
     supervise,
+    settings_decide: |_| false,
     session_id_arg,
     prompts,
     model_arg,
