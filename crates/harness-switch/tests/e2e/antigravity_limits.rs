@@ -188,6 +188,20 @@ fn an_acp_session_moves_by_the_limits_of_the_model_its_host_chose() {
     assert!(ask(&sandbox, Some(GEMINI), &[]).contains("ok from acctA"));
 }
 
+/// `agy` works on several requests at once, and refuses one about a session that it is still opening.
+#[test]
+fn a_moved_acp_session_is_open_before_it_gets_the_model_its_host_chose() {
+    let plenty = limits([0.9; 4]);
+    let sandbox = sandbox("agy-acp-order", &[("acctA", &plenty), ("acctB", &plenty)]);
+    sandbox.set_behavior("acctA", "limited");
+    sandbox.set_behavior("acctB", "at-once");
+    let mut host = acp(&sandbox);
+    choose(&mut host, 2, "gemini-4-neon");
+    assert!(prompt(&mut host, 3).contains("exhausted your quota"));
+    assert!(prompt(&mut host, 4).contains("ok from acctB"));
+    assert_eq!(host.finish().1.code(), Some(0));
+}
+
 /// `agy acp` starts before its host names a model, so it starts by the Gemini limits.
 #[test]
 fn an_acp_session_leaves_an_account_that_has_no_room_for_the_model_before_its_prompt() {
