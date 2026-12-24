@@ -14,9 +14,9 @@ A break in `NoForeignSignal` kills an unrelated process on the user's machine. A
 
 ## Coverage record
 
-- **Sync commit:** `ec68aed` (update only after confirming that `formal/process-lifecycle/ProcessLifecycle.tla` matches the code at the new commit).
+- **Verification baseline:** [`formal/process-lifecycle/baseline.sha256`](../../../formal/process-lifecycle/baseline.sha256) (SHA-256 fingerprints of all 13 covered files below; survives squash merges, rebase merges, and shallow clones). Refresh it only after confirming that `formal/process-lifecycle/ProcessLifecycle.tla` matches the code.
 - **Covered files and symbols:**
-  - `crates/harness-switch/src/proc.rs`: `OwnedChild`, `SignalForwarder`, `StandIn`, `StdioConfig`, `ask`, `stdout_within`, `run_status`, `run_in_foreground`, `try_become_cli`, `keep_ended_children`.
+  - `crates/harness-switch/src/proc.rs`: `OwnedChild`, `SignalForwarder` (synchronized `ForwardSlot` lock across target lookup, pending-flag consumption, and send), `StandIn`, `StdioConfig`, `ask`, `stdout_within`, `run_status`, `run_in_foreground`, `try_become_cli`, `exec_direct`, `read_exec_error`, `poll_pidfd`, `keep_ended_children`.
   - `crates/harness-switch/src/observe.rs`: `run` (observed CLI startup, forwarding, and `child.wait()`).
   - `crates/harness-switch/src/supervise.rs`: `spawn`, `run`, `Supervisor::pump_stdout`, `Supervisor::switch` (switched CLI startup, stop, switch respawn, and exit).
   - `crates/harness-switch/src/launch.rs`: `run_and_wait`, Windows `run_in_place`.
@@ -29,7 +29,14 @@ A break in `NoForeignSignal` kills an unrelated process on the user's machine. A
 
 ## When to run
 
-Run this check whenever `git diff <sync-commit>..HEAD -- crates/harness-switch/src/proc.rs crates/harness-switch/src/observe.rs crates/harness-switch/src/supervise.rs crates/harness-switch/src/launch.rs crates/harness-switch/src/refresh.rs crates/harness-switch/src/claude/check_week.rs crates/harness-switch/src/accounts.rs crates/harness-switch/src/app.rs crates/harness-switch/src/claude.rs crates/harness-switch/src/antigravity.rs crates/harness-switch/clippy.toml` is non-empty, or before changing how child processes are spawned, signalled, or reaped.
+Run this check whenever `sha256sum -c formal/process-lifecycle/baseline.sha256` reports a mismatch, or whenever a commit since the last model sync touches any covered file:
+
+```sh
+base="$(git log -n 1 --format=%H -- formal/process-lifecycle/baseline.sha256)"
+git diff "$base"..HEAD -- crates/harness-switch/src/proc.rs crates/harness-switch/src/observe.rs crates/harness-switch/src/supervise.rs crates/harness-switch/src/launch.rs crates/harness-switch/src/refresh.rs crates/harness-switch/src/claude/check_week.rs crates/harness-switch/src/accounts.rs crates/harness-switch/src/app.rs crates/harness-switch/src/claude.rs crates/harness-switch/src/antigravity.rs crates/harness-switch/src/lib.rs crates/harness-switch/src/main.rs crates/harness-switch/clippy.toml
+```
+
+Also run it before changing how child processes are spawned, signalled, or reaped.
 
 ## Run the check
 
@@ -77,7 +84,7 @@ When you intentionally change child-process handling:
 
 1. Update `ProcessLifecycle.tla` and the relevant `.cfg` files so every indivisible step still matches the code 1:1.
 2. Confirm `bash formal/process-lifecycle/check.sh` passes (all six `bug-*` configs still fail on their expected bugs, and all four `linux-*` configs plus `macos-observed-wrapper` and `macos-observed-follow` pass).
-3. Move the **Sync commit** in this file forward only after confirming that the model matches the code at that commit.
+3. Refresh `formal/process-lifecycle/baseline.sha256` with `sha256sum` over the 13 covered files only after confirming that the model matches the code, and verify `sha256sum -c formal/process-lifecycle/baseline.sha256` succeeds.
 
 ## Bounds and assumptions
 
