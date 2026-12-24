@@ -25,11 +25,24 @@ pub fn wrapper_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_harness-switch"))
 }
 
-/// A hard link, not a copy: writing an executable while parallel tests fork can fail with "text file busy".
+/// The test process never writes the executable itself. A child that a parallel test forks holds the open file until it
+/// starts its own program, and Linux refuses to start a file open for writing with "text file busy".
 pub fn link_or_copy(from: &Path, to: &Path) {
+    // The build and the test folders can be on different filesystems, as with Cargo's `build.build-dir`.
     if fs::hard_link(from, to).is_err() {
-        fs::copy(from, to).expect("copy executable");
+        copy(from, to);
     }
+}
+
+#[cfg(unix)]
+fn copy(from: &Path, to: &Path) {
+    let copied = Command::new("cp").args([from, to]).status();
+    assert!(copied.expect("run cp").success(), "copy executable");
+}
+
+#[cfg(not(unix))]
+fn copy(from: &Path, to: &Path) {
+    fs::copy(from, to).expect("copy executable");
 }
 
 pub fn fake_exe() -> PathBuf {
