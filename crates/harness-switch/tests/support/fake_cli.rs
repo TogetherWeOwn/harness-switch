@@ -51,7 +51,8 @@
 //! the ids alone. `agy models` leaves `<name>.args` alone. `offline` Codex lists them too, as it does with what it has cached or ships with.
 //! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
 //! `FAKE_LOGIN_OPEN` keeps `auth login` and `login` open until `$FAKE_DIR/login-done` exists. While `$FAKE_DIR/<name>.hold`
-//! exists, `auth status` holds back the answer it has.
+//! exists, `auth status` and `account/read` hold back the answer they have. They keep a lock on `<name>.working`, write
+//! `<name>.held` first and `<name>.answered` once they go on.
 //! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
 
 use std::env;
@@ -317,6 +318,7 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
             Some("account/read") => {
                 if !lists_models {
                     append(&dir.join(format!("{name}.checks")), "account/read");
+                    hold(name, dir);
                 }
                 let error = match behavior.as_str() {
                     "revoked" => Some(CODEX_REVOKED),
@@ -923,12 +925,24 @@ fn has_sign_in(name: &str, dir: &Path) -> bool {
     !["signed-out", "revoked"].contains(&behavior_of(name, dir).as_str())
 }
 
+fn hold(name: &str, dir: &Path) {
+    let hold = dir.join(format!("{name}.hold"));
+    if !hold.exists() {
+        return;
+    }
+    let alive = fs::File::create(dir.join(format!("{name}.working"))).expect("lock file");
+    alive.lock().expect("lock");
+    append(&dir.join(format!("{name}.held")), "held");
+    while hold.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    append(&dir.join(format!("{name}.answered")), "answered");
+}
+
 fn auth_status(name: &str, dir: &Path) -> i32 {
     append(&dir.join(format!("{name}.checks")), "auth status");
     let signed_in = has_sign_in(name, dir);
-    while dir.join(format!("{name}.hold")).exists() {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    hold(name, dir);
     println!("{{\n  \"loggedIn\": {signed_in},\n  \"authMethod\": \"none\"\n}}");
     i32::from(!signed_in)
 }
