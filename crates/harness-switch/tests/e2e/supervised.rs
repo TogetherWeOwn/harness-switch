@@ -1847,15 +1847,19 @@ fn a_usage_answer_in_a_print_run_is_no_reading_but_a_usage_event_beside_it_is() 
     print_run(&sandbox);
     assert_eq!(sandbox.usage_of("acctA"), before);
 
-    let event = format!(
-        r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":{FAR},"rateLimitType":"seven_day","utilization":0.4}},"session_id":"{SESSION}"}}"#
-    );
-    for script in [[line_of(USAGE), event.clone()], [event, line_of(USAGE)]] {
+    for (used, answer_first) in [(0.4, true), (0.5, false)] {
+        let event = format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":{FAR},"rateLimitType":"seven_day","utilization":{used}}},"session_id":"{SESSION}"}}"#
+        );
+        let mut script = [event, line_of(USAGE)];
+        if answer_first {
+            script.reverse();
+        }
         sandbox.set_script("acctA", &script);
         print_run(&sandbox);
         let windows = sandbox.usage_of("acctA").windows;
         assert_eq!(windows.len(), 1, "{windows:?}");
-        assert_eq!(windows["seven_day"].used, 0.4);
+        assert_eq!(windows["seven_day"].used, used);
     }
 }
 
