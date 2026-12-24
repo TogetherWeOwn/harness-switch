@@ -452,7 +452,7 @@ fn passthrough(
                 }
             }
         };
-        run_and_wait(&mut command, account, away, settles, served)
+        run_and_wait(&command, account, away, settles, served)
     } else {
         run_in_place(&mut command)
     };
@@ -474,7 +474,7 @@ fn cannot_start(setup: &CliSetup, error: &io::Error) -> i32 {
 /// remove. A session `away` from home moves to `account` when the CLI ends well, after `served`, or, if it `settles`, once it
 /// has lasted.
 fn run_and_wait(
-    command: &mut Command,
+    command: &Command,
     account: &Account,
     mut away: Option<Home>,
     settles: bool,
@@ -523,7 +523,7 @@ fn run_in_place(command: &mut Command) -> io::Result<i32> {
 /// Windows cannot replace a process, so the CLI runs as a child that shares our stdio and console.
 #[cfg(not(unix))]
 fn run_in_place(command: &mut Command) -> io::Result<i32> {
-    command.status().map(proc::exit_code)
+    proc::run_status(command).map(proc::exit_code)
 }
 
 #[cfg(test)]

@@ -183,10 +183,7 @@ fn ask(
 ) -> Output {
     let args: Vec<OsString> = args.iter().map(OsString::from).collect();
     match adapter.command(&setup.binary, account, &args) {
-        Ok(command) => {
-            let mut command = proc::ends_with_us(command);
-            proc::ask(&mut command, stdin, WAIT, answered).unwrap_or_default()
-        }
+        Ok(command) => proc::ask(&command, stdin, WAIT, answered).unwrap_or_default(),
         Err(error) => {
             eprintln!("harness-switch: {error}");
             Output::default()

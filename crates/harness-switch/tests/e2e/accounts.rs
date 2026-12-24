@@ -509,3 +509,398 @@ fn preference_yields_to_usage_and_recovers_without_being_set_again() {
     );
     assert_eq!(report(&sandbox, "claude")["next"]["account"], "acctB");
 }
+
+#[cfg(unix)]
+#[test]
+fn account_add_reports_missing_unexecutable_and_bad_interpreter_clis_as_failed_starts() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn run_clean(home: &std::path::Path, path_env: &std::ffi::OsStr, cli: &str) -> Output {
+        Command::new(crate::sandbox::wrapper_exe())
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", path_env)
+            .args(["account", "add", cli, "work"])
+            .output()
+            .expect("run wrapper")
+    }
+
+    let cases: &[(&str, Option<(&str, u32)>)] = &[
+        ("missing", None),
+        (
+            "permission-denied",
+            Some(("#!/bin/sh\necho 2.1.144\n", 0o644)),
+        ),
+        (
+            "missing-interpreter",
+            Some(("#!/nonexistent-hs-interpreter-check\necho 2.1.144\n", 0o755)),
+        ),
+    ];
+
+    for (label, script) in cases {
+        let sandbox = Sandbox::new(&format!("add-fail-start-{label}"));
+        if let Some((body, mode)) = script {
+            for bin in ["claude", "agy", "codex"] {
+                let path = sandbox.bin.join(bin);
+                fs::write(&path, body).expect("write broken cli");
+                fs::set_permissions(&path, fs::Permissions::from_mode(*mode))
+                    .expect("chmod broken cli");
+            }
+        }
+        let path_env = sandbox.bin.as_os_str();
+
+        let claude = run_clean(&sandbox.home.join("claude"), path_env, "claude");
+        let claude_err = String::from_utf8_lossy(&claude.stderr);
+        assert_eq!(
+            claude.status.code(),
+            Some(1),
+            "{label} claude: {claude_err}"
+        );
+        assert!(
+            claude_err.contains("claude --version did not answer"),
+            "{label} claude: {claude_err}"
+        );
+        assert!(
+            !claude_err.contains("added accounts need Claude Code"),
+            "{label} claude misdiagnosed missing/unstartable CLI: {claude_err}"
+        );
+
+        let codex = run_clean(&sandbox.home.join("codex"), path_env, "codex");
+        let codex_err = String::from_utf8_lossy(&codex.stderr);
+        assert_eq!(codex.status.code(), Some(1), "{label} codex: {codex_err}");
+        assert!(
+            codex_err.contains("cannot start codex:"),
+            "{label} codex: {codex_err}"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let agy = run_clean(&sandbox.home.join("agy"), path_env, "antigravity");
+            let agy_err = String::from_utf8_lossy(&agy.stderr);
+            assert_eq!(agy.status.code(), Some(1), "{label} agy: {agy_err}");
+            assert!(
+                agy_err.contains(
+                    "cannot check agy's per-account home: agy conversations list did not answer"
+                ),
+                "{label} agy: {agy_err}"
+            );
+            assert!(
+                !agy_err.contains("ignores --app_data_dir"),
+                "{label} agy misdiagnosed missing/unstartable CLI: {agy_err}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn account_add_keeps_real_cli_empty_output_and_nonzero_exit_distinct_from_failed_exec() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    for exit_code in [0, 1, 127] {
+        let sandbox = Sandbox::new(&format!("add-real-empty-{exit_code}"));
+        let body = format!("#!/bin/sh\nexit {exit_code}\n");
+        for bin in ["claude", "agy", "codex"] {
+            let path = sandbox.bin.join(bin);
+            fs::write(&path, &body).expect("write stub cli");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod stub cli");
+        }
+        let path_env = format!("{}:/usr/bin:/bin", sandbox.bin.display());
+
+        let claude = Command::new(crate::sandbox::wrapper_exe())
+            .env_clear()
+            .env("HOME", sandbox.home.join("claude"))
+            .env("PATH", &path_env)
+            .args(["account", "add", "claude", "work"])
+            .output()
+            .expect("run claude add");
+        let claude_err = String::from_utf8_lossy(&claude.stderr);
+        assert_eq!(
+            claude.status.code(),
+            Some(1),
+            "exit {exit_code}: {claude_err}"
+        );
+        assert!(
+            claude_err.contains("added accounts need Claude Code"),
+            "exit {exit_code}: real claude with empty output must not look like failed exec: {claude_err}"
+        );
+        assert!(
+            !claude_err.contains("did not answer"),
+            "exit {exit_code}: {claude_err}"
+        );
+
+        let codex = Command::new(crate::sandbox::wrapper_exe())
+            .env_clear()
+            .env("HOME", sandbox.home.join("codex"))
+            .env("PATH", &path_env)
+            .args(["account", "add", "codex", "work"])
+            .output()
+            .expect("run codex add");
+        let codex_err = String::from_utf8_lossy(&codex.stderr);
+        assert_eq!(
+            codex.status.code(),
+            Some(exit_code),
+            "exit {exit_code}: real codex exit code must pass through: {codex_err}"
+        );
+        assert!(
+            !codex_err.contains("cannot start codex:"),
+            "exit {exit_code}: {codex_err}"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let agy = Command::new(crate::sandbox::wrapper_exe())
+                .env_clear()
+                .env("HOME", sandbox.home.join("agy"))
+                .env("PATH", &path_env)
+                .args(["account", "add", "antigravity", "work"])
+                .output()
+                .expect("run agy add");
+            let agy_err = String::from_utf8_lossy(&agy.stderr);
+            assert_eq!(agy.status.code(), Some(1), "exit {exit_code}: {agy_err}");
+            assert!(
+                agy_err.contains("this agy version ignores --app_data_dir"),
+                "exit {exit_code}: real agy with empty output must not look like failed exec: {agy_err}"
+            );
+            assert!(
+                !agy_err.contains("did not answer"),
+                "exit {exit_code}: {agy_err}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn account_add_reports_enoexec_without_shell_fallback_and_preserves_path_and_observed_behavior() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn write_exec(path: &std::path::Path, bytes: &[u8], mode: u32) {
+        fs::write(path, bytes).expect("write test binary");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod test binary");
+    }
+
+    fn run_clean(
+        home: &std::path::Path,
+        path_env: &std::ffi::OsStr,
+        cwd: Option<&std::path::Path>,
+        args: &[&str],
+    ) -> Output {
+        let mut cmd = Command::new(crate::sandbox::wrapper_exe());
+        cmd.env_clear()
+            .env("HOME", home)
+            .env("PATH", path_env)
+            .args(args);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.output().expect("run wrapper")
+    }
+
+    // Minimal ELF64 header targeting AArch64 (e_machine = 183) to trigger kernel ENOEXEC on x86_64
+    // (or targeting x86_64 when running on aarch64).
+    let wrong_machine: u16 = if cfg!(target_arch = "aarch64") {
+        62
+    } else {
+        183
+    };
+    let mut wrong_elf = vec![0u8; 64];
+    wrong_elf[0..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    wrong_elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    wrong_elf[18..20].copy_from_slice(&wrong_machine.to_le_bytes());
+    wrong_elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    wrong_elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+
+    let marker_root = Sandbox::new("add-enoexec-markers");
+    let sidefx_marker = marker_root.root.join("shell-ran");
+    let sidefx_body = format!(
+        "touch \"{}\"\necho \"2.1.144 (Claude Code)\"\n",
+        sidefx_marker.display()
+    );
+
+    let cases: &[(&str, &[u8])] = &[
+        ("empty-file", b""),
+        ("no-shebang-shell-sidefx", sidefx_body.as_bytes()),
+        ("wrong-arch-elf", &wrong_elf),
+    ];
+
+    for (label, bytes) in cases {
+        let sandbox = Sandbox::new(&format!("add-enoexec-{label}"));
+        for bin in ["claude", "agy", "codex"] {
+            write_exec(&sandbox.bin.join(bin), bytes, 0o755);
+        }
+        let path_env = format!("{}:/usr/bin:/bin", sandbox.bin.display());
+        let path_os = std::ffi::OsStr::new(&path_env);
+
+        let claude = run_clean(
+            &sandbox.home.join("claude"),
+            path_os,
+            None,
+            &["account", "add", "claude", "work"],
+        );
+        let claude_err = String::from_utf8_lossy(&claude.stderr);
+        assert_eq!(
+            claude.status.code(),
+            Some(1),
+            "{label} claude: {claude_err}"
+        );
+        assert!(
+            claude_err.contains("claude --version did not answer"),
+            "{label} claude must report failed start on ENOEXEC: {claude_err}"
+        );
+        assert!(
+            !claude_err.contains("added accounts need Claude Code"),
+            "{label} claude misdiagnosed ENOEXEC: {claude_err}"
+        );
+
+        let agy = run_clean(
+            &sandbox.home.join("agy"),
+            path_os,
+            None,
+            &["account", "add", "antigravity", "work"],
+        );
+        let agy_err = String::from_utf8_lossy(&agy.stderr);
+        assert_eq!(agy.status.code(), Some(1), "{label} agy: {agy_err}");
+        assert!(
+            agy_err.contains(
+                "cannot check agy's per-account home: agy conversations list did not answer"
+            ),
+            "{label} agy must report failed start on ENOEXEC: {agy_err}"
+        );
+        assert!(
+            !agy_err.contains("ignores --app_data_dir"),
+            "{label} agy misdiagnosed ENOEXEC: {agy_err}"
+        );
+
+        let codex = run_clean(
+            &sandbox.home.join("codex"),
+            path_os,
+            None,
+            &["account", "add", "codex", "work"],
+        );
+        let codex_err = String::from_utf8_lossy(&codex.stderr);
+        assert_eq!(
+            codex.status.code(),
+            Some(1),
+            "{label} codex must fail with exit 1 on ENOEXEC: {codex_err}"
+        );
+        assert!(
+            codex_err.contains("cannot start codex:") && codex_err.contains("Exec format error"),
+            "{label} codex must report kernel ENOEXEC: {codex_err}"
+        );
+    }
+    assert!(
+        !sidefx_marker.exists(),
+        "shebang-less executable must never execute under /bin/sh on spawn paths"
+    );
+
+    // PATH semantics matching std::process::Command::spawn:
+    // 1. EACCES on first PATH entry continues to a valid executable later in PATH.
+    let path_sb = Sandbox::new("add-path-semantics");
+    let d1 = path_sb.root.join("d1");
+    let d2 = path_sb.root.join("d2");
+    fs::create_dir_all(&d1).expect("create d1");
+    fs::create_dir_all(&d2).expect("create d2");
+    write_exec(&d1.join("codex"), b"#!/bin/sh\nexit 9\n", 0o644);
+    write_exec(&d2.join("codex"), b"#!/bin/sh\nexit 42\n", 0o755);
+    let p_eacces = format!("{}:{}", d1.display(), d2.display());
+    let out = run_clean(
+        &path_sb.home.join("p1"),
+        std::ffi::OsStr::new(&p_eacces),
+        None,
+        &["account", "add", "codex", "work"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(42),
+        "EACCES first PATH entry should fall through to valid second entry: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. ENOEXEC on first PATH entry stops immediately (does not skip to second entry).
+    write_exec(&d1.join("codex"), b"", 0o755);
+    let out = run_clean(
+        &path_sb.home.join("p2"),
+        std::ffi::OsStr::new(&p_eacces),
+        None,
+        &["account", "add", "codex", "work"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "ENOEXEC first entry must stop: {stderr}"
+    );
+    assert!(
+        stderr.contains("Exec format error"),
+        "ENOEXEC first entry must report Exec format error: {stderr}"
+    );
+
+    // 3. Explicitly empty PATH="" yields ENOENT and does not search cwd.
+    let out = run_clean(
+        &path_sb.home.join("p3"),
+        std::ffi::OsStr::new(""),
+        Some(&d2),
+        &["account", "add", "codex", "work"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "empty PATH must fail: {stderr}");
+    assert!(
+        stderr.contains("No such file or directory"),
+        "empty PATH must report ENOENT: {stderr}"
+    );
+
+    // 4. Empty segment in non-empty PATH (":/nonexistent") searches cwd.
+    let p_cwd = format!(":{}", path_sb.root.join("missing").display());
+    let out = run_clean(
+        &path_sb.home.join("p4"),
+        std::ffi::OsStr::new(&p_cwd),
+        Some(&d2),
+        &["account", "add", "codex", "work"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(42),
+        "empty PATH segment should resolve in cwd: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Preserve bc56d2bc intentional /bin/sh fallback for default-account bare foreground and
+    // observed claude runs (e.g. Claude's npm placeholder message).
+    let obs_sb = Sandbox::new("preserve-sh-fallback");
+    write_exec(
+        &obs_sb.bin.join("claude"),
+        b"echo 'placeholder install help'\nexit 1\n",
+        0o755,
+    );
+    let obs_path = format!("{}:/usr/bin:/bin", obs_sb.bin.display());
+    let fg = run_clean(
+        &obs_sb.home.join("fg"),
+        std::ffi::OsStr::new(&obs_path),
+        None,
+        &["claude", "-p", "hi"],
+    );
+    assert_eq!(fg.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&fg.stdout).contains("placeholder install help"),
+        "bare foreground claude -p should keep shell fallback: stdout={} stderr={}",
+        String::from_utf8_lossy(&fg.stdout),
+        String::from_utf8_lossy(&fg.stderr)
+    );
+    let obs = run_clean(
+        &obs_sb.home.join("obs"),
+        std::ffi::OsStr::new(&obs_path),
+        None,
+        &["claude", "-p", "hi", "--output-format", "stream-json"],
+    );
+    assert_eq!(obs.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&obs.stdout).contains("placeholder install help"),
+        "observed claude -p should keep shell fallback: stdout={} stderr={}",
+        String::from_utf8_lossy(&obs.stdout),
+        String::from_utf8_lossy(&obs.stderr)
+    );
+}

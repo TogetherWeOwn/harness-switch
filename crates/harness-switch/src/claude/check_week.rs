@@ -121,7 +121,7 @@ fn check(binary: &Path, home: &Path, dir: &Path) -> Option<OpenWeek> {
             "--no-session-persistence",
         ]);
     let started = clock::now();
-    let body = exchange(&mut command, usage_reply)?;
+    let body = exchange(&command, usage_reply)?;
     reading(&body, started, clock::now())
 }
 
@@ -161,17 +161,17 @@ fn usage_reply(mut input: ChildStdin, reader: &mut dyn BufRead) -> Option<Value>
 }
 
 fn exchange<T: Send + 'static>(
-    command: &mut Command,
+    command: &Command,
     read: fn(ChildStdin, &mut dyn BufRead) -> Option<T>,
 ) -> Option<T> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let input = child.stdin.take()?;
-    let output = child.stdout.take()?;
+    let stdio = proc::StdioConfig {
+        stdin: Stdio::piped(),
+        stdout: Stdio::piped(),
+        stderr: Stdio::null(),
+    };
+    let mut child = proc::OwnedChild::spawn_isolated(command, stdio).ok()?;
+    let input = child.take_stdin()?;
+    let output = child.take_stdout()?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut reader = BufReader::new(output.take(256 * 1024));
@@ -195,7 +195,7 @@ fn exchange<T: Send + 'static>(
             Err(_) => break,
         }
     }
-    proc::terminate(&mut child);
+    child.terminate();
     None
 }
 

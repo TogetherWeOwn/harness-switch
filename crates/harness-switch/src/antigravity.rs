@@ -305,7 +305,7 @@ fn probe_lists_planted(program: &OsStr, probe: &Path) -> Result<bool, String> {
         .arg(app_data_dir_flag(None, probe)?)
         .args(["conversations", "list"])
         .env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
-    let stdout = proc::stdout_within(&mut command, PROBE_WAIT).ok_or_else(|| {
+    let stdout = proc::stdout_within(&command, PROBE_WAIT).ok_or_else(|| {
         format!(
             "{} conversations list did not answer",
             Path::new(program).display()

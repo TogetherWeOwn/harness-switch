@@ -141,9 +141,8 @@ pub fn add(adapter: &Adapter, paths: &Paths, binary: &Path, name: &str) -> Resul
     link_caller_config(adapter, &home).map_err(|e| format!("cannot link your config: {e}"))?;
     eprintln!("harness-switch: account {name} at {}", home.display());
     let login: Vec<OsString> = adapter.login_args.iter().map(OsString::from).collect();
-    let status = adapter
-        .command(binary, &Account::new(AccountId::new(name), home), &login)?
-        .status()
+    let command = adapter.command(binary, &Account::new(AccountId::new(name), home), &login)?;
+    let status = proc::run_status(&command)
         .map_err(|e| format!("cannot start {}: {e}", binary.display()))?;
     Ok(proc::exit_code(status))
 }
