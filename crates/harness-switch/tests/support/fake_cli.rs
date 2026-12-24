@@ -682,7 +682,8 @@ fn counting(name: &str, dir: &Path) {
         dir.join(format!("{name}.pid")),
         std::process::id().to_string(),
     );
-    while behavior_of(name, dir) == "counting" {
+    let started = std::time::Instant::now();
+    while behavior_of(name, dir) == "counting" && started.elapsed().as_secs() < 60 {
         let now = counts
             .each_ref()
             .map(|count| count.load(Ordering::SeqCst).to_string());

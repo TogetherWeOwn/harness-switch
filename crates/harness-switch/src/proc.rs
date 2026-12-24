@@ -310,7 +310,7 @@ mod imp {
         started();
         let signals = Arc::new(signals);
         pass_on_ours(child.id(), Arc::clone(&signals), Arc::clone(&witness.notes));
-        Ok(wait(&child, || witness.goes_on(&signals)))
+        Ok(wait(&child, &witness, &signals))
     }
 
     /// A process of this program in our process group that only counts signals. One for the whole group, as a key at the
@@ -351,17 +351,19 @@ mod imp {
             process
         }
 
-        /// Somebody has let us go on after a stop. That undoes each stop so far, also one that has yet to come to us.
-        fn goes_on(&self, signals: &Came) {
-            if let Some(process) = &self.process {
-                send(process.id(), Signal::SIGCONT);
-            }
+        /// Forgets each stop so far, for a CLI that is stopped or that somebody has let go on since.
+        fn forget_stops(&self, signals: &Came) {
             let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
             for (signal, came) in signals.iter().filter(|(signal, _)| STOPS.contains(signal)) {
-                let noted = notes.as_mut().and_then(|notes| notes.count(*signal));
-                if !came.swap(false, Ordering::SeqCst) && noted > Some(0) {
+                let mut taken = || {
+                    let count = notes.as_mut().and_then(|notes| notes.count(*signal));
+                    (came.swap(false, Ordering::SeqCst), count > Some(0))
+                };
+                let (ours, groups) = taken();
+                if ours != groups {
+                    // It has yet to come to one of us two.
                     std::thread::sleep(POLL);
-                    came.store(false, Ordering::SeqCst);
+                    taken();
                 }
             }
         }
@@ -493,8 +495,7 @@ mod imp {
         signals.iter().copied().filter(is_ignored).collect()
     }
 
-    /// Calls `went_on` each time somebody has let us go on after a stop.
-    fn wait(child: &Child, went_on: impl Fn()) -> ExitStatus {
+    fn wait(child: &Child, witness: &Witness, signals: &Came) -> ExitStatus {
         let pid = i32::try_from(child.id()).map_or(Pid::this(), Pid::from_raw);
         let news = WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED;
         let mut cli = Cli::Runs;
@@ -513,16 +514,23 @@ mod imp {
                 }
                 (Ok(WaitStatus::Stopped(_, signal)), _) => {
                     cli = Cli::Stopped(signal);
-                    // Nobody can hold a SIGSTOP. One for the group is about to stop us too, and if it did so between the next
-                    // look and our own stop, we would stop once more after the shell let us go on.
-                    if !STOPS.contains(&signal) {
+                    if STOPS.contains(&signal) {
+                        // Now, because after our own stop this could take so long that it swallows a new one.
+                        witness.forget_stops(signals);
+                    } else {
+                        // Nobody can hold a SIGSTOP. One for the group is about to stop us too, and if it did so between the
+                        // next look and our own stop, we would stop once more after the shell let us go on.
                         std::thread::sleep(POLL);
                     }
                 }
                 // Our parent sees only us, so a CLI that stopped alone would leave the terminal without a shell.
                 (Ok(WaitStatus::StillAlive), Cli::Stopped(signal)) if still_stopped(child) => {
                     stop_by(*signal);
-                    went_on();
+                    // Whoever let us go on undid what came until then.
+                    if let Some(process) = &witness.process {
+                        send(process.id(), Signal::SIGCONT);
+                    }
+                    witness.forget_stops(signals);
                     cli = Cli::WeGoOn;
                 }
                 // A shell continues the group. Whoever continued only us means the CLI.
