@@ -18,7 +18,7 @@ use crate::adapter::{Adapter, IsPrompt, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch::Picked;
-use crate::proc::{self, StandIn, Target};
+use crate::proc::{self, SignalForwarder, StandIn, StdioConfig};
 use crate::sessions::{Sessions, Start};
 use crate::store::{Store, WeekSource};
 use crate::usage::{self, Quota, Usage, UsageUpdate};
@@ -211,13 +211,17 @@ pub fn run(
     };
     let prompts = (adapter.prompts)(args);
     let began = clock::now();
-    let started = stand_in.command(command).and_then(|mut command| {
-        if prompts.is_some() {
-            command.stdin(Stdio::piped());
-        }
-        command.stdout(Stdio::piped()).spawn()
-    });
-    let mut child = match started {
+    let forwarder = SignalForwarder::start();
+    let stdio = StdioConfig {
+        stdin: if prompts.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        },
+        stdout: Stdio::piped(),
+        stderr: Stdio::inherit(),
+    };
+    let mut child = match stand_in.spawn(&command, stdio, &forwarder) {
         Ok(child) => child,
         Err(error) => {
             eprintln!(
@@ -227,17 +231,13 @@ pub fn run(
             return 127;
         }
     };
-    let stand_in = stand_in.follow(&child);
-    let Some(stdout) = child.stdout.take() else {
-        proc::terminate(&mut child);
+    let Some(stdout) = child.take_stdout() else {
+        child.terminate();
         return 1;
     };
-    let target = Arc::new(Target::default());
-    target.set(&child);
-    proc::forward_signals(Arc::clone(&target));
     // Only this function keeps the start, so it ends with the CLI while the thread may still wait for the host.
     let start = Arc::new(Mutex::new(start));
-    if let Some((stdin, is_prompt)) = child.stdin.take().zip(prompts) {
+    if let Some((stdin, is_prompt)) = child.take_stdin().zip(prompts) {
         let start = Arc::downgrade(&start);
         thread::spawn(move || relay(stdin, is_prompt, &start));
     }
@@ -288,8 +288,6 @@ pub fn run(
     }
     // A CLI that still writes finds its stdout closed, as it would without this process between.
     drop(reader);
-    stand_in.release();
-    target.wait_until_ended(&mut child);
     let status = child.wait();
     let code = status.as_ref().map_or(1, |&status| proc::exit_code(status));
     // `codex exec` without a sign-in says so on stderr only, which is the host's. Claude Code says it on stdout.

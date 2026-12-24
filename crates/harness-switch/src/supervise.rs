@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind::{Interrupted, WouldBlock};
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
@@ -18,7 +18,7 @@ use crate::launch::{self, Picked};
 use crate::machine::{Before, Machine, Replayed, Step};
 use crate::observe;
 use crate::private::LaunchFile;
-use crate::proc::{self, Input, Target};
+use crate::proc::{self, Input, OwnedChild, SignalForwarder, StdioConfig};
 use crate::rank;
 use crate::sessions::{self, Sessions, Start};
 use crate::setup_log::{SetupLog, SetupRequest};
@@ -236,7 +236,6 @@ struct Shared {
     link: Mutex<Link>,
     /// Signalled when anything in `link` but `replay` changes.
     changed: Condvar,
-    target: Arc<Target>,
 }
 
 fn lock(link: &Mutex<Link>) -> MutexGuard<'_, Link> {
@@ -252,38 +251,20 @@ impl Shared {
 }
 
 struct Spawned {
-    child: Child,
+    child: OwnedChild,
     stdin: Arc<Input>,
     stdout: ChildStdout,
 }
 
-fn spawn(mut command: Command) -> io::Result<Spawned> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    match (child.stdin.take(), child.stdout.take()) {
+fn spawn(command: &Command, forwarder: &SignalForwarder) -> io::Result<Spawned> {
+    let mut child = OwnedChild::spawn_forwarded(command, StdioConfig::piped_inout(), forwarder)?;
+    match (child.take_stdin(), child.take_stdout()) {
         (Some(stdin), Some(stdout)) => Ok(Spawned {
             child,
             stdin: Arc::new(Input::new(stdin)?),
             stdout,
         }),
         _ => Err(io::Error::other("child pipes missing")),
-    }
-}
-
-/// Stops the CLI. Signal forwarding lets go of its pid first: once the CLI is reaped, another process can have that pid.
-fn stop(cli: &mut Child, target: &Target) {
-    target.clear();
-    proc::terminate(cli);
-}
-
-/// Waits for the CLI to end by itself, with signals forwarded until then.
-fn wait_until_ended(cli: &mut Child, target: &Target) {
-    // A CLI that `stop` ended is reaped, so a wait for its pid could be for another process.
-    if target.is_set() {
-        target.wait_until_ended(cli);
     }
 }
 
@@ -739,7 +720,8 @@ struct Supervisor<'a> {
     /// The files `args` named at the start, until the first move makes `args` name private copies of them.
     launch_files: Vec<LaunchFile>,
     shared: Arc<Shared>,
-    child: Child,
+    forwarder: SignalForwarder,
+    child: OwnedChild,
     account: AccountId,
     /// Accounts this turn already ran on. A new turn starts over, so an account whose limit lifted can take it.
     tried: Vec<AccountId>,
@@ -774,9 +756,9 @@ pub fn run(
     let command = adapter
         .command(&setup.binary, first, &args)
         .map_err(io::Error::other);
-    let target = Arc::new(Target::default());
-    let signalled = proc::forward_signals(Arc::clone(&target));
-    let spawned = match command.and_then(spawn) {
+    let forwarder = SignalForwarder::start();
+    let signalled = forwarder.signalled();
+    let spawned = match command.and_then(|command| spawn(&command, &forwarder)) {
         Ok(spawned) => spawned,
         Err(error) => {
             eprintln!(
@@ -786,14 +768,12 @@ pub fn run(
             return 127;
         }
     };
-    target.set(&spawned.child);
     let mut link = Link::new(Some(spawned.stdin));
     link.start = Some(start);
     link.is_prompt = (adapter.prompts)(&args).unwrap_or(link.is_prompt);
     let shared = Arc::new(Shared {
         link: Mutex::new(link),
         changed: Condvar::new(),
-        target,
     });
     let pump_shared = Arc::clone(&shared);
     let driven = (switching.driven)(&args);
@@ -812,6 +792,7 @@ pub fn run(
         args,
         launch_files,
         shared,
+        forwarder,
         child: spawned.child,
         account: first.id.clone(),
         tried: vec![first.id.clone()],
@@ -994,7 +975,7 @@ impl<'a> Supervisor<'a> {
             }
             let delivered = self.emit(&mut out, &lines);
             if delivered.is_err() {
-                stop(&mut self.child, &self.shared.target);
+                self.child.terminate();
                 return 1;
             }
             let prompted = moving.as_ref().and_then(|moving| moving.prompted.as_ref());
@@ -1007,7 +988,7 @@ impl<'a> Supervisor<'a> {
                 Ok(replies) => {
                     let replies: Vec<_> = replies.into_iter().map(|lost| lost.answer).collect();
                     if self.emit(&mut out, &replies).is_err() {
-                        stop(&mut self.child, &self.shared.target);
+                        self.child.terminate();
                         return 1;
                     }
                 }
@@ -1015,7 +996,7 @@ impl<'a> Supervisor<'a> {
         };
         let failed = given_up.is_some() || self.machine.setting_up();
         if failed {
-            stop(&mut self.child, &self.shared.target);
+            self.child.terminate();
         }
         let gave_up = given_up.is_some();
         let (why, rest) = given_up.map_or((None, None), |it| (Some(it.why), it.rest));
@@ -1076,13 +1057,12 @@ impl<'a> Supervisor<'a> {
         replies.extend(lost.into_iter().map(|lost| lost.answer));
         released.splice(..0, replies);
         if self.emit(&mut out, &released).is_err() {
-            stop(&mut self.child, &self.shared.target);
+            self.child.terminate();
             return 1;
         }
         if gave_up {
             return 1;
         }
-        wait_until_ended(&mut self.child, &self.shared.target);
         self.child.wait().map_or(1, proc::exit_code)
     }
 
@@ -1541,7 +1521,7 @@ impl<'a> Supervisor<'a> {
             ),
         );
         // The old CLI stops first: both share the session's files, and it may still be writing them.
-        stop(&mut self.child, &self.shared.target);
+        self.child.terminate();
         let in_doubt = link.end_input();
         if let Some(line) = &in_doubt {
             let entry = format!("delivery-unknown account={}", self.account);
@@ -1557,7 +1537,7 @@ impl<'a> Supervisor<'a> {
         let withdrawn = link.questions.close_all();
         let withdrawn = withdrawn.iter().map(|id| (self.switching.withdrawn)(id));
         let withdrawn = withdrawn.collect();
-        let spawned = match spawn(command) {
+        let spawned = match spawn(&command, &self.forwarder) {
             Ok(spawned) => spawned,
             Err(error) => {
                 eprintln!(
@@ -1600,7 +1580,6 @@ impl<'a> Supervisor<'a> {
         drop(link);
         shared.changed.notify_all();
 
-        self.shared.target.set(&spawned.child);
         self.child = spawned.child;
         self.account = next_id;
         self.session = Some(session.clone());
@@ -1670,6 +1649,8 @@ mod tests {
 
     #[test]
     fn a_line_whose_last_byte_could_not_be_written_goes_to_the_next_cli() {
+        use std::process::Stdio;
+
         let (shell, run) = if cfg!(windows) {
             ("cmd", "/c")
         } else {
@@ -1680,9 +1661,13 @@ mod tests {
             if gone {
                 command.args([run, "exit"]);
             }
-            let cli = command.stdin(Stdio::piped()).stdout(Stdio::null());
-            let mut cli = cli.spawn().expect("start a shell");
-            let input = cli.stdin.take().expect("its stdin");
+            let stdio = StdioConfig {
+                stdin: Stdio::piped(),
+                stdout: Stdio::null(),
+                stderr: Stdio::inherit(),
+            };
+            let mut cli = OwnedChild::spawn_direct(&command, stdio, None).expect("start a shell");
+            let input = cli.take_stdin().expect("its stdin");
             if gone {
                 cli.wait().expect("it ends");
             }
@@ -1697,66 +1682,54 @@ mod tests {
             input.landed(Duration::from_secs(60));
             assert!(link.end_input().is_none());
             assert_eq!(link.waiting.len(), usize::from(gone));
-            let _ = cli.kill();
-            let _ = cli.wait();
+            cli.terminate();
         }
     }
 
     #[cfg(unix)]
-    fn shell(script: &str) -> (Child, Arc<Target>) {
+    fn shell(script: &str) -> (OwnedChild, Arc<SignalForwarder>) {
         let mut cli = Command::new("sh");
-        cli.args(["-c", script]).stdin(Stdio::piped());
-        let cli = cli.stdout(Stdio::piped()).spawn().expect("start a shell");
-        let target = Arc::new(Target::default());
-        target.set(&cli);
-        (cli, target)
-    }
-
-    /// Whether the process is there, also when it has ended and nobody has reaped it.
-    #[cfg(unix)]
-    fn has_its_pid(cli: &Child) -> bool {
-        let pid = i32::try_from(cli.id()).expect("a pid");
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+        cli.args(["-c", script]);
+        let forwarder = Arc::new(SignalForwarder::start());
+        let cli = OwnedChild::spawn_direct(&cli, StdioConfig::piped_inout(), Some(&forwarder))
+            .expect("start a shell");
+        (cli, forwarder)
     }
 
     #[cfg(unix)]
     #[test]
     fn signals_reach_a_cli_until_it_ends_and_stop_before_it_is_reaped() {
-        let (mut cli, target) = shell("read -r line");
-        let input = cli.stdin.take();
-        let forwarded = Arc::clone(&target);
+        let (mut cli, forwarder) = shell("read -r line");
+        let input = cli.take_stdin();
+        let observed = Arc::clone(&forwarder);
         let host = thread::spawn(move || {
             thread::sleep(Duration::from_millis(200));
-            let while_it_runs = forwarded.is_set();
+            let while_it_runs = observed.has_target();
             drop(input);
             while_it_runs
         });
-        wait_until_ended(&mut cli, &target);
-        assert!(!target.is_set());
-        assert!(has_its_pid(&cli), "reaped while signals went to its pid");
-        assert!(host.join().expect("host"));
         cli.wait().expect("it ended");
+        assert!(!forwarder.has_target());
+        assert!(host.join().expect("host"));
     }
 
     #[cfg(unix)]
     #[test]
     fn no_signal_goes_to_a_cli_that_the_wrapper_stops() {
         let script = "trap 'echo stopping; read -r line; exit 3' TERM; echo ready; while :; do sleep 0.01; done";
-        let (mut cli, target) = shell(script);
-        let mut output = BufReader::new(cli.stdout.take().expect("its stdout"));
-        let input = cli.stdin.take();
+        let (mut cli, forwarder) = shell(script);
+        let mut output = BufReader::new(cli.take_stdout().expect("its stdout"));
+        let input = cli.take_stdin();
         assert_eq!(next_line(&mut output), b"ready\n");
-        let forwarded = Arc::clone(&target);
+        let observed = Arc::clone(&forwarder);
         let host = thread::spawn(move || {
             assert_eq!(next_line(&mut output), b"stopping\n");
-            let while_it_stops = forwarded.is_set();
+            let while_it_stops = observed.has_target();
             drop(input);
             while_it_stops
         });
-        stop(&mut cli, &target);
+        cli.terminate();
         assert!(!host.join().expect("host"));
-        // It is reaped, so this must not wait for whatever has its pid now.
-        wait_until_ended(&mut cli, &target);
         assert_eq!(cli.wait().expect("it ended").code(), Some(3));
     }
 

@@ -210,7 +210,7 @@ fn sign_in_env_works(program: &OsStr) -> Result<(), String> {
         .get_or_init(|| {
             let mut command = Command::new(program);
             command.arg("--version");
-            let stdout = proc::stdout_within(&mut command, VERSION_WAIT).ok_or_else(|| {
+            let stdout = proc::stdout_within(&command, VERSION_WAIT).ok_or_else(|| {
                 format!("{} --version did not answer", Path::new(program).display())
             })?;
             let text = String::from_utf8_lossy(&stdout);

@@ -4,6 +4,8 @@
 //! It is a process wrapper. It has no network code: it only sets the CLI's home environment
 //! variable and starts the real binary, and it never opens a file inside an account home.
 
+#![deny(clippy::disallowed_methods)]
+
 pub(crate) mod accounts;
 pub mod adapter;
 pub(crate) mod antigravity;

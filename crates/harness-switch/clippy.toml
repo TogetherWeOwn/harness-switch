@@ -1,0 +1,18 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = true
+
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "spawn children through crate::proc::OwnedChild so one owner holds the process and its death binding" },
+    { path = "std::process::Command::status", reason = "run children through crate::proc::run_status so one owner holds the process and its death binding" },
+    { path = "std::process::Command::output", reason = "run children through crate::proc::OwnedChild or crate::proc::ask" },
+    { path = "std::process::Child::id", reason = "raw PIDs must not escape crate::proc; signal and wait through OwnedChild" },
+    { path = "std::process::Child::kill", reason = "signal children only through crate::proc::OwnedChild (pidfd on Linux, owner lock on macOS)" },
+    { path = "std::process::Child::wait", reason = "reap children only through crate::proc::OwnedChild so handles are disarmed first" },
+    { path = "std::process::Child::try_wait", reason = "poll children only through crate::proc::OwnedChild so reaping disarms handles atomically" },
+    { path = "std::process::Child::wait_with_output", reason = "reap children only through crate::proc::OwnedChild" },
+    { path = "nix::sys::signal::kill", reason = "never signal raw numeric PIDs outside crate::proc's encapsulated fallback" },
+    { path = "nix::sys::signal::killpg", reason = "never signal raw numeric process groups outside crate::proc" },
+    { path = "rustix::process::kill_process", reason = "signal Linux children via pidfd_send_signal inside crate::proc" },
+    { path = "rustix::process::kill_process_group", reason = "never signal raw numeric process groups outside crate::proc" },
+]
