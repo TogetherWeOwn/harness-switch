@@ -1185,9 +1185,12 @@ fn one_fg_brings_a_stopped_cli_back_however_it_was_stopped() {
             let chat = a_is_out(resume, "home-fg");
             let mut shell = Shell::open(&chat);
             shell.resumes(&chat, "");
+            let cli = chat.busy_on_b().expect("pid");
             for round in 1..=ROUNDS {
                 shell.types(stop);
                 shell.waits_for("Stopped", round);
+                // The shell tells what became of the wrapper. The CLI stops at the same signal, but not at the same instant.
+                wait_until(stop, || is_stopped(cli));
                 shell.types(&format!("echo shell-$?-$((100+{round}))\n"));
                 shell.waits_for(&format!("shell-{status}-{}", 100 + round), 1);
                 shell.types(&format!("fg\nline-{round}\n"));

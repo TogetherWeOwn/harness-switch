@@ -122,8 +122,12 @@ impl Sandbox {
         link_or_copy(&fake_exe(), &self.bin.join(name));
     }
 
+    /// A running CLI reads it again and again, so it is never there half written.
     pub fn set_behavior(&self, account: &str, behavior: &str) {
-        fs::write(self.fake_dir.join(format!("{account}.behavior")), behavior).expect("behavior");
+        let whole = self.fake_dir.join(format!("{account}.behavior"));
+        let draft = whole.with_extension("draft");
+        fs::write(&draft, behavior).expect("behavior");
+        fs::rename(draft, whole).expect("behavior");
     }
 
     pub fn set_script(&self, account: &str, lines: &[String]) {
