@@ -652,9 +652,9 @@ fn linux_pidfd_enosys_fallback_switches_and_forwards_cleanly() {
     );
 }
 
-/// Under `strace` fault injection (`openat` on `/proc/self/fd/N -> EMFILE`), verify that a failed
-/// exec-status pipe reopen in Linux `__become` is reported as a failed start rather than empty
-/// output or exit 127.
+/// Under `strace` fault injection (`/proc/self/fd/N -> EMFILE`), verify that a failed exec-status
+/// pipe reopen in Linux `__become` is reported as a failed start rather than empty output or exit
+/// 127. glibc opens files with `openat` and musl with `open`, which some architectures lack (`?`).
 #[test]
 fn linux_status_pipe_reopen_emfile_is_reported_as_failed_start() {
     let inject_ok = Command::new(STRACE)
@@ -663,9 +663,9 @@ fn linux_status_pipe_reopen_emfile_is_reported_as_failed_start() {
             "-o",
             "/dev/null",
             "-e",
-            "trace=openat",
+            "trace=?open,openat",
             "-e",
-            "inject=openat:error=EMFILE:when=1",
+            "inject=?open,openat:error=EMFILE:when=1",
             "true",
         ])
         .stderr(Stdio::null())
@@ -682,9 +682,9 @@ fn linux_status_pipe_reopen_emfile_is_reported_as_failed_start() {
         "-f",
         "-qq",
         "-e",
-        "trace=openat",
+        "trace=?open,openat",
         "-e",
-        "inject=openat:error=EMFILE",
+        "inject=?open,openat:error=EMFILE",
         "-o",
     ])
     .arg(&trace);
