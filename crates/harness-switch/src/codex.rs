@@ -153,7 +153,18 @@ fn last_turn_ended(output: &Output) -> Option<(i64, Signal)> {
         Some("failed") => app_server_error(&turn["error"]),
         _ => Signal::Pass,
     };
-    Some((turn["startedAt"].as_i64().unwrap_or_default(), end))
+    // Codex names the second it began in, so without its id the turn can be from the end of that second.
+    let id = turn["id"].as_str().and_then(made_at);
+    let began = id.or_else(|| Some(turn["startedAt"].as_i64()? * 1000 + 999));
+    Some((began.unwrap_or_default(), end))
+}
+
+/// When Codex made this id, in milliseconds: a version 7 UUID begins with the time.
+fn made_at(id: &str) -> Option<i64> {
+    let (time, rest) = id.split_at_checked(13)?;
+    let digits = time.replacen('-', "", 1);
+    let is_v7 = digits.len() == 12 && rest.starts_with("-7");
+    i64::from_str_radix(&digits, 16).ok().filter(|_| is_v7)
 }
 
 /// `-m` outranks a `-c model=`.
@@ -1660,14 +1671,16 @@ mod tests {
             };
             last_turn_ended(&output)
         };
-        let turn = |status: &str, error: &str| {
+        let made = |id: &str, status: &str, error: &str| {
             format!(
-                r#"{{"id":2,"result":{{"data":[{{"status":"{status}","error":{error},"startedAt":1798100639,"completedAt":1798100640}}],"nextCursor":null}}}}"#
+                r#"{{"id":2,"result":{{"data":[{{"id":"{id}","status":"{status}","error":{error},"startedAt":1798100639,"completedAt":1798100640}}],"nextCursor":null}}}}"#
             )
         };
+        let turn =
+            |status: &str, error: &str| made("01a2a77c-2244-7c91-a893-80ee4b2f1778", status, error);
         let refused = r#"{"message":"The model `gpt-6.3-astra` does not exist or you do not have access to it.","codexErrorInfo":"modelNotFound"}"#;
         let model = "gpt-6.3-astra".to_owned();
-        let at = 1_798_100_639;
+        let at = 0x01a2_a77c_2244;
         assert_eq!(
             ended(&turn("failed", refused)),
             Some((at, Signal::ModelRefused { model }))
@@ -1680,6 +1693,10 @@ mod tests {
             ended(&turn("interrupted", "null")),
             Some((at, Signal::Pass))
         );
+        for id in ["5f4f5ae2-9519-40ca-add4-f76886ed463d", "turn-1", ""] {
+            let ended = ended(&made(id, "completed", "null"));
+            assert_eq!(ended, Some((1_798_100_639_999, Signal::TurnEnd)), "{id}");
+        }
         let unknown = r#"{"id":2,"error":{"code":-32600,"message":"thread not loaded"}}"#;
         assert_eq!(ended(unknown), Some((0, Signal::Pass)));
         assert_eq!(ended(r#"{"id":1,"result":{"userAgent":"x"}}"#), None);

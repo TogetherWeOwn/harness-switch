@@ -291,8 +291,8 @@ pub struct LastTurn {
     pub args: &'static [&'static str],
     /// As in [`Check::stdin`], for this session.
     pub stdin: fn(&str) -> String,
-    /// When the turn began, and what its end says: [`Signal::TurnEnd`] when it ended well. `None` until the output has the
-    /// answer.
+    /// When the turn began, in milliseconds, and what its end says: [`Signal::TurnEnd`] when it ended well. `None` until the
+    /// output has the answer.
     pub ended: fn(&Output) -> Option<(i64, Signal)>,
 }
 

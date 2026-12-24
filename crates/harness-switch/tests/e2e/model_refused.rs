@@ -392,14 +392,15 @@ fn an_account_that_gets_a_refused_model_later_serves_the_chat_again() {
             let account = AccountId::new("acctA");
             match how {
                 "a list" if resume.list == List::ApiKey => continue,
-                // It gets the model, so its list has it now and did not before.
                 "a list" => {
-                    let (small, _) = resume.lists();
-                    for models in [small, large] {
-                        set_models(&chat.sandbox, "acctA", models);
+                    // After a list that was wrong, it takes one without the model to show that the account got it.
+                    if resume.list == List::Wrong {
+                        set_models(&chat.sandbox, "acctA", resume.lists().0);
                         chat.lists_are_due();
                         run(&chat.sandbox, &["status", resume.cli]);
                     }
+                    set_models(&chat.sandbox, "acctA", large);
+                    ask_again(&chat.sandbox, "acctA");
                 }
                 "a sign-in" => {
                     let now = clock::now();
@@ -448,7 +449,11 @@ fn an_old_refusal_comes_last_and_ends_once_the_account_serves_the_model() {
 /// Nobody has the model, so the chat stays and its CLI says so.
 #[test]
 fn a_model_that_every_account_refuses_leaves_the_chat_at_home() {
-    for resume in RESUMES.iter().filter(|resume| resume.is_read()) {
+    let codex_text = |resume: &Resume| !resume.is_agy() && resume.name.ends_with("-text");
+    for resume in RESUMES
+        .iter()
+        .filter(|resume| resume.is_read() || codex_text(resume))
+    {
         let chat = Chat::refused_on_a(resume, "refused-all");
         let b = chat.sandbox.fake_dir.join("acctB.refuses");
         fs::write(b, resume.refused()).expect("refuses");
@@ -481,17 +486,13 @@ fn a_refusal_counts_for_more_than_an_older_list() {
     }
 }
 
-/// The list that names the model can be a new one. Then the account refused what its CLI goes on to list.
+/// The CLI goes on to list what the account refused.
 #[test]
 fn a_renewed_list_does_not_hide_a_refusal() {
-    for resume in RESUMES
-        .iter()
-        .filter(|resume| !resume.is_agy() && resume.list != List::ApiKey)
-    {
+    for resume in RESUMES.iter().filter(|resume| resume.list == List::Wrong) {
         for named in [Some(resume.refused()), None] {
             let chat = Chat::refused_on_a(resume, "refused-renewed");
             chat.is_refused_on_a();
-            set_models(&chat.sandbox, "acctA", CODEX_LARGE);
             chat.sandbox.set_behavior("acctB", "failing");
             for _ in 0..3 {
                 chat.lists_are_due();
@@ -503,6 +504,29 @@ fn a_renewed_list_does_not_hide_a_refusal() {
             chat.lists_are_due();
             chat.is_served_by("acctB", named);
             assert_eq!(chat.home(), "acctB", "{}", resume.name);
+        }
+    }
+}
+
+/// The first list to arrive can say that the account has got the model since. A wrong one costs one more refused start.
+#[test]
+fn the_first_list_after_a_refusal_ends_it_once() {
+    for resume in RESUMES
+        .iter()
+        .filter(|resume| !resume.is_agy() && resume.list == List::None)
+    {
+        for is_wrong in [false, true] {
+            let chat = Chat::refused_on_a(resume, "refused-first-list");
+            chat.is_refused_on_a();
+            chat.a_refuses(is_wrong);
+            set_models(&chat.sandbox, "acctA", CODEX_LARGE);
+            chat.lists_are_due();
+            if is_wrong {
+                chat.is_refused_on_a();
+            }
+            let account = if is_wrong { "acctB" } else { "acctA" };
+            chat.is_served_by(account, Some(resume.refused()));
+            assert_eq!(chat.home(), account, "{}", resume.name);
         }
     }
 }
@@ -531,6 +555,28 @@ fn codex_is_not_asked_for_a_turn_when_the_chat_has_nowhere_else_to_go() {
         chat.lists_are_due();
         run(&chat.sandbox, &["account", "disable", "codex", "acctB"]);
         serves(1, "acctB is disabled");
+    }
+}
+
+/// The chat goes on at home while no other account has the model. Once one does, what its home refused before it served the
+/// model is no reason to leave.
+#[test]
+fn a_refusal_ends_once_the_account_serves_the_model_also_when_no_other_has_it() {
+    for resume in RESUMES.iter().filter(|resume| !resume.is_agy()) {
+        let chat = Chat::refused_on_a(resume, "refused-served");
+        chat.is_refused_on_a();
+        chat.sandbox.set_behavior("acctB", "failing");
+        assert_eq!(chat.resume_on(Some(resume.refused())).got_by, ["acctB"]);
+        chat.sandbox.set_behavior("acctB", "ok");
+        chat.a_refuses(false);
+        for models in [CODEX_SMALL, CODEX_LARGE] {
+            set_models(&chat.sandbox, "acctB", models);
+            chat.lists_are_due();
+            for _ in 0..2 {
+                chat.is_served_by("acctA", Some(resume.refused()));
+            }
+        }
+        assert_eq!(chat.home(), "acctA", "{}", resume.name);
     }
 }
 

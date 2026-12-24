@@ -431,7 +431,7 @@ fn passthrough(
         if adapter.models.is_some() {
             let unread = Unread {
                 account: account.id.clone(),
-                since: clock::now(),
+                since: clock::now_ms(),
             };
             home.last_run = LastRun {
                 model: model.clone(),

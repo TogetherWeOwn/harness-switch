@@ -291,23 +291,30 @@ fn in_pool(cand: &Candidate<'_>, now: i64) -> bool {
     takes_new_sessions(cand, now) && cand.usage.signed_out_at.is_none()
 }
 
+fn access_to(model: &str, cand: &Candidate<'_>, now: i64) -> Access {
+    let models = &cand.usage.models;
+    match (models.refused_at(model), models.include(model)) {
+        (Some(at), _) if now - at >= REFUSED_FOR => Access::Refused,
+        (None, Some(true)) => Access::Has,
+        (None, None) if !cand.usage.lacks_model => Access::Unknown,
+        _ => Access::Lacks,
+    }
+}
+
+/// Whether a start that names `model` may run on this account, now or once it has room.
+pub fn may_have(cand: &Candidate<'_>, model: Option<&str>, now: i64) -> bool {
+    let lacks = |model| access_to(model, cand, now) == Access::Lacks;
+    in_pool(cand, now) && !model.is_some_and(lacks)
+}
+
 /// The [`Access`] of each account. When no account in the pool can have the model a start names, the lists may be older than
 /// that model, so the start goes as one that names none, and the CLI itself says what it makes of the name.
 pub fn access(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Vec<Access> {
-    if let Some(model) = model {
-        let has = |cand: &Candidate<'_>| {
-            let models = &cand.usage.models;
-            match (models.refused_at(model), models.include(model)) {
-                (Some(at), _) if now - at >= REFUSED_FOR => Access::Refused,
-                (None, Some(true)) => Access::Has,
-                (None, None) if !cand.usage.lacks_model => Access::Unknown,
-                _ => Access::Lacks,
-            }
-        };
-        let of_plan = |cand| in_pool(cand, now) && has(cand) != Access::Lacks;
-        if cands.iter().any(of_plan) {
-            return cands.iter().map(has).collect();
-        }
+    if let Some(model) = model
+        && cands.iter().any(|cand| may_have(cand, Some(model), now))
+    {
+        let access = cands.iter().map(|cand| access_to(model, cand, now));
+        return access.collect();
     }
     let missing = missing_models(cands, now);
     let missing = missing.into_iter().map(|missing| match missing {

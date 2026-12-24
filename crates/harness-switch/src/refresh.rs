@@ -3,6 +3,7 @@
 //! asking; the wrapper only reads its output. The same goes for the models each account has (`Adapter::models`) and for the
 //! last run of the session to resume, when nobody read whether its account refused the model.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::thread;
 use std::time::Duration;
@@ -13,7 +14,7 @@ use crate::proc::{self, Output};
 use crate::sessions::{Home, LastRun, Unread};
 use crate::store::Store;
 use crate::usage::{Models, Quota, Usage};
-use crate::{clock, observe};
+use crate::{clock, launch, observe, rank};
 
 pub const STALE_AFTER: i64 = 600;
 const WAIT: Duration = Duration::from_secs(20);
@@ -38,28 +39,35 @@ pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store, home: Option<&H
             }
             let open = home
                 .filter(|_| setup.accounts.len() > 1)
-                .filter(|home| left_open(home, account, &usage.models));
-            if let Some((home, _)) = open.zip(adapter.last_turn.as_ref()) {
-                scope.spawn(move || last_turn(adapter, setup, store, account, home));
-            } else if open.is_some_and(|home| last_run(home).model.is_some()) {
+                .filter(|home| left_open(adapter, setup, store, home, account, &usage.models));
+            if adapter.last_turn.is_none()
+                && open.is_some_and(|home| last_run(home).model.is_some())
+            {
                 // Without a list its CLI would not have known that the account lacks the model, so now it can list them.
                 let _ = store.list_again(&account.id);
             }
+            // In this order, because a new list can end an earlier refusal.
+            let models = move || {
+                if let Some(home) = open {
+                    last_turn(adapter, setup, store, account, home);
+                }
+                due_models(adapter, setup, store, account);
+            };
             let unsure = unsure(adapter, account, &usage);
             let due = now - usage.updated_at >= STALE_AFTER;
             let checks = due && (adapter.check.reports_usage || unsure);
-            if checks {
+            if checks && unsure {
                 scope.spawn(move || {
                     account_now(adapter, setup, store, account);
                     // Only now can it be known that the account has no sign-in to list models with.
-                    if unsure {
-                        due_models(adapter, setup, store, account);
-                    }
+                    models();
                 });
+                continue;
             }
-            if !(checks && unsure) {
-                scope.spawn(move || due_models(adapter, setup, store, account));
+            if checks {
+                scope.spawn(move || account_now(adapter, setup, store, account));
             }
+            scope.spawn(models);
         }
     });
 }
@@ -71,14 +79,40 @@ fn last_run(home: &Home) -> LastRun {
         .unwrap_or_default()
 }
 
-/// Whether nobody read the session's last run, which was on this account, and the account's `models` do not say whether it
-/// has that run's model.
-fn left_open(home: &Home, account: &Account, models: &Models) -> bool {
+/// Whether nobody read the session's last run, which was on this account, and how that went can change where the next one goes.
+/// An account can refuse a model that is on its list, so a CLI that keeps the last turn is asked for it with a list too, but
+/// not when the session would stay at home either way. A CLI that keeps none can only list its models.
+fn left_open(
+    adapter: &Adapter,
+    setup: &CliSetup,
+    store: &Store,
+    home: &Home,
+    account: &Account,
+    models: &Models,
+) -> bool {
     let LastRun { model, unread } = last_run(home);
-    let listed = models.known.is_some() && !models.unlisted;
-    let refused = |model: String| models.refused_at(&model).is_some();
-    unread.is_some_and(|unread| unread.account == account.id)
-        && (!listed || model.is_some_and(refused))
+    let model = model.as_deref();
+    if unread.is_none_or(|unread| unread.account != account.id) {
+        return false;
+    }
+    let refused = model.is_some_and(|model| models.refused_at(model).is_some());
+    refused
+        || match adapter.last_turn {
+            Some(_) => home.is_not(&account.id) || another_may_have(setup, store, account, model),
+            None => models.known.is_none() || models.unlisted,
+        }
+}
+
+fn another_may_have(
+    setup: &CliSetup,
+    store: &Store,
+    account: &Account,
+    model: Option<&str>,
+) -> bool {
+    let usages = store.load_all(&setup.accounts, store.quota(model));
+    let cands = launch::candidates(setup, &usages, &BTreeMap::new());
+    let mut others = cands.iter().filter(|cand| *cand.id != account.id);
+    others.any(|cand| rank::may_have(cand, model, clock::now()))
 }
 
 /// Records whether the account refused or served the model of the session's last turn. The CLI has that on file, so no prompt
@@ -95,8 +129,10 @@ fn last_turn(adapter: &Adapter, setup: &CliSetup, store: &Store, account: &Accou
     };
     // An earlier turn says nothing of the last run, which can have failed before it began one. A later sign-in can be another
     // account's.
+    let is_earlier = began < since;
+    let began = began / 1000;
     let signed_in_at = store.load(&account.id).signed_in_at;
-    if began < since || signed_in_at.is_some_and(|at| at > began) {
+    if is_earlier || signed_in_at.is_some_and(|at| at > began) {
         return;
     }
     match end {

@@ -76,6 +76,7 @@ pub struct LastRun {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unread {
     pub account: AccountId,
+    /// In milliseconds. The turn before it can be from the same second.
     pub since: i64,
 }
 
