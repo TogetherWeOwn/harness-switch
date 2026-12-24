@@ -334,6 +334,42 @@ impl Host {
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("signal wrapper");
     }
 
+    /// The wrapper's children, each with its state and its program as `ps` shows them.
+    #[cfg(unix)]
+    fn children(&self) -> Vec<(nix::unistd::Pid, String, String)> {
+        let ps = Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid=,stat=,comm="])
+            .output()
+            .expect("ps");
+        let wrapper = self.child.id().to_string();
+        let child = |line: &str| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            fields.next().filter(|&parent| parent == wrapper)?;
+            let state = fields.next()?.to_owned();
+            let program = fields.next()?.rsplit('/').next()?.to_owned();
+            Some((nix::unistd::Pid::from_raw(pid), state, program))
+        };
+        let lines = String::from_utf8_lossy(&ps.stdout);
+        lines.lines().filter_map(child).collect()
+    }
+
+    #[cfg(unix)]
+    pub fn child_pid(&self, program: &str) -> nix::unistd::Pid {
+        let mut children = self.children().into_iter();
+        let child = children.find(|(_, _, name)| name == program);
+        child.unwrap_or_else(|| panic!("no {program}")).0
+    }
+
+    /// `None` once the wrapper has reaped it.
+    #[cfg(unix)]
+    pub fn child_state(&self, child: nix::unistd::Pid) -> Option<String> {
+        let mut children = self.children().into_iter();
+        children
+            .find(|(pid, ..)| *pid == child)
+            .map(|(_, state, _)| state)
+    }
+
     /// Ends the wrapper with SIGKILL, as a caller's timeout does.
     #[cfg(unix)]
     pub fn kill_wrapper(&mut self) {

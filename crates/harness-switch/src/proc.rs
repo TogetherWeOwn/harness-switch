@@ -112,6 +112,12 @@ fn read_into(
     });
 }
 
+/// Waits until a child has ended, and leaves it unreaped where the system can: only then is its pid sure to be its own, so
+/// this is the time to make everything that may signal that pid let go. `Child::wait` still has its status.
+pub fn wait_unreaped(child: &mut Child) {
+    imp::wait_unreaped(child);
+}
+
 /// Forwards termination signals to the process whose id is in `pid` (0 means none yet). The flag is true once one came.
 /// A no-op on Windows, where the child shares our console group.
 pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
@@ -152,6 +158,7 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
+    use nix::errno::Errno;
     use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::signal::{Signal, kill};
@@ -182,6 +189,10 @@ mod imp {
     }
 
     pub fn terminate(child: &mut Child) {
+        // Once a child is reaped, its pid can be another process's.
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
         send(child.id(), Signal::SIGTERM);
         let deadline = Instant::now() + GRACE;
         while Instant::now() < deadline {
@@ -192,6 +203,53 @@ mod imp {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    pub fn wait_unreaped(child: &mut Child) {
+        let pid = i32::try_from(child.id()).unwrap_or_default();
+        let ended = loop {
+            match ended(pid) {
+                Err(Errno::EINTR) => {}
+                ended => break ended,
+            }
+        };
+        if ended.is_err() {
+            // The watcher must not let go of a CLI at work, so this waits all the same.
+            let _ = child.wait();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn ended(pid: i32) -> nix::Result<()> {
+        use nix::sys::wait::{Id, WaitPidFlag, waitid};
+        let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
+        waitid(Id::Pid(Pid::from_raw(pid)), flags).map(drop)
+    }
+
+    /// nix has no `waitid` for macOS.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn ended(pid: i32) -> nix::Result<()> {
+        use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
+        let pid = usize::try_from(pid).map_err(|_| Errno::EINVAL)?;
+        let exit = KEvent::new(
+            pid,
+            EventFilter::EVFILT_PROC,
+            EvFlags::EV_ADD | EvFlags::EV_ONESHOT,
+            FilterFlag::NOTE_EXIT,
+            0,
+            0,
+        );
+        let mut event = [exit];
+        Kqueue::new()?.kevent(&[exit], &mut event, None)?;
+        let [event] = event;
+        if !event.flags().contains(EvFlags::EV_ERROR) {
+            return Ok(());
+        }
+        match i32::try_from(event.data()).map(Errno::from_raw) {
+            // It had ended already.
+            Ok(Errno::ESRCH) => Ok(()),
+            error => Err(error.unwrap_or(Errno::EINVAL)),
+        }
     }
 
     pub struct Input(ChildStdin);
@@ -283,7 +341,8 @@ mod imp {
             Ok(command)
         }
 
-        /// The CLI has ended, so there is nothing left to kill.
+        /// The CLI has ended, so there is nothing left to kill. Comes before the CLI is reaped (`wait_unreaped`): until this
+        /// returns, the watcher may still kill its pid.
         pub fn release(mut self) {
             let _ = self.line.write_all(b"ended\n");
             // A CLI that ended before it told its pid leaves the watcher waiting for one more line.
@@ -377,6 +436,11 @@ mod imp {
 
     pub fn terminate(child: &mut Child) {
         let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Nothing here signals a pid, and a process keeps its own as long as `Child` has it open.
+    pub fn wait_unreaped(child: &mut Child) {
         let _ = child.wait();
     }
 

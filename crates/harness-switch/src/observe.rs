@@ -9,7 +9,7 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{ChildStdin, Stdio};
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 
@@ -230,7 +230,8 @@ pub fn run(
         proc::terminate(&mut child);
         return 1;
     };
-    proc::forward_signals(Arc::new(AtomicU32::new(child.id())));
+    let pid = Arc::new(AtomicU32::new(child.id()));
+    proc::forward_signals(Arc::clone(&pid));
     // Only this function keeps the start, so it ends with the CLI while the thread may still wait for the host.
     let start = Arc::new(Mutex::new(start));
     if let Some((stdin, is_prompt)) = child.stdin.take().zip(prompts) {
@@ -281,9 +282,11 @@ pub fn run(
     }
     // A CLI that still writes finds its stdout closed, as it would without this process between.
     drop(reader);
-    let status = child.wait();
-    // Its pid can now become another process's, and the check below can take a while.
+    proc::wait_unreaped(&mut child);
+    // Reaped, its pid can become another process's, and the check below can take a while.
+    pid.store(0, Ordering::SeqCst);
     stand_in.release();
+    let status = child.wait();
     let code = status.as_ref().map_or(1, |&status| proc::exit_code(status));
     // `codex exec` without a sign-in says so on stderr only, which is the host's. Claude Code says it on stdout.
     let signed_out = || store.load(&account.id).signed_out_at.is_some();
