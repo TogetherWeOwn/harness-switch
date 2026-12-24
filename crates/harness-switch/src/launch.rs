@@ -426,7 +426,6 @@ fn passthrough(
             return 1;
         }
     };
-    let is_first = home.as_ref().is_some_and(|home| home.known.is_none());
     if let Some(home) = &mut home {
         if adapter.models.is_some() {
             let unread = Unread {
@@ -457,7 +456,7 @@ fn passthrough(
         run_in_place(&mut command)
     };
     ran.unwrap_or_else(|error| {
-        if let Some(home) = home.as_mut().filter(|_| is_first) {
+        if let Some(home) = &mut home {
             home.never_ran();
         }
         cannot_start(setup, &error)

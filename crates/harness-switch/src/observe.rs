@@ -284,7 +284,6 @@ pub fn run(
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
     let mut served = false;
-    let is_first = home.as_ref().is_some_and(|home| home.known.is_none());
     if let Some(home) = &mut home {
         home.ran_on(&account.id, served);
     }
@@ -359,7 +358,7 @@ pub fn run(
     }
     if let Some(home) = &mut home {
         // The stand-in starts well when the CLI then does not.
-        if is_first && silent && code == proc::NOT_STARTED {
+        if silent && code == proc::NOT_STARTED {
             home.never_ran();
         } else {
             home.ran_on(&account.id, served);
