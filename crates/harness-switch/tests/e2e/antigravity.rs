@@ -1943,3 +1943,30 @@ fn agy_usage_shows_the_pool_across_accounts_with_the_soonest_reset() {
     assert_eq!(text(&output.stdout), format!("{expected}\n"));
     assert!(sandbox.fake_note("acctA.args").contains("usage"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agy_usage_shows_nothing_left_when_no_account_can_take_work() {
+    let sandbox = sandbox("agy-pool-full");
+    sandbox.set_behavior("acctA", "spent");
+    sandbox.seed(
+        "acctB",
+        &[
+            ("five_hour", 0.0, FAR_RESET - 5 * 3600),
+            ("seven_day", 1.0, FAR_WEEK + 86_400),
+        ],
+        None,
+    );
+    let output = run(&sandbox, &["agy", "usage", "--json"]);
+    let expected = USAGE
+        .trim_end()
+        .replace(
+            r#""window":"5h","remaining_fraction":0.58,"#,
+            r#""window":"5h","remaining_fraction":0,"#,
+        )
+        .replace(
+            r#""window":"weekly","remaining_fraction":0.39,"#,
+            r#""window":"weekly","remaining_fraction":0.195,"#,
+        );
+    assert_eq!(text(&output.stdout), format!("{expected}\n"));
+}
