@@ -48,7 +48,7 @@ use crate::proc::Output;
 use crate::rank;
 use crate::rewrite::{LazyView, Line, View, field, number_field, string, string_field};
 use crate::sessions::is_session_id;
-use crate::usage::{UsageUpdate, Window};
+use crate::usage::{Quota, UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
     name: "codex",
@@ -65,6 +65,8 @@ pub static ADAPTER: Adapter = Adapter {
     supervise,
     session_id_arg,
     prompts,
+    quota: |_| Quota::Main,
+    shows_usage: |_| false,
     classify,
     rewrite,
     switching: None,

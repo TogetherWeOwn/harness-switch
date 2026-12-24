@@ -23,7 +23,7 @@ use crate::rank;
 use crate::rewrite::{
     LazyView, Line, View, entries, field, items, number_field, string, string_field,
 };
-use crate::usage::{OpenWeek, UsageUpdate, Window};
+use crate::usage::{OpenWeek, Quota, UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
     name: "claude",
@@ -49,6 +49,8 @@ pub static ADAPTER: Adapter = Adapter {
     supervise,
     session_id_arg,
     prompts,
+    quota: |_| Quota::Main,
+    shows_usage: |_| false,
     classify,
     rewrite,
     switching: Some(Switching {

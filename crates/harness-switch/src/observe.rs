@@ -22,7 +22,7 @@ use crate::launch::Picked;
 use crate::proc::{self, StandIn};
 use crate::sessions::{Sessions, Start};
 use crate::store::{Store, WeekSource};
-use crate::usage::{self, Usage, UsageUpdate};
+use crate::usage::{self, Quota, Usage, UsageUpdate};
 use crate::{claude, refresh};
 
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
@@ -33,8 +33,9 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
             limited,
             ..
         } => {
+            let main = Quota::Main.windows(&update.windows);
             update.blocked_until =
-                limited.then(|| usage::block_end(&update.windows, update.blocked_until, now));
+                limited.then(|| usage::block_end(&main, update.blocked_until, now));
             return Some(update);
         }
         Signal::Rejected(update) => {
@@ -60,7 +61,8 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
     Some(update)
 }
 
-pub fn record(store: &Store, account: &Account, signal: Signal) {
+/// Records what `signal` says of `account`. A limit that names no window holds back the models that count against `quota`.
+pub fn record(store: &Store, account: &Account, signal: Signal, quota: Quota) {
     let now = clock::now();
     match signal {
         Signal::Disabled { .. } => return disable(store, account, now),
@@ -75,18 +77,24 @@ pub fn record(store: &Store, account: &Account, signal: Signal) {
         } => Some(*confirmed_usable),
         _ => None,
     };
-    let Some(update) = update_for(signal, &store.load(&account.id), now) else {
+    let current = store.load(&account.id).of(quota);
+    let Some(update) = update_for(signal, &current, now) else {
         return;
     };
     if let Some(until) = update.blocked_until {
+        let of = match quota {
+            Quota::Main => "",
+            Quota::ThirdParty => " limits=3p",
+        };
         store.log(
             now,
-            &format!("limit account={} blocked-until={until}", account.id),
+            &format!("limit account={} blocked-until={until}{of}", account.id),
         );
     }
-    let recorded = match full {
-        Some(confirmed_usable) => store.replace(&account.id, update, confirmed_usable, now),
-        None => store.update(&account.id, update, now),
+    let recorded = match (full, quota, update.blocked_until) {
+        (Some(confirmed_usable), ..) => store.replace(&account.id, update, confirmed_usable, now),
+        (None, Quota::ThirdParty, Some(until)) => store.block_3p(&account.id, until, now),
+        (None, ..) => store.update(&account.id, update, now),
     };
     if let Err(error) = recorded {
         eprintln!("harness-switch: cannot record usage: {error}");
@@ -231,6 +239,7 @@ pub fn run(
     }
 
     let model = crate::adapter::model_arg(args);
+    let quota = store.quota(model.as_deref());
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
@@ -260,7 +269,7 @@ pub fn run(
                         eprintln!("harness-switch: cannot record usage: {error}");
                     }
                 }
-                signal => record(store, account, signal),
+                signal => record(store, account, signal, quota),
             }
         }
         let rewritten =

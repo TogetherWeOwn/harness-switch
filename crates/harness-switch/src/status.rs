@@ -10,7 +10,7 @@ use crate::launch;
 use crate::rank::{self, NextReason};
 use crate::sessions::Sessions;
 use crate::store::Store;
-use crate::usage::{self, Usage};
+use crate::usage::{self, Quota, Usage};
 
 pub const JSON_VERSION: u32 = 1;
 
@@ -64,6 +64,9 @@ pub struct AccountReport {
     pub windows: Vec<WindowReport>,
     pub deadline: Option<String>,
     pub blocked_until: Option<String>,
+    /// `blocked_until` for Antigravity's Claude and GPT models, which have limits of their own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_until_3p: Option<String>,
     pub disabled_since: Option<String>,
     /// When its CLI was first seen without a sign-in that works: no new or resumed session runs here meanwhile.
     pub signed_out_since: Option<String>,
@@ -79,7 +82,8 @@ pub struct AccountReport {
 pub struct WindowReport {
     pub name: String,
     pub used_percent: f64,
-    pub resets_at: String,
+    /// Nothing while nothing has used the window.
+    pub resets_at: Option<String>,
     pub rolled_over: bool,
 }
 
@@ -107,17 +111,17 @@ fn windows(usage: &Usage, now: i64) -> Vec<WindowReport> {
         .map(|(name, window)| WindowReport {
             name: name.clone(),
             used_percent: percent(window.used),
-            resets_at: clock::rfc3339(window.resets_at),
-            rolled_over: window.resets_at <= now,
+            resets_at: (!window.is_unused()).then(|| clock::rfc3339(window.resets_at)),
+            rolled_over: !window.is_unused() && window.resets_at <= now,
         })
         .collect()
 }
 
-fn total_left(cands: &[rank::Candidate<'_>], now: i64) -> Vec<TotalLeft> {
+fn total_left(quota: Quota, cands: &[rank::Candidate<'_>], now: i64) -> Vec<TotalLeft> {
     usage::left(cands, now)
         .into_iter()
         .map(|(window, left)| TotalLeft {
-            window,
+            window: quota.recorded_as(&window),
             left_percent: (left.share * 1000.0).round() / 10.0,
             of_percent: left.accounts * 100,
             accounts: left.accounts,
@@ -143,12 +147,14 @@ pub fn report(
     let census = sessions.census(now, setup.sticky_seconds);
     let preference = store.preference();
     let usages = if preference.is_some() {
-        launch::usages(setup, store, &census)
+        launch::usages(setup, store, &census, None)
     } else {
-        store.load_all(&setup.accounts)
+        store.load_all(&setup.accounts, Quota::Main)
     };
     let primes = sessions.primes(now);
     let cands = launch::candidates(setup, &usages, &census);
+    let third_party = store.load_all(&setup.accounts, Quota::ThirdParty);
+    let third_party = launch::candidates(setup, &third_party, &census);
     let rank::Selection {
         order,
         next,
@@ -162,6 +168,8 @@ pub fn report(
         Some(&primes),
     );
     let next = next.filter(|&(_, reason)| preference.is_some() || reason != NextReason::Fallback);
+    let recorded: Vec<_> = setup.accounts.iter().map(|it| store.load(&it.id)).collect();
+    let until = |at: Option<i64>| at.filter(|&until| until > now).map(clock::rfc3339);
     let accounts = setup
         .accounts
         .iter()
@@ -174,12 +182,10 @@ pub fn report(
                 .position(|&ranked| ranked == index)
                 .map(|place| place + 1),
             headroom_percent: rank::headroom(usage, None, now).map(percent),
-            windows: windows(usage, now),
+            windows: windows(&recorded[index], now),
             deadline: rank::deadline(usage, None, account.ends_at, now).map(clock::rfc3339),
-            blocked_until: usage
-                .blocked_until
-                .filter(|&until| until > now)
-                .map(clock::rfc3339),
+            blocked_until: until(usage.blocked_until),
+            blocked_until_3p: until(recorded[index].blocked_until_3p),
             disabled_since: usage.disabled_at.map(clock::rfc3339),
             signed_out_since: usage.signed_out_at.map(clock::rfc3339),
             disabled: usage.disabled_by_user,
@@ -211,7 +217,10 @@ pub fn report(
             account: setup.accounts[index].id.to_string(),
             reason,
         }),
-        total_left: total_left(&cands, now),
+        total_left: [(Quota::Main, &cands), (Quota::ThirdParty, &third_party)]
+            .into_iter()
+            .flat_map(|(quota, cands)| total_left(quota, cands, now))
+            .collect(),
         accounts,
     }
 }
@@ -240,17 +249,12 @@ fn windows_text(windows: &[WindowReport]) -> String {
     windows
         .iter()
         .map(|window| {
-            format!(
-                "{} {:.0}% resets {}{}",
-                window.name,
-                window.used_percent,
-                window.resets_at,
-                if window.rolled_over {
-                    " (rolled over)"
-                } else {
-                    ""
-                }
-            )
+            let reset = match &window.resets_at {
+                None => "(unused)".to_owned(),
+                Some(at) if window.rolled_over => format!("resets {at} (rolled over)"),
+                Some(at) => format!("resets {at}"),
+            };
+            format!("{} {:.0}% {reset}", window.name, window.used_percent)
         })
         .collect::<Vec<_>>()
         .join("; ")
@@ -258,7 +262,8 @@ fn windows_text(windows: &[WindowReport]) -> String {
 
 /// As in `week: 79% left of 200%, 2 accounts`.
 fn total_text(total: &TotalLeft) -> String {
-    let window = match total.window.as_str() {
+    let (quota, window) = Quota::of_recorded(&total.window);
+    let window = match window {
         "five_hour" => "5 hours".to_owned(),
         "seven_day" => "week".to_owned(),
         "thirty_day" => "30 days".to_owned(),
@@ -268,10 +273,26 @@ fn total_text(total: &TotalLeft) -> String {
         1 => "1 account".to_owned(),
         count => format!("{count} accounts"),
     };
+    let quota = match quota {
+        Quota::Main => "",
+        Quota::ThirdParty => " (3p)",
+    };
     format!(
-        "{window}: {:.0}% left of {}%, {accounts}",
+        "{window}{quota}: {:.0}% left of {}%, {accounts}",
         total.left_percent, total.of_percent
     )
+}
+
+fn blocked_text(account: &AccountReport) -> String {
+    let third_party = account.blocked_until_3p.as_ref();
+    let third_party = third_party.map(|until| format!("{until} (3p)"));
+    let blocks: Vec<_> = account
+        .blocked_until
+        .clone()
+        .into_iter()
+        .chain(third_party)
+        .collect();
+    or_dash((!blocks.is_empty()).then(|| blocks.join(", ")).as_deref())
 }
 
 fn options_text(account: &AccountReport) -> String {
@@ -339,7 +360,7 @@ pub fn table(report: &Report) -> String {
             },
             windows_text(&account.windows),
             or_dash(account.deadline.as_deref()),
-            or_dash(account.blocked_until.as_deref()),
+            blocked_text(account),
             account.sessions.to_string(),
             options_text(account),
             priming_text(&account.priming),

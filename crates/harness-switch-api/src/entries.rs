@@ -78,8 +78,14 @@ fn signals(cli: &str, usage: &Usage, now: i64) -> BTreeMap<String, String> {
             }
         }
         "antigravity" => {
-            for (window, suffix) in [("five_hour", "5h"), ("seven_day", "7d")] {
-                let Some(recorded) = live(window) else {
+            for (window, suffix) in [
+                ("five_hour", "5h"),
+                ("seven_day", "7d"),
+                ("five_hour_3p", "3p-5h"),
+                ("seven_day_3p", "3p-7d"),
+            ] {
+                let unused = usage.windows.get(window).filter(|w| w.is_unused());
+                let Some(recorded) = live(window).or(unused) else {
                     continue;
                 };
                 let prefix = format!("Antigravity-Quota-{suffix}");
@@ -87,7 +93,9 @@ fn signals(cli: &str, usage: &Usage, now: i64) -> BTreeMap<String, String> {
                     format!("{prefix}-Remaining-Fraction"),
                     (1.0 - recorded.used.clamp(0.0, 1.0)).to_string(),
                 );
-                signals.insert(format!("{prefix}-Reset"), recorded.resets_at.to_string());
+                if !recorded.is_unused() {
+                    signals.insert(format!("{prefix}-Reset"), recorded.resets_at.to_string());
+                }
             }
         }
         _ => {}
