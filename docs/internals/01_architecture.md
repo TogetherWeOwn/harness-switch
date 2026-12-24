@@ -42,8 +42,8 @@ On Linux, `OwnedChild::spawn` gives the CLI the default `SIGPIPE`, whatever the 
 | Unset | The C library's default folders: `/usr/local/bin:/bin:/usr/bin` in musl builds, which the releases are, and `/bin:/usr/bin` in glibc builds. Not the current folder. |
 | Empty | The current folder only, as for one empty entry. |
 | An empty entry among others (`:/a`, `/a::/b`, `/a:`) | The current folder, in that entry's place. |
-| An entry that makes the CLI's path too long | Skipped. It never stands for the current folder. |
-| An entry where the CLI is missing (`ENOENT`, `ENOTDIR`) or whose file system does not answer (`ESTALE`, `ENODEV`, `ETIMEDOUT`) | Skipped. |
+| An entry that makes the CLI's path too long | Skipped, and never reported. It never stands for the current folder. |
+| An entry where the CLI is missing (`ENOENT`, `ENOTDIR`) or whose file system does not answer (`ESTALE`, `ENODEV`, `ETIMEDOUT`) | Skipped. If no later entry starts, the error is that of the last such entry. |
 | An entry with a CLI that may not be run (`EACCES`) | Skipped. If no later entry starts, the error is `EACCES`. |
 | Any other error, such as `ENOEXEC` | The start fails with that error. |
 

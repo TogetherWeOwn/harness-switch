@@ -1,4 +1,4 @@
-8aba50dc07ac7492b197565c50684ac620af06d8d6c529eebdb98865acce8e8d  crates/harness-switch/src/proc.rs
+d5b8b2c541cfa9383436f726f79d92c6984401101763ac337e62faa352541cf2  crates/harness-switch/src/proc.rs
 0cc27c9026866b59773075fe9562fd6f1b7d2b54b888456646810f742b90388b  crates/harness-switch/src/observe.rs
 e418aa7627d431a66d61894d057e51f37c81297835cef7d1f1505ff4bd52114b  crates/harness-switch/src/supervise.rs
 b53efca35551cced6d7ec761b30791d2a29de8fc1391185c3f9d3fdb12247bc9  crates/harness-switch/src/launch.rs
