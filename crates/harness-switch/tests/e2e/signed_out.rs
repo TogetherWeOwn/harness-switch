@@ -10,9 +10,12 @@ use serde_json::Value;
 
 use crate::sandbox::{SESSION, Sandbox, fake_exe, user_message};
 
-/// One way to start a session on each CLI. An added Antigravity account runs on Linux only.
+const PRINT: &[&str] = &["claude", "-p", "hi", "--output-format", "stream-json"];
+
+/// One way to start a session on each CLI, or two. An added Antigravity account runs on Linux only.
 const STARTS: &[(&str, &[&str])] = &[
     ("claude", &[]),
+    ("claude", PRINT),
     ("codex", &["codex", "exec", "--json", "hi"]),
     ("codex", &["codex", "app-server"]),
     #[cfg(target_os = "linux")]
@@ -187,10 +190,10 @@ fn is_left_out(cli: &'static str) {
             );
             sandbox.set_behavior("acctA", behavior);
             let first = start(&sandbox, args);
-            // Only Claude Code can move the session whose turn failed.
+            // Only a Claude Code session that gets its turns on stdin can move when one failed.
             assert_eq!(
                 first.contains("ok from acctB"),
-                cli == "claude",
+                args.is_empty(),
                 "{case}: {first}"
             );
             let second = start(&sandbox, args);
@@ -368,6 +371,16 @@ fn a_usage_reading_brings_a_signed_out_account_back_at_once() {
     }
 }
 
+/// Claude Code says on stdout that it has no sign-in, so a run that prints nothing failed for another reason.
+#[test]
+fn a_claude_print_run_that_fails_without_output_costs_no_check() {
+    let sandbox = sandbox("claude");
+    sandbox.set_behavior("acctA", "missing");
+    let output = start(&sandbox, &[PRINT, &["--resume", SESSION]].concat());
+    assert!(output.contains("No conversation found"), "{output}");
+    assert_eq!(checks(&sandbox, "acctA"), 0);
+}
+
 #[test]
 fn account_add_brings_a_signed_out_account_back_at_once() {
     for &(cli, args) in STARTS {
@@ -390,7 +403,7 @@ fn with_every_account_signed_out_the_host_gets_the_clis_own_error() {
             sandbox.set_behavior(account, "signed-out");
         }
         let own = match args {
-            [] => "Not logged in · Please run /login",
+            [] | ["claude", ..] => "Not logged in · Please run /login",
             ["codex", "exec", ..] => "Error: Not logged in. Run `codex login`",
             ["codex", ..] => "401 Unauthorized: Missing bearer",
             [_, "acp"] => r#""message":"Authentication required""#,

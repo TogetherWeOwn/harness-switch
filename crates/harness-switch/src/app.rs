@@ -210,6 +210,13 @@ fn restore(cli: &str, name: &str) -> Result<i32, i32> {
 }
 
 pub fn run(argv: &[OsString]) -> i32 {
+    #[cfg(unix)]
+    if let [_, first, line, cli @ ..] = argv
+        && first == crate::proc::BECOME
+        && let Some(line) = line.to_str().and_then(|line| line.parse().ok())
+    {
+        return crate::proc::become_cli(line, cli);
+    }
     match cli::parse(argv) {
         Ok(command) => dispatch(command).unwrap_or_else(|code| code),
         Err(message) => fail(message, 2),

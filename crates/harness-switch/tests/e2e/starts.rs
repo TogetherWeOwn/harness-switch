@@ -208,6 +208,10 @@ fn a_killed_status_check_counts_no_start() {
 fn a_start_whose_prompt_is_in_its_arguments_counts_at_once() {
     let mut launches: Vec<(&'static str, &[&str])> = vec![
         ("claude", &["claude", "-p", "hi"]),
+        (
+            "claude",
+            &["claude", "-p", "hi", "--output-format=stream-json"],
+        ),
         ("codex", &["codex", "exec", "hi"]),
         ("codex", &["codex", "exec", "--json", "hi"]),
     ];

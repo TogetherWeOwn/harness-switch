@@ -7,11 +7,13 @@
 //! `<name>.stdin` (every stdin line) and `login.txt`. Plain output says `route=inherited` when a route or key reaches it
 //! from its environment or, as Claude Code applies it, from `settings.json` in its config folder. Like Claude Code, a
 //! stream-json turn appends its user line to
-//! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
+//! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. Without `--input-format stream-json` it runs one
+//! turn and reads no stdin. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `early` (limited before
 //! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
 //! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
-//! `<name>.left`), `stuck` (the same, but at `initialize`), `held` (ends with the lines of `$FAKE_DIR/end` once that exists), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
+//! `<name>.left`), `stuck` (the same, but at `initialize`), `working` (says so and works on for ten seconds, with a lock on
+//! `$FAKE_DIR/<name>.working` while it lives), `held` (ends with the lines of `$FAKE_DIR/end` once that exists), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
 //! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation;
 //! `refusing` refuses every permission mode, every MCP server and the request `open`; `repeating` gives each of its answers
 //! twice until its first turn; `asking` asks the host something before it answers
@@ -554,7 +556,12 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         return 1;
     }
     let mut copies = if behavior == "repeating" { 2 } else { 1 };
-    let mut input = io::stdin().lock();
+    let driven = flag_value(args, "--input-format").as_deref() == Some("stream-json");
+    let mut input: Box<dyn BufRead> = if driven {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(&b"{\"type\":\"user\"}\n"[..])
+    };
     while let Some(Ok(line)) = input.by_ref().lines().next() {
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = line.contains(r#""type":"control_request""#);
@@ -622,6 +629,7 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     emit(RESULT_LIMIT);
                 }
                 "partway" => stop_at_limit(name, &mut input),
+                "working" => work(name, dir),
                 "held" => {
                     let end = (0..3000).find_map(|_| {
                         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -666,6 +674,14 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// Works on for ten seconds whatever happens to its stdout, and holds a lock on `<name>.working` as long as it lives.
+fn work(name: &str, dir: &Path) {
+    let alive = fs::File::create(dir.join(format!("{name}.working")));
+    let _held = alive.map(|file| file.lock().map(|()| file));
+    emit("working");
+    std::thread::sleep(std::time::Duration::from_secs(10));
 }
 
 /// Hits the limit with only the start of its further input read, and leaves a process behind that holds the rest.

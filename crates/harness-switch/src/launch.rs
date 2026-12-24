@@ -6,11 +6,12 @@ use std::process::Command;
 use crate::adapter::{self, Adapter, Switching};
 use crate::clock;
 use crate::config::{Account, CliSetup};
+use crate::proc::StandIn;
 use crate::rank::{self, Candidate, Closed, NextReason};
 use crate::sessions::{Census, Picking, Sessions, Start};
 use crate::store::Store;
 use crate::usage::{AccountId, Usage};
-use crate::{accounts, observe, refresh, supervise};
+use crate::{accounts, claude, observe, refresh, supervise};
 
 /// The usage a pick goes by. A start that has yet to get a prompt may still test an unpaid account, so that one stays blocked
 /// for the others until then.
@@ -311,8 +312,20 @@ pub fn launch(
     if let Some(session) = &session {
         sessions.bind_or_warn(session, &account.id);
     }
-    if supervised {
-        return observe::run(adapter, setup, store, sessions, &args, picked);
+    if supervised && adapter.name != claude::ADAPTER.name {
+        return observe::run(adapter, setup, store, sessions, &args, picked, None);
+    }
+    // Without a stand-in, a killed run would leave Claude Code at work. Then its output goes unread instead.
+    if supervised && let Ok(stand_in) = StandIn::start() {
+        return observe::run(
+            adapter,
+            setup,
+            store,
+            sessions,
+            &args,
+            picked,
+            Some(stand_in),
+        );
     }
     passthrough(adapter, setup, account, &args)
 }
@@ -510,6 +523,14 @@ mod tests {
             let mut with = args(&stream);
             with.push(flag.into());
             assert_eq!(priming(claude, &with), Priming::ColdOnly, "{flag}");
+        }
+        for (print, expected) in [
+            ("-p", Priming::On),
+            ("-cp", Priming::ColdOnly),
+            ("-pc", Priming::ColdOnly),
+        ] {
+            let run = args(&[print, "hi", "--output-format", "stream-json"]);
+            assert_eq!(priming(claude, &run), expected, "{print}");
         }
         assert_eq!(priming(claude, &args(&["-p", "hi"])), Priming::Off);
         assert_eq!(

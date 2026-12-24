@@ -17,9 +17,9 @@ use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch::Picked;
 use crate::sessions::{Sessions, Start};
-use crate::store::Store;
+use crate::store::{Store, WeekSource};
 use crate::usage::{self, Usage, UsageUpdate};
-use crate::{proc, refresh};
+use crate::{claude, proc, refresh};
 
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
     let (mut update, reported) = match signal {
@@ -169,7 +169,8 @@ fn relay(mut cli: ChildStdin, is_prompt: IsPrompt, start: &Weak<Mutex<Start>>) {
     }
 }
 
-/// Starts the CLI on the picked account and returns the exit code to use.
+/// Starts the CLI on the picked account and returns the exit code to use. With `stand_in`, the caller can treat this
+/// process as the CLI's own.
 pub fn run(
     adapter: &Adapter,
     setup: &CliSetup,
@@ -177,9 +178,10 @@ pub fn run(
     sessions: &Sessions,
     args: &[OsString],
     picked: Picked<'_>,
+    stand_in: Option<proc::StandIn>,
 ) -> i32 {
     let Picked { account, start } = picked;
-    let mut command = match adapter.command(&setup.binary, account, args) {
+    let command = match adapter.command(&setup.binary, account, args) {
         Ok(command) => command,
         Err(error) => {
             eprintln!("harness-switch: {error}");
@@ -187,10 +189,18 @@ pub fn run(
         }
     };
     let prompts = (adapter.prompts)(args);
-    if prompts.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    let mut child = match command.stdout(Stdio::piped()).spawn() {
+    let began = clock::now();
+    let command = match &stand_in {
+        Some(stand_in) => stand_in.command(command),
+        None => Ok(command),
+    };
+    let started = command.and_then(|mut command| {
+        if prompts.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        command.stdout(Stdio::piped()).spawn()
+    });
+    let mut child = match started {
         Ok(child) => child,
         Err(error) => {
             eprintln!(
@@ -230,27 +240,47 @@ pub fn run(
             sessions.bind_or_warn(named, &account.id);
             session = Some(named.clone());
         }
-        record(store, account, signal);
+        match signal {
+            // No turn of this run is older than the run, so only a block from before it can go.
+            Signal::ClaudeWeek(week, update) => {
+                let source = WeekSource::Turn(week, update);
+                if let Err(error) = store.record_week(&account.id, began, source) {
+                    eprintln!("harness-switch: cannot record usage: {error}");
+                }
+            }
+            signal => record(store, account, signal),
+        }
         let rewritten =
             (adapter.rewrite)(&line, &|| store.view(setup, &account.id, model.as_deref()));
         let shown = rewritten.as_deref().unwrap_or(&line);
         host_reads = out.write_all(shown).and_then(|()| out.flush()).is_ok();
     }
-    let code = if host_reads {
-        child.wait().map_or(1, proc::exit_code)
+    let status = if host_reads || stand_in.is_some() {
+        // A CLI that still writes finds its stdout closed, as it would without this process between.
+        drop(reader);
+        child.wait().ok()
     } else {
         proc::terminate(&mut child);
-        1
+        None
     };
-    // `codex exec` without a sign-in says so on stderr only, which is the host's.
+    // Its pid can now become another process's, and the check below can take a while.
+    let stood_in = stand_in.map(proc::StandIn::release).is_some();
+    let code = status.map_or(1, proc::exit_code);
+    // `codex exec` without a sign-in says so on stderr only, which is the host's. Claude Code says it on stdout.
     let signed_out = || store.load(&account.id).signed_out_at.is_some();
-    if silent && code == 1 && !signed_out() {
+    if silent && code == 1 && adapter.name != claude::ADAPTER.name && !signed_out() {
         refresh::account_now(adapter, setup, store, account);
     }
     if let Some(session) = session {
         sessions.bind_or_warn(&session, &account.id);
     }
-    code
+    match status {
+        Some(status) if stood_in => {
+            crate::private::remove_all();
+            proc::end_as(status)
+        }
+        _ => code,
+    }
 }
 
 #[cfg(test)]
