@@ -13,6 +13,7 @@
 //! `agy acp` speaks JSON-RPC on stdio. A move there resumes the session on the next account with `session/resume`,
 //! which `agy` 1.5.27 advertises and which restores a session without replaying its history.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -24,7 +25,8 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::adapter::{
-    Adapter, Cancels, Check, HomeVia, IsPrompt, Opens, Replay, SignIn, Signal, Switching,
+    Adapter, Cancels, Check, HomeVia, IsPrompt, ModelList, Opens, Replay, SignIn, Signal,
+    Switching, model_arg,
 };
 use crate::proc::Output;
 use crate::rewrite::{LazyView, Line, entries, field, items, string, string_field};
@@ -48,6 +50,7 @@ pub static ADAPTER: Adapter = Adapter {
     supervise,
     session_id_arg,
     prompts,
+    model_arg,
     quota,
     shows_usage,
     classify,
@@ -80,7 +83,24 @@ pub static ADAPTER: Adapter = Adapter {
         reports_usage: true,
         sign_in,
     },
+    models: Some(ModelList {
+        args: &["models"],
+        stdin: "",
+        listed,
+    }),
 };
+
+/// One `id<TAB>name` per line. Without a sign-in or a network `agy` prints only an error, and that to stderr.
+fn listed(output: &Output) -> Option<BTreeMap<String, String>> {
+    let text = String::from_utf8_lossy(&output.stdout);
+    let models = text.lines().filter_map(|line| line.split_once('\t'));
+    let trimmed = |text: &str| text.trim().to_owned();
+    Some(
+        models
+            .map(|(id, name)| (trimmed(id), trimmed(name)))
+            .collect(),
+    )
+}
 
 /// The log goes to stderr, because only there does `agy` say why it has no sign-in.
 #[cfg(not(windows))]
@@ -769,7 +789,7 @@ fn usage_signal(groups: &Value) -> Signal {
         .filter_map(|group| group["buckets"].as_array())
         .flatten()
         .filter(|bucket| bucket["disabled"] != true);
-    let mut windows = std::collections::BTreeMap::<String, Window>::new();
+    let mut windows = BTreeMap::<String, Window>::new();
     for bucket in buckets {
         let name = bucket_window(bucket["id"].as_str(), bucket["window"].as_str());
         let remaining = bucket["remaining_fraction"].as_f64();

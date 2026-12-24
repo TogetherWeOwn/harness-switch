@@ -12,6 +12,8 @@ A Codex session can go on on another account: with Codex 0.179.0, a session resu
 
 Antigravity sessions report no quota, so harness-switch asks `agy` itself: `agy usage --json` prints what is left of each account's limits, and harness-switch records it. A paid account has four: a five-hour and a weekly one for the Gemini models, and the same two for the Claude and GPT models. It never asks Google itself; only `agy` does. See [Antigravity accounts](#antigravity-accounts) for how its accounts are kept apart.
 
+Plans differ in the models they have. With two or more accounts, harness-switch asks each Codex and Antigravity account's own CLI which models it has (`model/list` in `codex app-server`, `agy models`), before a start and for `status`, once an hour and after each sign-in. A start on a model then goes to [an account that has it](#how-the-account-is-chosen). For Claude Code it does not ask, because Claude Code lists every model even for an account whose plan has ended.
+
 harness-switch is a process wrapper, not a proxy. The wrapper never reads, copies, logs or passes a token, never touches a request, and opens no sockets. It only picks which account home folder the official CLI starts with. The CLI signs in, refreshes its login and talks to its vendor by itself. There are two exceptions, both for files that may hold a key. The first is the files you pass to Claude Code with `--settings` or `--mcp-config`. On an added account, harness-switch reads a `--settings` file to turn off the routes and keys in it, and hands Claude Code a merged copy. For a session that can switch accounts, it also remembers what both kinds of files held at the start, and hands the next account's CLI copies of them. Only you can read the copies. harness-switch removes them when the CLI exits, and never logs what is in them. The second is on an added Codex account: harness-switch reads the `config.toml` files Codex will read and the machine's Codex policy, to find addresses that would get the account's sign-in. It copies nothing out of them and never logs their values.
 
 ## Install
@@ -80,7 +82,7 @@ The second command replaces the first preference. Without `--until`, the choice 
 
 For new chats and resumes idle for at least `sticky_seconds`, the preference takes precedence over priority, strategy and idle priming. A warm chat stays on its usable account. A cold move can lose account-bound Claude reasoning. To keep a chat on its account longer, increase `sticky_seconds` before its binding expires.
 
-The account must be in the pool and able to take the session. A full window that applies to the model rules it out. If another usable account is below the usage or burst threshold that the preferred account reached, the wrapper skips the preference. Normal selection and mid-run switching still apply. The preference takes effect again when the account recovers, until expiry.
+The account must be in the pool and able to take the session. A full window that applies to the model rules it out. If another usable account is below the usage or burst threshold that the preferred account reached, or only another one has the model the start names, the wrapper skips the preference. Normal selection and mid-run switching still apply. The preference takes effect again when the account recovers, until expiry.
 
 ### When an account needs a sign-in
 
@@ -153,6 +155,7 @@ Keep that folder off your `PATH`, or set `binary` under `[antigravity]` to the r
 **A session stays where it started.** Claude Code caches the prompt on the account that served it, and each personal subscription is its own organization, so moving a session costs its cache. harness-switch remembers which account each session (its `--resume`, `--session-id` or the `session_id` the CLI prints) ran on, in `<state folder>/claude-sessions/<session id>.json`. The next start of that session goes back to the same account, even when another account has more room, until one of these happens:
 
 - the account is blocked by a limit or a window it counts is 100% used (`reason=account-spent`),
+- the start names a model that the account's plan lacks and another account may have (`reason=account-lacks-model`),
 - the account left the config (`reason=account-gone`),
 - the account was disabled with `harness-switch account disable` (`reason=account-disabled`),
 - the account's sign-in is gone (`reason=account-signed-out`),
@@ -168,14 +171,22 @@ A short throttle or an overloaded error never moves a session: only a spent usag
 
 **The normal ranking applies when no preference takes effect.** Accounts that are blocked, disabled, signed out, cordoned or past their `ends_at` are left out; the rest are ordered by:
 
-1. `priority`, lowest first;
-2. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. A running session that harness-switch cannot move to another account stops when any window runs out, so for it the weekly window must be under it too. That is every Codex session and every Antigravity one except `agy acp`, for which `harness-switch status` shows the ranks. Claude Code always goes by the short window alone. When every account is over it, this step is skipped;
-3. storm control: an account that took `storm_starts_per_minute` starts (new, resumed or switched sessions) in the last minute goes behind the others, so a burst of sessions moved off a spent account spreads out instead of landing on one fresh account at once. Starts at the same moment take turns to pick, so each one counts the others. [Only a start with a prompt counts](#what-counts-as-a-start) for longer than a moment;
-4. the `strategy`:
+1. the models their plan has, as described [below](#models-and-plans);
+2. `priority`, lowest first;
+3. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. A running session that harness-switch cannot move to another account stops when any window runs out, so for it the weekly window must be under it too. That is every Codex session and every Antigravity one except `agy acp`, for which `harness-switch status` shows the ranks. Claude Code always goes by the short window alone. When every account is over it, this step is skipped;
+4. storm control: an account that took `storm_starts_per_minute` starts (new, resumed or switched sessions) in the last minute goes behind the others, so a burst of sessions moved off a spent account spreads out instead of landing on one fresh account at once. Starts at the same moment take turns to pick, so each one counts the others. [Only a start with a prompt counts](#what-counts-as-a-start) for longer than a moment;
+5. the `strategy`:
    - `drain-soonest` (default): earliest deadline first. The deadline is the weekly reset, or `ends_at` when that comes first. Weekly usage that would expire unspent is spent first. For a session that cannot move, that stops at `new_session_max_used` while another account is under it. Accounts with no weekly reading come after known ones.
    - `most-headroom`: the most usage left on the tightest window.
    - `fill-first`: config order.
-5. config order.
+6. config order.
+
+<a id="models-and-plans"></a>**A start goes where its model is.**
+
+- A start that names a model (`--model`, for Codex also `-m` or `-c model=`) goes only to accounts whose CLI lists it, while one of them has room. This also holds for a resumed session and for an `agy acp` session that moves after a limit. An account whose CLI has not listed its models yet comes next. One that lacks the model is used only when no other account in the pool may have it. When the accounts that have it are out, the start shows their limit message rather than run where the plan lacks the model.
+- A start that names no model goes to an account that has every model another account has, even before one with a better `priority`. `codex app-server` and `agy acp` start before your tool can name a model, and `codex app-server` cannot move afterwards. An account with fewer models is used once the others have no room.
+- When your tool picks a model in `agy acp` that the account's `agy` refuses, and an account that has it has room, the session moves there and your tool gets that account's answer.
+- When no account in the pool is known to have the model, the start goes as one without a model, and your tool gets the CLI's own message.
 
 Codex calls its windows `primary` and `secondary`, and the plan decides what each one is: `primary` can be a 5-hour, a 7-day or a 30-day window. harness-switch goes by the length Codex reports with each window. One of a day or less is a short window. Anything longer is a weekly one, whichever name it has. That includes the 30-day window of a free plan, because its unspent usage is lost at its reset in the same way. A reading recorded by an older harness-switch has no length. Until the account's next reading, a `primary` that stood alone and had more than six hours left counts as weekly.
 
@@ -239,7 +250,8 @@ Above the accounts, `harness-switch status` adds up what is left per window, suc
       "deadline": "2026-12-12T10:00:00Z", "blocked_until": null, "disabled_since": null, "signed_out_since": null, "disabled": false, "sessions": 1,
       "options": {"priority": 0, "cordon": false, "ends_at": null},
       "home": "/srv/claude/work",
-      "priming": {"short_window": "idle", "primed_at": null}
+      "priming": {"short_window": "idle", "primed_at": null},
+      "missing_models": null
     }]
   }]
 }
@@ -247,7 +259,7 @@ Above the accounts, `harness-switch status` adds up what is left per window, suc
 
 When set, `preference` shows the chosen account, its expiry, whether it applies and why it was skipped. An expired preference stays visible until cleared or replaced. The account ranks show the configured order. `next` shows the actual pick for a new session with no model specified, assuming a stream-json start for Claude and ACP for Antigravity. `next.reason` is `preference` when the preference wins. With a preference on file and no account free, `fallback` identifies the account that will show the CLI's own error.
 
-`next.reason` is `rank` for the strategy's own pick. It is `prime` when the next new stream-json Claude session would prime that account; other starts still get the first-ranked account. `rank` is `null` for an account that takes no new session: blocked, disabled, signed out, full, cordoned or ended. `headroom_percent` is `null` while an account is blocked, signed out or disabled, whoever disabled it; its `windows` still show the last reading. `disabled_since` is when the provider disabled the account, and `signed_out_since` when its CLI was first seen without a sign-in; `disabled` is `true` for an account `harness-switch account disable` took out of rotation. When no CLI is named and one CLI's setup fails, its entry is left out of `clis`, the error goes to stderr, and the exit code is not 0.
+`next.reason` is `rank` for the strategy's own pick. It is `prime` when the next new stream-json Claude session would prime that account; other starts still get the first-ranked account. `rank` is `null` for an account that takes no new session: blocked, disabled, signed out, full, cordoned or ended. `headroom_percent` is `null` while an account is blocked, signed out or disabled, whoever disabled it; its `windows` still show the last reading. `disabled_since` is when the provider disabled the account, and `signed_out_since` when its CLI was first seen without a sign-in; `disabled` is `true` for an account `harness-switch account disable` took out of rotation. `missing_models` lists the models that another account has and this one does not, so a start on one of them passes it over. It is `null` while they are not known, as always for Claude Code. The table says the same in a line below it. When no CLI is named and one CLI's setup fails, its entry is left out of `clis`, the error goes to stderr, and the exit code is not 0.
 
 The numbers come only from the CLI's own output. When Claude Code runs with `--output-format stream-json`, it prints `rate_limit_event` lines with a window's used share and reset time. harness-switch copies those numbers to `<state folder>/claude/<account>.json` and passes the lines on with the numbers of all accounts together ([What your tool sees](#what-your-tool-sees)). `claude -p` with `--output-format json --verbose` prints the same events in one JSON array when it ends. harness-switch records them too, but passes that output on unchanged, with the numbers of the one account. It records nothing from the answer to your tool's `get_usage` request because that answer names no account, and Claude Code can give the usage that another account cached in the config folder they share. It never asks a vendor for usage. Each start and switch is logged, without any stream content, to `<state folder>/claude.log`.
 

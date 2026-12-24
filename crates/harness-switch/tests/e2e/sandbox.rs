@@ -88,6 +88,9 @@ impl Sandbox {
                 if !self.store().file(&id).exists() {
                     let now = harness_switch::clock::now();
                     self.store().sign_in(&id, now).expect("finished login");
+                    // Its CLI could not list its models, so no start asks it again for now.
+                    let none = Default::default();
+                    self.store().record_models(&id, none, now).expect("asked");
                 }
                 format!("'{}'", home.display())
             })

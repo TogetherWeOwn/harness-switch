@@ -13,7 +13,8 @@
 //! An account whose plan has ended or whose payment is past due has
 //! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports a usage window or a limit's
 //! reset time. The windows that limit only Antigravity's Claude and GPT models end in `_3p`, and `"blocked_until_3p"` is
-//! their `blocked_until`.
+//! their `blocked_until`. `"models":{"known":{"<id>":"<name>"},"ask_again_at":<unix seconds>}` is what the account's CLI last
+//! listed as its models.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -127,6 +128,8 @@ pub struct Usage {
     pub signed_in_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unpaid: Option<Unpaid>,
+    #[serde(skip_serializing_if = "Models::never_asked")]
+    pub models: Models,
     /// 0 when no reading or check has come in since the account was last signed in.
     pub updated_at: i64,
     /// Set by `account disable`, cleared only by `account enable`. No session starts or resumes here meanwhile.
@@ -135,6 +138,67 @@ pub struct Usage {
     /// Set by [`Usage::of`] alone: the account's plan does not have the models of that quota.
     #[serde(skip)]
     pub lacks_model: bool,
+}
+
+/// The models an account's plan has, as its CLI lists them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Models {
+    /// Each id with the name the CLI shows for it. `None` until the CLI has listed some.
+    pub known: Option<BTreeMap<String, String>>,
+    /// 0 makes the next start ask, as after a sign-in.
+    pub ask_again_at: i64,
+}
+
+/// How long a list counts. A new plan or a new model shows up once it is over.
+const LISTED_FOR: i64 = 3600;
+/// When a CLI that could not list any is asked again.
+const LIST_AGAIN_AFTER: i64 = 600;
+
+/// What `agy` puts behind a model's id. Hosts also name the model without it.
+const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+impl Models {
+    fn never_asked(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Asks again at the next start. The known ones count until then.
+    #[must_use]
+    pub fn expired(self) -> Self {
+        Self {
+            ask_again_at: 0,
+            ..self
+        }
+    }
+
+    /// Puts the `listed` ones in place of the known ones, unless the CLI listed none because it could not tell.
+    #[must_use]
+    pub fn replaced(self, listed: BTreeMap<String, String>, now: i64) -> Self {
+        if listed.is_empty() {
+            return Self {
+                ask_again_at: now + LIST_AGAIN_AFTER,
+                ..self
+            };
+        }
+        Self {
+            known: Some(listed),
+            ask_again_at: now + LISTED_FOR,
+        }
+    }
+
+    /// Whether `model` is one of them, by its id, its name or its id without the effort. `None` while none are known.
+    pub fn include(&self, model: &str) -> Option<bool> {
+        let model = model.to_ascii_lowercase();
+        let is_it = |(id, name): (&String, &String)| {
+            let id = id.to_ascii_lowercase();
+            let effort = id.strip_prefix(&model).and_then(|it| it.strip_prefix('-'));
+            id == model
+                || name.eq_ignore_ascii_case(&model)
+                || effort.is_some_and(|effort| EFFORTS.contains(&effort))
+        };
+        Some(self.known.as_ref()?.iter().any(is_it))
+    }
 }
 
 /// The wait of an account whose plan has ended or whose payment is past due. Nothing says when it is paid for, so after the
@@ -624,6 +688,25 @@ mod tests {
         assert_eq!(after.windows["five_hour"], window(0.3, NOW + 20));
         assert_eq!(after.windows["seven_day"], window(0.5, NOW + 10));
         assert_eq!(after.updated_at, NOW);
+    }
+
+    #[test]
+    fn a_plan_has_a_model_under_its_id_its_name_or_its_id_without_the_effort() {
+        let listed = [
+            ("gemini-4-neon-low", "Gemini Neon (Low)"),
+            ("gpt-6-luna", "gpt-6-luna"),
+        ]
+        .map(|(id, name)| (id.to_owned(), name.to_owned()));
+        let models = Models::default().replaced(listed.into(), NOW);
+        for name in ["Gemini-4-Neon-Low", "gemini neon (low)", "gemini-4-neon"] {
+            assert_eq!(models.include(name), Some(true), "{name}");
+        }
+        for name in ["gemini-4-neon-high", "gemini-4", "gpt-6"] {
+            assert_eq!(models.include(name), Some(false), "{name}");
+        }
+        assert_eq!(Models::default().include("gpt-6"), None);
+        let asked_offline = models.clone().replaced(BTreeMap::new(), NOW);
+        assert_eq!(asked_offline.known, models.known);
     }
 
     #[test]

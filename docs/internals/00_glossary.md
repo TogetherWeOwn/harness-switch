@@ -12,6 +12,7 @@
 - **Short window**: a usage window of a day or less, in practice the five-hour one. A new session avoids an account whose short window is nearly full.
 - **Weekly window**: a usage window longer than a day: seven days, or the 30 days of a free Codex plan. Codex names its windows by their place, so `rank::kind` tells them apart by the length Codex reports.
 - **Third-party limits** (`Quota::ThirdParty`, `_3p`): the limits of Antigravity's Claude and GPT models, which `agy` calls `3p`. A session goes either by these or by the main ones, never by both, so `Usage::of` gives the ranking only the ones that count.
+- **Model access** (`rank::Access`): whether an account's plan has the model a start names, or when it names none, every model another account has. It comes from the CLI's own list (`Adapter::models`), and an account without a list counts as not known, never as lacking.
 - **Status check**: a start that an app makes only to read usage, models or commands. It sends no prompt.
 - **Pending start**: a start whose CLI has yet to get its first prompt. It counts for storm control and priming only briefly, and never happened if the CLI ends without a prompt.
 - **Deadline**: when an account's unspent weekly usage is lost: its weekly reset, or its `ends_at` when that comes first. The `drain-soonest` strategy starts new sessions on the earliest deadline.

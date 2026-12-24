@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::adapter::{
-    Adapter, Cancels, IsPrompt, Opens, Replay, Signal, Switching, UNANSWERED, UNSENT, model_arg,
+    Adapter, Cancels, IsPrompt, Opens, Replay, Signal, Switching, UNANSWERED, UNSENT,
 };
 use crate::clock;
 use crate::config::{Account, CliSetup};
@@ -810,7 +810,7 @@ pub fn run(
         store,
         sessions,
         session: (adapter.session_id_arg)(&args).filter(|_| !(switching.forks)(&args)),
-        picked_for: model_arg(&args),
+        picked_for: (adapter.model_arg)(&args),
         args,
         launch_files,
         shared,
@@ -929,12 +929,18 @@ impl<'a> Supervisor<'a> {
                         moving = None;
                     }
                     let answers = signal.answers().is_some();
-                    self.note_answer(signal);
-                    lines = shown;
-                    self.leaving |= answers && !setting_up && self.must_make_way();
-                    // The host gets this answer only after the move, so what it sends next goes to the next account.
-                    if answers && self.leaving && !lock(&self.shared.link).at_work() {
+                    // The next account gets the refused request again, and the host gets the answer from there.
+                    if !setting_up && self.refuses_model(&signal) {
                         switched = self.switch(None, &mut lines);
+                    }
+                    if switched.is_none() {
+                        self.note_answer(signal);
+                        lines = shown;
+                        self.leaving |= answers && !setting_up && self.must_make_way();
+                        // The host gets this answer only after the move, so what it sends next goes to the next account.
+                        if answers && self.leaving && !lock(&self.shared.link).at_work() {
+                            switched = self.switch(None, &mut lines);
+                        }
                     }
                 }
                 Step::Hold => {}
@@ -1153,6 +1159,34 @@ impl<'a> Supervisor<'a> {
         Ok(replies)
     }
 
+    /// Whether `signal` refuses the model that the host chooses, while an account that has room is more likely to have it.
+    fn refuses_model(&self, signal: &Signal) -> bool {
+        let Signal::Response {
+            id, refused: true, ..
+        } = signal
+        else {
+            return false;
+        };
+        let link = lock(&self.shared.link);
+        let refused = link.replay.open(id).and_then(|at| {
+            let request = &link.replay.entries[at].line;
+            (self.switching.chosen_model)(request, None)
+        });
+        if refused.is_none() || refused != self.model(&link.replay) || link.at_work() {
+            return false;
+        }
+        let (model, now) = (refused.as_deref(), clock::now());
+        let usages = launch::usages(self.setup, self.store, &BTreeMap::new(), model);
+        let cands = launch::candidates(self.setup, &usages, &BTreeMap::new());
+        let access = rank::access(&cands, model, now);
+        let of = |id: &AccountId| {
+            let index = cands.iter().position(|cand| cand.id == id)?;
+            Some(access[index])
+        };
+        let next = rank::pick(&cands, &self.setup.rules, model, now, &self.tried);
+        next.is_some_and(|next| of(next) < of(&self.account))
+    }
+
     /// Whether the host has just chosen a model that has no room here, while another account has some. It matters only for a CLI
     /// whose prompt is lost once it hits the limit.
     fn must_make_way(&mut self) -> bool {
@@ -1185,7 +1219,7 @@ impl<'a> Supervisor<'a> {
         replay
             .entries
             .iter()
-            .fold(model_arg(&self.args), |model, entry| {
+            .fold((self.adapter.model_arg)(&self.args), |model, entry| {
                 (self.switching.chosen_model)(&entry.line, model)
             })
     }
