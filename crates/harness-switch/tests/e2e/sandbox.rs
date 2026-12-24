@@ -431,3 +431,27 @@ fn a_sandboxed_command_finds_only_the_fake_cli_and_no_home_of_the_user() {
         );
     }
 }
+
+#[test]
+fn a_sandbox_leaves_no_folder_behind() {
+    let sandbox = Sandbox::new("sandbox-gone");
+    let root = sandbox.root.clone();
+    sandbox.write_config(&["acctA"]);
+    assert!(sandbox.home_of("acctA").is_dir());
+    drop(sandbox);
+    assert!(!root.exists(), "{} is left", root.display());
+}
+
+#[test]
+fn a_sandbox_of_a_test_that_panics_leaves_no_folder_behind() {
+    let mut root = PathBuf::new();
+    let test = std::panic::AssertUnwindSafe(|| {
+        let sandbox = Sandbox::new("sandbox-panic");
+        root.clone_from(&sandbox.root);
+        assert!(root.is_dir());
+        std::panic::resume_unwind(Box::new("the test failed"));
+    });
+    let panic = std::panic::catch_unwind(test).expect_err("a panic");
+    assert_eq!(panic.downcast_ref(), Some(&"the test failed"));
+    assert!(!root.exists(), "{} is left", root.display());
+}

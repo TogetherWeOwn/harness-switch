@@ -7,7 +7,7 @@ mod support;
 
 use std::fs;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use harness_switch::store::Store;
 use harness_switch::usage::{AccountId, UsageUpdate, Window};
@@ -977,4 +977,27 @@ fn a_request_body_past_the_size_limit_is_cut_off() {
     assert_eq!(padded(1024), 200);
     assert_eq!(padded(1 << 20), 403);
     running.stop();
+}
+
+#[test]
+fn a_world_leaves_no_folder_behind() {
+    let world = World::new("gone");
+    let root = world.root.clone();
+    assert!(root.join("homes").is_dir());
+    drop(world);
+    assert!(!root.exists(), "{} is left", root.display());
+}
+
+#[test]
+fn a_world_of_a_test_that_panics_leaves_no_folder_behind() {
+    let mut root = PathBuf::new();
+    let test = std::panic::AssertUnwindSafe(|| {
+        let world = World::new("panic");
+        root.clone_from(&world.root);
+        assert!(root.is_dir());
+        std::panic::resume_unwind(Box::new("the test failed"));
+    });
+    let panic = std::panic::catch_unwind(test).expect_err("a panic");
+    assert_eq!(panic.downcast_ref(), Some(&"the test failed"));
+    assert!(!root.exists(), "{} is left", root.display());
 }
