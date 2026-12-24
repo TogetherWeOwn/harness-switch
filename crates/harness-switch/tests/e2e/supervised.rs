@@ -2019,8 +2019,55 @@ fn killing_a_print_run_kills_its_cli() {
     assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
 }
 
-/// While the watcher can still kill the CLI's pid, no other process may get that pid.
+/// Once the CLI has ended, a killed wrapper frees its pid, so by then nothing may be left that would kill that pid. A
+/// process that holds the CLI's stdout can put off the end of the run for long.
 #[cfg(unix)]
+#[test]
+fn no_watcher_outlasts_a_print_runs_cli_whose_stdout_is_still_held() {
+    use std::time::Duration;
+    let sandbox = Sandbox::new("print-outlived");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "outlived");
+    let mut host = Host::start(print_command(&sandbox));
+    host.read_until_type("system");
+    let cli = host.child_pid("hs-fake-cli");
+    let within = |done: &dyn Fn() -> bool| {
+        (0..300).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            done()
+        })
+    };
+
+    std::fs::write(sandbox.fake_dir.join("end"), "").expect("let the CLI end");
+    let ended = within(&|| {
+        host.child_state(cli)
+            .is_some_and(|state| state.starts_with('Z'))
+    });
+    let alone = within(&|| host.children().iter().all(|(pid, ..)| *pid == cli));
+    std::fs::write(sandbox.fake_dir.join("drain"), "").expect("let the stdout go");
+
+    assert!(ended, "the CLI's pid is not held until the run ends");
+    assert!(alone, "a watcher still has the pid of a CLI that ended");
+    let (_, status) = host.wait();
+    assert_eq!(status.code(), Some(0));
+}
+
+/// A caller that ignores SIGCHLD passes that on. The system then frees a pid as soon as its process ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_print_run_keeps_its_ended_cli_when_the_caller_ignores_sigchld() {
+    let sandbox = Sandbox::new("print-sigchld");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "exit3");
+    let ignoring = ["/usr/bin/env", "--ignore-signal=CHLD"];
+    let mut command = sandbox.wrapper(&ignoring.map(Into::into));
+    command.args(["claude", "-p", "hi", "--output-format", "stream-json"]);
+    let output = command.output().expect("run");
+    assert_eq!(output.status.code(), Some(3));
+}
+
+/// While the watcher can still kill the CLI's pid, no other process may get that pid. Linux needs no watcher.
+#[cfg(all(unix, not(target_os = "linux")))]
 #[test]
 fn a_print_runs_cli_keeps_its_pid_until_the_watcher_lets_go() {
     use nix::sys::signal::{Signal, kill};

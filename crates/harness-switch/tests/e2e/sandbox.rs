@@ -388,7 +388,7 @@ impl Host {
 
     /// The wrapper's children, each with its state and its program as `ps` shows them.
     #[cfg(unix)]
-    fn children(&self) -> Vec<(nix::unistd::Pid, String, String)> {
+    pub fn children(&self) -> Vec<(nix::unistd::Pid, String, String)> {
         let ps = Command::new("ps")
             .args(["-A", "-o", "pid=,ppid=,stat=,comm="])
             .output()
