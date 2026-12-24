@@ -352,3 +352,9 @@ test("release.yml: PAUSE_NIGHTLY skips scheduled runs only, and every job needs 
   const reaches = (name) => name === "resolve_commit" || needsOf(all[name]).some(reaches);
   for (const name of Object.keys(all)) assert.ok(reaches(name), `${name} must need resolve_commit`);
 });
+
+test("no workflow pushes to main, where changes land through reviewed pull requests", () => {
+  for (const { file, text } of workflows) {
+    assert.doesNotMatch(text, /git push[^\n]*\bmain\b/, `${file} pushes to main`);
+  }
+});
