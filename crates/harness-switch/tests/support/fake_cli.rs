@@ -11,7 +11,7 @@
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `early` (limited before
 //! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
 //! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
-//! `<name>.left`), `stuck` (the same, but at `initialize`), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
+//! `<name>.left`), `stuck` (the same, but at `initialize`), `held` (ends with the lines of `$FAKE_DIR/end` once that exists), `exit3` or `die`. While `limited` it leaves a control request whose id starts with `open` without an answer;
 //! `missing` makes a `--resume` start exit 1 at once, as Claude Code does when it finds no saved conversation;
 //! `refusing` refuses every permission mode, every MCP server and the request `open`; `repeating` gives each of its answers
 //! twice until its first turn; `asking` asks the host something before it answers
@@ -27,6 +27,8 @@
 //! empty or placeholder sign-ins: `signed-out` has none, `revoked` has one its provider took back, `unauthorized` gets a
 //! 401 that can pass, and `offline` has no network. As Codex, `keyless` is signed in, but its session is on another
 //! provider that wants a key. `auth status`, Codex's `account/read` and `agy usage` say so too.
+//! A stream-json start writes the settings and MCP servers it has to `<name>.loaded`, and its answers name the servers. Like
+//! Claude Code, it exits 1 when it cannot read a file that names them.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
@@ -105,7 +107,11 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
-fn finish_ok(name: &str, session: &str) {
+fn finish_ok(name: &str, session: &str, servers: &[String]) {
+    let name = match servers {
+        [] => name.to_owned(),
+        servers => format!("{name} with {}", servers.join(", ")),
+    };
     emit(&format!(
         r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"ok from {name}"}}]}},"session_id":"{session}"}}"#
     ));
@@ -488,7 +494,57 @@ fn usage_answer(name: &str, dir: &Path, request: &serde_json::Value) -> Option<S
     Some(line.replace(r#""request_id":"u1""#, &id))
 }
 
+/// Like Claude Code, takes the last `--settings` and the servers of every `--mcp-config`, which takes all values up to the
+/// next flag. Each value is JSON or a file.
+fn load(name: &str, dir: &Path) -> Result<Vec<String>, String> {
+    let read = |value: &str| {
+        if let Ok(inline @ serde_json::Value::Object(_)) = serde_json::from_str(value) {
+            return Ok(inline);
+        }
+        let text = fs::read_to_string(value).map_err(|error| error.to_string())?;
+        serde_json::from_str::<serde_json::Value>(&text).map_err(|error| error.to_string())
+    };
+    let args: Vec<String> = env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let mut settings = None;
+    let mut configs = Vec::new();
+    let mut rest = args.iter().peekable();
+    while let Some(arg) = rest.next() {
+        if arg == "--settings" {
+            settings = rest.next().map(String::as_str);
+        } else if arg == "--mcp-config" {
+            configs.extend(rest.next().map(String::as_str));
+            while let Some(more) = rest.next_if(|next| !next.starts_with('-')) {
+                configs.push(more);
+            }
+        } else if let Some(value) = arg.strip_prefix("--settings=") {
+            settings = Some(value);
+        } else if let Some(value) = arg.strip_prefix("--mcp-config=") {
+            configs.push(value);
+        }
+    }
+    let settings = settings.map(read).transpose()?;
+    let mut servers = serde_json::Map::new();
+    for config in configs {
+        if let Some(more) = read(config)?["mcpServers"].as_object() {
+            servers.extend(more.clone());
+        }
+    }
+    let loaded = serde_json::json!({"settings": settings, "mcpServers": &servers});
+    fs::write(dir.join(format!("{name}.loaded")), loaded.to_string())
+        .map_err(|error| error.to_string())?;
+    Ok(servers.keys().cloned().collect())
+}
+
 fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
+    let servers = match load(name, dir) {
+        Ok(servers) => servers,
+        Err(error) => {
+            eprintln!("Error: cannot load the settings or MCP servers: {error}");
+            return 1;
+        }
+    };
     let session = flag_value(args, "--session-id")
         .or_else(|| flag_value(args, "--resume"))
         .unwrap_or_default();
@@ -566,6 +622,13 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     emit(RESULT_LIMIT);
                 }
                 "partway" => stop_at_limit(name, &mut input),
+                "held" => {
+                    let end = (0..3000).find_map(|_| {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        fs::read_to_string(dir.join("end")).ok()
+                    });
+                    end.unwrap_or_default().lines().for_each(emit);
+                }
                 "interrupted" | "confirming" => {
                     let next = input.by_ref().lines().next();
                     let next = next.and_then(Result::ok).unwrap_or_default();
@@ -592,14 +655,14 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 "revoked" => emit(LOGIN_EXPIRED),
                 "unauthorized" => emit(UNAUTHORIZED),
                 "exit3" => {
-                    finish_ok(name, &session);
+                    finish_ok(name, &session, &servers);
                     return 3;
                 }
                 "die" => {
-                    finish_ok(name, &session);
+                    finish_ok(name, &session, &servers);
                     return die();
                 }
-                _ => finish_ok(name, &session),
+                _ => finish_ok(name, &session, &servers),
             }
         }
     }

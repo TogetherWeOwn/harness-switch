@@ -12,11 +12,12 @@ use crate::adapter::{
     Adapter, Cancels, IsPrompt, Opens, Replay, Signal, Switching, UNANSWERED, UNSENT, model_arg,
 };
 use crate::clock;
-use crate::config::CliSetup;
+use crate::config::{Account, CliSetup};
 use crate::ids::Ids;
 use crate::launch::{self, Picked};
 use crate::machine::{Before, Machine, Replayed, Step};
 use crate::observe;
+use crate::private::LaunchFile;
 use crate::proc::{self, Input};
 use crate::rank;
 use crate::sessions::{self, Sessions, Start};
@@ -727,6 +728,8 @@ struct Supervisor<'a> {
     store: &'a Store,
     sessions: &'a Sessions,
     args: Vec<OsString>,
+    /// The files `args` named at the start, until the first move makes `args` name private copies of them.
+    launch_files: Vec<LaunchFile>,
     shared: Arc<Shared>,
     child: Child,
     account: AccountId,
@@ -759,6 +762,7 @@ pub fn run(
         account: first,
         start,
     } = first;
+    let launch_files = (switching.launch_files)(&args);
     let command = adapter
         .command(&setup.binary, first, &args)
         .map_err(io::Error::other);
@@ -795,6 +799,7 @@ pub fn run(
         sessions,
         session: (adapter.session_id_arg)(&args).filter(|_| !(switching.forks)(&args)),
         args,
+        launch_files,
         shared,
         child: spawned.child,
         account: first.id.clone(),
@@ -1410,17 +1415,13 @@ impl<'a> Supervisor<'a> {
             return None;
         };
         let model = self.model(&link.replay);
-        let resumed = (self.switching.resume_args)(&self.args, &session);
         // The next CLI is ready to start before the old one stops, so an account it cannot start on costs nothing.
         let ready = loop {
             let Some(next) = self.reserve(now, model.as_deref()) else {
                 break None;
             };
             self.tried.push(next.account.id.clone());
-            let command = self
-                .adapter
-                .command(&self.setup.binary, next.account, &resumed);
-            match command {
+            match self.next_command(next.account, &session) {
                 Ok(command) => break Some((next, command)),
                 Err(error) => {
                     self.store.log(
@@ -1544,6 +1545,18 @@ impl<'a> Supervisor<'a> {
                 uncertain: uncertain || in_doubt.is_some(),
             },
         })
+    }
+
+    /// The start that goes on with `session` on `account`.
+    fn next_command(&mut self, account: &Account, session: &str) -> Result<Command, String> {
+        for file in &self.launch_files {
+            file.restore(&mut self.args).map_err(|error| {
+                format!("cannot write a private copy of a file the start named: {error}")
+            })?;
+        }
+        self.launch_files.clear();
+        let resumed = (self.switching.resume_args)(&self.args, session);
+        self.adapter.command(&self.setup.binary, account, &resumed)
     }
 
     /// The best account this turn has not tried, with its start recorded under the pick lock, so switches and launches
