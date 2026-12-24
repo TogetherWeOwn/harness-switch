@@ -7,7 +7,7 @@ use crate::config::{self, CliSetup, Config};
 use crate::paths::Paths;
 use crate::sessions::Sessions;
 use crate::status::{AccountReport, Report};
-use crate::store::Store;
+use crate::store::{Preference, Store};
 use crate::usage::AccountId;
 use crate::{accounts, clock, help, launch, refresh, status};
 
@@ -310,6 +310,38 @@ fn dispatch(command: Command) -> Result<i32, i32> {
                 check_sign_in(adapter, &paths, &config, &name);
             }
             Ok(code)
+        }
+        Command::AccountPrefer {
+            cli,
+            name,
+            expires_at,
+        } => {
+            let adapter = adapter_named(&cli)?;
+            let (_, store, account) = pool_account(adapter, &name)?;
+            if expires_at.is_some_and(|until| until <= clock::now()) {
+                return Err(fail("--until must be in the future", 2));
+            }
+            store
+                .prefer(&Preference {
+                    account,
+                    expires_at,
+                })
+                .map_err(|e| fail(format!("cannot save preference: {e}"), 1))?;
+            let until = expires_at.map_or_else(|| "cleared".to_owned(), clock::rfc3339);
+            eprintln!(
+                "harness-switch: {} prefers {name} until {until}",
+                adapter.name
+            );
+            Ok(0)
+        }
+        Command::AccountUnprefer { cli } => {
+            let adapter = adapter_named(&cli)?;
+            let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
+            Store::new(&paths.state_dir, adapter.name)
+                .unprefer()
+                .map_err(|e| fail(format!("cannot clear preference: {e}"), 1))?;
+            eprintln!("harness-switch: {} has no preferred account", adapter.name);
+            Ok(0)
         }
         Command::AccountRestore { cli, name } => restore(&cli, &name),
         Command::AccountList { cli } => {

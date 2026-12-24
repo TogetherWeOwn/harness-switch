@@ -309,7 +309,7 @@ fn apply_account_options(
     Ok(())
 }
 
-fn unix_seconds(when: &toml::value::Datetime) -> Option<i64> {
+pub(crate) fn unix_seconds(when: &toml::value::Datetime) -> Option<i64> {
     let date = when.date?;
     let midnight = clock::unix_from_date(date.year.into(), date.month.into(), date.day.into());
     let time = when.time.map_or(0, |time| {

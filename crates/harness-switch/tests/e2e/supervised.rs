@@ -2296,3 +2296,62 @@ fn incomplete_or_contradictory_events_cannot_lift_a_weekly_block() {
         );
     }
 }
+
+#[test]
+fn early_recovery_restores_the_preference_without_moving_a_running_chat() {
+    let sandbox = Sandbox::new("prefer-recovered");
+    sandbox.write_config(&["acctB", "acctA"]);
+    let config = std::fs::read_to_string(&sandbox.config).expect("config");
+    sandbox.write_raw_config(&format!("{config}strategy = 'fill-first'\n"));
+    sandbox.prefer("acctA");
+    let now = harness_switch::clock::now();
+    weekly_block(&sandbox, now + 86400, 0.0);
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    assert_eq!(result_text(&host.seen), "ok from acctB");
+    assert!(sandbox.fake_note("acctA.checks").is_empty());
+
+    std::fs::write(sandbox.fake_dir.join("acctA.usage"), check_answer(now)).expect("answer");
+    assert!(check_week(&sandbox).status().expect("check").success());
+    for (model, expected) in [("sonnet", "acctB"), ("opus", "acctA")] {
+        let new = sandbox
+            .wrapper(&[])
+            .args(["claude", "--model", model, "-p", "new"])
+            .output()
+            .expect("new session");
+        assert!(new.status.success());
+        assert!(
+            new.stdout
+                .starts_with(format!("acct={expected}\n").as_bytes())
+        );
+    }
+
+    host.send(&user_message("keep going"));
+    host.read_until_type("result");
+    let (lines, status) = host.finish();
+    assert!(status.success());
+    assert_eq!(count_type(&lines, "result"), 2);
+    assert_eq!(result_text(&lines), "ok from acctB");
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    assert_eq!(
+        sessions.get(SESSION).expect("binding").account.as_str(),
+        "acctB"
+    );
+}
+
+#[test]
+fn a_preferred_account_that_hits_a_limit_is_tried_only_once() {
+    let sandbox = Sandbox::new("prefer-switch");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.prefer("acctB");
+    sandbox.set_behavior("acctB", "limited");
+    sandbox.set_behavior("acctA", "limited");
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    let (lines, _) = host.finish();
+    assert_eq!(count_type(&lines, "result"), 1);
+    let log = sandbox.decision_log();
+    assert!(log.contains("switch from=acctB to=acctA"), "{log}");
+    assert_eq!(log.matches(" switch from=").count(), 1, "{log}");
+    assert_eq!(log.matches("no-account-left").count(), 1, "{log}");
+}

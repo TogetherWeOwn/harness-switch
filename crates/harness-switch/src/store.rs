@@ -18,6 +18,12 @@ pub(crate) enum WeekSource<'a> {
     Check(OpenWeek, &'a Usage),
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Preference {
+    pub account: AccountId,
+    pub expires_at: Option<i64>,
+}
+
 /// Per-account usage files plus the decision log for one CLI.
 ///
 /// Each account has its own file, so concurrent wrappers never write the same path for different accounts.
@@ -44,6 +50,30 @@ impl Store {
 
     pub fn file(&self, id: &AccountId) -> PathBuf {
         self.dir.join(format!("{id}.json"))
+    }
+
+    fn preference_file(&self) -> PathBuf {
+        self.dir
+            .with_file_name(format!("{}-preference.json", self.cli))
+    }
+
+    pub(crate) fn preference(&self) -> Option<Preference> {
+        serde_json::from_slice(&fs::read(self.preference_file()).ok()?).ok()
+    }
+
+    pub(crate) fn prefer(&self, preference: &Preference) -> io::Result<()> {
+        let path = self.preference_file();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_json(&path, preference)
+    }
+
+    pub(crate) fn unprefer(&self) -> io::Result<()> {
+        match fs::remove_file(self.preference_file()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
     }
 
     /// A missing or corrupt file reads as empty usage.
@@ -117,7 +147,7 @@ impl Store {
             }
             WeekSource::Turn(_, update) if !usage.keeps_block(now) => {
                 let signed_out = usage.signed_out_at.is_some();
-                self.save(id, &usage::apply(usage, update, now))?;
+                write_json(&self.file(id), &usage::apply(usage, update, now))?;
                 if signed_out {
                     self.log(now, &format!("signed-in account={id}"));
                 }
@@ -129,7 +159,7 @@ impl Store {
                 current && week.is_some_and(|week| usage.recover_week(week, started, now))
             }
         };
-        self.save(id, &usage)?;
+        write_json(&self.file(id), &usage)?;
         drop(lock);
         if recovered {
             self.log(now, &format!("weekly-reset account={id}"));
@@ -298,7 +328,7 @@ impl Store {
     fn change(&self, id: &AccountId, edit: impl FnOnce(Usage) -> Usage) -> io::Result<()> {
         let lock = self.lock_file(id)?;
         lock.lock()?;
-        self.save(id, &edit(self.load(id)))
+        write_json(&self.file(id), &edit(self.load(id)))
     }
 
     fn lock_file(&self, id: &AccountId) -> io::Result<fs::File> {
@@ -308,16 +338,6 @@ impl Store {
             .truncate(false)
             .write(true)
             .open(self.dir.join(format!(".{id}.lock")))
-    }
-
-    fn save(&self, id: &AccountId, usage: &Usage) -> io::Result<()> {
-        let target = self.file(id);
-        let temp = self.dir.join(format!(".{id}.{}.tmp", std::process::id()));
-        let bytes = serde_json::to_vec(usage).map_err(io::Error::other)?;
-        fs::write(&temp, bytes)?;
-        fs::rename(&temp, &target).inspect_err(|_| {
-            let _ = fs::remove_file(&temp);
-        })
     }
 
     /// Decisions only: never stream content.
@@ -336,6 +356,15 @@ impl Store {
             );
         }
     }
+}
+
+fn write_json(target: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    let temp = target.with_extension(format!("{}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    fs::write(&temp, bytes)?;
+    fs::rename(&temp, target).inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
 }
 
 #[cfg(test)]

@@ -717,3 +717,43 @@ fn starts_at_the_same_moment_spread_at_the_storm_threshold() {
         assert_eq!([picks("acctA"), picks("acctB")], expected, "{log}");
     }
 }
+
+#[test]
+fn preference_moves_only_a_cold_resume_and_expiry_restores_the_configured_pick() {
+    let sandbox = Sandbox::new("prefer-resume");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let config = std::fs::read_to_string(&sandbox.config).expect("config");
+    sandbox.write_raw_config(&format!(
+        "{config}strategy = 'fill-first'\nsticky_seconds = 60\n"
+    ));
+    let resume = || account_for(&sandbox, &["--resume", S1]);
+    assert_eq!(resume(), "acctA");
+    sandbox.prefer("acctB");
+    assert_eq!(resume(), "acctA");
+    let now = harness_switch::clock::now();
+    harness_switch::sessions::Sessions::new(&sandbox.state, "claude")
+        .bind(
+            S1,
+            &harness_switch::usage::AccountId::new("acctA"),
+            now - 60,
+        )
+        .expect("cold");
+    assert_eq!(resume(), "acctB");
+    std::fs::write(
+        sandbox.state.join("claude-preference.json"),
+        serde_json::json!({"account":"acctB","expires_at":now}).to_string(),
+    )
+    .expect("expire");
+    let output = sandbox
+        .wrapper(&[])
+        .args(["status", "claude", "--json"])
+        .output()
+        .expect("status");
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    let report = &doc["clis"][0];
+    assert_eq!(report["preference"]["skipped_reason"], "expired");
+    assert_eq!(report["preference"]["effective"], false);
+    assert_eq!(report["next"]["account"], "acctA");
+    assert_eq!(account_for(&sandbox, &[]), "acctA");
+    assert_eq!(resume(), "acctB");
+}
