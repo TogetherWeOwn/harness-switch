@@ -316,6 +316,25 @@ fn of_the_starts_at_one_moment_one_tests_an_unpaid_account_and_moves_once() {
     assert!(until > harness_switch::clock::now() + 7_100, "{until}");
 }
 
+/// Claude Code 2.1.356 reports a 429 without usage headers like this, with no window and no reset time.
+#[test]
+fn a_temporary_429_in_the_test_of_an_unpaid_account_leaves_its_mark_and_wait() {
+    let sandbox = after_the_wait("billing-429");
+    let busy = [
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","isUsingOverage":false}}"#,
+        r#"{"type":"result","is_error":true,"api_error_status":429,"result":"busy"}"#,
+    ];
+    sandbox.set_script("acctA", &busy.map(str::to_owned));
+    assert_eq!(result_text(&ask(open(&sandbox))), "busy");
+    assert_eq!(result_text(&ask(open(&sandbox))), "ok from acctB");
+
+    end_wait(&sandbox);
+    sandbox.set_script("acctA", &unpaid(PLAN_ENDED));
+    assert_eq!(result_text(&ask(open(&sandbox))), "ok from acctB");
+    let unpaid = sandbox.usage_of("acctA").unpaid.expect("still unpaid");
+    assert_eq!(unpaid.wait, 7_200);
+}
+
 /// Claude Code can answer from what another account cached, so an answer proves neither a sign-in nor a payment.
 #[test]
 fn a_usage_answer_brings_back_neither_a_signed_out_nor_an_unpaid_account() {

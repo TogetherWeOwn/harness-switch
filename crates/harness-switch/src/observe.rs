@@ -47,6 +47,10 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
         }
         _ => return None,
     };
+    // A guessed end would pass for a reported one and end the unpaid state.
+    if current.unpaid.is_some() && reported.is_none() && !update.shows_paid() {
+        return Some(update);
+    }
     let mut windows = current.windows.clone();
     windows.extend(update.windows.clone());
     update.blocked_until = Some(usage::block_end(&windows, reported, now));
@@ -363,5 +367,49 @@ mod tests {
             NOW,
         );
         assert_eq!(update.and_then(|u| u.blocked_until), Some(NOW + 3600));
+    }
+
+    #[test]
+    fn only_a_reported_window_or_reset_ends_the_unpaid_state() {
+        let limit = |resets_at| Signal::LimitReached {
+            resets_at,
+            session: None,
+            request_id: None,
+        };
+        let full = |used| UsageUpdate {
+            windows: [("five_hour".to_owned(), window(used, NOW + 700))].into(),
+            blocked_until: None,
+        };
+        let test_ends = NOW + usage::TEST_SECONDS;
+        for (signal, unpaid_after, blocked_until) in [
+            (
+                Signal::Rejected(UsageUpdate::default()),
+                true,
+                Some(test_ends),
+            ),
+            (limit(None), true, Some(test_ends)),
+            (limit(Some(NOW + 50)), false, Some(NOW + 50)),
+            // Both windows are full, so the later reset counts.
+            (Signal::Rejected(full(1.0)), false, Some(NOW + 9_000)),
+            (Signal::Usage(full(0.5)), false, None),
+        ] {
+            let tested = Usage {
+                blocked_until: Some(test_ends),
+                unpaid: Some(usage::Unpaid {
+                    wait: 7_200,
+                    until: NOW - 1,
+                }),
+                ..usage_with(&[("seven_day", window(1.0, NOW + 9_000))])
+            };
+            let what = format!("{signal:?}");
+            let update = update_for(signal, &tested, NOW).expect("an update");
+            let after = usage::apply(tested.clone(), update, NOW);
+            let expected = tested.unpaid.filter(|_| unpaid_after);
+            assert_eq!(
+                (after.unpaid, after.blocked_until),
+                (expected, blocked_until),
+                "{what}"
+            );
+        }
     }
 }
