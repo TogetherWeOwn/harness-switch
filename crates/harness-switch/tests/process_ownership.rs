@@ -95,6 +95,23 @@ impl Scratch {
         fs::write(self.fake.join(format!("{account}.behavior")), behavior).expect("behavior");
     }
 
+    /// Makes `check-week` launch its check CLI for `account`.
+    fn seed_weekly_block(&self, account: &str) {
+        let now = harness_switch::clock::now();
+        let future = now + 86_400;
+        let store = harness_switch::store::Store::new(&self.state, "claude");
+        let file = store.file(&harness_switch::usage::AccountId::new(account));
+        fs::create_dir_all(file.parent().expect("state dir")).expect("create state dir");
+        fs::write(
+            file,
+            format!(
+                r#"{{"windows":{{"seven_day":{{"used":1.0,"resets_at":{future}}}}},"blocked_until":{future},"updated_at":{}}}"#,
+                now - 60
+            ),
+        )
+        .expect("seed weekly block");
+    }
+
     fn wrapper_cmd(&self, prefix: &[&str]) -> Command {
         let mut cmd = if let Some((program, rest)) = prefix.split_first() {
             let mut c = Command::new(program);
@@ -340,20 +357,7 @@ fn sigkill_to_check_week_leaves_no_orphaned_cli() {
         &format!("echo $$ > \"{}\"; exec sleep 60", pid_file.display()),
     );
     scratch.write_config_with_binary("claude", &hold, &["acctA"]);
-    // Seed a weekly block so `check-week` launches the check CLI for acctA.
-    let now = harness_switch::clock::now();
-    let future = now + 86_400;
-    let store = harness_switch::store::Store::new(&scratch.state, "claude");
-    let file = store.file(&harness_switch::usage::AccountId::new("acctA"));
-    fs::create_dir_all(file.parent().expect("state dir")).expect("create state dir");
-    fs::write(
-        file,
-        format!(
-            r#"{{"windows":{{"seven_day":{{"used":1.0,"resets_at":{future}}}}},"blocked_until":{future},"updated_at":{}}}"#,
-            now - 60
-        ),
-    )
-    .expect("seed weekly block");
+    scratch.seed_weekly_block("acctA");
 
     for round in 0..5 {
         let _ = fs::remove_file(&pid_file);
@@ -863,5 +867,194 @@ fn switched_sigterm_during_replacement_reaches_new_cli() {
             wait_gone(cli_b_pid, Duration::from_secs(2)),
             "round {round}: replacement CLI {cli_b_pid} survived SIGTERM"
         );
+    }
+}
+
+/// A CLI gets the default `SIGPIPE`, whatever the wrapper or its caller does with it. A shell script
+/// that starts with it ignored cannot reset it, so `yes | head -1` reports a broken pipe.
+#[test]
+fn every_start_gives_the_cli_the_default_sigpipe() {
+    const STREAM: &[&str] = &[
+        "claude",
+        "-p",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+    ];
+    let starts: &[(&str, &[&str], i32)] = &[
+        ("account add", &["account", "add", "claude", "work"], 7),
+        ("waiting passthrough", &["claude", "-p", "hi"], 7),
+        ("switched", STREAM, 7),
+        ("check-week", &["check-week", "claude"], 0),
+    ];
+    for (label, args, exit) in starts {
+        for caller in ["--default-signal=PIPE", "--ignore-signal=PIPE"] {
+            let scratch = Scratch::new("sigpipe");
+            let seen = scratch.root.join("seen");
+            let cli = scratch.write_stub_cli(
+                "stub-sigpipe.sh",
+                &format!(
+                    "{{ yes | head -1 >/dev/null; echo done; }} >\"{}\" 2>&1\nexit 7",
+                    seen.display()
+                ),
+            );
+            scratch.write_config_with_binary("claude", &cli, &["acctA", "acctB"]);
+            scratch.seed_weekly_block("acctA");
+            let mut cmd = scratch.wrapper_cmd(&["/usr/bin/env", caller]);
+            cmd.args(*args).stdin(Stdio::null());
+            if *label == "waiting passthrough" {
+                let settings = scratch.root.join("settings.json");
+                fs::write(&settings, r#"{"fastMode":true}"#).expect("write settings");
+                cmd.arg("--settings").arg(settings);
+            }
+            let output = cmd.output().expect("run wrapper");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(*exit),
+                "{label} {caller}: {stderr}"
+            );
+            assert_eq!(
+                fs::read_to_string(&seen).expect("the CLI should run"),
+                "done\n",
+                "{label} {caller}"
+            );
+        }
+    }
+}
+
+/// Folders for a `PATH` lookup, each with a `codex` that says where it ran: `good` exits 42 and
+/// `cwd`, the wrapper's current folder, exits 43.
+fn path_scratch(name: &str) -> Scratch {
+    let scratch = Scratch::new(name);
+    for (dir, exit) in [("good", 42), ("cwd", 43)] {
+        fs::create_dir_all(scratch.root.join(dir)).expect("create PATH folder");
+        scratch.write_stub_cli(&format!("{dir}/codex"), &format!("echo {dir}; exit {exit}"));
+    }
+    scratch
+}
+
+fn add_codex(scratch: &Scratch, prefix: &[&str], path: Option<&str>) -> (Option<i32>, String) {
+    let mut cmd = scratch.wrapper_cmd(prefix);
+    match path {
+        Some(path) => cmd.env("PATH", path),
+        None => cmd.env_remove("PATH"),
+    };
+    let output = cmd
+        .args(["account", "add", "codex", "work"])
+        .current_dir(scratch.root.join("cwd"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run account add");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.code(), text)
+}
+
+#[test]
+fn path_lookup_tells_unset_empty_and_partly_empty_apart() {
+    let scratch = path_scratch("path-empty");
+    let none = scratch.root.join("none").display().to_string();
+    for path in [
+        String::new(),
+        format!(":{none}"),
+        format!("{none}::{none}"),
+        format!("{none}:"),
+    ] {
+        let (code, text) = add_codex(&scratch, &[], Some(&path));
+        assert_eq!(
+            code,
+            Some(43),
+            "PATH={path:?} is the current folder: {text}"
+        );
+    }
+
+    // A name that no system folder holds, so that no installed CLI can start.
+    scratch.write_stub_cli("cwd/hs-fixture-cli", "exit 43");
+    fs::write(&scratch.config, "[codex]\nbinary = \"hs-fixture-cli\"\n").expect("write config");
+    let (code, text) = add_codex(&scratch, &[], None);
+    assert_eq!(
+        code,
+        Some(1),
+        "an unset PATH is not the current folder: {text}"
+    );
+    assert!(text.contains("No such file or directory"), "{text}");
+}
+
+#[test]
+fn path_lookup_goes_past_an_oversized_entry_without_trying_the_current_folder() {
+    let scratch = path_scratch("path-oversized");
+    let good = scratch.root.join("good").display().to_string();
+    let none = scratch.root.join("none").display().to_string();
+    let long_path = format!("/{}", "x/".repeat(2100));
+    // One byte more than the system takes once `/codex` and the closing NUL are added.
+    let just_too_long = format!("/{}yyy", "x/".repeat(2043));
+    assert_eq!(just_too_long.len() + "/codex\0".len(), 4096 + 1);
+    let long_name = format!("/{}", "z".repeat(256));
+    for long in [&long_path, &just_too_long, &long_name] {
+        let (code, text) = add_codex(&scratch, &[], Some(&format!("{long}:{good}")));
+        assert_eq!(code, Some(42), "{} byte entry: {text}", long.len());
+
+        let (code, text) = add_codex(&scratch, &[], Some(&format!("{long}:{none}")));
+        assert_eq!(code, Some(1), "{} byte entry: {text}", long.len());
+        assert!(text.contains("No such file or directory"), "{text}");
+    }
+}
+
+/// A dead network mount in `PATH` does not hide a CLI in a later folder. Alone, its error is the one reported.
+#[test]
+fn path_lookup_goes_past_a_file_system_that_does_not_answer() {
+    let strace_ok = Command::new(STRACE)
+        .args(["-qq", "-o", "/dev/null", "true"])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !strace_ok {
+        return;
+    }
+    let scratch = path_scratch("path-errno");
+    let good = scratch.root.join("good").display().to_string();
+    let net = scratch.root.join("net");
+    fs::create_dir(&net).expect("create net");
+    let net_cli = net.join("codex").display().to_string();
+    let net = net.display().to_string();
+    let trace = scratch.root.join("errno.trace").display().to_string();
+    // EIO shows that an error outside the list still ends the lookup.
+    for (errno, os_error, skipped) in [
+        ("ESTALE", 116, true),
+        ("ENODEV", 19, true),
+        ("ETIMEDOUT", 110, true),
+        ("EIO", 5, false),
+    ] {
+        let inject = format!("inject=execve:error={errno}");
+        let strace = [
+            STRACE,
+            "-f",
+            "-qq",
+            "-o",
+            &trace,
+            "-P",
+            &net_cli,
+            "-e",
+            "trace=execve",
+            "-e",
+            &inject,
+        ];
+        for (path, starts) in [(format!("{net}:{good}"), skipped), (net.clone(), false)] {
+            let (code, text) = add_codex(&scratch, &strace, Some(&path));
+            let log = fs::read_to_string(&trace).expect("read trace");
+            assert!(log.contains("INJECTED"), "{errno}: {log}");
+            if starts {
+                assert_eq!(code, Some(42), "{errno}: {text}");
+            } else {
+                assert_eq!(code, Some(1), "{errno}: {text}");
+                assert!(
+                    text.contains(&format!("os error {os_error}")),
+                    "{errno}: {text}"
+                );
+            }
+        }
     }
 }

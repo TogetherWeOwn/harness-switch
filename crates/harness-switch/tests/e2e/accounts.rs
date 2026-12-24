@@ -839,18 +839,18 @@ fn account_add_reports_enoexec_without_shell_fallback_and_preserves_path_and_obs
         "ENOEXEC first entry must report Exec format error: {stderr}"
     );
 
-    // 3. Explicitly empty PATH="" yields ENOENT and does not search cwd.
+    // 3. An empty PATH is one empty entry, the current folder.
     let out = run_clean(
         &path_sb.home.join("p3"),
         std::ffi::OsStr::new(""),
         Some(&d2),
         &["account", "add", "codex", "work"],
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "empty PATH must fail: {stderr}");
-    assert!(
-        stderr.contains("No such file or directory"),
-        "empty PATH must report ENOENT: {stderr}"
+    assert_eq!(
+        out.status.code(),
+        Some(42),
+        "empty PATH should resolve in cwd: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 
     // 4. Empty segment in non-empty PATH (":/nonexistent") searches cwd.
