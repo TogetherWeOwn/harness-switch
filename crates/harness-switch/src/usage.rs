@@ -633,6 +633,20 @@ mod tests {
     }
 
     #[test]
+    fn the_state_file_of_an_account_without_marks_names_none() {
+        let json = serde_json::to_string(&Usage::default()).expect("serialize");
+        assert_eq!(
+            json,
+            r#"{"windows":{},"blocked_until":null,"updated_at":0}"#
+        );
+        let older = r#"{"windows":{},"blocked_until":null,"unpaid":null,"updated_at":0}"#;
+        assert_eq!(
+            serde_json::from_str::<Usage>(older).expect("parse"),
+            Usage::default()
+        );
+    }
+
+    #[test]
     fn state_file_format_round_trips_and_tolerates_missing_fields() {
         let usage = usage_with(&[("five_hour", window(0.4, 1_796_706_000))], Some(7));
         let json = serde_json::to_string(&usage).expect("serialize");
