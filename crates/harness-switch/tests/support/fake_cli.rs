@@ -121,16 +121,22 @@ fn end_with(dir: &Path) {
     if gone() {
         std::process::exit(1);
     }
+    // `hold` keeps it off the main thread, so no other thread may take it either. The thread gets that from here,
+    // because on a busy machine it can still be about to start when `hold` has been answered.
+    #[cfg(unix)]
+    let before = {
+        use nix::sys::signal::{SigSet, SigmaskHow, Signal};
+        SigSet::from(Signal::SIGTSTP).thread_swap_mask(SigmaskHow::SIG_BLOCK)
+    };
     std::thread::spawn(move || {
-        // `hold` keeps it off the main thread, so no other thread may take it either.
-        #[cfg(unix)]
-        let _ = nix::sys::signal::SigSet::from(nix::sys::signal::Signal::SIGTSTP).thread_block();
         let _held = held;
         while !gone() {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         std::process::exit(1);
     });
+    #[cfg(unix)]
+    let _ = before.and_then(|mask| mask.thread_set_mask());
 }
 
 /// Writes the line, or several, at once. So what stands behind a quota error is there when the wrapper reads the error.
