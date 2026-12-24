@@ -113,9 +113,9 @@ impl Signal {
 /// Whether a stdin line must be replayed to a new child after a switch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Replay {
-    /// Setup the new child needs too, in the order the host sent it. A request the CLI accepts takes the place of the
-    /// earlier ones in its `slot`; one it refuses is dropped. The new child's answer is shown to the host only when it
-    /// has none yet.
+    /// Setup the new child needs too, in the order the host sent it. Of the requests the CLI accepts in one `slot`, only
+    /// the last one sent counts; one it refuses is dropped. The new child's answer is shown to the host only when it has
+    /// none yet.
     Keep {
         slot: String,
         /// It adds to the earlier ones in its slot instead, so the new child needs them all.
