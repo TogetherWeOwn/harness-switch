@@ -895,8 +895,9 @@ fn a_signal_right_before_the_cli_runs_is_not_lost() {
                 chat.sandbox.set_behavior("acctB", "busy");
                 let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
                 let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
+                let started = Instant::now();
                 while !handles(wrapper, Signal::SIGUSR2) {
-                    std::hint::spin_loop();
+                    assert!(started.elapsed() < Duration::from_secs(20), "no handler");
                 }
                 let send = if whom == "group" { killpg } else { kill };
                 send(wrapper, signal).expect("signal");
