@@ -217,6 +217,13 @@ pub fn run(argv: &[OsString]) -> i32 {
     {
         return crate::proc::become_cli(line, cli);
     }
+    #[cfg(target_os = "linux")]
+    if let [_, first, parent, check @ ..] = argv
+        && first == crate::proc::BECOME_CHECK
+        && let Some(parent) = parent.to_str().and_then(|parent| parent.parse().ok())
+    {
+        return crate::proc::become_check(parent, check);
+    }
     match cli::parse(argv) {
         Ok(command) => dispatch(command).unwrap_or_else(|code| code),
         Err(message) => fail(message, 2),

@@ -139,6 +139,21 @@ pub const BECOME: &str = "__become";
 #[cfg(unix)]
 pub use imp::become_cli;
 
+/// The start of `check` through `become_check`, so that it ends when this process does, even by SIGKILL. The thread that
+/// starts it has to wait for it, because the check ends with that thread. Its stdio and folder are the caller's to set.
+/// Only Linux can do that, so elsewhere this is `check` itself.
+pub fn ends_with_us(check: Command) -> Command {
+    #[cfg(target_os = "linux")]
+    let check = imp::ends_with_us(&check);
+    check
+}
+
+/// The first argument of a start that is to become a check. Only `ends_with_us` starts one.
+#[cfg(target_os = "linux")]
+pub const BECOME_CHECK: &str = "__become-check";
+#[cfg(target_os = "linux")]
+pub use imp::become_check;
+
 /// Waits for a child that shares our terminal and returns its exit code. Ctrl-C already reaches the whole
 /// foreground group, so it only keeps this process alive; a termination signal is passed on.
 pub fn wait_in_foreground(child: &mut Child) -> i32 {
@@ -152,7 +167,7 @@ mod imp {
     use std::io::{self, Write};
     use std::os::fd::{AsFd, AsRawFd, RawFd};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -165,6 +180,8 @@ mod imp {
     use nix::unistd::{Pid, close};
 
     use super::BECOME;
+    #[cfg(target_os = "linux")]
+    use super::BECOME_CHECK;
 
     const GRACE: Duration = Duration::from_secs(3);
     const POLL: Duration = Duration::from_millis(20);
@@ -301,6 +318,23 @@ mod imp {
     /// killed: SIGKILL leaves this process no time to act itself.
     const WATCH: &str = r#"read -r pid && ! read -r ended && kill -9 "$pid""#;
 
+    /// The start of `cli` through this program at `exe`, which `run` tells with `mode` and `with` what to do first.
+    fn through(exe: &Path, mode: &str, with: &str, cli: &Command) -> Command {
+        let mut command = Command::new(exe);
+        command
+            .arg0(env!("CARGO_PKG_NAME"))
+            .args([mode, with])
+            .arg(cli.get_program())
+            .args(cli.get_args());
+        for (name, value) in cli.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        command
+    }
+
     pub struct StandIn {
         watcher: Child,
         line: ChildStdin,
@@ -325,20 +359,8 @@ mod imp {
         /// The start of `cli` through `become_cli`, so the watcher knows its pid before it runs. The caller sets its stdio.
         pub fn command(&self, cli: Command) -> io::Result<Command> {
             fcntl(&self.line, FcntlArg::F_SETFD(FdFlag::empty()))?;
-            let mut command = Command::new(std::env::current_exe()?);
-            command
-                .arg0(env!("CARGO_PKG_NAME"))
-                .arg(BECOME)
-                .arg(self.line.as_raw_fd().to_string())
-                .arg(cli.get_program())
-                .args(cli.get_args());
-            for (name, value) in cli.get_envs() {
-                match value {
-                    Some(value) => command.env(name, value),
-                    None => command.env_remove(name),
-                };
-            }
-            Ok(command)
+            let line = self.line.as_raw_fd().to_string();
+            Ok(through(&std::env::current_exe()?, BECOME, &line, &cli))
         }
 
         /// The CLI has ended, so there is nothing left to kill. Comes before the CLI is reaped (`wait_unreaped`): until this
@@ -365,7 +387,30 @@ mod imp {
             .open(format!("/dev/fd/{line}"))
             .and_then(|mut line| writeln!(line, "{}", std::process::id()))
             .and_then(|()| Ok(close(line)?));
-        let error = match (told, cli) {
+        exec(told, cli)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn ends_with_us(check: &Command) -> Command {
+        // The program that runs now, also when an update has replaced its file.
+        let exe = Path::new("/proc/self/exe");
+        through(exe, BECOME_CHECK, &std::process::id().to_string(), check)
+    }
+
+    /// Has the system kill this process once the wrapper `parent` is gone, then becomes the check.
+    #[cfg(target_os = "linux")]
+    pub fn become_check(parent: u32, check: &[OsString]) -> i32 {
+        let bound = nix::sys::prctl::set_pdeathsig(Signal::SIGKILL);
+        // The signal does not come for a parent that was gone before.
+        if std::os::unix::process::parent_id() != parent {
+            return 1;
+        }
+        exec(bound.map_err(io::Error::from), check)
+    }
+
+    /// Becomes the CLI if this process is `ready`. Returns the exit code of a start that failed.
+    fn exec(ready: io::Result<()>, cli: &[OsString]) -> i32 {
+        let error = match (ready, cli) {
             (Ok(()), [program, args @ ..]) => Command::new(program).args(args).exec(),
             (Ok(()), []) => io::ErrorKind::InvalidInput.into(),
             (Err(error), _) => error,
