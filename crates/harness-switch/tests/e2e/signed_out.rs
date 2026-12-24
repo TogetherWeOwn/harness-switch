@@ -606,3 +606,39 @@ fn a_check_from_before_the_login_finished_does_not_take_the_account_out() {
     assert!(status.wait().expect("status").success());
     assert_eq!(new_session(&sandbox, &["claude", "-p", "hi"]), NEW);
 }
+
+/// The next start then asks again, as if the check had never begun.
+#[cfg(target_os = "linux")]
+#[test]
+fn ending_the_wrapper_during_a_check_before_the_start_ends_the_check() {
+    use crate::sandbox::Host;
+    for (cli, args) in [
+        ("claude", &["claude", "-p", "hi"][..]),
+        ("codex", &["codex", "exec", "hi"]),
+    ] {
+        for end in [Host::kill_wrapper, |host: &mut Host| {
+            host.terminate_wrapper()
+        }] {
+            let sandbox = sandbox(cli);
+            let home = sandbox.data.join("accounts").join(cli).join(NEW);
+            fs::create_dir_all(home).expect("account folder");
+            let hold = sandbox.fake_dir.join(format!("{NEW}.hold"));
+            fs::write(&hold, "").expect("hold the check");
+            let mut command = sandbox.wrapper(&[]);
+            command.args(args);
+            let mut host = Host::start(command);
+            wait_until("check", || {
+                !sandbox.fake_note(&format!("{NEW}.held")).is_empty()
+            });
+
+            end(&mut host);
+            let stopped = sandbox.stops_working(NEW);
+            fs::remove_file(&hold).expect("release the check");
+            assert!(stopped, "{cli}: the check goes on alone");
+            assert_eq!(sandbox.fake_note(&format!("{NEW}.answered")), "", "{cli}");
+
+            assert_eq!(new_session(&sandbox, args), NEW, "{cli}");
+            assert_eq!(checks(&sandbox, NEW), 2, "{cli}");
+        }
+    }
+}
