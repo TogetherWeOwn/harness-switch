@@ -78,6 +78,8 @@ pub enum Signal {
         /// Whether the question is over then. In ACP the host still has to answer it.
         over: bool,
     },
+    /// A turn began, which need not take a prompt from the host.
+    TurnStart,
     /// A turn finished: the session is active, so its account binding stays fresh.
     TurnEnd,
 }
