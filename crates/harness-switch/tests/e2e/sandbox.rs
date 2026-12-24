@@ -387,11 +387,13 @@ pub struct Host {
 
 impl Host {
     pub fn start(mut command: Command) -> Self {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start wrapper");
+        let mut child = Running(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("start wrapper"),
+        );
         let stdout = child.stdout.take().expect("stdout");
         let (tx, lines) = mpsc::channel();
         thread::spawn(move || {
@@ -403,7 +405,7 @@ impl Host {
         });
         let stdin = child.stdin.take();
         Self {
-            child: Running(child),
+            child,
             stdin,
             lines,
             seen: Vec::new(),
@@ -599,50 +601,50 @@ fn a_cli_that_is_about_to_end_cannot_put_the_folder_back() {
     assert!(!root.exists(), "{} is left", root.display());
 }
 
-/// Each start is as early as a panic can follow it, or a little later. The wrapper must end before its folder goes.
 #[test]
-fn a_test_that_panics_right_after_a_start_leaves_no_wrapper_and_no_folder_behind() {
-    let neighbour = Sandbox::new("panic-started");
-    fs::write(neighbour.root.join("kept"), "kept").expect("a file of another test");
-    let starts: [&[&str]; 4] = [
-        &["claude", "-p", "hi"],
-        &["claude", "-p", "hi", "--output-format", "stream-json"],
-        &["account", "add", "claude", "acctB"],
-        &["check-week", "claude"],
-    ];
-    let (mut roots, mut wrappers) = (Vec::new(), Vec::new());
-    for args in starts {
-        for delay in [0, 1, 2, 5, 10, 20, 50] {
-            let test = std::panic::AssertUnwindSafe(|| {
-                let sandbox = Sandbox::new("panic-started");
-                roots.push(sandbox.root.clone());
-                sandbox.write_config(&["acctA"]);
-                let mut command = sandbox.wrapper(&[]);
-                command.args(args).stdin(Stdio::piped());
-                command.stdout(Stdio::piped()).stderr(Stdio::piped());
-                let wrapper = Running(command.spawn().expect("run wrapper"));
-                wrappers.push(wrapper.id());
-                thread::sleep(Duration::from_millis(delay));
-                std::panic::resume_unwind(Box::new("the test failed"));
-            });
-            let panic = std::panic::catch_unwind(test).expect_err("a panic");
-            assert_eq!(panic.downcast_ref(), Some(&"the test failed"), "{args:?}");
-        }
+fn a_host_refused_its_reader_thread_leaves_no_wrapper_and_no_folder_behind() {
+    const NAME: &str =
+        "sandbox::a_host_refused_its_reader_thread_leaves_no_wrapper_and_no_folder_behind";
+    const REFUSED: &str = "HOST_IS_REFUSED_ITS_THREAD";
+    if std::env::var_os(REFUSED).is_none() {
+        // No system has room for this stack. With one test thread, the test itself needs no new one.
+        let test = Command::new(std::env::current_exe().expect("this test"))
+            .args(["--exact", NAME, "--test-threads=1", "--nocapture"])
+            .env(REFUSED, "1")
+            .env("RUST_MIN_STACK", (1_u64 << 47).to_string())
+            .output()
+            .expect("run the test");
+        let said = String::from_utf8_lossy(&test.stdout);
+        let failed = String::from_utf8_lossy(&test.stderr);
+        assert!(
+            test.status.success() && said.contains("1 passed"),
+            "{said}{failed}"
+        );
+        return;
     }
-    // One that nobody waited for is listed even after it ended.
+    let neighbour = Sandbox::new("host-refused");
+    fs::write(neighbour.root.join("kept"), "kept").expect("a file of another test");
+    let mut root = PathBuf::new();
+    let test = std::panic::AssertUnwindSafe(|| {
+        let sandbox = Sandbox::new("host-refused");
+        root.clone_from(&sandbox.root);
+        sandbox.write_config(&["acctA"]);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args());
+        command.env_remove("RUST_MIN_STACK");
+        Host::start(command);
+    });
+    let panic = std::panic::catch_unwind(test).expect_err("no thread");
+    let why = panic.downcast_ref::<String>().expect("a message");
+    assert!(why.contains("failed to spawn thread"), "{why}");
+    // `ps` also lists a wrapper that ended without being waited for.
     #[cfg(unix)]
     {
         let mut left = processes();
-        left.retain(|process| {
-            process.parent == std::process::id()
-                && wrappers.contains(&process.pid.as_raw().unsigned_abs())
-        });
+        left.retain(|process| process.parent == std::process::id() && process.program != "ps");
         assert!(left.is_empty(), "{} wrappers are left", left.len());
     }
-    // Long enough for a wrapper that was left running to put its folder back.
-    thread::sleep(Duration::from_millis(500));
-    roots.retain(|root| root.exists());
-    assert!(roots.is_empty(), "left: {roots:?}");
+    assert!(!root.exists(), "{} is left", root.display());
     let kept = fs::read_to_string(neighbour.root.join("kept"));
     assert_eq!(kept.expect("the other test's file"), "kept");
 }
