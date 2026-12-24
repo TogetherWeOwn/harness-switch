@@ -411,7 +411,6 @@ fn classify_acp(line: &[u8]) -> Signal {
         unauthenticated: error.is_some_and(|error| error.contains(UNAUTHENTICATED)),
         ends_turn: result.is_some_and(|result| string_field(result, "stopReason").is_some()),
         left_out: Vec::new(),
-        usage: None,
     }
 }
 
@@ -881,7 +880,6 @@ mod tests {
                 unauthenticated: false,
                 ends_turn: false,
                 left_out: Vec::new(),
-                usage: None,
             }
         );
         let said = RESULT_PROSE.replace(
@@ -1138,7 +1136,6 @@ mod tests {
             unauthenticated: false,
             ends_turn,
             left_out: Vec::new(),
-            usage: None,
         };
         assert_eq!(
             classify(
@@ -1232,6 +1229,7 @@ mod tests {
                 all_out_until: None,
             },
             own: Default::default(),
+            alone: false,
             model: None,
             now: 0,
         };

@@ -2,9 +2,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::config::Account;
 use crate::proc::Output;
 use crate::rewrite::LazyView;
-use crate::usage::{UsageUpdate, Window};
+use crate::usage::{OpenWeek, UsageUpdate, Window};
 use crate::{antigravity, claude, codex};
 
 /// What one stdout line of a supervised CLI means to the switcher.
@@ -12,6 +13,8 @@ use crate::{antigravity, claude, codex};
 pub enum Signal {
     Pass,
     Usage(UsageUpdate),
+    /// An event can report weekly use without proving that the subscription has room.
+    ClaudeWeek(Option<OpenWeek>, UsageUpdate),
     Rejected(UsageUpdate),
     /// Every window the account has now. One recorded earlier that is not among them is gone.
     FullUsage {
@@ -44,7 +47,8 @@ pub enum Signal {
     SignedOut {
         session: Option<String>,
     },
-    /// The CLI cannot sign in, which can be for want of a network.
+    /// The CLI cannot sign in, which need not be the account's fault: it can be for want of a network, or of a key for another
+    /// provider.
     Unauthenticated,
     SessionId(String),
     /// The answer to a host request.
@@ -60,8 +64,6 @@ pub enum Signal {
         ends_turn: bool,
         /// The MCP servers the CLI would not take, though it took the request.
         left_out: Vec<String>,
-        /// The usage of the CLI's account, when the host asked for that.
-        usage: Option<UsageUpdate>,
     },
     /// A question: a request of the CLI's own, which the host answers.
     Asks {
@@ -243,7 +245,7 @@ pub struct Check {
     /// What the CLI reads. It gets no more until it has answered, and an empty text means no stdin.
     pub stdin: &'static str,
     /// Whether its stdout reports usage, for a CLI whose sessions do not. Such a check runs on every account, any other only
-    /// on one that is signed out.
+    /// on one that is signed out or in doubt.
     pub reports_usage: bool,
     /// `None` until the output has the answer.
     pub sign_in: fn(&Output) -> Option<SignIn>,
@@ -262,8 +264,12 @@ pub type IsPrompt = fn(&[u8]) -> bool;
 
 /// How a CLI is pointed at an account home.
 pub enum HomeVia {
-    /// The CLI reads its home from this environment variable.
-    Env(&'static str),
+    /// The CLI reads its home from this environment variable, and its config from the same home. For an added account the
+    /// function turns off what would send the account's sign-in elsewhere, or says why it cannot.
+    Env(
+        &'static str,
+        fn(&mut Command, &Path, &[OsString]) -> Result<(), String>,
+    ),
     /// The CLI has no such variable: this adds the caller's arguments with whatever arguments and environment pick
     /// the home, or says why it cannot.
     Custom(fn(&mut Command, &Path, &[OsString]) -> Result<(), String>),
@@ -324,11 +330,11 @@ impl Adapter {
             .or_else(self.builtin_home)
     }
 
-    /// `binary args` on the account at `home`, with inherited route overrides dropped.
+    /// `binary args` on `account`, with inherited route overrides dropped.
     pub fn command(
         &self,
         binary: &Path,
-        home: &Path,
+        account: &Account,
         args: &[OsString],
     ) -> Result<Command, String> {
         let mut command = Command::new(binary);
@@ -336,10 +342,14 @@ impl Adapter {
             command.env_remove(name);
         }
         match self.home {
-            HomeVia::Env(name) => {
-                command.env(name, home).args(args);
+            HomeVia::Env(name, turn_routes_off) => {
+                command.env(name, &account.home);
+                if account.is_added(self) {
+                    turn_routes_off(&mut command, &account.home, args)?;
+                }
+                command.args(args);
             }
-            HomeVia::Custom(point) => point(&mut command, home, args)?,
+            HomeVia::Custom(point) => point(&mut command, &account.home, args)?,
         }
         Ok(command)
     }

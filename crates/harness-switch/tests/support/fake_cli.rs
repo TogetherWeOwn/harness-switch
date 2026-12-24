@@ -1,4 +1,5 @@
-//! Stand-in for a vendor CLI, driven by the e2e tests. It never reads anything inside its home directory.
+//! Stand-in for a vendor CLI, driven by the e2e tests. It never reads anything inside its home directory, except its config
+//! files as Codex.
 //!
 //! It names itself after the last component of its sign-in folder (`CODEX_HOME`; for Claude Code
 //! `CLAUDE_SECURESTORAGE_CONFIG_DIR`, else `CLAUDE_CONFIG_DIR`, else `~/.claude`) and keeps notes in `$FAKE_DIR`:
@@ -21,15 +22,22 @@
 //! limit once SIGTERM comes. Every behavior refuses a control request or ACP method named
 //! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
-//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`.
+//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`. The file `usage-cache` in
+//! the config folder comes before it: as Claude Code does, the stand-in answers with the usage cached there, whichever
+//! account cached it.
 //! What a CLI prints when it cannot sign in was captured from Claude Code 2.1.356, codex 0.179.0 and agy 1.6.3 with
 //! empty or placeholder sign-ins: `signed-out` has none, `revoked` has one its provider took back, `unauthorized` gets a
-//! 401 that can pass, and `offline` has no network. `auth status`, Codex's `account/read` and `agy usage` say so too.
+//! 401 that can pass, and `offline` has no network. As Codex, `keyless` is signed in, but its session is on another
+//! provider that wants a key. `auth status`, Codex's `account/read` and `agy usage` say so too.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
 //! `exec --json` has named its session and does not end.
+//! `<name>.routes` lists what would send that start to another address or sign it in as someone else, one name per line:
+//! from `config.toml`, the `-p` profile's file, each `-c` and the environment. When `$FAKE_DIR/saved_provider` exists, it
+//! names the provider of every saved session, and `exec resume` with a `-c model_provider` or a profile that picks another
+//! one fails, as in Codex 0.179.
 //! As Antigravity (named `agy`, or given `--app_data_dir`) its home is that flag resolved against `--gemini-dir` or
 //! `~/.gemini`; it answers `usage --json` (`spent` as a full five-hour window, `signed-out` with an error),
 //! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
@@ -135,6 +143,121 @@ fn put_line(name: &str, dir: &Path, line: &str) {
     put(name, dir, format!("{}\n", line.trim_end()).as_bytes());
 }
 
+fn merge(base: &mut toml::Table, over: toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(over)) => merge(base, over),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+/// As Codex 0.179 reads them: a later layer wins, tables of two layers merge, an empty `openai_base_url` is none, and a provider gets the
+/// account's sign-in only with `requires_openai_auth`.
+fn codex_routes(home: &Path, args: &[String]) -> Vec<String> {
+    let file = |name: String| {
+        fs::read_to_string(home.join(name))
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+            .unwrap_or_default()
+    };
+    let mut config = file("config.toml".to_owned());
+    if let Some(profile) = flag_value(args, "-p") {
+        merge(&mut config, file(format!("{profile}.config.toml")));
+    }
+    let mut given = toml::Table::new();
+    for pair in args.windows(2).filter(|pair| pair[0] == "-c") {
+        let Some((key, text)) = pair[1].split_once('=') else {
+            continue;
+        };
+        let value = toml::from_str::<toml::Table>(&format!("value = {text}"))
+            .ok()
+            .and_then(|mut table| table.remove("value"))
+            .unwrap_or_else(|| toml::Value::String(text.to_owned()));
+        // A later `-c` replaces what an earlier one set under its key.
+        let mut table = &mut given;
+        let mut path = key.split('.').peekable();
+        while let Some(part) = path.next() {
+            if path.peek().is_none() {
+                table.insert(part.to_owned(), value);
+                break;
+            }
+            table = table
+                .entry(part)
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .expect("a table on the way to a key");
+        }
+    }
+    merge(&mut config, given);
+    let set = |key: &str, off: &str| {
+        config
+            .get(key)
+            .is_some_and(|value| value.as_str() != Some(off))
+    };
+    let mut routes: Vec<String> = [
+        ("openai_base_url", ""),
+        ("model_provider", "openai"),
+        ("chatgpt_base_url", "unset"),
+        ("experimental_realtime_ws_base_url", "unset"),
+        ("experimental_realtime_webrtc_call_base_url", "unset"),
+    ]
+    .into_iter()
+    .filter(|(key, off)| set(key, off))
+    .map(|(key, _)| key.to_owned())
+    .collect();
+    let providers = config
+        .get("model_providers")
+        .and_then(toml::Value::as_table);
+    routes.extend(
+        providers
+            .into_iter()
+            .flatten()
+            .filter(|(_, provider)| {
+                provider.get("requires_openai_auth") == Some(&toml::Value::Boolean(true))
+            })
+            .map(|(name, _)| name.clone()),
+    );
+    routes.extend(
+        [
+            "CODEX_ACCESS_TOKEN",
+            "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL",
+            "CODEX_AUTHAPI_BASE_URL",
+            "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+            "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+        ]
+        .into_iter()
+        .filter(|name| env::var_os(name).is_some())
+        .map(str::to_owned),
+    );
+    routes
+}
+
+/// Why Codex 0.179 does not resume a session: only a `-c` or a profile counts as a request for a provider.
+fn codex_resume_refusal(home: &Path, dir: &Path, args: &[String]) -> Option<String> {
+    let saved = fs::read_to_string(dir.join("saved_provider")).ok()?;
+    let named = args
+        .windows(2)
+        .any(|pair| pair[0] == "resume" && pair[1] != "--last");
+    let argument = args
+        .windows(2)
+        .filter(|pair| pair[0] == "-c")
+        .filter_map(|pair| pair[1].strip_prefix("model_provider="))
+        .next_back()
+        .map(|value| value.trim_matches('"').to_owned());
+    let profile = || {
+        let file = home.join(format!("{}.config.toml", flag_value(args, "-p")?));
+        let table: toml::Table = toml::from_str(&fs::read_to_string(file).ok()?).ok()?;
+        Some(table.get("model_provider")?.as_str()?.to_owned())
+    };
+    let asked = argument.or_else(profile)?;
+    (named && asked != saved).then(|| {
+        format!("Cannot change this thread's model provider from `{saved}` to `{asked}` on resume.")
+    })
+}
+
 fn codex_app_server(name: &str, dir: &Path) -> i32 {
     let behavior = behavior_of(name, dir);
     let mut input = io::stdin().lock();
@@ -183,7 +306,7 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
             ),
             Some("turn/start") => {
                 let failure = match behavior.as_str() {
-                    "signed-out" => Some((
+                    "signed-out" | "keyless" => Some((
                         CODEX_NO_CREDENTIAL,
                         serde_json::json!({"httpConnectionFailed": {"httpStatusCode": 401}}),
                     )),
@@ -232,6 +355,7 @@ fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
         }
         "revoked" => Some(CODEX_REVOKED),
         "offline" => Some(CODEX_OFFLINE),
+        "keyless" => Some(CODEX_NO_CREDENTIAL),
         _ => None,
     };
     let thread = flag_value(args, "resume").unwrap_or_else(|| CODEX_THREAD.to_owned());
@@ -275,9 +399,95 @@ fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
     0
 }
 
-fn usage_answer(name: &str, dir: &Path, subtype: &str) -> Option<String> {
-    let line = fs::read_to_string(dir.join(format!("{name}.usage"))).ok();
-    line.filter(|_| subtype == "get_usage")
+fn claude_config() -> Option<PathBuf> {
+    env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".claude")))
+}
+
+fn check_week(home: &Path, args: &[String], settings: &str) -> i32 {
+    let dir = home
+        .parent()
+        .and_then(Path::parent)
+        .expect("scratch")
+        .join("fake");
+    let name = home.file_name().expect("account").to_string_lossy();
+    let config = claude_config().expect("private config");
+    let cwd = env::current_dir().expect("private working directory");
+    assert_eq!(
+        config.parent().and_then(|p| p.canonicalize().ok()),
+        cwd.canonicalize().ok()
+    );
+    assert_eq!(
+        env::var_os("HOME").map(PathBuf::from).as_deref(),
+        config.parent()
+    );
+    assert!(env::var_os("FAKE_DIR").is_none());
+    assert!(!config.exists());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(settings).expect("settings")["disableAllHooks"],
+        true
+    );
+    for flag in ["--tools", "--setting-sources"] {
+        assert_eq!(flag_value(args, flag).as_deref(), Some(""));
+    }
+    assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
+    let mut input = io::stdin().lock().lines();
+    let request = input.next().expect("one request").expect("read");
+    append(&dir.join(format!("{name}.checks")), &request);
+    let behavior = behavior_of(&name, &dir);
+    if behavior == "wait" {
+        while !dir.join("release").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let request = serde_json::from_str(&request).expect("request");
+    let Some(answer) = usage_answer(&name, &dir, &request) else {
+        return 1;
+    };
+    let now = harness_switch::clock::rfc3339(harness_switch::clock::now());
+    let answer = answer.replace("AS_OF", &now);
+    if behavior == "truncated" {
+        io::stdout()
+            .write_all(answer.as_bytes())
+            .expect("partial reply");
+        return 0;
+    }
+    if behavior == "invalidate" {
+        drop(input);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(io::stdin().lock().lines().next().is_none());
+        });
+        emit(r#"{"type":"system","subtype":"ui_invalidate"}"#);
+        if rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_ok()
+        {
+            return 0;
+        }
+        emit(&answer);
+        assert!(rx.recv().expect("closed stdin"));
+        return 0;
+    }
+    emit(&answer);
+    if behavior != "no-reply" {
+        assert!(input.next().is_none());
+    }
+    i32::from(behavior == "exit1")
+}
+
+fn usage_answer(name: &str, dir: &Path, request: &serde_json::Value) -> Option<String> {
+    if request["request"]["subtype"] != "get_usage" {
+        return None;
+    }
+    let cached = claude_config().map(|config| config.join("usage-cache"));
+    let line = cached
+        .and_then(|cache| fs::read_to_string(cache).ok())
+        .or_else(|| fs::read_to_string(dir.join(format!("{name}.usage"))).ok())?;
+    let id = format!(r#""request_id":{}"#, request["request_id"]);
+    Some(line.replace(r#""request_id":"u1""#, &id))
 }
 
 fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
@@ -331,7 +541,7 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 }
                 _ => {}
             }
-            let answer = usage_answer(name, dir, subtype).unwrap_or_else(|| {
+            let answer = usage_answer(name, dir, &value).unwrap_or_else(|| {
                 serde_json::json!({"type": "control_response", "response": response}).to_string()
             });
             for _ in 0..copies {
@@ -339,11 +549,7 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
             }
         } else if line.contains(r#""type":"user""#) {
             copies = 1;
-            if let Some(config) = env::var_os("CLAUDE_CONFIG_DIR")
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| env::home_dir().map(|home| home.join(".claude")))
-            {
+            if let Some(config) = claude_config() {
                 let projects = config.join("projects");
                 let _ = fs::create_dir_all(&projects);
                 append(&projects.join(format!("{session}.jsonl")), &line);
@@ -374,9 +580,8 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     let next = serde_json::from_str::<serde_json::Value>(&next).unwrap_or_default();
                     let receipt = serde_json::json!({"type": "control_response", "response": {
                         "subtype": "success", "request_id": next["request_id"], "response": {}}});
-                    let subtype = next["request"]["subtype"].as_str().unwrap_or_default();
                     let receipt =
-                        usage_answer(name, dir, subtype).unwrap_or_else(|| receipt.to_string());
+                        usage_answer(name, dir, &next).unwrap_or_else(|| receipt.to_string());
                     let mut lines = vec![REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT];
                     lines.insert(if behavior == "confirming" { 0 } else { 3 }, &receipt);
                     for line in lines {
@@ -470,10 +675,7 @@ fn routed() -> bool {
         "apiKeyHelper",
     ];
     let read = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
-    let config = env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|home| home.join(".claude")))
+    let config = claude_config()
         .and_then(|config| fs::read_to_string(config.join("settings.json")).ok())
         .map(read)
         .unwrap_or_default();
@@ -974,7 +1176,13 @@ fn main() {
     }
     let codex_home = env::var_os("CODEX_HOME");
     let is_codex = codex_home.is_some();
-    let first = args.first().map(String::as_str);
+    let mut command = args.as_slice();
+    while let (true, [flag, _, rest @ ..]) = (is_codex, command)
+        && flag == "-c"
+    {
+        command = rest;
+    }
+    let first = command.first().map(String::as_str);
     if !is_codex && first == Some("--version") {
         if let Some(gate) = env::var_os("FAKE_VERSION_GATE").map(PathBuf::from) {
             let _ = fs::write(gate.with_extension("asked"), "");
@@ -1004,6 +1212,10 @@ fn main() {
             |dir| dir.to_string_lossy().into_owned(),
         );
         let _ = fs::write(dir.join(format!("{name}.config")), config);
+        if is_codex {
+            let routes = codex_routes(&home, &args).join("\n");
+            let _ = fs::write(dir.join(format!("{name}.routes")), routes);
+        }
         #[cfg(unix)]
         if let Some(mode) = settings_file_mode() {
             let _ = fs::write(
@@ -1012,12 +1224,18 @@ fn main() {
             );
         }
     }
+    if args.iter().any(|arg| arg == "--no-session-persistence") && dir.as_os_str().is_empty() {
+        std::process::exit(check_week(&home, &args, &raw[1].to_string_lossy()));
+    }
     let code = if first == Some("auth") && args.get(1).is_some_and(|arg| arg == "status") {
         auth_status(&name, &dir)
     } else if matches!(first, Some("auth" | "login")) {
         login(&dir, &home, &args)
     } else if is_codex && first == Some("app-server") {
         codex_app_server(&name, &dir)
+    } else if let (true, Some(refusal)) = (is_codex, codex_resume_refusal(&home, &dir, &args)) {
+        eprintln!("Error: thread/resume: {refusal}");
+        1
     } else if is_codex && args.iter().any(|arg| arg == "--json") {
         codex_exec_json(&name, &dir, &args)
     } else if args.iter().any(|arg| arg.contains("stream-json")) {

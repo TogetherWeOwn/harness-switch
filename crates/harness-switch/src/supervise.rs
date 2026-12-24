@@ -237,6 +237,7 @@ struct Link {
     cancelled: HashSet<String>,
     /// The host's messages whose turn has yet to end.
     turns: usize,
+    turn_started: Option<i64>,
     interrupts: Vec<Interrupt>,
     replay: ReplayLog,
 }
@@ -329,6 +330,7 @@ impl Link {
             questions: Ids::default(),
             cancelled: HashSet::new(),
             turns: 0,
+            turn_started: None,
             interrupts: Vec::new(),
             replay: ReplayLog::default(),
         }
@@ -385,6 +387,7 @@ impl Link {
             bytes = renamed;
         }
         if replay == Replay::Turn {
+            self.turn_started.get_or_insert_with(clock::now);
             self.turns += 1;
         }
         match replay.cancels() {
@@ -558,6 +561,7 @@ impl Link {
         self.turns = self.turns.saturating_sub(1);
         let mut interrupts = std::mem::take(&mut self.interrupts);
         if self.turns == 0 {
+            self.turn_started = None;
             return;
         }
         for interrupt in &mut interrupts {
@@ -756,7 +760,7 @@ pub fn run(
         start,
     } = first;
     let command = adapter
-        .command(&setup.binary, &first.home, &args)
+        .command(&setup.binary, first, &args)
         .map_err(io::Error::other);
     let spawned = match command.and_then(spawn) {
         Ok(spawned) => spawned,
@@ -890,8 +894,9 @@ impl<'a> Supervisor<'a> {
             if signal == Signal::TurnEnd {
                 link.end_turn();
             }
+            let started = link.turn_started;
             drop(guard);
-            self.record(&signal);
+            self.record(&signal, started);
             let answered = answered.filter(|session| !setting_up && self.opened.contains(session));
             if let Some(session) = answered {
                 self.bind_to(&session);
@@ -899,7 +904,6 @@ impl<'a> Supervisor<'a> {
             // What the host gets now.
             let mut lines = Vec::new();
             let mut switched = None;
-            let before = self.account.clone();
             match self.machine.step(signal.clone(), line) {
                 Step::Forward(shown) => {
                     if !setting_up {
@@ -954,7 +958,7 @@ impl<'a> Supervisor<'a> {
                 let mut replies = switched.withdrawn;
                 replies.append(&mut lines);
                 let mut lost = switched.lost;
-                replies.extend(self.last_answers(&before, Some(reader), &mut lost));
+                replies.extend(self.last_answers(Some(reader), &mut lost));
                 replies.extend(lost.into_iter().map(|lost| lost.answer));
                 lines = replies;
                 // Nothing ran on an account that was still setting up, so what goes on ended with the limit before this one.
@@ -1015,7 +1019,7 @@ impl<'a> Supervisor<'a> {
             lost.extend(ids.iter().map(|id| link.lose(self.switching, id)));
         }
         drop(link);
-        let mut replies = self.last_answers(&self.account, rest, &mut lost);
+        let mut replies = self.last_answers(rest, &mut lost);
         if let Some(moving) = moving
             && (failed || !lost.is_empty() || !released.is_empty())
         {
@@ -1057,10 +1061,9 @@ impl<'a> Supervisor<'a> {
         self.child.wait().map_or(1, proc::exit_code)
     }
 
-    /// The answers to `lost` requests in what a stopped CLI on `account` had written. Takes those requests out.
+    /// The answers to `lost` requests in what a stopped CLI had written. Takes those requests out.
     fn last_answers(
         &self,
-        account: &AccountId,
         mut rest: Option<BufReader<ChildStdout>>,
         lost: &mut Vec<Lost>,
     ) -> Vec<Vec<u8>> {
@@ -1080,7 +1083,6 @@ impl<'a> Supervisor<'a> {
                 ends_it && signal.answers() == Some(lost.request_id.as_str())
             });
             if let Some(at) = answered {
-                self.record_answered_usage(account, &signal);
                 lost.remove(at);
                 answers.push(with_newline(&line));
             }
@@ -1197,9 +1199,18 @@ impl<'a> Supervisor<'a> {
         }
     }
 
-    fn record(&mut self, signal: &Signal) {
-        self.record_answered_usage(&self.account, signal);
+    fn record(&mut self, signal: &Signal, started: Option<i64>) {
         let shown = match signal {
+            Signal::ClaudeWeek(week, update) => {
+                let source = crate::store::WeekSource::Turn(*week, update.clone());
+                if let Err(error) =
+                    self.store
+                        .record_week(&self.account, started.unwrap_or_default(), source)
+                {
+                    eprintln!("harness-switch: cannot record usage: {error}");
+                }
+                None
+            }
             Signal::Usage(update) => {
                 self.update_usage(&self.account, update.clone());
                 None
@@ -1304,20 +1315,6 @@ impl<'a> Supervisor<'a> {
         self.sessions.bind_or_warn(session, &self.account);
     }
 
-    fn record_answered_usage(&self, account: &AccountId, signal: &Signal) {
-        if let Signal::Response {
-            usage: Some(update),
-            ..
-        } = signal
-            && !update.windows.is_empty()
-            && let Err(error) = self
-                .store
-                .update_answered(account, update.clone(), clock::now())
-        {
-            eprintln!("harness-switch: cannot record usage: {error}");
-        }
-    }
-
     fn update_usage(&self, account: &AccountId, update: UsageUpdate) {
         if let Err(error) = self.store.update(account, update, clock::now()) {
             eprintln!("harness-switch: cannot record usage: {error}");
@@ -1420,10 +1417,10 @@ impl<'a> Supervisor<'a> {
                 break None;
             };
             self.tried.push(next.account.id.clone());
-            match self
+            let command = self
                 .adapter
-                .command(&self.setup.binary, &next.account.home, &resumed)
-            {
+                .command(&self.setup.binary, next.account, &resumed);
+            match command {
                 Ok(command) => break Some((next, command)),
                 Err(error) => {
                     self.store.log(
@@ -1553,7 +1550,7 @@ impl<'a> Supervisor<'a> {
     /// that pick at once see each other.
     fn reserve(&self, now: i64, model: Option<&str>) -> Option<Picked<'a>> {
         let picking = self.sessions.pick(now, self.setup.sticky_seconds);
-        let usages = launch::usages(self.setup, self.store, &picking);
+        let usages = launch::usages(self.setup, self.store, &picking.census);
         let cands = launch::candidates(self.setup, &usages, &picking.census);
         let next = rank::pick(&cands, &self.setup.rules, model, now, &self.tried)?;
         let mut accounts = self.setup.accounts.iter();

@@ -17,13 +17,13 @@ use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch::Picked;
 use crate::sessions::{Sessions, Start};
-use crate::store::Store;
+use crate::store::{Store, WeekSource};
 use crate::usage::{self, Usage, UsageUpdate};
 use crate::{claude, proc, refresh};
 
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
     let (mut update, reported) = match signal {
-        Signal::Usage(update) => return Some(update),
+        Signal::Usage(update) | Signal::ClaudeWeek(_, update) => return Some(update),
         Signal::FullUsage {
             mut update,
             limited,
@@ -124,7 +124,8 @@ fn sign_out(store: &Store, account: &Account, now: i64) {
     }
 }
 
-/// For a session that failed for want of a sign-in or of a network, which its CLI does not tell apart. The next start's
+/// For a session that failed for want of a sign-in, of a network or of another provider's key, which its CLI does not tell
+/// apart. The next start's
 /// check does.
 pub fn doubt(store: &Store, account: &Account, now: i64) {
     if let Err(error) = store.doubt(&account.id, now) {
@@ -152,7 +153,16 @@ fn relay(mut cli: ChildStdin, is_prompt: IsPrompt, start: &Weak<Mutex<Start>>) {
             return;
         }
     }
-    let _ = io::copy(&mut host, &mut cli);
+    // `io::copy` would splice here on Linux. A splice from a socket keeps the pipe locked while it waits for the host, so
+    // the CLI could not read the prompt that is already in it.
+    loop {
+        let count = match host.fill_buf() {
+            Ok(bytes) if !bytes.is_empty() && cli.write_all(bytes).is_ok() => bytes.len(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            _ => return,
+        };
+        host.consume(count);
+    }
 }
 
 /// Starts the CLI on the picked account and returns the exit code to use. With `stand_in`, the caller can treat this
@@ -167,7 +177,7 @@ pub fn run(
     stand_in: Option<proc::StandIn>,
 ) -> i32 {
     let Picked { account, start } = picked;
-    let command = match adapter.command(&setup.binary, &account.home, args) {
+    let command = match adapter.command(&setup.binary, account, args) {
         Ok(command) => command,
         Err(error) => {
             eprintln!("harness-switch: {error}");
@@ -175,6 +185,7 @@ pub fn run(
         }
     };
     let prompts = (adapter.prompts)(args);
+    let began = clock::now();
     let command = match &stand_in {
         Some(stand_in) => stand_in.command(command),
         None => Ok(command),
@@ -225,7 +236,16 @@ pub fn run(
             sessions.bind_or_warn(named, &account.id);
             session = Some(named.clone());
         }
-        record(store, account, signal);
+        match signal {
+            // No turn of this run is older than the run, so only a block from before it can go.
+            Signal::ClaudeWeek(week, update) => {
+                let source = WeekSource::Turn(week, update);
+                if let Err(error) = store.record_week(&account.id, began, source) {
+                    eprintln!("harness-switch: cannot record usage: {error}");
+                }
+            }
+            signal => record(store, account, signal),
+        }
         let rewritten =
             (adapter.rewrite)(&line, &|| store.view(setup, &account.id, model.as_deref()));
         let shown = rewritten.as_deref().unwrap_or(&line);

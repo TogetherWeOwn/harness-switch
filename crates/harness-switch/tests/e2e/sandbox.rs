@@ -93,6 +93,15 @@ impl Sandbox {
         ));
     }
 
+    pub fn prefer(&self, name: &str) {
+        let status = self
+            .wrapper(&[])
+            .args(["account", "prefer", self.cli, name])
+            .status()
+            .expect("prefer");
+        assert!(status.success());
+    }
+
     pub fn write_raw_config(&self, text: &str) {
         fs::write(&self.config, text).expect("write config");
     }
@@ -194,6 +203,11 @@ impl Sandbox {
             .env_remove("FAKE_CLAUDE_VERSION")
             .env_remove("FAKE_VERSION_GATE")
             .env_remove("CODEX_HOME")
+            .env_remove("CODEX_ACCESS_TOKEN")
+            .env_remove("CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL")
+            .env_remove("CODEX_AUTHAPI_BASE_URL")
+            .env_remove("CODEX_REFRESH_TOKEN_URL_OVERRIDE")
+            .env_remove("CODEX_REVOKE_TOKEN_URL_OVERRIDE")
             .env_remove("CLOUD_CODE_URL")
             .env_remove("FAKE_EXIT")
             .env_remove("FAKE_LOGIN_EXIT")

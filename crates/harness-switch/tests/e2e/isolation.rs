@@ -121,12 +121,25 @@ fn run_agy_acp_switch(sandbox: &Sandbox, prefix: &[OsString]) {
     );
 }
 
+fn run_week_check(sandbox: &Sandbox, prefix: &[OsString]) {
+    let now = harness_switch::clock::now();
+    crate::supervised::weekly_block(sandbox, now + 86_400, 1.0);
+    let status = sandbox
+        .wrapper(prefix)
+        .args(["check-week", "claude"])
+        .status()
+        .expect("check");
+    assert!(status.success());
+    assert_eq!(sandbox.fake_note("acctA.checks").lines().count(), 1);
+}
+
 type Scenario = fn(&Sandbox, &[OsString]);
 
-fn scenarios() -> [(&'static str, &'static str, Scenario); 8] {
+fn scenarios() -> [(&'static str, &'static str, Scenario); 9] {
     [
         ("passthrough", "claude", run_passthrough),
         ("switch", "claude", run_switch),
+        ("check-week", "claude", run_week_check),
         ("codex-passthrough", "codex", run_codex_passthrough),
         ("codex-exec-json", "codex", run_codex_exec_json),
         ("codex-app-server", "codex", run_codex_app_server),
@@ -162,7 +175,7 @@ fn neither_the_wrapper_nor_the_cli_it_starts_opens_any_socket() {
 }
 
 #[test]
-fn no_path_inside_an_account_home_is_ever_touched() {
+fn no_path_inside_an_account_home_is_ever_touched_except_codexs_config() {
     if !strace_works() {
         return;
     }
@@ -178,9 +191,12 @@ fn no_path_inside_an_account_home_is_ever_touched() {
         for account in ["acctA", "acctB"] {
             let home = sandbox.home_of(account).display().to_string();
             let resolves_the_folder = |l: &str| l.contains(&format!("readlink(\"{home}\""));
+            // Codex's config can send the account's sign-in to another address, so the wrapper has to read it.
+            let is_codexs_config =
+                |l: &str| cli == "codex" && l.contains(&format!("\"{home}/config.toml\""));
             let touched: Vec<_> = calls
                 .lines()
-                .filter(|l| l.contains(&home) && !resolves_the_folder(l))
+                .filter(|l| l.contains(&home) && !resolves_the_folder(l) && !is_codexs_config(l))
                 .collect();
             assert!(
                 touched.is_empty(),
