@@ -337,9 +337,18 @@ impl Link {
         }
     }
 
+    /// Whether the current CLI is still opening the session that it moves. `agy` works on several requests at once, and would
+    /// refuse a model for a session it does not have yet.
+    fn opening(&self) -> bool {
+        self.after_setup.is_some()
+            && self.replay.entries.iter().any(|entry| {
+                entry.opens != Opens::Nothing && self.replay.owed.contains(&entry.request_id)
+            })
+    }
+
     fn idle(&self) -> bool {
         let setting_up = self.after_setup.is_some();
-        self.replaying.is_empty()
+        (self.replaying.is_empty() || self.opening())
             && self.next.is_none()
             && self.at_once.is_empty()
             && (setting_up || self.waiting.is_empty() && !self.host_closed)
@@ -431,8 +440,11 @@ impl Link {
 
     /// The next line the current CLI may have.
     fn pop(&mut self) -> Option<HostLine> {
-        self.replaying
-            .pop_front()
+        let setup = match self.opening() {
+            true => None,
+            false => self.replaying.pop_front(),
+        };
+        setup
             .or_else(|| self.at_once.pop_front())
             .or_else(|| match self.after_setup {
                 Some(_) => None,
@@ -901,6 +913,8 @@ impl<'a> Supervisor<'a> {
             }
             let started = link.turn_started;
             drop(guard);
+            // The setup can wait for this answer.
+            self.shared.changed.notify_all();
             self.record(&signal, started);
             let answered = answered.filter(|session| !setting_up && self.opened.contains(session));
             if let Some(session) = answered {
