@@ -76,6 +76,8 @@ pub struct AccountReport {
     pub options: Options,
     pub home: String,
     pub priming: Priming,
+    /// The models that another account has and this one does not. Nothing while its CLI has not listed its own.
+    pub missing_models: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -168,6 +170,7 @@ pub fn report(
         Some(&primes),
     );
     let next = next.filter(|&(_, reason)| preference.is_some() || reason != NextReason::Fallback);
+    let missing = rank::missing_models(&cands, now);
     let recorded: Vec<_> = setup.accounts.iter().map(|it| store.load(&it.id)).collect();
     let until = |at: Option<i64>| at.filter(|&until| until > now).map(clock::rfc3339);
     let accounts = setup
@@ -196,6 +199,9 @@ pub fn report(
                 short_window: rank::short_window(usage, now),
                 primed_at: primes.accounts.get(id).copied().map(clock::rfc3339),
             },
+            missing_models: missing[index]
+                .as_ref()
+                .map(|ids| ids.iter().map(|&id| id.to_owned()).collect()),
         })
         .collect();
     Report {
@@ -293,6 +299,26 @@ fn blocked_text(account: &AccountReport) -> String {
         .chain(third_party)
         .collect();
     or_dash((!blocks.is_empty()).then(|| blocks.join(", ")).as_deref())
+}
+
+/// Why starts pass the account over for the models it has, if they do. `listed` says that another account's are known.
+fn models_text(account: &AccountReport, listed: bool) -> Option<String> {
+    let name = &account.account;
+    if account.disabled || account.disabled_since.is_some() || account.signed_out_since.is_some() {
+        return None;
+    }
+    match &account.missing_models {
+        None if listed => Some(format!(
+            "{name}: its CLI has not listed its models yet, so accounts that are known to have the model come first"
+        )),
+        Some(missing) if !missing.is_empty() => Some(format!(
+            "{name}: its plan lacks {} models that another account has, so a start that names one passes it over and a start that \
+             names no model takes it last: {}",
+            missing.len(),
+            missing.join(", ")
+        )),
+        _ => None,
+    }
 }
 
 fn options_text(account: &AccountReport) -> String {
@@ -429,6 +455,12 @@ pub fn table(report: &Report) -> String {
             .map(|(cell, &width)| format!("{cell:<width$}"))
             .collect();
         text.push_str(cells.join("  ").trim_end());
+        text.push('\n');
+    }
+    let accounts = &report.accounts;
+    let listed = accounts.iter().any(|it| it.missing_models.is_some());
+    for line in accounts.iter().filter_map(|it| models_text(it, listed)) {
+        text.push_str(&line);
         text.push('\n');
     }
     text

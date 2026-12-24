@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -256,6 +257,16 @@ pub struct Check {
     pub sign_in: fn(&Output) -> Option<SignIn>,
 }
 
+/// A run of the CLI that lists the models its account has. It starts no session.
+pub struct ModelList {
+    pub args: &'static [&'static str],
+    /// As in [`Check::stdin`].
+    pub stdin: &'static str,
+    /// Each id with the name the CLI shows for it. `None` until the output has the answer, and empty when that does not say
+    /// what the account's own plan has.
+    pub listed: fn(&Output) -> Option<BTreeMap<String, String>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignIn {
     Works,
@@ -308,6 +319,8 @@ pub struct Adapter {
     /// How to see the prompts of a supervised start on its stdin. `None` when they are not there or cannot be told: then
     /// the start counts as one itself.
     pub prompts: fn(&[OsString]) -> Option<IsPrompt>,
+    /// The model a start names in its arguments.
+    pub model_arg: fn(&[OsString]) -> Option<String>,
     /// The limits a start or session on this model counts against.
     pub quota: fn(&str) -> Quota,
     /// Whether this start only prints the account's usage, which takes none.
@@ -319,6 +332,8 @@ pub struct Adapter {
     /// `None` means the CLI only picks its account at launch: its stream is observed, never switched.
     pub switching: Option<Switching>,
     pub check: Check,
+    /// `None` for a CLI whose list does not depend on the account.
+    pub models: Option<ModelList>,
 }
 
 impl Adapter {
@@ -369,8 +384,7 @@ pub fn named_model(name: &str) -> Option<String> {
     (name != "default").then(|| name.to_owned())
 }
 
-/// The model a launch asks for (`--model x`, `--model=x` or `-m x`, for `agy` also `-model`), used to rank by that model's
-/// own limits.
+/// The model a launch asks for with `--model x`, `--model=x` or `-m x`, for `agy` also with `-model`.
 pub fn model_arg(args: &[OsString]) -> Option<String> {
     let mut iter = args.iter().filter_map(|arg| arg.to_str());
     while let Some(arg) = iter.next() {

@@ -234,6 +234,7 @@ impl Store {
     /// the home. The old windows and any limit hold until that check.
     pub fn expire(&self, id: &AccountId) -> io::Result<()> {
         self.change(id, |usage| Usage {
+            models: usage.models.expired(),
             updated_at: 0,
             ..usage
         })
@@ -283,7 +284,21 @@ impl Store {
             signed_out_at: None,
             doubted_at: None,
             signed_in_at: Some(now),
+            models: usage.models.expired(),
             updated_at: 0,
+            ..usage
+        })
+    }
+
+    /// Records the models the account's CLI listed. None of them means that it was asked and could not tell.
+    pub fn record_models(
+        &self,
+        id: &AccountId,
+        listed: BTreeMap<String, String>,
+        now: i64,
+    ) -> io::Result<()> {
+        self.change(id, |usage| Usage {
+            models: usage.models.replaced(listed, now),
             ..usage
         })
     }
@@ -402,7 +417,7 @@ fn write_json(target: &Path, value: &impl serde::Serialize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usage::Window;
+    use crate::usage::{Models, Window};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hs-store-{name}-{}", std::process::id()));
@@ -471,6 +486,7 @@ mod tests {
                 doubted_at: None,
                 signed_in_at: None,
                 unpaid: None,
+                models: Models::default(),
                 updated_at: 0,
                 disabled_by_user: true,
                 lacks_model: false,

@@ -22,7 +22,9 @@ ended), headroom on its tightest window (or blocked, signed out, disabled or
 provider-disabled), deadline (weekly reset or ends_at), sessions bound to it,
 options (disabled, priority, cordoned, ends), and the short window's state
 (running, idle or unknown). Below it is the command that signs in each account
-whose sign-in is gone. Starts use the other accounts until then.
+whose sign-in is gone. Starts use the other accounts until then. A line there
+also names each Codex or Antigravity account whose plan lacks models that
+another account has, and so why starts pass it over.
 `disabled` is your `account disable`; `provider-disabled` is the provider's.
 Usage is known only for accounts that ran through harness-switch with
 machine-readable output (Claude Code stream-json or `-p` with json and

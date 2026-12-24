@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 
 use crate::adapter::{
     Adapter, Cancels, Check, HomeVia, IsPrompt, Opens, Replay, SignIn, Signal, Switching,
-    named_model,
+    model_arg, named_model,
 };
 use crate::clock::{self, MONTHS};
 use crate::plan_usage;
@@ -49,6 +49,7 @@ pub static ADAPTER: Adapter = Adapter {
     supervise,
     session_id_arg,
     prompts,
+    model_arg,
     quota: |_| Quota::Main,
     shows_usage: |_| false,
     classify,
@@ -81,6 +82,8 @@ pub static ADAPTER: Adapter = Adapter {
         reports_usage: false,
         sign_in,
     },
+    // `initialize` lists every model for an account whose plan has ended too.
+    models: None,
 };
 
 /// `claude auth status` finds no sign-in either once a refresh was refused for good, because Claude Code then clears it.

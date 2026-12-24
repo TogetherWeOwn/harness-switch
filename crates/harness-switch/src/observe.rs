@@ -238,7 +238,7 @@ pub fn run(
         thread::spawn(move || relay(stdin, is_prompt, &start));
     }
 
-    let model = crate::adapter::model_arg(args);
+    let model = (adapter.model_arg)(args);
     let quota = store.quota(model.as_deref());
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
