@@ -358,6 +358,11 @@ fn paid() -> [String; 2] {
 
 const STREAM_OUTPUT: &[&str] = &["--output-format", "stream-json", "--verbose"];
 const VERBOSE_JSON: &[&str] = &["--output-format", "json", "--verbose"];
+const JSON: &[&str] = &["--output-format", "json"];
+
+fn turn_verbose_on(sandbox: &Sandbox) {
+    std::fs::write(sandbox.home.join(".claude.json"), r#"{"verbose": true}"#).expect("write");
+}
 
 fn print_as(sandbox: &Sandbox, format: &[&str]) -> std::process::Command {
     let mut command = sandbox.wrapper(&[]);
@@ -366,10 +371,10 @@ fn print_as(sandbox: &Sandbox, format: &[&str]) -> std::process::Command {
     command
 }
 
-/// What the CLI prints for `events`, byte for byte.
+/// What the CLI prints for `events`, byte for byte. `JSON` stands for the format with verbose output from the settings.
 fn printed(events: &[String], format: &[&str]) -> String {
     let init = r#"{"type":"system","subtype":"init","session_id":"""#;
-    match format == VERBOSE_JSON {
+    match format != STREAM_OUTPUT {
         true => format!("[{init}}},{}]\n", events.join(",")),
         false => format!("{init},\"model\":\"fake\"}}\n{}\n", events.join("\n")),
     }
@@ -380,8 +385,12 @@ fn after_a_temporary_429_only_a_print_run_that_reports_usage_brings_an_unpaid_ac
     for (name, format) in [
         ("billing-print-stream", STREAM_OUTPUT),
         ("billing-print-json", VERBOSE_JSON),
+        ("billing-print-settings", JSON),
     ] {
         let sandbox = after_the_wait(name);
+        if format == JSON {
+            turn_verbose_on(&sandbox);
+        }
         let run = |events: &[String]| {
             sandbox.set_script("acctA", events);
             let output = print_as(&sandbox, format).output().expect("run");
@@ -405,6 +414,73 @@ fn after_a_temporary_429_only_a_print_run_that_reports_usage_brings_an_unpaid_ac
         let usage = sandbox.usage_of("acctA");
         assert_eq!((usage.unpaid, usage.blocked_until), (None, None), "{name}");
         assert_eq!(result_text(&ask(open(&sandbox))), "paid", "{name}");
+    }
+}
+
+/// Its one result reports no usage, so it neither ends nor lengthens a wait.
+#[test]
+fn a_json_print_run_without_verbose_output_is_passed_on_unread() {
+    let sandbox = after_the_wait("billing-print-plain");
+    for (events, code) in [
+        (BUSY.map(str::to_owned).to_vec(), 1),
+        (paid().to_vec(), 0),
+        (unpaid(PLAN_ENDED).to_vec(), 1),
+    ] {
+        let marked = sandbox.usage_of("acctA").unpaid;
+        sandbox.set_script("acctA", &events);
+        let output = print_as(&sandbox, JSON).output().expect("run");
+        let result = events.last().expect("a result");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{result}\n")
+        );
+        assert_eq!(output.status.code(), Some(code), "{result}");
+        let after = sandbox.usage_of("acctA");
+        assert_eq!(after.unpaid, marked, "{result}");
+        assert!(after.blocked_until.is_some(), "{result}");
+        end_wait(&sandbox);
+    }
+}
+
+/// Only then does harness-switch learn the session's id, unless the start names it.
+#[test]
+fn a_verbose_json_print_run_counts_for_its_session_when_it_ends() {
+    for (name, format, verbose_in_settings, counts) in [
+        ("json-session-flag", VERBOSE_JSON, false, true),
+        ("json-session-settings", JSON, true, true),
+        ("json-session-plain", JSON, false, false),
+    ] {
+        let sandbox = Sandbox::new(name);
+        sandbox.write_config(&["acctA"]);
+        if verbose_in_settings {
+            turn_verbose_on(&sandbox);
+        }
+        let init = format!(r#"{{"type":"system","subtype":"init","session_id":"{SESSION}"}}"#);
+        let [_, result] = NO_USAGE.map(str::to_owned);
+        sandbox.set_script("acctA", &[init, result]);
+        let seen_at = || {
+            let binding = Sessions::new(&sandbox.state, "claude").get(SESSION);
+            binding.map(|binding| binding.seen_at)
+        };
+        assert!(print_as(&sandbox, format).status().expect("run").success());
+        assert_eq!(seen_at().is_some(), counts, "{name}");
+
+        let old = harness_switch::clock::now() - 1_000;
+        let sessions = Sessions::new(&sandbox.state, "claude");
+        let bind = sessions.bind(SESSION, &AccountId::new("acctA"), old);
+        bind.expect("bind");
+        let mut named = print_as(&sandbox, format);
+        assert!(
+            named
+                .args(["--resume", SESSION])
+                .status()
+                .expect("run")
+                .success()
+        );
+        assert!(
+            seen_at() > Some(old),
+            "{name}: a start that names it counts"
+        );
     }
 }
 
@@ -1552,6 +1628,31 @@ fn when_every_account_is_out_the_host_sees_the_soonest_reset_of_any_account() {
         .expect("the limit event");
     assert_eq!(lines[at..at + 3], expected, "{lines:#?}");
     assert!(sandbox.decision_log().contains("no-account-left"));
+}
+
+/// Both accounts run out while the CLI is about to start.
+#[test]
+fn a_json_print_run_without_verbose_output_keeps_the_reset_time_of_its_result() {
+    let sandbox = Sandbox::new("all-out-plain-json");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let result = line_of(RESULT_LIMIT).replace("Dec 11, 6am", "Jan 1, 2100, 12am");
+    sandbox.set_script("acctA", std::slice::from_ref(&result));
+    let gate = sandbox.root.join("version");
+    let run = print_as(&sandbox, JSON)
+        .env("FAKE_VERSION_GATE", &gate)
+        .spawn()
+        .expect("run");
+    assert!(comes_true(|| gate.with_extension("asked").exists()));
+    let sooner = FAR - 19_800;
+    sandbox.seed("acctA", &[("seven_day", 1.0, FAR)], Some(FAR));
+    sandbox.seed("acctB", &[("seven_day", 1.0, sooner)], Some(sooner));
+    std::fs::write(gate.with_extension("open"), "").expect("let the CLI start");
+    let output = run.wait_with_output().expect("run");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{result}\n")
+    );
+    assert_eq!(output.status.code(), Some(1));
 }
 
 #[test]
