@@ -52,6 +52,8 @@
 //! `conversations list`, print mode and `acp`, where it can load two sessions only, and writes
 //! `DBUS_SESSION_BUS_ADDRESS` to `<name>.env`, with a line `CLOUD_CODE_URL` when that is set.
 //! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
+//! `FAKE_LOGIN_OPEN` keeps `auth login` and `login` open until `$FAKE_DIR/login-done` exists. While `$FAKE_DIR/<name>.hold`
+//! exists, `auth status` holds back the answer it has.
 //! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
 
 use std::env;
@@ -945,6 +947,9 @@ fn has_sign_in(name: &str, dir: &Path) -> bool {
 fn auth_status(name: &str, dir: &Path) -> i32 {
     append(&dir.join(format!("{name}.checks")), "auth status");
     let signed_in = has_sign_in(name, dir);
+    while dir.join(format!("{name}.hold")).exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     println!("{{\n  \"loggedIn\": {signed_in},\n  \"authMethod\": \"none\"\n}}");
     i32::from(!signed_in)
 }
@@ -954,6 +959,9 @@ fn login(dir: &Path, home: &Path, args: &[String]) -> i32 {
         &dir.join("login.txt"),
         &format!("home={}\nargs={}", home.display(), args.join(" ")),
     );
+    while env::var_os("FAKE_LOGIN_OPEN").is_some() && !dir.join("login-done").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     env::var("FAKE_LOGIN_EXIT")
         .ok()
         .and_then(|code| code.parse().ok())

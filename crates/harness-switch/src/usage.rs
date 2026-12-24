@@ -9,6 +9,7 @@
 //! clears. No reading or reset clears either. An account whose sign-in is gone has `"signed_out_at":<when it was seen>`,
 //! which a reading, a check that finds it signed in and `harness-switch account add` clear. `"doubted_at"` is when a
 //! session last failed without saying whether the sign-in is gone. It only limits how often that leads to a check.
+//! `"signed_in_at"` is when a finished login or a check last showed a sign-in.
 //! An account whose plan has ended or whose payment is past due has
 //! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports a usage window or a limit's
 //! reset time.
@@ -73,6 +74,9 @@ pub struct Usage {
     pub signed_out_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doubted_at: Option<i64>,
+    /// When a finished login or a check last showed that the account has a sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signed_in_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unpaid: Option<Unpaid>,
     /// 0 when no reading or check has come in since the account was last signed in.
@@ -134,6 +138,12 @@ impl Usage {
     /// Disabled by its provider or by the user: nothing starts or resumes here, and it is no part of the pool.
     pub fn disabled(&self) -> bool {
         self.disabled_at.is_some() || self.disabled_by_user
+    }
+
+    /// Nothing has shown yet that the account ever had a sign-in, as after `account add` when its login was not finished.
+    /// Only a CLI that is signed in reports usage or a limit.
+    pub fn never_signed_in(&self) -> bool {
+        self.signed_in_at.is_none() && self.windows.is_empty() && self.blocked_until.is_none()
     }
 
     /// A session failed without saying whether the sign-in is gone, and no reading or check has come in since.

@@ -415,3 +415,194 @@ fn with_every_account_signed_out_the_host_gets_the_clis_own_error() {
         }
     }
 }
+
+/// The first account in line, with no sign-in yet.
+const NEW: &str = "acct0";
+
+/// Starts a session that has no account yet and returns the account it was sent to.
+fn new_session(sandbox: &Sandbox, args: &[&str]) -> String {
+    let picks = || {
+        let log = sandbox.decision_log();
+        let picks = log
+            .lines()
+            .filter_map(|line| line.split_once(" pick account="));
+        picks
+            .map(|(_, pick)| pick.split(' ').next().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let before = picks().len();
+    let input = match args {
+        ["claude", "-p", "hi"] | ["codex", "exec", ..] => String::new(),
+        ["codex", ..] => r#"{"id":2,"method":"turn/start","params":{}}"#.into(),
+        _ => user_message("hi"),
+    };
+    run(sandbox, args, &format!("{input}\n"));
+    let picks = picks();
+    assert_eq!(picks.len(), before + 1, "{args:?}: {picks:?}");
+    picks[before].clone()
+}
+
+/// An `account add` whose login page is open. A failed test closes it too.
+struct OpenLogin {
+    add: std::process::Child,
+    done: std::path::PathBuf,
+}
+
+impl OpenLogin {
+    fn start(sandbox: &Sandbox, account: &str) -> Self {
+        let add = sandbox
+            .wrapper(&[])
+            .args(["account", "add", sandbox.cli, account])
+            .env("FAKE_LOGIN_OPEN", "1")
+            .spawn()
+            .expect("account add");
+        let login = Self {
+            add,
+            done: sandbox.fake_dir.join("login-done"),
+        };
+        wait_until("login", || sandbox.fake_note("login.txt").contains(account));
+        login
+    }
+
+    fn finish(&mut self) -> std::process::ExitStatus {
+        fs::write(&self.done, "").expect("finish the login");
+        self.add.wait().expect("add")
+    }
+}
+
+impl Drop for OpenLogin {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.done, "");
+        let _ = self.add.wait();
+    }
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let started = std::time::Instant::now();
+    while !done() {
+        assert!(started.elapsed() < crate::sandbox::TIMEOUT, "no {what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn an_account_whose_login_is_still_open_gets_no_session_until_it_finishes() {
+    for (cli, args) in [
+        ("claude", &["claude", "-p", "hi"][..]),
+        (
+            "claude",
+            &[
+                "claude",
+                "-p",
+                "--output-format=stream-json",
+                "--input-format=stream-json",
+            ],
+        ),
+        ("codex", &["codex", "exec", "--json", "hi"]),
+        ("codex", &["codex", "app-server"]),
+    ] {
+        let sandbox = sandbox(cli);
+        sandbox.set_behavior(NEW, "signed-out");
+        let mut login = OpenLogin::start(&sandbox, NEW);
+
+        for _ in 0..2 {
+            assert_eq!(new_session(&sandbox, args), "acctA", "{args:?}");
+        }
+        let account = status_of(&sandbox, NEW);
+        assert!(account["signed_out_since"].is_string(), "{args:?}");
+        assert_eq!(account["rank"], Value::Null, "{args:?}");
+        let table = run(&sandbox, &["status", cli], "");
+        let hint =
+            format!("signed out, account {NEW}: run `harness-switch account add {cli} {NEW}`");
+        assert!(table.contains(&hint), "{args:?}: {table}");
+        assert_eq!(checks(&sandbox, NEW), 1, "{args:?}");
+
+        let still_open = login.add.try_wait().expect("add").is_none();
+        assert!(still_open, "{args:?}");
+        sandbox.set_behavior(NEW, "ok");
+        assert!(login.finish().success());
+        assert_eq!(new_session(&sandbox, args), NEW, "{args:?}");
+        let account = status_of(&sandbox, NEW);
+        assert_eq!(account["signed_out_since"], Value::Null, "{args:?}");
+        assert_eq!(account["rank"], 1, "{args:?}");
+    }
+}
+
+#[test]
+fn a_login_that_was_given_up_leaves_the_account_out() {
+    for cli in ["claude", "codex"] {
+        let sandbox = sandbox(cli);
+        sandbox.set_behavior(NEW, "signed-out");
+        let add = sandbox
+            .wrapper(&[])
+            .args(["account", "add", cli, NEW])
+            .env("FAKE_LOGIN_EXIT", "1")
+            .status();
+        assert_eq!(add.expect("account add").code(), Some(1));
+        let account = status_of(&sandbox, NEW);
+        assert!(account["signed_out_since"].is_string(), "{cli}");
+        assert_eq!(status_of(&sandbox, "acctA")["rank"], 1, "{cli}");
+    }
+}
+
+/// Its folder can be from before harness-switch noted a finished login. Only one start waits for the check, and an account
+/// with no reading still counts as unused.
+#[test]
+fn a_signed_in_account_with_no_reading_is_asked_once_and_stays_first() {
+    for (cli, args) in [
+        ("claude", &["claude", "-p", "hi"][..]),
+        ("codex", &["codex", "exec", "hi"]),
+    ] {
+        let sandbox = sandbox(cli);
+        let home = sandbox.data.join("accounts").join(cli).join(NEW);
+        fs::create_dir_all(home).expect("account folder");
+        for _ in 0..2 {
+            assert_eq!(new_session(&sandbox, args), NEW, "{cli}");
+            aged(&sandbox, NEW, 700);
+        }
+        assert_eq!(checks(&sandbox, NEW), 1, "{cli}");
+        assert_eq!(
+            checks(&sandbox, "acctA"),
+            0,
+            "{cli}: `account add` saw its login finish"
+        );
+    }
+}
+
+#[test]
+fn a_first_check_that_cannot_tell_keeps_the_account_in_and_is_repeated() {
+    let sandbox = sandbox("codex");
+    let home = sandbox.data.join("accounts/codex").join(NEW);
+    fs::create_dir_all(home).expect("account folder");
+    sandbox.set_behavior(NEW, "offline");
+    let args = ["codex", "exec", "hi"];
+    for _ in 0..2 {
+        assert_eq!(new_session(&sandbox, &args), NEW);
+    }
+    assert_eq!(checks(&sandbox, NEW), 1);
+    sandbox.set_behavior(NEW, "signed-out");
+    aged(&sandbox, NEW, 700);
+    assert_eq!(new_session(&sandbox, &args), "acctA");
+}
+
+#[test]
+fn a_check_from_before_the_login_finished_does_not_take_the_account_out() {
+    let sandbox = sandbox("claude");
+    let home = sandbox.data.join("accounts/claude").join(NEW);
+    fs::create_dir_all(home).expect("account folder");
+    sandbox.set_behavior(NEW, "signed-out");
+    let hold = sandbox.fake_dir.join(format!("{NEW}.hold"));
+    fs::write(&hold, "").expect("hold the check");
+    let mut status = sandbox
+        .wrapper(&[])
+        .args(["status", "claude"])
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("status");
+    wait_until("check", || checks(&sandbox, NEW) == 1);
+    sandbox.set_behavior(NEW, "ok");
+    run(&sandbox, &["account", "add", "claude", NEW], "");
+    fs::remove_file(&hold).expect("release the check");
+    assert!(status.wait().expect("status").success());
+    assert_eq!(new_session(&sandbox, &["claude", "-p", "hi"]), NEW);
+}
