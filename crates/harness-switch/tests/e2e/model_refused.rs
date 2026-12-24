@@ -603,6 +603,26 @@ fn an_earlier_refused_turn_says_nothing_of_the_last_start() {
     }
 }
 
+/// Another chat can put the account's sign-in in doubt. The CLI's check of that comes first, and then the question.
+#[test]
+fn a_refusal_counts_also_when_the_account_is_in_doubt() {
+    for resume in RESUMES
+        .iter()
+        .filter(|resume| !resume.is_agy() && !resume.is_read())
+    {
+        let chat = Chat::refused_on_a(resume, "refused-in-doubt");
+        chat.is_refused_on_a();
+        let store = chat.sandbox.store();
+        let account = AccountId::new("acctA");
+        store.doubt(&account, clock::now()).expect("doubt");
+        chat.is_served_by("acctB", Some(resume.refused()));
+        assert_eq!(chat.home(), "acctB", "{}", resume.name);
+        let after = store.load(&account);
+        assert!(after.signed_out_at.is_none(), "{}", resume.name);
+        assert!(after.models.refused_at(resume.refused()).is_some());
+    }
+}
+
 /// A host names the model of a turn in its request.
 #[test]
 fn a_refused_model_of_an_app_server_turn_counts_for_the_next_start() {
