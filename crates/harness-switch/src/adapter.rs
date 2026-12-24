@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::Account;
+use crate::private::LaunchFile;
 use crate::proc::Output;
 use crate::rewrite::LazyView;
 use crate::usage::{OpenWeek, UsageUpdate, Window};
@@ -219,6 +220,8 @@ pub struct Switching {
     /// Whether a start runs on a copy of the session it names, so only the CLI's own lines name the one that runs.
     pub forks: fn(&[OsString]) -> bool,
     pub resume_args: fn(&[OsString], &str) -> Vec<OsString>,
+    /// The files a start's arguments name that the host may remove or replace once the CLI has read them.
+    pub launch_files: fn(&[OsString]) -> Vec<LaunchFile>,
     /// Whether the host drives this start with requests on stdin. If not, its work is in its arguments, which the next child
     /// would run again, and stdin is data.
     pub driven: fn(&[OsString]) -> bool,

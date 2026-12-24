@@ -61,6 +61,8 @@ pub static ADAPTER: Adapter = Adapter {
         forks: |_| false,
         // Only `agy acp` moves, and the host's own requests open its session there.
         resume_args: |args, _| args.to_vec(),
+        // `agy acp` gets its MCP servers in the host's requests, and its settings in a folder that it keeps using.
+        launch_files: |_| Vec::new(),
         // In print mode the prompt is an argument.
         driven: is_acp,
         continue_line: None,

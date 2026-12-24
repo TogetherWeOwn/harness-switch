@@ -43,8 +43,25 @@ fn run_passthrough(sandbox: &Sandbox, prefix: &[OsString]) {
 }
 
 fn run_switch(sandbox: &Sandbox, prefix: &[OsString]) {
+    switch_with(sandbox, prefix, &[]);
+}
+
+fn run_switch_with_launch_files(sandbox: &Sandbox, prefix: &[OsString]) {
+    let files = ["settings.json", "tools.json"].map(|name| sandbox.root.join(name));
+    for file in &files {
+        fs::write(file, "{}").expect("launch file");
+    }
+    let [settings, tools] = files.map(OsString::from);
+    switch_with(
+        sandbox,
+        prefix,
+        &["--settings".into(), settings, "--mcp-config".into(), tools],
+    );
+}
+
+fn switch_with(sandbox: &Sandbox, prefix: &[OsString], extra: &[OsString]) {
     let mut command = sandbox.wrapper(prefix);
-    command.args(sandbox.stream_args());
+    command.args(sandbox.stream_args()).args(extra);
     let mut host = Host::start(command);
     host.send(&line_of(INITIALIZE));
     host.send(&user_message("hi"));
@@ -135,10 +152,15 @@ fn run_week_check(sandbox: &Sandbox, prefix: &[OsString]) {
 
 type Scenario = fn(&Sandbox, &[OsString]);
 
-fn scenarios() -> [(&'static str, &'static str, Scenario); 9] {
+fn scenarios() -> [(&'static str, &'static str, Scenario); 10] {
     [
         ("passthrough", "claude", run_passthrough),
         ("switch", "claude", run_switch),
+        (
+            "switch-launch-files",
+            "claude",
+            run_switch_with_launch_files,
+        ),
         ("check-week", "claude", run_week_check),
         ("codex-passthrough", "codex", run_codex_passthrough),
         ("codex-exec-json", "codex", run_codex_exec_json),
