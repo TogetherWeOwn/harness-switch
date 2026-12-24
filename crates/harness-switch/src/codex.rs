@@ -949,6 +949,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::scratch::Scratch;
 
     const UPDATED: &str = include_str!("../tests/fixtures/codex_rate_limits_updated.json");
     const REACHED: &str = include_str!("../tests/fixtures/codex_rate_limits_reached.json");
@@ -1265,12 +1266,7 @@ mod tests {
 
     /// What a start on an added account adds before `items`, on a machine with this `requirements.toml`.
     fn added_under(policy: &str, config: &str, items: &[&str]) -> Result<Vec<String>, String> {
-        let dir = std::env::temp_dir().join(format!(
-            "hs-codex-policy-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = Scratch::new("codex-policy");
         let (machine, home) = (dir.join("machine"), dir.join("home"));
         std::fs::create_dir_all(&machine).expect("machine folder");
         std::fs::create_dir_all(&home).expect("home");
@@ -1280,7 +1276,6 @@ mod tests {
         let done = turn_routes_off_on(&machine, &mut command, &home, &args(items));
         let kept = std::fs::read_to_string(machine.join("requirements.toml")).expect("policy");
         assert_eq!(kept, policy);
-        let _ = std::fs::remove_dir_all(&dir);
         let added = command.get_args().map(|arg| arg.to_string_lossy().into());
         done.map(|()| added.collect())
     }

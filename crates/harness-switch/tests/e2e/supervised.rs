@@ -5,8 +5,8 @@ use harness_switch::usage::{AccountId, Window};
 use serde_json::Value;
 
 use crate::sandbox::{
-    ASSISTANT_LIMIT, Host, INITIALIZE, REJECTED, RESULT_LIMIT, SESSION, Sandbox, line_of, type_of,
-    user_message,
+    ASSISTANT_LIMIT, Host, INITIALIZE, REJECTED, RESULT_LIMIT, Running, SESSION, Sandbox, line_of,
+    type_of, user_message,
 };
 
 fn start(sandbox: &Sandbox) -> Host {
@@ -2413,10 +2413,10 @@ fn the_scheduled_check_uses_a_fresh_config_and_only_the_blocked_account() {
     }
 }
 
-fn waiting_check(sandbox: &Sandbox, now: i64) -> std::process::Child {
+fn waiting_check(sandbox: &Sandbox, now: i64) -> Running {
     sandbox.set_behavior("acctA", "wait");
     std::fs::write(sandbox.fake_dir.join("acctA.usage"), check_answer(now)).expect("answer");
-    let mut first = check_week(sandbox).spawn().expect("check");
+    let mut first = Running(check_week(sandbox).spawn().expect("check"));
     let started = std::time::Instant::now();
     while sandbox.fake_note("acctA.checks").is_empty() {
         assert!(

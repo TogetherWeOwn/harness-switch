@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -44,6 +45,7 @@ pub struct Sandbox {
     pub state: PathBuf,
     pub fake_dir: PathBuf,
     pub bin: PathBuf,
+    pub temp: PathBuf,
 }
 
 impl Sandbox {
@@ -64,9 +66,15 @@ impl Sandbox {
             state: root.join("state"),
             fake_dir: root.join("fake"),
             bin: root.join("bin"),
+            temp: root.join("temp"),
             root,
         };
-        for dir in [&sandbox.home, &sandbox.fake_dir, &sandbox.bin] {
+        for dir in [
+            &sandbox.home,
+            &sandbox.fake_dir,
+            &sandbox.bin,
+            &sandbox.temp,
+        ] {
             fs::create_dir_all(dir).expect("create sandbox dir");
         }
         sandbox
@@ -204,6 +212,9 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("PATH", &self.bin)
+            .env("TMPDIR", &self.temp)
+            .env("TMP", &self.temp)
+            .env("TEMP", &self.temp)
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR")
             .env_remove("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST")
@@ -276,8 +287,32 @@ pub fn user_message(text: &str) -> String {
     .to_string()
 }
 
+/// A child that a failed test does not leave behind, not even one that hangs. It could put the test's folder back.
+pub struct Running(pub Child);
+
+impl Deref for Running {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for Running {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 pub struct Host {
-    child: Child,
+    child: Running,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
     pub seen: Vec<String>,
@@ -301,7 +336,7 @@ impl Host {
         });
         let stdin = child.stdin.take();
         Self {
-            child,
+            child: Running(child),
             stdin,
             lines,
             seen: Vec::new(),
@@ -404,15 +439,7 @@ impl Host {
             self.seen.push(line);
         }
         let status = self.child.wait().expect("wait for wrapper");
-        (std::mem::take(&mut self.seen), status)
-    }
-}
-
-impl Drop for Host {
-    /// A failed test leaves no wrapper behind, not even one that hangs.
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        (self.seen, status)
     }
 }
 
@@ -436,6 +463,9 @@ fn a_sandboxed_command_finds_only_the_fake_cli_and_no_home_of_the_user() {
     );
     for name in ["HOME", "USERPROFILE"] {
         assert_eq!(set(name), Some(sandbox.home.as_os_str()), "{name}");
+    }
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        assert_eq!(set(name), Some(sandbox.temp.as_os_str()), "{name}");
     }
     for name in harness_switch::adapter::ADAPTERS
         .iter()

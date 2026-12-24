@@ -452,19 +452,20 @@ pub struct Census {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     const S1: &str = "0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30";
     const S2: &str = "1c9f7b63-4e8f-4b2a-9d35-7a2f0e8c6b41";
 
-    fn scratch(name: &str) -> Sessions {
-        let dir = std::env::temp_dir().join(format!("hs-sessions-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        Sessions::new(&dir, "claude")
+    fn scratch(name: &str) -> (Scratch, Sessions) {
+        let dir = Scratch::new(&format!("sessions-{name}"));
+        let sessions = Sessions::new(&dir, "claude");
+        (dir, sessions)
     }
 
     #[test]
     fn a_binding_keeps_its_start_on_the_same_account_and_restarts_on_another() {
-        let sessions = scratch("bind");
+        let (_dir, sessions) = scratch("bind");
         let (a, b) = (AccountId::new("a"), AccountId::new("b"));
         sessions.bind(S1, &a, 10).expect("bind");
         sessions.bind(S1, &a, 20).expect("rebind");
@@ -483,7 +484,7 @@ mod tests {
 
     #[test]
     fn ids_that_are_not_uuids_are_never_stored() {
-        let sessions = scratch("ids");
+        let (_dir, sessions) = scratch("ids");
         sessions
             .bind("../../escape", &AccountId::new("a"), 1)
             .expect("ignored");
@@ -497,7 +498,7 @@ mod tests {
 
     #[test]
     fn census_counts_recent_starts_and_live_bindings_and_drops_stale_ones() {
-        let sessions = scratch("census");
+        let (_dir, sessions) = scratch("census");
         let a = AccountId::new("a");
         sessions.bind(S1, &a, 1_000).expect("bind");
         let start = |now| {
@@ -533,7 +534,7 @@ mod tests {
 
     #[test]
     fn only_one_start_per_minute_primes_and_old_claims_expire() {
-        let sessions = scratch("primes");
+        let (_dir, sessions) = scratch("primes");
         let (a, b) = (AccountId::new("a"), AccountId::new("b"));
         assert!(sessions.claim_prime(&a, 6_000).expect("claim"));
         assert!(
@@ -551,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_start_counts_for_a_short_while_without_a_prompt_and_anew_from_its_first_one() {
-        let sessions = scratch("pending");
+        let (_dir, sessions) = scratch("pending");
         let a = AccountId::new("a");
         let counted = |now| {
             let census = sessions.census(now, 3_600);
@@ -575,7 +576,7 @@ mod tests {
 
     #[test]
     fn a_start_counts_once_for_its_account_while_its_prompt_is_being_recorded() {
-        let sessions = scratch("recording");
+        let (_dir, sessions) = scratch("recording");
         let a = AccountId::new("a");
         let start = sessions
             .pick(6_000, 3_600)
@@ -591,7 +592,7 @@ mod tests {
 
     #[test]
     fn the_marker_a_killed_wrapper_left_counts_nothing_and_is_removed() {
-        let sessions = scratch("left-behind");
+        let (_dir, sessions) = scratch("left-behind");
         let a = AccountId::new("a");
         let mut start = sessions
             .pick(6_000, 3_600)

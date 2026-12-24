@@ -418,6 +418,7 @@ mod tests {
 
     use super::*;
     use crate::rank::Rules;
+    use crate::scratch::Scratch;
     use crate::usage::{UsageUpdate, Window};
 
     const NOW: i64 = 30_000_000 * crate::sessions::PRIME_SPACING;
@@ -429,6 +430,7 @@ mod tests {
         setup: CliSetup,
         store: Store,
         sessions: Sessions,
+        _dir: Scratch,
     }
 
     fn account(name: &str) -> Account {
@@ -456,8 +458,7 @@ mod tests {
     }
 
     fn world(name: &str, prime_idle_windows: bool) -> World {
-        let dir = std::env::temp_dir().join(format!("hs-launch-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = Scratch::new(&format!("launch-{name}"));
         let setup = CliSetup {
             binary: PathBuf::from("claude"),
             accounts: ["busy", "idle", "spare"].map(account).to_vec(),
@@ -489,6 +490,7 @@ mod tests {
             setup,
             store,
             sessions: Sessions::new(&dir, "claude"),
+            _dir: dir,
         }
     }
 

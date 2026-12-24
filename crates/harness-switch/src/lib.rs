@@ -25,6 +25,8 @@ pub(crate) mod proc;
 pub(crate) mod rank;
 pub(crate) mod refresh;
 pub(crate) mod rewrite;
+#[cfg(test)]
+mod scratch;
 pub mod sessions;
 pub(crate) mod status;
 pub mod store;
