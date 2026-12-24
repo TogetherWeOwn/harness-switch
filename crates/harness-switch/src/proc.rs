@@ -2130,10 +2130,8 @@ mod imp {
         NOT_STARTED
     }
 
-    /// Executes `program` via `execv` with `PATH` search matching `Command::spawn` on Unix: no
-    /// `/bin/sh` fallback on `ENOEXEC`, stops immediately on `ENOEXEC`, falls through on `EACCES`
-    /// while preserving `EACCES` if no later `PATH` entry succeeds, treats empty `PATH=""` as
-    /// `ENOENT`, and treats empty segments in a non-empty `PATH` as the current working directory.
+    /// Becomes `program` as `Command::spawn` would start it: with the default `SIGPIPE`, and without
+    /// the `/bin/sh` fallback of `execvp`. `docs/internals/01_architecture.md` lists the `PATH` rules.
     #[cfg(target_os = "linux")]
     fn exec_direct(program: &OsStr, args: &[OsString]) -> io::Error {
         use std::ffi::CString;
@@ -2160,6 +2158,11 @@ mod imp {
             }
         }
 
+        // Rust ignores SIGPIPE from the start, and exec passes that on. A caught signal it resets.
+        if let Err(error) = signal_hook::flag::register(Signal::SIGPIPE as i32, Arc::default()) {
+            return error;
+        }
+
         if prog_bytes.contains(&b'/') {
             return match nix::unistd::execv(&c_prog, &c_args) {
                 Ok(never) => match never {},
@@ -2169,14 +2172,13 @@ mod imp {
 
         let path_var = std::env::var_os("PATH");
         let path_bytes: &[u8] = match &path_var {
-            Some(val) if val.is_empty() => {
-                return io::Error::from_raw_os_error(Errno::ENOENT as i32);
-            }
             Some(val) => val.as_bytes(),
+            None if cfg!(target_env = "musl") => b"/usr/local/bin:/bin:/usr/bin",
             None => b"/bin:/usr/bin",
         };
 
         let mut seen_eacces = false;
+        let mut skipped = Errno::ENOENT;
         for dir in path_bytes.split(|&byte| byte == b':') {
             let mut candidate = Vec::with_capacity(dir.len() + 1 + prog_bytes.len());
             if dir.is_empty() {
@@ -2193,15 +2195,20 @@ mod imp {
             };
             match nix::unistd::execv(&c_candidate, &c_args) {
                 Ok(never) => match never {},
-                Err(Errno::ENOENT | Errno::ENOTDIR) => {}
+                Err(Errno::ENAMETOOLONG) => {}
                 Err(Errno::EACCES) => seen_eacces = true,
+                Err(
+                    errno @ (Errno::ENOENT
+                    | Errno::ENOTDIR
+                    | Errno::ESTALE
+                    | Errno::ENODEV
+                    | Errno::ETIMEDOUT),
+                ) => skipped = errno,
                 Err(other) => return io::Error::from_raw_os_error(other as i32),
             }
         }
-        if seen_eacces {
-            return io::Error::from_raw_os_error(Errno::EACCES as i32);
-        }
-        io::Error::from_raw_os_error(Errno::ENOENT as i32)
+        let errno = if seen_eacces { Errno::EACCES } else { skipped };
+        io::Error::from_raw_os_error(errno as i32)
     }
 
     #[cfg(test)]
