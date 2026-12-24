@@ -65,7 +65,7 @@ Also run it before changing how child processes are spawned, signalled, or reape
 ## Expected platform results
 
 - **Linux (`linux-observed`, `linux-switched`, `linux-check`, `linux-foreground`):** `NoForeignSignal`, `NoOrphan`, and TLC's built-in deadlock check hold across all reachable states, including `SIGCHLD = SIG_IGN`, `waitid` failure, `pidfd_open` fallback (`ENOSYS`/`EMFILE`/`ENFILE`), grandchildren holding stdout, and an account switch.
-  - `run_in_foreground` keeps a second process, the signal witness, that also stops and continues the CLI. `linux-foreground` covers it. `bug-witness-reap-before-end` reaps the CLI before that process has ended and has to break `NoForeignSignal`.
+  - `run_in_foreground` keeps a second process, the signal witness, that also stops and continues the CLI. `linux-foreground` covers it. Two configs reap the CLI before that process has ended, and both have to break `NoWitnessForeignSignal`: `bug-witness-reap-before-end` at the CLI's end, and `bug-witness-stop-news-reaps` when the CLI ends between the look that sees a stop and the wait that takes it. `pidfd_open` always works in these two, so no other process of ours can signal a foreign one and hide that the witness did not. `linux-foreground` has the fallback.
 - **macOS (`macos-observed-wrapper`, `macos-observed-follow`, `macos-observed-full`, `macos-switched`):**
   - `NoWrapperForeignSignal`, `NoReapWhileWatcherArmed`, and TLC's deadlock check hold across all reachable states: the single-owner lock prevents the wrapper itself from signalling a reused PID, and the watcher always lets go before reaping.
   - `WatcherDisarmsDespiteGrandchild` holds under `LiveSpec` (`macos-observed-follow`) whenever `kevent` succeeds, so a grandchild holding stdout cannot pin the watcher open after the CLI exits.
@@ -77,14 +77,14 @@ Also run it before changing how child processes are spawned, signalled, or reape
 1. When TLC finds a new invariant violation, open the shortest path with `/statechart` and replay each step one action at a time against the real Rust code in `crates/harness-switch/src/proc.rs` and its callers.
 2. Check whether every transition in the counterexample matches an actual indivisible step in the Rust code.
    - If the real code can take those steps, it is a real bug. Write a reproducing test in `crates/harness-switch/tests/process_ownership.rs` before fixing it, and never weaken `NoForeignSignal` or `NoOrphan`.
-   - If a step in the trace is impossible in the real code (for example, an action omitted a guard that the real code enforces), tighten that single action in `ProcessLifecycle.tla`, confirm that all seven `bug-*` regression configs still fail on their exact invariants, and re-run `check.sh`.
+   - If a step in the trace is impossible in the real code (for example, an action omitted a guard that the real code enforces), tighten that single action in `ProcessLifecycle.tla`, confirm that all eight `bug-*` regression configs still fail on their exact invariants, and re-run `check.sh`.
 
 ## Updating the verification
 
 When you intentionally change child-process handling:
 
 1. Update `ProcessLifecycle.tla` and the relevant `.cfg` files so every indivisible step still matches the code 1:1.
-2. Confirm `bash formal/process-lifecycle/check.sh` passes (all seven `bug-*` configs still fail on their expected bugs, and all four `linux-*` configs plus `macos-observed-wrapper` and `macos-observed-follow` pass).
+2. Confirm `bash formal/process-lifecycle/check.sh` passes (all eight `bug-*` configs still fail on their expected bugs, and all four `linux-*` configs plus `macos-observed-wrapper` and `macos-observed-follow` pass).
 3. Refresh `formal/process-lifecycle/baseline.sha256` with `sha256sum` over the 13 covered files only after confirming that the model matches the code, and verify `sha256sum -c formal/process-lifecycle/baseline.sha256` succeeds.
 
 ## Bounds and assumptions

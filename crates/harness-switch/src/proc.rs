@@ -1095,36 +1095,13 @@ mod imp {
         }
 
         /// The child's next news. Without any this waits, or if it does not `wait`, returns
-        /// `StillAlive`. To take the news of its end reaps it. The witness signals it too, so where it
-        /// does, it ends before any look that can reap.
+        /// `StillAlive`.
         fn news(&mut self, wait: bool, witness: &mut Witness) -> nix::Result<WaitStatus> {
             let pid = i32::try_from(self.pid()).map_err(|_| Errno::EINVAL)?;
             let pid = Pid::from_raw(pid);
-            let any = WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED | WaitPidFlag::WNOHANG;
             loop {
                 let ahead = look_ahead(pid, wait);
-                let ended =
-                    |ahead| matches!(ahead, WaitStatus::Exited(..) | WaitStatus::Signaled(..));
-                if ahead.map_or(cfg!(target_os = "linux"), ended) {
-                    witness.end();
-                }
-                let locked = self.handle.locked_pid().cloned();
-                let mut owner = locked
-                    .as_ref()
-                    .map(|locked| locked.lock().unwrap_or_else(PoisonError::into_inner));
-                let news = waitpid(pid, Some(any));
-                self.status = match news {
-                    Ok(WaitStatus::Exited(_, code)) => Some(ExitStatus::from_raw(code << 8)),
-                    Ok(WaitStatus::Signaled(_, signal, _)) => {
-                        Some(ExitStatus::from_raw(signal as i32))
-                    }
-                    _ => None,
-                };
-                self.reaped = self.status.is_some() || news == Err(Errno::ECHILD);
-                if let Some(pid) = owner.as_deref_mut().filter(|_| self.reaped) {
-                    *pid = None;
-                }
-                drop(owner);
+                let news = self.take(pid, ahead, witness);
                 if !wait || news != Ok(WaitStatus::StillAlive) {
                     return news;
                 }
@@ -1134,6 +1111,47 @@ mod imp {
                     std::thread::sleep(POLL);
                 }
             }
+        }
+
+        /// Takes the news that a look saw `ahead`. To take the news of the child's end reaps it, and the
+        /// child can end right after that look. The witness signals it too, so where it does, it ends
+        /// before any wait that can reap, and the news of a stop is taken by one that cannot.
+        fn take(
+            &mut self,
+            pid: Pid,
+            ahead: nix::Result<WaitStatus>,
+            witness: &mut Witness,
+        ) -> nix::Result<WaitStatus> {
+            match ahead {
+                Ok(WaitStatus::StillAlive) => return ahead,
+                Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) => witness.end(),
+                Ok(_) => {
+                    let stops = WaitPidFlag::WSTOPPED | WaitPidFlag::WCONTINUED;
+                    return match without_reaping(pid, stops | WaitPidFlag::WNOHANG) {
+                        // It has ended since, which the next look tells.
+                        Err(Errno::ECHILD) => Ok(WaitStatus::StillAlive),
+                        news => news,
+                    };
+                }
+                Err(_) if cfg!(target_os = "linux") => witness.end(),
+                Err(_) => {}
+            }
+            let any = WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED | WaitPidFlag::WNOHANG;
+            let locked = self.handle.locked_pid().cloned();
+            let mut owner = locked
+                .as_ref()
+                .map(|locked| locked.lock().unwrap_or_else(PoisonError::into_inner));
+            let news = waitpid(pid, Some(any));
+            self.status = match news {
+                Ok(WaitStatus::Exited(_, code)) => Some(ExitStatus::from_raw(code << 8)),
+                Ok(WaitStatus::Signaled(_, signal, _)) => Some(ExitStatus::from_raw(signal as i32)),
+                _ => None,
+            };
+            self.reaped = self.status.is_some() || news == Err(Errno::ECHILD);
+            if let Some(pid) = owner.as_deref_mut().filter(|_| self.reaped) {
+                *pid = None;
+            }
+            news
         }
 
         #[cfg(all(test, target_os = "linux"))]
@@ -1756,13 +1774,18 @@ mod imp {
         signals.iter().copied().filter(is_ignored).collect()
     }
 
-    /// The next news, left for `waitpid` to take.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// The next news, left for [`OwnedChild::take`].
     fn look_ahead(pid: Pid, wait: bool) -> nix::Result<WaitStatus> {
-        use nix::sys::wait::{Id, waitid};
         let mut flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
         flags |= WaitPidFlag::WSTOPPED | WaitPidFlag::WCONTINUED;
         flags.set(WaitPidFlag::WNOHANG, !wait);
+        without_reaping(pid, flags)
+    }
+
+    /// Unlike `waitpid`, this tells of an end only if `flags` ask for it, and can leave it there.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn without_reaping(pid: Pid, flags: WaitPidFlag) -> nix::Result<WaitStatus> {
+        use nix::sys::wait::{Id, waitid};
         loop {
             match waitid(Id::Pid(pid), flags) {
                 Err(Errno::EINTR) => {}
@@ -1773,7 +1796,7 @@ mod imp {
 
     /// nix has no `waitid` for macOS.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn look_ahead(_pid: Pid, _wait: bool) -> nix::Result<WaitStatus> {
+    fn without_reaping(_pid: Pid, _flags: WaitPidFlag) -> nix::Result<WaitStatus> {
         Err(Errno::ENOSYS)
     }
 
@@ -2252,6 +2275,48 @@ mod imp {
                 assert!(!handle.send(Signal::SIGTERM));
                 let status = cli.wait().expect("its status is kept");
                 assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+            }
+        }
+
+        /// Between the look that sees a stop and the step that takes it, the CLI can end.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_cli_that_ends_after_its_stop_was_seen_keeps_its_pid_until_the_witness_is_gone() {
+            let mut sleep = Command::new("/bin/sleep");
+            sleep.arg("60");
+            for (locked, went_on) in [(true, false), (true, true), (false, false), (false, true)] {
+                let start = if locked {
+                    OwnedChild::spawn_locked_for_test
+                } else {
+                    OwnedChild::spawn_direct
+                };
+                let spawn = || start(&sleep, StdioConfig::inherit(), None).expect("a CLI");
+                let mut witness = Witness {
+                    process: Some(spawn()),
+                    notes: Arc::default(),
+                };
+                let mut cli = spawn();
+                let handle = cli.handle.clone();
+                let pid = Pid::from_raw(i32::try_from(cli.pid()).expect("a pid"));
+                assert!(handle.send(Signal::SIGSTOP));
+                let mut seen = look_ahead(pid, true);
+                assert_eq!(seen, Ok(WaitStatus::Stopped(pid, Signal::SIGSTOP)));
+                if went_on {
+                    assert_eq!(cli.take(pid, seen, &mut witness), seen);
+                    assert!(handle.send(Signal::SIGCONT));
+                    seen = look_ahead(pid, true);
+                    assert_eq!(seen, Ok(WaitStatus::Continued(pid)));
+                }
+                assert!(handle.send(Signal::SIGKILL));
+                wait_ended(pid).expect("it ended");
+
+                let taken = cli.take(pid, seen, &mut witness);
+                assert!(!cli.reaped, "locked: {locked}, {seen:?}, took {taken:?}");
+                assert_eq!(taken, Ok(WaitStatus::StillAlive));
+                assert!(witness.process.is_some());
+                let killed = WaitStatus::Signaled(pid, Signal::SIGKILL, false);
+                assert_eq!(cli.news(true, &mut witness), Ok(killed));
+                assert!(cli.reaped && witness.process.is_none());
             }
         }
 

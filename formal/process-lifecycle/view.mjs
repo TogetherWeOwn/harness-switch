@@ -60,6 +60,9 @@ export function state(v) {
       ? "Stopping CLI after PID reuse"
       : "Stopping CLI";
   }
+  if (v.wrapper === "taking_stop") {
+    return v.cli === "alive" ? "CLI stopped or went on" : "CLI ended after its stop was seen";
+  }
   if (v.wrapper === "wait_unreaped" || v.wrapper === "releasing" || v.wrapper === "clearing") {
     return v.pidOwner === "foreign"
       ? "Releasing handles on reused PID"
@@ -137,6 +140,10 @@ export function step(action, from, to) {
       return "wrapper finishes stdout loop";
     case "WrapperReleaseWatcher":
       return "wrapper releases watcher";
+    case "WrapperSeeStop":
+      return "wrapper sees that the CLI stopped or went on";
+    case "WrapperTakeStop":
+      return to.cli !== from.cli ? "wait for the stop reaps the ended CLI" : "wrapper takes the news of the stop";
     case "WrapperWaitUnreapedOk":
       return "wrapper waits unreaped";
     case "WrapperWaitUnreapedFail":
