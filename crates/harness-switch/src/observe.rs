@@ -13,6 +13,8 @@ use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 
+use serde_json::value::RawValue;
+
 use crate::adapter::{Adapter, IsPrompt, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
@@ -138,6 +140,14 @@ pub fn doubt(store: &Store, account: &Account, now: i64) {
     }
 }
 
+/// The events in a stdout line. `claude -p --output-format json --verbose` prints all of a run's in one array as it ends.
+fn events(line: &[u8]) -> Vec<&[u8]> {
+    match serde_json::from_slice::<Vec<&RawValue>>(line) {
+        Ok(events) => events.iter().map(|event| event.get().as_bytes()).collect(),
+        Err(_) => vec![line],
+    }
+}
+
 /// Copies the host's lines to the CLI up to the first prompt, and the bytes after it.
 fn relay(mut cli: ChildStdin, is_prompt: IsPrompt, start: &Weak<Mutex<Start>>) {
     let mut host = io::stdin().lock();
@@ -236,24 +246,26 @@ pub fn run(
             break;
         }
         silent = false;
-        let signal = (adapter.classify)(&line);
-        if signal == Signal::TurnStart {
-            let mut start = start.lock().unwrap_or_else(PoisonError::into_inner);
-            start.prompted(clock::now());
-        }
-        if let Signal::SessionId(named) = &signal {
-            sessions.bind_or_warn(named, &account.id);
-            session = Some(named.clone());
-        }
-        match signal {
-            // No turn of this run is older than the run, so only a block from before it can go.
-            Signal::ClaudeWeek(week, update) => {
-                let source = WeekSource::Turn(week, update);
-                if let Err(error) = store.record_week(&account.id, began, source) {
-                    eprintln!("harness-switch: cannot record usage: {error}");
-                }
+        for event in events(&line) {
+            let signal = (adapter.classify)(event);
+            if signal == Signal::TurnStart {
+                let mut start = start.lock().unwrap_or_else(PoisonError::into_inner);
+                start.prompted(clock::now());
             }
-            signal => record(store, account, signal),
+            if let Signal::SessionId(named) = &signal {
+                sessions.bind_or_warn(named, &account.id);
+                session = Some(named.clone());
+            }
+            match signal {
+                // No turn of this run is older than the run, so only a block from before it can go.
+                Signal::ClaudeWeek(week, update) => {
+                    let source = WeekSource::Turn(week, update);
+                    if let Err(error) = store.record_week(&account.id, began, source) {
+                        eprintln!("harness-switch: cannot record usage: {error}");
+                    }
+                }
+                signal => record(store, account, signal),
+            }
         }
         let rewritten =
             (adapter.rewrite)(&line, &|| store.view(setup, &account.id, model.as_deref()));
