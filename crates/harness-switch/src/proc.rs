@@ -137,16 +137,27 @@ pub fn witness() -> i32 {
     imp::witness()
 }
 
-/// Ends this process by the signal that ended the child. Returns when none did.
-pub fn end_like(status: ExitStatus) {
-    imp::end_like(status);
+/// Stands in for a CLI that the caller takes this process for: what ends one of the two ends the other the same way.
+/// `start` comes before the CLI, so a failure leaves the choice to run it some other way.
+pub use imp::StandIn;
+
+/// The first argument of a start that is to become a CLI. Only `StandIn` starts one.
+#[cfg(unix)]
+pub const BECOME: &str = "__become";
+#[cfg(unix)]
+pub use imp::become_cli;
+
+/// Ends this process by the signal that ended the CLI, or returns the exit code to use.
+pub fn end_as(cli: ExitStatus) -> i32 {
+    imp::end_as(cli)
 }
 
 #[cfg(unix)]
 mod imp {
-    use std::fs::File;
+    use std::ffi::OsString;
+    use std::fs::{File, OpenOptions};
     use std::io::{self, PipeReader, Read, Write};
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, AsRawFd, RawFd};
     use std::os::unix::process::{CommandExt, ExitStatusExt, parent_id};
     use std::path::PathBuf;
     use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
@@ -155,12 +166,14 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use nix::errno::Errno;
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::pthread::{pthread_kill, pthread_self};
     use nix::sys::signal::{SigSet, SigmaskHow, Signal, kill};
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-    use nix::unistd::Pid;
+    use nix::unistd::{Pid, close};
+
+    use super::BECOME;
 
     const GRACE: Duration = Duration::from_secs(3);
     const POLL: Duration = Duration::from_millis(20);
@@ -725,10 +738,84 @@ mod imp {
         state(child.id()).is_none_or(|state| "Tt".contains(state))
     }
 
-    pub fn end_like(status: ExitStatus) {
-        if let Some(signal) = status.signal() {
+    /// Reads the CLI's pid, then a line that says the CLI has ended. Its input ends without that line when this process is
+    /// killed: SIGKILL leaves this process no time to act itself.
+    const WATCH: &str = r#"read -r pid && ! read -r ended && kill -9 "$pid""#;
+
+    pub struct StandIn {
+        watcher: Child,
+        line: ChildStdin,
+    }
+
+    impl StandIn {
+        pub fn start() -> io::Result<Self> {
+            // In a group of its own, so that a signal to the caller's group does not end it first.
+            let mut watcher = Command::new("/bin/sh")
+                .args(["-c", WATCH])
+                .env_clear()
+                .current_dir("/")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()?;
+            let line = watcher.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+            Ok(Self { watcher, line })
+        }
+
+        /// The start of `cli` through `become_cli`, so the watcher knows its pid before it runs. The caller sets its stdio.
+        pub fn command(&self, cli: Command) -> io::Result<Command> {
+            fcntl(&self.line, FcntlArg::F_SETFD(FdFlag::empty()))?;
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .arg0(env!("CARGO_PKG_NAME"))
+                .arg(BECOME)
+                .arg(self.line.as_raw_fd().to_string())
+                .arg(cli.get_program())
+                .args(cli.get_args());
+            for (name, value) in cli.get_envs() {
+                match value {
+                    Some(value) => command.env(name, value),
+                    None => command.env_remove(name),
+                };
+            }
+            Ok(command)
+        }
+
+        /// The CLI has ended, so there is nothing left to kill.
+        pub fn release(mut self) {
+            let _ = self.line.write_all(b"ended\n");
+            // A CLI that ended before it told its pid leaves the watcher waiting for one more line.
+            drop(self.line);
+            let _ = self.watcher.wait();
+        }
+    }
+
+    pub fn end_as(cli: ExitStatus) -> i32 {
+        if let Some(signal) = cli.signal() {
             let _ = signal_hook::low_level::emulate_default_handler(signal);
         }
+        exit_code(cli)
+    }
+
+    /// Tells the watcher at the other end of the inherited descriptor `line` this process's pid, then becomes the CLI.
+    pub fn become_cli(line: RawFd, cli: &[OsString]) -> i32 {
+        let told = OpenOptions::new()
+            .write(true)
+            .open(format!("/dev/fd/{line}"))
+            .and_then(|mut line| writeln!(line, "{}", std::process::id()))
+            .and_then(|()| Ok(close(line)?));
+        let error = match (told, cli) {
+            (Ok(()), [program, args @ ..]) => Command::new(program).args(args).exec(),
+            (Ok(()), []) => io::ErrorKind::InvalidInput.into(),
+            (Err(error), _) => error,
+        };
+        let program = cli.first().map(PathBuf::from).unwrap_or_default();
+        eprintln!(
+            "harness-switch: cannot start {}: {error}",
+            program.display()
+        );
+        127
     }
 
     pub fn forward_signals(pid: Arc<AtomicU32>) -> Arc<AtomicBool> {
@@ -947,6 +1034,25 @@ mod imp {
         Arc::default()
     }
 
+    /// Windows cannot replace a process, so the caller never had the CLI's own, and ending it ends no CLI.
+    pub struct StandIn;
+
+    impl StandIn {
+        pub fn start() -> io::Result<Self> {
+            Ok(Self)
+        }
+
+        pub fn command(&self, cli: Command) -> io::Result<Command> {
+            Ok(cli)
+        }
+
+        pub fn release(self) {}
+    }
+
+    pub fn end_as(cli: ExitStatus) -> i32 {
+        exit_code(cli)
+    }
+
     /// Ctrl-C and Ctrl-Break reach every process on the console; the handler keeps this one alive for the child.
     pub fn run_in_foreground(
         command: &mut Command,
@@ -962,6 +1068,22 @@ mod imp {
     pub fn witness() -> i32 {
         0
     }
+}
 
-    pub fn end_like(_status: ExitStatus) {}
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// As when a signal ends the CLI's process before it could tell the watcher its pid.
+    #[test]
+    fn a_stand_in_that_never_learned_a_pid_lets_go() {
+        let stand_in = StandIn::start().expect("watcher");
+        let (done, released) = mpsc::channel();
+        std::thread::spawn(move || {
+            stand_in.release();
+            let _ = done.send(());
+        });
+        let released = released.recv_timeout(Duration::from_secs(5));
+        released.expect("the watcher still waits");
+    }
 }

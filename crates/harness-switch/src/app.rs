@@ -213,6 +213,13 @@ pub fn run(argv: &[OsString]) -> i32 {
     if argv == [proc::WITNESS] {
         return proc::witness();
     }
+    #[cfg(unix)]
+    if let [_, first, line, cli @ ..] = argv
+        && first == proc::BECOME
+        && let Some(line) = line.to_str().and_then(|line| line.parse().ok())
+    {
+        return proc::become_cli(line, cli);
+    }
     match cli::parse(argv) {
         Ok(command) => dispatch(command).unwrap_or_else(|code| code),
         Err(message) => fail(message, 2),

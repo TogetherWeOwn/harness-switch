@@ -1813,6 +1813,143 @@ fn a_session_that_never_hits_a_limit_is_forwarded_untouched() {
     assert!(sandbox.fake_note("acctB.args").is_empty());
 }
 
+/// A print run without `--input-format stream-json`.
+fn print_command(sandbox: &Sandbox) -> std::process::Command {
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["claude", "-p", "hi", "--output-format", "stream-json"]);
+    command.stdout(std::process::Stdio::piped());
+    command
+}
+
+/// What a print run prints, and its exit code.
+fn print_run(sandbox: &Sandbox) -> (Vec<String>, Option<i32>) {
+    let output = print_command(sandbox).output().expect("run");
+    let stdout = String::from_utf8(output.stdout).expect("utf-8");
+    (
+        stdout.lines().map(str::to_owned).collect(),
+        output.status.code(),
+    )
+}
+
+#[test]
+fn a_print_run_with_stream_json_output_shows_the_pool_and_is_a_reading() {
+    let sandbox = Sandbox::new("print-usage");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.seed("acctA", &[("seven_day", 0.1, FAR)], None);
+    sandbox.seed("acctB", &[("seven_day", 0.8, FAR + 3_600)], None);
+    let event = |used: f64| {
+        format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":{FAR},"rateLimitType":"seven_day","utilization":{used}}},"session_id":"{SESSION}"}}"#
+        )
+    };
+    let result = r#"{"type":"result","subtype":"success","result":"caf\u00e9"}"#.to_owned();
+    let init = format!(r#"{{"type":"system","subtype":"init","session_id":"{SESSION}"}}"#);
+    sandbox.set_script("acctA", &[init.clone(), event(0.4), result.clone()]);
+    let (lines, code) = print_run(&sandbox);
+
+    assert_eq!(code, Some(0));
+    assert_eq!(lines[1..], [init, event(0.6), result]);
+    assert_eq!(sandbox.usage_of("acctA").windows["seven_day"].used, 0.4);
+    let bound = Sessions::new(&sandbox.state, "claude").get(SESSION);
+    let account = bound.map(|binding| binding.account);
+    assert_eq!(account, Some(AccountId::new("acctA")), "a resume goes back");
+}
+
+/// Nobody can ask a print run for the usage, so such an answer cannot be told to be this account's.
+#[test]
+fn a_usage_answer_in_a_print_run_is_no_reading_but_a_usage_event_beside_it_is() {
+    let sandbox = Sandbox::new("print-usage-answer");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.seed("acctA", &[("seven_day", 0.1, FAR)], None);
+    sandbox.set_script("acctA", &[line_of(USAGE)]);
+    let before = sandbox.usage_of("acctA");
+    print_run(&sandbox);
+    assert_eq!(sandbox.usage_of("acctA"), before);
+
+    for (used, answer_first) in [(0.4, true), (0.5, false)] {
+        let event = format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":{FAR},"rateLimitType":"seven_day","utilization":{used}}},"session_id":"{SESSION}"}}"#
+        );
+        let mut script = [event, line_of(USAGE)];
+        if answer_first {
+            script.reverse();
+        }
+        sandbox.set_script("acctA", &script);
+        print_run(&sandbox);
+        let windows = sandbox.usage_of("acctA").windows;
+        assert_eq!(windows.len(), 1, "{windows:?}");
+        assert_eq!(windows["seven_day"].used, used);
+    }
+}
+
+#[test]
+fn an_open_week_in_a_print_run_lifts_only_its_weekly_block() {
+    let sandbox = Sandbox::new("print-early-week");
+    sandbox.write_config(&["acctA"]);
+    let now = harness_switch::clock::now();
+    let until = now + 3 * 86400;
+    weekly_block(&sandbox, until, 1.0);
+    sandbox.set_script("acctA", &[open_week(now).to_string()]);
+    print_run(&sandbox);
+    let after = sandbox.usage_of("acctA");
+    assert_eq!(after.blocked_until, None);
+    assert_eq!(
+        after.windows["seven_day"],
+        Window::new(0.31, now + 5 * 86400)
+    );
+    assert_eq!(after.windows["seven_day_sonnet"], Window::new(1.0, until));
+}
+
+#[test]
+fn a_print_run_that_hits_the_limit_ends_with_it_and_the_next_one_uses_another_account() {
+    let sandbox = Sandbox::new("print-limited");
+    sandbox.write_config(&["acctA", "acctB"]);
+    sandbox.set_behavior("acctA", "limited");
+    let (lines, _) = print_run(&sandbox);
+    assert_eq!(
+        lines[1..],
+        [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of)
+    );
+    assert!(sandbox.fake_note("acctB.args").is_empty(), "no second run");
+    assert!(sandbox.usage_of("acctA").blocked_until.is_some());
+
+    let (lines, _) = print_run(&sandbox);
+    assert_eq!(result_text(&lines), "ok from acctB");
+}
+
+#[cfg(unix)]
+#[test]
+fn killing_a_print_run_kills_its_cli() {
+    let sandbox = Sandbox::new("print-killed");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "working");
+    let mut host = Host::start(print_command(&sandbox));
+    host.read_until("the CLI at work", |line| line == "working");
+    host.kill_wrapper();
+    assert!(sandbox.stops_working("acctA"), "the CLI works on alone");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_print_run_ends_by_the_signal_that_ended_its_cli() {
+    use std::os::unix::process::ExitStatusExt;
+    let sandbox = Sandbox::new("print-signal");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "die");
+    let output = print_command(&sandbox).output().expect("run");
+    assert_eq!(output.status.signal(), Some(15));
+}
+
+#[test]
+fn a_print_run_whose_stdout_is_closed_early_still_ends_as_its_cli_does() {
+    let sandbox = Sandbox::new("print-closed");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "exit3");
+    let mut run = print_command(&sandbox).spawn().expect("run");
+    drop(run.stdout.take());
+    assert_eq!(run.wait().expect("wait").code(), Some(3));
+}
+
 #[test]
 fn supervised_exit_code_is_the_childs() {
     let sandbox = Sandbox::new("exit-code");

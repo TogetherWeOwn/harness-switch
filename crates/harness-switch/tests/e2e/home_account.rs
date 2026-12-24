@@ -31,6 +31,20 @@ const CLAUDE_PRINT: Resume = Resume {
     on_stdin: false,
 };
 
+const CLAUDE_PRINT_JSON: Resume = Resume {
+    name: "claude-print-json",
+    cli: "claude",
+    args: &[
+        "claude",
+        "-p",
+        "hi",
+        "--output-format",
+        "stream-json",
+        "--resume",
+    ],
+    on_stdin: false,
+};
+
 const CLAUDE_INTERACTIVE: Resume = Resume {
     name: "claude-interactive",
     cli: "claude",
@@ -129,6 +143,7 @@ const CODEX_INTERACTIVE: Resume = Resume {
 fn resumes() -> impl Iterator<Item = &'static Resume> {
     [
         &CLAUDE_PRINT,
+        &CLAUDE_PRINT_JSON,
         &CLAUDE_INTERACTIVE,
         &CLAUDE_STREAM,
         &CODEX_EXEC_JSON,

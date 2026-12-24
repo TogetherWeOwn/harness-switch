@@ -164,6 +164,17 @@ impl Sandbox {
         self.store().load(&AccountId::new(account))
     }
 
+    /// Whether the `working` CLI of `account` ends within three seconds.
+    #[cfg(unix)]
+    pub fn stops_working(&self, account: &str) -> bool {
+        let working = self.fake_dir.join(format!("{account}.working"));
+        let working = fs::File::open(working).expect("the CLI at work");
+        (0..300).any(|_| {
+            thread::sleep(Duration::from_millis(10));
+            working.try_lock().is_ok()
+        })
+    }
+
     pub fn decision_log(&self) -> String {
         fs::read_to_string(self.state.join(format!("{}.log", self.cli))).unwrap_or_default()
     }
@@ -334,6 +345,13 @@ impl Host {
     pub fn terminate_wrapper(&self) {
         let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).expect("pid"));
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("signal wrapper");
+    }
+
+    /// Ends the wrapper with SIGKILL, as a caller's timeout does.
+    #[cfg(unix)]
+    pub fn kill_wrapper(&mut self) {
+        self.child.kill().expect("kill wrapper");
+        self.child.wait().expect("wait for wrapper");
     }
 
     pub fn finish(mut self) -> (Vec<String>, ExitStatus) {
