@@ -2129,6 +2129,47 @@ fn supervised_exit_code_is_the_childs() {
     assert_eq!(status.code(), Some(3));
 }
 
+/// As for a print run: with SIGCHLD ignored, the system would free the pid, which signals still go to, as the CLI ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_keeps_its_ended_cli_when_the_caller_ignores_sigchld() {
+    let sandbox = Sandbox::new("session-sigchld");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "exit3");
+    let ignoring = ["/usr/bin/env", "--ignore-signal=CHLD"];
+    let start = || {
+        let mut command = sandbox.wrapper(&ignoring.map(Into::into));
+        command.args(sandbox.stream_args());
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.send(&user_message("hi"));
+        host
+    };
+    let mut host = start();
+    host.read_until_type("result");
+    let (_, status) = host.finish();
+    assert_eq!(status.code(), Some(3));
+
+    // A process that holds the CLI's stdout keeps the wrapper at work after the CLI has ended.
+    sandbox.set_behavior("acctA", "outlived");
+    let mut host = start();
+    host.read_until_type("control_response");
+    let cli = host.child_pid("hs-fake-cli");
+    host.send_all_and_close(Vec::new());
+    std::fs::write(sandbox.fake_dir.join("end"), "").expect("let the CLI end");
+    let state = || host.child_state(cli);
+    let ended = (0..300).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        state().is_none_or(|state| state.starts_with('Z'))
+    });
+    let after = state();
+    std::fs::write(sandbox.fake_dir.join("drain"), "").expect("let the stdout go");
+    assert!(ended, "the CLI goes on");
+    assert!(after.is_some(), "another process can get the pid");
+    let (_, status) = host.wait();
+    assert_eq!(status.code(), Some(0));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_child_killed_by_a_signal_exits_128_plus_the_signal() {
