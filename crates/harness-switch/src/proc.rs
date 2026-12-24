@@ -315,7 +315,9 @@ fn apply_stdio(command: &mut Command, stdio: StdioConfig) {
 #[cfg(unix)]
 mod imp {
     use std::ffi::{OsStr, OsString};
-    use std::fs::{File, OpenOptions};
+    #[cfg(target_os = "linux")]
+    use std::fs::File;
+    use std::fs::OpenOptions;
     #[cfg(target_os = "linux")]
     use std::io::Read;
     use std::io::{self, Write};
@@ -325,7 +327,9 @@ mod imp {
     #[cfg(target_os = "linux")]
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(not(target_os = "linux"))]
+    use std::path::PathBuf;
     #[cfg(not(target_os = "linux"))]
     use std::process::Stdio;
     use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
@@ -592,7 +596,7 @@ mod imp {
             keep_ended_children()?;
             #[cfg(target_os = "linux")]
             {
-                Self::spawn_via_become(command, stdio, clear_env, forwarder)
+                Self::spawn_via_become(command, stdio, clear_env, forwarder, ExecMode::Direct)
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -603,15 +607,32 @@ mod imp {
         }
 
         #[cfg(target_os = "linux")]
+        pub(super) fn spawn_observed(
+            command: &Command,
+            stdio: StdioConfig,
+            forwarder: &SignalForwarder,
+        ) -> io::Result<Self> {
+            keep_ended_children()?;
+            Self::spawn_via_become(
+                command,
+                stdio,
+                false,
+                Some(forwarder),
+                ExecMode::ShellFallback,
+            )
+        }
+
+        #[cfg(target_os = "linux")]
         #[allow(clippy::disallowed_methods)]
         fn spawn_via_become(
             command: &Command,
             stdio: StdioConfig,
             clear_env: bool,
             forwarder: Option<&SignalForwarder>,
+            mode: ExecMode,
         ) -> io::Result<Self> {
             let (err_read, err_write) = pipe2(OFlag::O_CLOEXEC)?;
-            let mut cmd = ends_with_us(command, clear_env, err_write.as_raw_fd());
+            let mut cmd = ends_with_us(command, clear_env, err_write.as_raw_fd(), mode);
             apply_stdio(&mut cmd, stdio);
             let child = {
                 let _guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1161,7 +1182,7 @@ mod imp {
             stdio: StdioConfig,
             forwarder: &SignalForwarder,
         ) -> io::Result<OwnedChild> {
-            OwnedChild::spawn(cli, stdio, false, Some(forwarder))
+            OwnedChild::spawn_observed(cli, stdio, forwarder)
         }
     }
 
@@ -1298,21 +1319,49 @@ mod imp {
             .open(format!("/dev/fd/{line}"))
             .and_then(|mut line| writeln!(line, "{}", std::process::id()))
             .and_then(|()| Ok(close(line)?));
-        exec(told, cli, None)
+        let error = match (told, cli) {
+            (Ok(()), [program, args @ ..]) => Command::new(program).args(args).exec(),
+            (Ok(()), []) => io::Error::from_raw_os_error(Errno::EINVAL as i32),
+            (Err(error), _) => error,
+        };
+        let program = cli.first().map(PathBuf::from).unwrap_or_default();
+        eprintln!(
+            "harness-switch: cannot start {}: {error}",
+            program.display()
+        );
+        127
     }
 
     #[cfg(target_os = "linux")]
-    fn ends_with_us(check: &Command, clear_env: bool, err_fd: RawFd) -> Command {
+    #[derive(Clone, Copy)]
+    enum ExecMode {
+        /// Matches `Command::spawn` on Unix: searches `PATH` via `execv` and propagates `ENOEXEC`
+        /// directly without falling back to `/bin/sh`.
+        Direct,
+        /// Matches observed `Command::exec` behavior: uses `execvp` (with `/bin/sh` fallback).
+        ShellFallback,
+    }
+
+    /// Sentinel byte written by Linux `become_cli` after reopening the exec-status pipe with
+    /// `FD_CLOEXEC`. Seeing 0 bytes on the pipe therefore means the shim failed before `exec`.
+    #[cfg(target_os = "linux")]
+    const EXEC_READY: u8 = 0;
+
+    #[cfg(target_os = "linux")]
+    fn ends_with_us(check: &Command, clear_env: bool, err_fd: RawFd, mode: ExecMode) -> Command {
         // The program that runs now, also when an update has replaced its file.
         let exe = Path::new("/proc/self/exe");
-        let with = format!("{}:{}", std::process::id(), err_fd);
+        let with = match mode {
+            ExecMode::Direct => format!("{}:{err_fd}", std::process::id()),
+            ExecMode::ShellFallback => format!("{}:{err_fd}:sh", std::process::id()),
+        };
         through(exe, BECOME, &with, check, clear_env)
     }
 
     #[cfg(target_os = "linux")]
     fn read_exec_error(err_read: OwnedFd) -> io::Result<Option<io::Error>> {
         let mut file = File::from(err_read);
-        let mut buf = [0u8; 4];
+        let mut buf = [0u8; 5];
         let mut filled = 0;
         while filled < buf.len() {
             match file.read(&mut buf[filled..]) {
@@ -1323,66 +1372,144 @@ mod imp {
             }
         }
         match filled {
-            0 => Ok(None),
-            4 => Ok(Some(io::Error::from_raw_os_error(i32::from_be_bytes(buf)))),
+            1 if buf[0] == EXEC_READY => Ok(None),
+            5 if buf[0] == EXEC_READY => {
+                let errno = i32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                Ok(Some(io::Error::from_raw_os_error(errno)))
+            }
+            0 => Ok(Some(io::Error::other(
+                "child failed before exec (status pipe unavailable)",
+            ))),
             _ => Ok(Some(io::Error::other("incomplete exec error status"))),
         }
     }
 
     #[cfg(target_os = "linux")]
     pub fn try_become_cli(with: &OsStr, cli: &[OsString]) -> Option<i32> {
-        let (parent, err_fd) = with.to_str()?.split_once(':')?;
-        let parent: u32 = parent.parse().ok()?;
-        let err_fd: RawFd = err_fd.parse().ok()?;
+        let mut parts = with.to_str()?.split(':');
+        let parent: u32 = parts.next()?.parse().ok()?;
+        let err_fd: RawFd = parts.next()?.parse().ok()?;
+        let mode = match parts.next() {
+            None => ExecMode::Direct,
+            Some("sh") if parts.next().is_none() => ExecMode::ShellFallback,
+            Some(_) => return None,
+        };
         if err_fd < 0 {
             return None;
         }
-        Some(become_cli(parent, err_fd, cli))
+        Some(become_cli(parent, err_fd, mode, cli))
     }
 
     /// Has the system kill this process once the wrapper `parent` is gone, then becomes the CLI.
     #[cfg(target_os = "linux")]
-    fn become_cli(parent: u32, err_fd: RawFd, cli: &[OsString]) -> i32 {
+    fn become_cli(parent: u32, err_fd: RawFd, mode: ExecMode, cli: &[OsString]) -> i32 {
         let bound = nix::sys::prctl::set_pdeathsig(Signal::SIGKILL);
         // The signal does not come for a parent that was gone before.
         if std::os::unix::process::parent_id() != parent {
             let _ = close(err_fd);
             return 1;
         }
-        let mut report = OpenOptions::new()
+        let opened = OpenOptions::new()
             .write(true)
             .custom_flags(OFlag::O_NONBLOCK.bits())
             .open(format!("/proc/self/fd/{err_fd}"))
-            .ok();
+            .and_then(|file| {
+                fcntl(&file, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(io::Error::from)?;
+                Ok(file)
+            });
         let _ = close(err_fd);
-        if let Some(file) = report.as_ref()
-            && fcntl(file, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).is_err()
-        {
-            report = None;
+        let Ok(mut report) = opened else {
+            // Leaving the pipe closed with zero bytes tells the parent that setup failed before exec.
+            return 127;
+        };
+        if report.write_all(&[EXEC_READY]).is_err() {
+            return 127;
         }
-        exec(bound.map_err(io::Error::from), cli, report)
+        let error = match (bound.map_err(io::Error::from), cli, mode) {
+            (Ok(()), [program, args @ ..], ExecMode::Direct) => exec_direct(program, args),
+            (Ok(()), [program, args @ ..], ExecMode::ShellFallback) => {
+                Command::new(program).args(args).exec()
+            }
+            (Ok(()), [], _) => io::Error::from_raw_os_error(Errno::EINVAL as i32),
+            (Err(error), _, _) => error,
+        };
+        let errno = error.raw_os_error().unwrap_or(Errno::EINVAL as i32);
+        let _ = report.write_all(&errno.to_be_bytes());
+        127
     }
 
-    /// Becomes the CLI if this process is `ready`. Reports the OS errno through `report` when the
-    /// parent is waiting on an exec-status pipe, or writes to stderr otherwise.
-    fn exec(ready: io::Result<()>, cli: &[OsString], mut report: Option<File>) -> i32 {
-        let error = match (ready, cli) {
-            (Ok(()), [program, args @ ..]) => Command::new(program).args(args).exec(),
-            (Ok(()), []) => io::Error::from_raw_os_error(Errno::EINVAL as i32),
-            (Err(error), _) => error,
+    /// Executes `program` via `execv` with `PATH` search matching `Command::spawn` on Unix: no
+    /// `/bin/sh` fallback on `ENOEXEC`, stops immediately on `ENOEXEC`, falls through on `EACCES`
+    /// while preserving `EACCES` if no later `PATH` entry succeeds, treats empty `PATH=""` as
+    /// `ENOENT`, and treats empty segments in a non-empty `PATH` as the current working directory.
+    #[cfg(target_os = "linux")]
+    fn exec_direct(program: &OsStr, args: &[OsString]) -> io::Error {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let to_cstring = |value: &OsStr| {
+            CString::new(value.as_bytes())
+                .map_err(|_| io::Error::from_raw_os_error(Errno::EINVAL as i32))
         };
-        if let Some(mut pipe) = report.take() {
-            let errno = error.raw_os_error().unwrap_or(Errno::EINVAL as i32);
-            if pipe.write_all(&errno.to_be_bytes()).is_ok() {
-                return 127;
+        let prog_bytes = program.as_bytes();
+        if prog_bytes.is_empty() {
+            return io::Error::from_raw_os_error(Errno::ENOENT as i32);
+        }
+        let c_prog = match to_cstring(program) {
+            Ok(c) => c,
+            Err(error) => return error,
+        };
+        let mut c_args = Vec::with_capacity(1 + args.len());
+        c_args.push(c_prog.clone());
+        for arg in args {
+            match to_cstring(arg) {
+                Ok(c) => c_args.push(c),
+                Err(error) => return error,
             }
         }
-        let program = cli.first().map(PathBuf::from).unwrap_or_default();
-        eprintln!(
-            "harness-switch: cannot start {}: {error}",
-            program.display()
-        );
-        127
+
+        if prog_bytes.contains(&b'/') {
+            return match nix::unistd::execv(&c_prog, &c_args) {
+                Ok(never) => match never {},
+                Err(errno) => io::Error::from_raw_os_error(errno as i32),
+            };
+        }
+
+        let path_var = std::env::var_os("PATH");
+        let path_bytes: &[u8] = match &path_var {
+            Some(val) if val.is_empty() => {
+                return io::Error::from_raw_os_error(Errno::ENOENT as i32);
+            }
+            Some(val) => val.as_bytes(),
+            None => b"/bin:/usr/bin",
+        };
+
+        let mut seen_eacces = false;
+        for dir in path_bytes.split(|&byte| byte == b':') {
+            let mut candidate = Vec::with_capacity(dir.len() + 1 + prog_bytes.len());
+            if dir.is_empty() {
+                candidate.extend_from_slice(prog_bytes);
+            } else {
+                candidate.extend_from_slice(dir);
+                if !dir.ends_with(b"/") {
+                    candidate.push(b'/');
+                }
+                candidate.extend_from_slice(prog_bytes);
+            }
+            let Ok(c_candidate) = CString::new(candidate) else {
+                continue;
+            };
+            match nix::unistd::execv(&c_candidate, &c_args) {
+                Ok(never) => match never {},
+                Err(Errno::ENOENT | Errno::ENOTDIR) => {}
+                Err(Errno::EACCES) => seen_eacces = true,
+                Err(other) => return io::Error::from_raw_os_error(other as i32),
+            }
+        }
+        if seen_eacces {
+            return io::Error::from_raw_os_error(Errno::EACCES as i32);
+        }
+        io::Error::from_raw_os_error(Errno::ENOENT as i32)
     }
 
     #[cfg(test)]
