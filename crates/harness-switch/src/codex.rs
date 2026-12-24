@@ -1481,11 +1481,7 @@ mod tests {
             assert_eq!(listed(&output), None, "the account is not there yet");
             output.stdout.extend(format!("{account}\n").into_bytes());
             let models = listed(&output).expect("an answer");
-            assert_eq!(
-                models.into_keys().collect::<Vec<_>>(),
-                expected,
-                "{account}"
-            );
+            assert_eq!(models.into_keys().collect::<Vec<_>>(), expected);
         }
     }
 
