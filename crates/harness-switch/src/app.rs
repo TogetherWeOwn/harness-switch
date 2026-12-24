@@ -213,9 +213,9 @@ pub fn run(argv: &[OsString]) -> i32 {
     #[cfg(unix)]
     if let [_, first, with, cli @ ..] = argv
         && first == crate::proc::BECOME
-        && let Some(with) = with.to_str().and_then(|with| with.parse().ok())
+        && let Some(code) = crate::proc::try_become_cli(with, cli)
     {
-        return crate::proc::become_cli(with, cli);
+        return code;
     }
     match cli::parse(argv) {
         Ok(command) => dispatch(command).unwrap_or_else(|code| code),

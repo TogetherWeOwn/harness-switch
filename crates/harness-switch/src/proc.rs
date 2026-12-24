@@ -284,7 +284,7 @@ pub fn end_as(cli: ExitStatus) -> i32 {
 #[cfg(unix)]
 pub const BECOME: &str = "__become";
 #[cfg(unix)]
-pub use imp::become_cli;
+pub use imp::try_become_cli;
 
 #[cfg(any(test, not(target_os = "linux")))]
 fn copy_command(cli: &Command, clear_env: bool) -> Command {
@@ -314,15 +314,16 @@ fn apply_stdio(command: &mut Command, stdio: StdioConfig) {
 
 #[cfg(unix)]
 mod imp {
-    use std::ffi::OsString;
-    #[cfg(not(target_os = "linux"))]
-    use std::fs::OpenOptions;
+    use std::ffi::{OsStr, OsString};
+    use std::fs::{File, OpenOptions};
+    #[cfg(target_os = "linux")]
+    use std::io::Read;
     use std::io::{self, Write};
-    use std::os::fd::AsFd;
-    #[cfg(not(target_os = "linux"))]
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::fd::{AsFd, AsRawFd, RawFd};
     #[cfg(target_os = "linux")]
     use std::os::fd::{BorrowedFd, OwnedFd};
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::{Path, PathBuf};
     #[cfg(not(target_os = "linux"))]
@@ -335,14 +336,12 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use nix::errno::Errno;
-    #[cfg(not(target_os = "linux"))]
-    use nix::fcntl::FdFlag;
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
-    #[cfg(not(target_os = "linux"))]
-    use nix::unistd::close;
+    #[cfg(target_os = "linux")]
+    use nix::unistd::pipe2;
+    use nix::unistd::{Pid, close};
 
     #[cfg(any(test, not(target_os = "linux")))]
     use super::copy_command;
@@ -358,6 +357,9 @@ mod imp {
     ];
 
     static SIGCHLD_KEPT: Mutex<bool> = Mutex::new(false);
+    /// Serializes `Command::spawn` while a helper descriptor has `FD_CLOEXEC` temporarily cleared
+    /// so no sibling spawn can inherit it.
+    static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
     pub fn exit_code(status: ExitStatus) -> i32 {
         status
@@ -589,11 +591,45 @@ mod imp {
         ) -> io::Result<Self> {
             keep_ended_children()?;
             #[cfg(target_os = "linux")]
-            let mut cmd = ends_with_us(command, clear_env);
+            {
+                Self::spawn_via_become(command, stdio, clear_env, forwarder)
+            }
             #[cfg(not(target_os = "linux"))]
-            let mut cmd = copy_command(command, clear_env);
+            {
+                let mut cmd = copy_command(command, clear_env);
+                apply_stdio(&mut cmd, stdio);
+                Self::from_command(cmd, forwarder)
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[allow(clippy::disallowed_methods)]
+        fn spawn_via_become(
+            command: &Command,
+            stdio: StdioConfig,
+            clear_env: bool,
+            forwarder: Option<&SignalForwarder>,
+        ) -> io::Result<Self> {
+            let (err_read, err_write) = pipe2(OFlag::O_CLOEXEC)?;
+            let mut cmd = ends_with_us(command, clear_env, err_write.as_raw_fd());
             apply_stdio(&mut cmd, stdio);
-            Self::from_command(cmd, forwarder)
+            let child = {
+                let _guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+                let spawned = fcntl(&err_write, FcntlArg::F_SETFD(FdFlag::empty()))
+                    .map_err(io::Error::from)
+                    .and_then(|_| cmd.spawn());
+                drop(err_write);
+                spawned
+            }?;
+            let mut owned = Self::wrap(child, None);
+            if let Some(error) = read_exec_error(err_read)? {
+                let _ = owned.reap_now();
+                return Err(error);
+            }
+            if let Some(forwarder) = forwarder {
+                owned.attach_forwarder(forwarder);
+            }
+            Ok(owned)
         }
 
         #[cfg(test)]
@@ -608,9 +644,13 @@ mod imp {
             Self::from_command(cmd, forwarder)
         }
 
+        #[cfg(any(test, not(target_os = "linux")))]
         #[allow(clippy::disallowed_methods)]
         fn from_command(mut cmd: Command, forwarder: Option<&SignalForwarder>) -> io::Result<Self> {
-            let child = cmd.spawn()?;
+            let child = {
+                let _guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+                cmd.spawn()?
+            };
             Ok(Self::wrap(child, forwarder))
         }
 
@@ -626,6 +666,12 @@ mod imp {
                 reaped: false,
                 status: None,
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn attach_forwarder(&mut self, forwarder: &SignalForwarder) {
+            self.detach_forwarder();
+            self.attached = Some(forwarder.attach(self.handle.clone()));
         }
 
         pub fn take_stdin(&mut self) -> Option<ChildStdin> {
@@ -1135,15 +1181,18 @@ mod imp {
         pub fn start() -> io::Result<Self> {
             keep_ended_children()?;
             // In a group of its own, so that a signal to the caller's group does not end it first.
-            let mut watcher = Command::new("/bin/sh")
-                .args(["-c", WATCH])
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", WATCH])
                 .env_clear()
                 .current_dir("/")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()?;
+                .process_group(0);
+            let mut watcher = {
+                let _guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+                cmd.spawn()?
+            };
             let line = watcher.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
             Ok(Self {
                 watcher: Some(watcher),
@@ -1158,18 +1207,18 @@ mod imp {
             stdio: StdioConfig,
             forwarder: &SignalForwarder,
         ) -> io::Result<OwnedChild> {
-            let line_fd = {
-                let line = self.line.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
-                fcntl(line, FcntlArg::F_SETFD(FdFlag::empty()))?;
-                line.as_raw_fd().to_string()
-            };
+            let line = self.line.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+            let line_fd = line.as_raw_fd().to_string();
             let mut cmd = through(&std::env::current_exe()?, BECOME, &line_fd, cli, false);
             apply_stdio(&mut cmd, stdio);
-            let spawned = cmd.spawn();
-            if let Some(line) = self.line.as_ref() {
+            let child = {
+                let _guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+                let spawned = fcntl(line, FcntlArg::F_SETFD(FdFlag::empty()))
+                    .map_err(io::Error::from)
+                    .and_then(|_| cmd.spawn());
                 let _ = fcntl(line, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
-            }
-            let child = spawned?;
+                spawned
+            }?;
             let raw_pid = i32::try_from(child.id()).ok().map(Pid::from_raw);
             let mut owned = OwnedChild::wrap(child, Some(forwarder));
             owned.following = Some(self.follow(raw_pid));
@@ -1231,49 +1280,103 @@ mod imp {
         exit_code(cli)
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn try_become_cli(with: &OsStr, cli: &[OsString]) -> Option<i32> {
+        let line: RawFd = with.to_str()?.parse().ok()?;
+        if line < 0 {
+            return None;
+        }
+        Some(become_cli(line, cli))
+    }
+
     /// Tells the watcher at the other end of the inherited descriptor `line` this process's pid,
     /// then becomes the CLI.
     #[cfg(not(target_os = "linux"))]
-    pub fn become_cli(line: RawFd, cli: &[OsString]) -> i32 {
+    fn become_cli(line: RawFd, cli: &[OsString]) -> i32 {
         let told = OpenOptions::new()
             .write(true)
             .open(format!("/dev/fd/{line}"))
             .and_then(|mut line| writeln!(line, "{}", std::process::id()))
             .and_then(|()| Ok(close(line)?));
-        exec(told, cli)
+        exec(told, cli, None)
     }
 
     #[cfg(target_os = "linux")]
-    fn ends_with_us(check: &Command, clear_env: bool) -> Command {
+    fn ends_with_us(check: &Command, clear_env: bool, err_fd: RawFd) -> Command {
         // The program that runs now, also when an update has replaced its file.
         let exe = Path::new("/proc/self/exe");
-        through(
-            exe,
-            BECOME,
-            &std::process::id().to_string(),
-            check,
-            clear_env,
-        )
+        let with = format!("{}:{}", std::process::id(), err_fd);
+        through(exe, BECOME, &with, check, clear_env)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_exec_error(err_read: OwnedFd) -> io::Result<Option<io::Error>> {
+        let mut file = File::from(err_read);
+        let mut buf = [0u8; 4];
+        let mut filled = 0;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        match filled {
+            0 => Ok(None),
+            4 => Ok(Some(io::Error::from_raw_os_error(i32::from_be_bytes(buf)))),
+            _ => Ok(Some(io::Error::other("incomplete exec error status"))),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn try_become_cli(with: &OsStr, cli: &[OsString]) -> Option<i32> {
+        let (parent, err_fd) = with.to_str()?.split_once(':')?;
+        let parent: u32 = parent.parse().ok()?;
+        let err_fd: RawFd = err_fd.parse().ok()?;
+        if err_fd < 0 {
+            return None;
+        }
+        Some(become_cli(parent, err_fd, cli))
     }
 
     /// Has the system kill this process once the wrapper `parent` is gone, then becomes the CLI.
     #[cfg(target_os = "linux")]
-    pub fn become_cli(parent: u32, cli: &[OsString]) -> i32 {
+    fn become_cli(parent: u32, err_fd: RawFd, cli: &[OsString]) -> i32 {
         let bound = nix::sys::prctl::set_pdeathsig(Signal::SIGKILL);
         // The signal does not come for a parent that was gone before.
         if std::os::unix::process::parent_id() != parent {
+            let _ = close(err_fd);
             return 1;
         }
-        exec(bound.map_err(io::Error::from), cli)
+        let mut report = OpenOptions::new()
+            .write(true)
+            .custom_flags(OFlag::O_NONBLOCK.bits())
+            .open(format!("/proc/self/fd/{err_fd}"))
+            .ok();
+        let _ = close(err_fd);
+        if let Some(file) = report.as_ref()
+            && fcntl(file, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).is_err()
+        {
+            report = None;
+        }
+        exec(bound.map_err(io::Error::from), cli, report)
     }
 
-    /// Becomes the CLI if this process is `ready`. Returns the exit code of a start that failed.
-    fn exec(ready: io::Result<()>, cli: &[OsString]) -> i32 {
+    /// Becomes the CLI if this process is `ready`. Reports the OS errno through `report` when the
+    /// parent is waiting on an exec-status pipe, or writes to stderr otherwise.
+    fn exec(ready: io::Result<()>, cli: &[OsString], mut report: Option<File>) -> i32 {
         let error = match (ready, cli) {
             (Ok(()), [program, args @ ..]) => Command::new(program).args(args).exec(),
-            (Ok(()), []) => io::ErrorKind::InvalidInput.into(),
+            (Ok(()), []) => io::Error::from_raw_os_error(Errno::EINVAL as i32),
             (Err(error), _) => error,
         };
+        if let Some(mut pipe) = report.take() {
+            let errno = error.raw_os_error().unwrap_or(Errno::EINVAL as i32);
+            if pipe.write_all(&errno.to_be_bytes()).is_ok() {
+                return 127;
+            }
+        }
         let program = cli.first().map(PathBuf::from).unwrap_or_default();
         eprintln!(
             "harness-switch: cannot start {}: {error}",
