@@ -8,10 +8,15 @@ use crate::clock;
 use crate::config::{self, Account, CliSetup};
 use crate::launch;
 use crate::rewrite::View;
-use crate::usage::{self, AccountId, Unpaid, Usage, UsageUpdate};
+use crate::usage::{self, AccountId, OpenWeek, Unpaid, Usage, UsageUpdate};
 
 /// An account without a network fails every start, and must not be checked before each.
 const DOUBT_AFTER: i64 = 60;
+
+pub(crate) enum WeekSource<'a> {
+    Turn(Option<OpenWeek>, UsageUpdate),
+    Check(OpenWeek, &'a Usage),
+}
 
 /// Per-account usage files plus the decision log for one CLI.
 ///
@@ -78,6 +83,50 @@ impl Store {
 
     pub fn update(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
         self.change_signed_in(id, now, |usage| usage::apply(usage, update, now))
+    }
+
+    /// The CLI runs without a store lock. Check the block against the latest state before changing it.
+    pub(crate) fn record_week(
+        &self,
+        id: &AccountId,
+        started: i64,
+        source: WeekSource<'_>,
+    ) -> io::Result<()> {
+        let lock = self.lock_file(id)?;
+        match source {
+            WeekSource::Check(..) => match lock.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => return Ok(()),
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            },
+            WeekSource::Turn(..) => lock.lock()?,
+        }
+        let mut usage = self.load(id);
+        let now = clock::now();
+        let (week, update) = match source {
+            WeekSource::Check(week, before) if before == &usage => (week, None),
+            WeekSource::Check(..) => return Ok(()),
+            WeekSource::Turn(_, update)
+                if usage.blocked_until.is_none_or(|until| until <= now)
+                    || usage.unpaid.is_some_and(|unpaid| unpaid.until <= now) =>
+            {
+                let signed_out = usage.signed_out_at.is_some();
+                self.save(id, &usage::apply(usage, update, now))?;
+                if signed_out {
+                    self.log(now, &format!("signed-in account={id}"));
+                }
+                return Ok(());
+            }
+            WeekSource::Turn(Some(week), update) => (week, Some(update)),
+            // Keep the old reset alongside the block so a later reading can still match it.
+            WeekSource::Turn(None, _) => return Ok(()),
+        };
+        if usage.recover_week(week, update, started, now) {
+            self.save(id, &usage)?;
+            drop(lock);
+            self.log(now, &format!("weekly-reset account={id}"));
+        }
+        Ok(())
     }
 
     /// A change that takes the mark off a signed-out account, which the log tells.
@@ -236,14 +285,18 @@ impl Store {
     /// Wrappers on one account change its file at once, so the read, edit and write hold that account's lock.
     /// The lock lives in its own file because the rename replaces the usage file.
     fn change(&self, id: &AccountId, edit: impl FnOnce(Usage) -> Usage) -> io::Result<()> {
+        let lock = self.lock_file(id)?;
+        lock.lock()?;
+        self.save(id, &edit(self.load(id)))
+    }
+
+    fn lock_file(&self, id: &AccountId) -> io::Result<fs::File> {
         fs::create_dir_all(&self.dir)?;
-        let lock = OpenOptions::new()
+        OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.dir.join(format!(".{id}.lock")))?;
-        lock.lock()?;
-        self.save(id, &edit(self.load(id)))
+            .open(self.dir.join(format!(".{id}.lock")))
     }
 
     fn save(&self, id: &AccountId, usage: &Usage) -> io::Result<()> {

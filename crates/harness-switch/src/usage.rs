@@ -144,6 +144,73 @@ pub struct UsageUpdate {
     pub blocked_until: Option<i64>,
 }
 
+/// Claude Code reported room on the subscription itself, before the host sees the pool.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpenWeek(Window);
+
+impl OpenWeek {
+    pub(crate) fn new(used: f64, resets_at: i64) -> Option<Self> {
+        (0.0..1.0)
+            .contains(&used)
+            .then_some(Self(Window::new(used, resets_at)))
+    }
+}
+
+impl Usage {
+    /// Older files can already show zero use while the matching block still holds.
+    pub(crate) fn weekly_block(&self, now: i64) -> Option<i64> {
+        let until = self.blocked_until?;
+        (until > now
+            && self.windows.get("seven_day")?.resets_at == until
+            && !self.disabled()
+            && self.signed_out_at.is_none()
+            && self.unpaid.is_none()
+            && self.updated_at > 0
+            && !self.windows.iter().any(|(name, w)| {
+                name != "seven_day" && rank::family(name).is_none() && w.resets_at == until
+            }))
+        .then_some(until)
+    }
+
+    pub(crate) fn recover_week(
+        &mut self,
+        week: OpenWeek,
+        update: Option<UsageUpdate>,
+        started: i64,
+        now: i64,
+    ) -> bool {
+        let Some(until) = self.weekly_block(now) else {
+            return false;
+        };
+        let reset = week.0.resets_at;
+        if self.updated_at >= started
+            || started > now
+            || reset < until
+            || reset > now + WEEK_MINUTES * 60
+        {
+            return false;
+        }
+        if let Some(update) = update {
+            if update.windows.values().any(|w| w.resets_at <= now) {
+                return false;
+            }
+            for (name, window) in update.windows {
+                if !self
+                    .windows
+                    .get(&name)
+                    .is_some_and(|w| w.used >= 1.0 && w.resets_at > now)
+                {
+                    self.windows.insert(name, window);
+                }
+            }
+        }
+        self.windows.insert("seven_day".into(), week.0);
+        self.blocked_until = None;
+        self.updated_at = now;
+        true
+    }
+}
+
 /// The reset of the recorded week when `update` proves that the week was another account's, as from before another sign-in.
 /// A week keeps its reset while it runs, so one account cannot report two.
 fn wrong_week(
@@ -153,7 +220,7 @@ fn wrong_week(
 ) -> Option<i64> {
     let old = recorded.get("seven_day")?.resets_at;
     let new = update.get("seven_day")?.resets_at;
-    (old > now && (old - new).abs() > SAME_RESET).then_some(old)
+    (old > now && old.abs_diff(new) > SAME_RESET as u64).then_some(old)
 }
 
 pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
@@ -307,6 +374,53 @@ mod tests {
                 .collect(),
             blocked_until,
             ..Usage::default()
+        }
+    }
+
+    #[test]
+    fn an_open_week_cannot_lift_another_block_or_a_limit_from_a_concurrent_turn() {
+        let until = NOW + 86400;
+        let mut blocked = usage_with(&[("seven_day", window(0.0, until))], Some(until));
+        blocked.updated_at = NOW - 10;
+        let mut same_time = blocked.clone();
+        same_time
+            .windows
+            .insert("five_hour".into(), window(1.0, until));
+        let week = OpenWeek::new(0.31, until + 86400).expect("open week");
+        for mut usage in [
+            same_time,
+            Usage {
+                blocked_until: Some(until - 1),
+                ..blocked.clone()
+            },
+            Usage {
+                updated_at: NOW,
+                ..blocked.clone()
+            },
+            Usage {
+                updated_at: 0,
+                ..blocked.clone()
+            },
+            Usage {
+                disabled_at: Some(NOW - 1),
+                ..blocked.clone()
+            },
+            Usage {
+                disabled_by_user: true,
+                ..blocked.clone()
+            },
+            Usage {
+                signed_out_at: Some(NOW - 1),
+                ..blocked.clone()
+            },
+            Usage {
+                unpaid: Some(Unpaid { wait: 3600, until }),
+                ..blocked
+            },
+        ] {
+            let before = usage.clone();
+            assert!(!usage.recover_week(week, None, NOW, NOW + 1));
+            assert_eq!(usage, before);
         }
     }
 

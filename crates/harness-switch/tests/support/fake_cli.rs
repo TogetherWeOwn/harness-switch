@@ -404,6 +404,53 @@ fn claude_config() -> Option<PathBuf> {
         .or_else(|| env::home_dir().map(|home| home.join(".claude")))
 }
 
+// A scheduled check inherits no test variables. Locate the notes next to the scratch homes.
+fn check_week(home: &Path, args: &[String], settings: &str) -> i32 {
+    let dir = home
+        .parent()
+        .and_then(Path::parent)
+        .expect("scratch")
+        .join("fake");
+    let name = home.file_name().expect("account").to_string_lossy();
+    let config = claude_config().expect("private config");
+    let cwd = env::current_dir().expect("private working directory");
+    assert_eq!(
+        config.parent().and_then(|p| p.canonicalize().ok()),
+        cwd.canonicalize().ok()
+    );
+    assert_eq!(
+        env::var_os("HOME").map(PathBuf::from).as_deref(),
+        config.parent()
+    );
+    assert!(env::var_os("FAKE_DIR").is_none());
+    assert!(!config.exists());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(settings).expect("settings")["disableAllHooks"],
+        true
+    );
+    for flag in ["--tools", "--setting-sources"] {
+        assert_eq!(flag_value(args, flag).as_deref(), Some(""));
+    }
+    assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
+    let mut input = io::stdin().lock().lines();
+    let request = input.next().expect("one request").expect("read");
+    append(&dir.join(format!("{name}.checks")), &request);
+    let behavior = behavior_of(&name, &dir);
+    if behavior == "wait" {
+        while !dir.join("release").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let request = serde_json::from_str(&request).expect("request");
+    let Some(answer) = usage_answer(&name, &dir, &request) else {
+        return 1;
+    };
+    let now = harness_switch::clock::rfc3339(harness_switch::clock::now());
+    emit(&answer.replace("AS_OF", &now));
+    assert!(input.next().is_none());
+    i32::from(behavior == "exit1")
+}
+
 fn usage_answer(name: &str, dir: &Path, request: &serde_json::Value) -> Option<String> {
     if request["request"]["subtype"] != "get_usage" {
         return None;
@@ -1135,6 +1182,9 @@ fn main() {
                 format!("{mode:o}"),
             );
         }
+    }
+    if args.iter().any(|arg| arg == "--no-session-persistence") && dir.as_os_str().is_empty() {
+        std::process::exit(check_week(&home, &args, &raw[1].to_string_lossy()));
     }
     let code = if first == Some("auth") && args.get(1).is_some_and(|arg| arg == "status") {
         auth_status(&name, &dir)

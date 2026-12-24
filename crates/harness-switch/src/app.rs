@@ -218,6 +218,13 @@ pub fn run(argv: &[OsString]) -> i32 {
 
 fn dispatch(command: Command) -> Result<i32, i32> {
     match command {
+        Command::CheckClaudeWeek => {
+            let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
+            let setup = setup_for(&crate::claude::ADAPTER, &paths, &load_config(&paths)?)?;
+            crate::claude::check_week::run(&setup, &paths.state_dir)
+                .map_err(|error| fail(error, 1))?;
+            Ok(0)
+        }
         Command::Run { cli, args } => {
             let adapter = adapter_named(&cli)?;
             let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
