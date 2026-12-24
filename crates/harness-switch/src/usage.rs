@@ -361,12 +361,17 @@ pub struct Pool {
     pub all_out_until: Option<i64>,
 }
 
-pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
-    let open: Vec<_> = cands
+/// The usage of the accounts that new work can go to, also while they are out.
+fn open<'a>(cands: &[Candidate<'a>], now: i64) -> Vec<&'a Usage> {
+    cands
         .iter()
         .filter(|cand| rank::takes_new_sessions(cand, now) && cand.usage.signed_out_at.is_none())
         .map(|cand| cand.usage)
-        .collect();
+        .collect()
+}
+
+pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
+    let open = open(cands, now);
     let out_until = |model: Option<&str>| {
         open.iter()
             .map(|usage| rank::free_at(usage, model, now))
@@ -420,6 +425,37 @@ pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
         windows,
         all_out_until: out_until(model),
     }
+}
+
+/// What the accounts of a [`Pool`] have left in one kind of window, added up.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Left {
+    /// 1.0 for each account with an unused window.
+    pub share: f64,
+    /// The accounts that report the window.
+    pub accounts: u32,
+}
+
+/// Per [`rank::kind`] of window. What an account cannot use counts as gone: all it has left in a window shorter than a
+/// full one, and in its shortest window while it is blocked.
+pub fn left(cands: &[Candidate<'_>], now: i64) -> BTreeMap<String, Left> {
+    let mut total = BTreeMap::<String, Left>::new();
+    for usage in open(cands, now) {
+        let blocked = usage.blocked_until.is_some_and(|until| until > now);
+        for (name, window) in &usage.windows {
+            let kind = rank::kind(name, window.minutes);
+            let gone = rank::spent_until(usage, kind, now).is_some()
+                || blocked && rank::is_shortest(usage, kind);
+            let left = total.entry(kind.to_owned()).or_default();
+            left.accounts += 1;
+            left.share += match window.resets_at > now {
+                _ if gone => 0.0,
+                true => 1.0 - window.used.clamp(0.0, 1.0),
+                false => 1.0,
+            };
+        }
+    }
+    total
 }
 
 #[cfg(test)]
@@ -573,7 +609,7 @@ mod tests {
         assert_eq!(expired.blocked_until, None);
     }
 
-    fn pooled(usages: &[Usage]) -> Pool {
+    fn with_cands<T>(usages: &[Usage], of: impl Fn(&[Candidate<'_>]) -> T) -> T {
         let id = id("any");
         let cands: Vec<_> = usages
             .iter()
@@ -586,7 +622,11 @@ mod tests {
                 recent_starts: 0,
             })
             .collect();
-        pool(&cands, None, NOW)
+        of(&cands)
+    }
+
+    fn pooled(usages: &[Usage]) -> Pool {
+        with_cands(usages, |cands| pool(cands, None, NOW))
     }
 
     #[test]
@@ -764,6 +804,58 @@ mod tests {
                 check("opus", &mut shown.keys());
             }
         }
+    }
+
+    #[test]
+    fn what_an_account_cannot_use_is_not_left() {
+        let hours = |used, resets_in| ("five_hour", window(used, NOW + resets_in));
+        let week = |used| ("seven_day", window(used, NOW + DAY));
+        for (why, windows, blocked, expected) in [
+            (
+                "both open",
+                [hours(0.25, HOUR), week(0.5)],
+                None,
+                [0.75, 0.5],
+            ),
+            (
+                "the week is full",
+                [hours(0.25, HOUR), week(1.0)],
+                None,
+                [0.0; 2],
+            ),
+            (
+                "the hours are full",
+                [hours(1.0, HOUR), week(0.5)],
+                None,
+                [0.0, 0.5],
+            ),
+            (
+                "the hours are over",
+                [hours(1.0, -1), week(0.5)],
+                None,
+                [1.0, 0.5],
+            ),
+            (
+                "blocked",
+                [hours(0.25, HOUR), week(0.5)],
+                Some(NOW + HOUR),
+                [0.0, 0.5],
+            ),
+        ] {
+            let usage = usage_with(&windows, blocked);
+            let total = with_cands(&[usage, Usage::default()], |cands| left(cands, NOW));
+            let one = |share| Left { share, accounts: 1 };
+            assert_eq!(total["five_hour"], one(expected[0]), "{why}");
+            assert_eq!(total["seven_day"], one(expected[1]), "{why}");
+        }
+        let closed = Usage {
+            signed_out_at: Some(NOW),
+            ..usage_with(&[week(0.0)], None)
+        };
+        assert_eq!(
+            with_cands(&[closed], |cands| left(cands, NOW)),
+            BTreeMap::new()
+        );
     }
 
     #[test]

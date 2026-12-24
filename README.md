@@ -217,6 +217,8 @@ Any other start counts as soon as it starts, because harness-switch does not see
 
 Each pick, stay, priming pick and switch is one line in `<state folder>/claude.log` with the reason, the account's headroom and deadline, and, for a stay, what a new session would have got (`best-new=`). A priming pick reads `prime account=<name> reason=new ... instead-of=<the strategy's pick>`. `harness-switch status` shows each account's rank, deadline, bound sessions and short-window state, which is `running`, `idle` or `unknown` (as for a Codex account whose plan has no 5-hour window), with the minute of its last priming pick within the hour. It marks the account a new stream-json session would prime.
 
+Above the accounts, `harness-switch status` adds up what is left per window, such as `week: 79% left of 200%, 2 accounts`. Each account that has a reading for the window adds up to 100%. Disabled, signed-out and cordoned accounts and those past their `ends_at` do not count, because no new work goes to them. What an account cannot use counts as gone: the rest of its 5 hours while its week is full, or while it is blocked. Your tool does not see this total. It still gets [one percentage per window](#what-your-tool-sees).
+
 `harness-switch status [<cli>] --json` prints the same report as JSON. Times are UTC RFC 3339 strings, shares are percent from 0 to 100, and a missing value is `null`. Fields may be added; a renamed or removed field raises `version`.
 
 ```json
@@ -228,6 +230,7 @@ Each pick, stay, priming pick and switch is one line in `<state folder>/claude.l
     "prime_idle_windows": true,
     "preference": {"account": "work", "expires_at": null, "effective": true, "skipped_reason": null},
     "next": {"account": "work", "reason": "preference"},
+    "total_left": [{"window": "five_hour", "left_percent": 100.0, "of_percent": 100, "accounts": 1}],
     "accounts": [{
       "account": "work", "rank": 2, "headroom_percent": 80.0,
       "windows": [{"name": "five_hour", "used_percent": 20.0, "resets_at": "2026-12-08T10:00:00Z", "rolled_over": true}],
