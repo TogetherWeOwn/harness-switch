@@ -291,6 +291,21 @@ fn spawn(mut command: Command) -> io::Result<Spawned> {
     }
 }
 
+/// Stops the CLI. Signal forwarding lets go of its `pid` first: once the CLI is reaped, another process can have that pid.
+fn stop(cli: &mut Child, pid: &AtomicU32) {
+    pid.store(0, Ordering::SeqCst);
+    proc::terminate(cli);
+}
+
+/// Waits for the CLI to end by itself, with signals forwarded until then. It is still unreaped when forwarding lets go.
+fn wait_until_ended(cli: &mut Child, pid: &AtomicU32) {
+    // A CLI that `stop` ended is reaped, so a wait for its pid could be for another process.
+    if pid.load(Ordering::SeqCst) != 0 {
+        proc::wait_unreaped(cli);
+        pid.store(0, Ordering::SeqCst);
+    }
+}
+
 /// Gives each CLI its replay and then the host's lines. A CLI whose output nobody reads stops reading its input, so the
 /// thread that reads the output must never wait for room in this pipe, nor for a lock held meanwhile.
 fn feed(shared: &Shared) {
@@ -996,7 +1011,7 @@ impl<'a> Supervisor<'a> {
             }
             let delivered = self.emit(&mut out, &lines);
             if delivered.is_err() {
-                proc::terminate(&mut self.child);
+                stop(&mut self.child, &self.shared.pid);
                 return 1;
             }
             let prompted = moving.as_ref().and_then(|moving| moving.prompted.as_ref());
@@ -1009,7 +1024,7 @@ impl<'a> Supervisor<'a> {
                 Ok(replies) => {
                     let replies: Vec<_> = replies.into_iter().map(|lost| lost.answer).collect();
                     if self.emit(&mut out, &replies).is_err() {
-                        proc::terminate(&mut self.child);
+                        stop(&mut self.child, &self.shared.pid);
                         return 1;
                     }
                 }
@@ -1017,7 +1032,7 @@ impl<'a> Supervisor<'a> {
         };
         let failed = given_up.is_some() || self.machine.setting_up();
         if failed {
-            proc::terminate(&mut self.child);
+            stop(&mut self.child, &self.shared.pid);
         }
         let gave_up = given_up.is_some();
         let (why, rest) = given_up.map_or((None, None), |it| (Some(it.why), it.rest));
@@ -1078,12 +1093,13 @@ impl<'a> Supervisor<'a> {
         replies.extend(lost.into_iter().map(|lost| lost.answer));
         released.splice(..0, replies);
         if self.emit(&mut out, &released).is_err() {
-            proc::terminate(&mut self.child);
+            stop(&mut self.child, &self.shared.pid);
             return 1;
         }
         if gave_up {
             return 1;
         }
+        wait_until_ended(&mut self.child, &self.shared.pid);
         self.child.wait().map_or(1, proc::exit_code)
     }
 
@@ -1541,8 +1557,7 @@ impl<'a> Supervisor<'a> {
             ),
         );
         // The old CLI stops first: both share the session's files, and it may still be writing them.
-        self.shared.pid.store(0, Ordering::SeqCst);
-        proc::terminate(&mut self.child);
+        stop(&mut self.child, &self.shared.pid);
         let in_doubt = link.end_input();
         if let Some(line) = &in_doubt {
             let entry = format!("delivery-unknown account={}", self.account);
@@ -1701,6 +1716,63 @@ mod tests {
             let _ = cli.kill();
             let _ = cli.wait();
         }
+    }
+
+    #[cfg(unix)]
+    fn shell(script: &str) -> (Child, Arc<AtomicU32>) {
+        let mut cli = Command::new("sh");
+        cli.args(["-c", script]).stdin(Stdio::piped());
+        let cli = cli.stdout(Stdio::piped()).spawn().expect("start a shell");
+        let pid = Arc::new(AtomicU32::new(cli.id()));
+        (cli, pid)
+    }
+
+    /// Whether the process is there, also when it has ended and nobody has reaped it.
+    #[cfg(unix)]
+    fn has_its_pid(cli: &Child) -> bool {
+        let pid = i32::try_from(cli.id()).expect("a pid");
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signals_reach_a_cli_until_it_ends_and_stop_before_it_is_reaped() {
+        let (mut cli, pid) = shell("read -r line");
+        let input = cli.stdin.take();
+        let forwarded = Arc::clone(&pid);
+        let host = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            let while_it_runs = forwarded.load(Ordering::SeqCst);
+            drop(input);
+            while_it_runs
+        });
+        wait_until_ended(&mut cli, &pid);
+        assert_eq!(pid.load(Ordering::SeqCst), 0);
+        assert!(has_its_pid(&cli), "reaped while signals went to its pid");
+        assert_eq!(host.join().expect("host"), cli.id());
+        cli.wait().expect("it ended");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_signal_goes_to_a_cli_that_the_wrapper_stops() {
+        let script = "trap 'echo stopping; read -r line; exit 3' TERM; echo ready; while :; do sleep 0.01; done";
+        let (mut cli, pid) = shell(script);
+        let mut output = BufReader::new(cli.stdout.take().expect("its stdout"));
+        let input = cli.stdin.take();
+        assert_eq!(next_line(&mut output), b"ready\n");
+        let forwarded = Arc::clone(&pid);
+        let host = thread::spawn(move || {
+            assert_eq!(next_line(&mut output), b"stopping\n");
+            let while_it_stops = forwarded.load(Ordering::SeqCst);
+            drop(input);
+            while_it_stops
+        });
+        stop(&mut cli, &pid);
+        assert_eq!(host.join().expect("host"), 0);
+        // It is reaped, so this must not wait for whatever has its pid now.
+        wait_until_ended(&mut cli, &pid);
+        assert_eq!(cli.wait().expect("it ended").code(), Some(3));
     }
 
     #[test]
