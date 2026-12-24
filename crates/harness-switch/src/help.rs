@@ -13,6 +13,8 @@ Usage: harness-switch status [<cli>] [--json]
   --json    the same report as JSON (fields may be added; a renamed or
             removed field raises `version`)
 
+Above the table is what is left in total per window, 100% for each account that
+has a reading and takes new sessions. What an account cannot use counts as gone.
 If a preference is set, status shows its expiry and why a start may skip it.
 The table lists, per account: its rank for a new session (- when it takes
 none: blocked, provider-disabled, signed out, full, disabled, cordoned or
