@@ -1911,6 +1911,434 @@ fn the_callers_own_config_reaches_every_account() {
     }
 }
 
+pub(crate) fn weekly_block(sandbox: &Sandbox, until: i64, used: f64) {
+    let file = sandbox.store().file(&AccountId::new("acctA"));
+    std::fs::create_dir_all(file.parent().expect("state")).expect("state");
+    let usage = serde_json::json!({
+        "windows": {
+            "seven_day": {"used": used, "resets_at": until},
+            "seven_day_sonnet": {"used": 1.0, "resets_at": until}
+        },
+        "blocked_until": until, "updated_at": harness_switch::clock::now() - 60
+    });
+    std::fs::write(file, usage.to_string()).expect("weekly block");
+}
+
+fn open_week(now: i64) -> Value {
+    serde_json::json!({"type":"rate_limit_event","rate_limit_info":{
+        "status":"allowed","resetsAt":now + 3600,"rateLimitType":"five_hour",
+        "overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,
+        "unifiedWindows":{
+            "five_hour":{"utilization":0.02,"resetsAt":now + 3600,"status":"allowed"},
+            "seven_day":{"utilization":0.31,"resetsAt":now + 5 * 86400,"status":"allowed"}
+        }
+    }})
+}
+
+#[test]
+fn an_open_week_in_a_running_turn_lifts_only_its_weekly_block() {
+    for used in [0.0, 1.0] {
+        let sandbox = Sandbox::new("early-week");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args()).args([
+            "--setting-sources",
+            "project",
+            "--strict-mcp-config",
+        ]);
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.read_until_type("control_response");
+        let now = harness_switch::clock::now();
+        let until = now + 3 * 86400;
+        weekly_block(&sandbox, until, used);
+        sandbox.seed("acctB", &[("seven_day", 0.9, until)], None);
+        let done = r#"{"type":"result","subtype":"success","is_error":false}"#;
+        let mut script = Vec::new();
+        if used == 0.0 {
+            let mut short = open_week(now);
+            short["rate_limit_info"]["unifiedWindows"]
+                .as_object_mut()
+                .expect("windows")
+                .remove("seven_day");
+            script.push(short.to_string());
+        }
+        script.extend([open_week(now).to_string(), done.into()]);
+        sandbox.set_script("acctA", &script);
+        let prompt = user_message("once");
+        host.send(&prompt);
+        host.read_until_type("result");
+        let (lines, status) = host.finish();
+        assert!(status.success());
+        assert_eq!(lines.last().expect("result"), done);
+        assert_eq!(
+            sandbox.fake_note("acctA.stdin").lines().last(),
+            Some(prompt.as_str())
+        );
+        assert_eq!(sandbox.fake_note("acctA.stdin").lines().count(), 2);
+        assert!(sandbox.fake_note("acctB.args").is_empty());
+        let sessions = Sessions::new(&sandbox.state, "claude");
+        assert_eq!(
+            sessions.get(SESSION).expect("bound").account.as_str(),
+            "acctA"
+        );
+        let after = sandbox.usage_of("acctA");
+        assert_eq!(after.blocked_until, None);
+        assert_eq!(
+            after.windows["seven_day"],
+            Window::new(0.31, now + 5 * 86400)
+        );
+        assert_eq!(after.windows["seven_day_sonnet"], Window::new(1.0, until));
+    }
+}
+
+#[test]
+fn a_weekly_reading_updates_usage_during_an_unrelated_five_hour_block() {
+    let sandbox = Sandbox::new("week-during-short-block");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.read_until_type("control_response");
+    let now = harness_switch::clock::now();
+    let until = now + 1800;
+    let old_week = now + 3 * 86400;
+    sandbox.seed(
+        "acctA",
+        &[
+            ("five_hour", 1.0, until),
+            ("seven_day", 0.1, old_week),
+            ("seven_day_sonnet", 1.0, old_week),
+        ],
+        Some(until),
+    );
+    sandbox.set_script("acctA", &[open_week(now).to_string()]);
+    host.send(&user_message("once"));
+    let (_, status) = host.finish();
+    assert!(status.success());
+    let after = sandbox.usage_of("acctA");
+    assert_eq!(
+        after.windows["seven_day"],
+        Window::new(0.31, now + 5 * 86400)
+    );
+    assert_eq!(after.blocked_until, Some(until));
+    assert_eq!(after.windows["five_hour"], Window::new(1.0, until));
+    assert_eq!(
+        after.windows["seven_day_sonnet"],
+        Window::new(1.0, old_week)
+    );
+}
+
+fn check_week(sandbox: &Sandbox) -> std::process::Command {
+    let mut check = sandbox.wrapper(&[]);
+    check.args(["check-week", "claude"]);
+    check
+}
+
+fn check_answer(now: i64) -> String {
+    use harness_switch::clock::rfc3339;
+    line_of(USAGE)
+        .replace("2099-12-30T17:32:27.971074+00:00", "AS_OF")
+        .replace("2099-12-25T00:00:00+00:00", &rfc3339(now - 86400))
+        .replace("2100-01-01T00:00:00+00:00", &rfc3339(now + 6 * 86400))
+}
+
+#[test]
+fn the_weekly_check_waits_through_ui_invalidation_for_one_complete_reply() {
+    let sandbox = Sandbox::new("week-stream");
+    sandbox.write_config(&["acctA"]);
+    let now = harness_switch::clock::now();
+    weekly_block(&sandbox, now + 86400, 0.0);
+    let before = sandbox.usage_of("acctA");
+    let answer = check_answer(now);
+    let notice = r#"{"type":"system","subtype":"ui_invalidate"}"#;
+    let file = sandbox.fake_dir.join("acctA.usage");
+    for (behavior, stream) in [
+        ("no-reply", notice.to_owned()),
+        ("truncated", format!("{notice}\n{answer}")),
+        ("ok", format!("{notice}\n{answer}\n{answer}")),
+        ("ok", format!("bad json\n{answer}")),
+        ("ok", format!("{answer}\nbad json")),
+        ("ok", format!("{}\n{answer}", answer.replace("u1", "other"))),
+        (
+            "ok",
+            format!("{answer}\n{}", answer.replace("success", "error")),
+        ),
+        (
+            "ok",
+            format!("{}\n{answer}", r#"{"type":"system","subtype":"error"}"#),
+        ),
+        (
+            "ok",
+            format!("{}{answer}", format!("{notice}\n").repeat(7000)),
+        ),
+    ] {
+        sandbox.set_behavior("acctA", behavior);
+        std::fs::write(&file, stream).expect("stream");
+        assert!(check_week(&sandbox).status().expect("check").success());
+        assert_eq!(sandbox.usage_of("acctA"), before, "{behavior}");
+    }
+    sandbox.set_behavior("acctA", "invalidate");
+    std::fs::write(file, answer).expect("reply");
+    assert!(check_week(&sandbox).status().expect("check").success());
+    let after = sandbox.usage_of("acctA");
+    assert_eq!(after.blocked_until, None);
+    assert_eq!(after.windows["seven_day"].resets_at, now + 6 * 86400);
+}
+
+#[test]
+fn the_scheduled_check_uses_a_fresh_config_and_only_the_blocked_account() {
+    let sandbox = Sandbox::new("idle-week");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let now = harness_switch::clock::now();
+    let until = now + 2 * 86400;
+    weekly_block(&sandbox, until, 0.0);
+    cache_usage(&sandbox, &cached_from_a());
+    let file = sandbox.fake_dir.join("acctA.usage");
+    let before = sandbox.usage_of("acctA");
+    let answer = check_answer(now);
+    for bad in [
+        answer.replace("AS_OF", &harness_switch::clock::rfc3339(now - 1)),
+        answer.replace("AS_OF", "missing"),
+        answer.replace("80.3", "100"),
+        answer.replace(
+            r#""five_hour":null"#,
+            r#""five_hour":{"utilization":100,"utilization_precise":100,"locked_reason":null}"#,
+        ),
+        answer.replace(r#""locked_reason":null"#, r#""locked_reason":"rejected""#),
+        answer.replace(r#""total_cost_usd":0"#, r#""total_cost_usd":1"#),
+        answer.replace("\"is_enabled\":false", "\"is_enabled\":true"),
+        answer.replace("success", "error"),
+        answer.replace("u1", "another"),
+        "bad output".to_owned(),
+    ] {
+        std::fs::write(&file, bad).expect("bad answer");
+        assert!(check_week(&sandbox).status().expect("check").success());
+        assert_eq!(sandbox.usage_of("acctA"), before);
+    }
+    std::fs::write(&file, answer).expect("usage");
+    sandbox.set_behavior("acctA", "exit1");
+    assert!(check_week(&sandbox).status().expect("check").success());
+    assert_eq!(sandbox.usage_of("acctA"), before);
+    sandbox.set_behavior("acctA", "ok");
+    let output = check_week(&sandbox).output().expect("check");
+    assert!(output.status.success() && output.stdout.is_empty());
+    let after = sandbox.usage_of("acctA");
+    assert_eq!(after.blocked_until, None);
+    assert_eq!(after.windows["seven_day"].resets_at, now + 6 * 86400);
+    assert!((after.windows["seven_day"].used - 0.803).abs() < 1e-10);
+    assert_eq!(after.windows["seven_day_sonnet"], Window::new(1.0, until));
+    assert!(sandbox.fake_note("acctB.checks").is_empty());
+    assert!(!sandbox.state.join("claude-sessions").exists());
+    for line in sandbox.fake_note("acctA.checks").lines() {
+        assert_eq!(parsed(line), parsed(&get_usage().replace("u1", "week")));
+    }
+}
+
+fn waiting_check(sandbox: &Sandbox, now: i64) -> std::process::Child {
+    sandbox.set_behavior("acctA", "wait");
+    std::fs::write(sandbox.fake_dir.join("acctA.usage"), check_answer(now)).expect("answer");
+    let mut first = check_week(sandbox).spawn().expect("check");
+    let started = std::time::Instant::now();
+    while sandbox.fake_note("acctA.checks").is_empty() {
+        assert!(
+            started.elapsed() < crate::sandbox::TIMEOUT
+                && first.try_wait().expect("wait").is_none()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    first
+}
+
+#[test]
+fn the_weekly_check_cannot_follow_a_label_to_a_different_home() {
+    let sandbox = Sandbox::new("changed-week-home");
+    sandbox.write_config(&["acctA"]);
+    let now = harness_switch::clock::now();
+    weekly_block(&sandbox, now + 86400, 1.0);
+    let before = sandbox.usage_of("acctA");
+    let mut first = waiting_check(&sandbox, now);
+    sandbox.write_config(&["other/acctA"]);
+    std::fs::write(sandbox.fake_dir.join("release"), "").expect("release");
+    assert!(first.wait().expect("wait").success());
+    assert_eq!(sandbox.usage_of("acctA"), before);
+}
+
+#[test]
+fn a_slow_weekly_check_neither_holds_chat_starts_nor_overwrites_a_new_limit() {
+    let sandbox = Sandbox::new("raced-week");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let now = harness_switch::clock::now();
+    weekly_block(&sandbox, now + 86400, 1.0);
+    let mut first = waiting_check(&sandbox, now);
+    assert!(check_week(&sandbox).status().expect("overlap").success());
+    let chats = [start(&sandbox), start(&sandbox)];
+    for chat in chats {
+        let (lines, status) = chat.finish();
+        assert!(status.success());
+        assert_eq!(result_text(&lines), "ok from acctB");
+    }
+    assert!(first.try_wait().expect("wait").is_none());
+    assert_eq!(sandbox.fake_note("acctA.checks").lines().count(), 1);
+    assert!(sandbox.fake_note("acctA.stdin").is_empty());
+    weekly_block(&sandbox, now + 2 * 86400, 1.0);
+    let newer = sandbox.usage_of("acctA");
+    std::fs::write(sandbox.fake_dir.join("release"), "").expect("release");
+    assert!(first.wait().expect("wait").success());
+    assert_eq!(sandbox.usage_of("acctA"), newer);
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    assert_eq!(
+        sessions.get(SESSION).expect("binding").account.as_str(),
+        "acctB"
+    );
+}
+
+#[test]
+fn a_weekly_check_that_never_answers_leaves_the_block_in_place() {
+    let sandbox = Sandbox::new("week-timeout");
+    sandbox.write_config(&["acctA"]);
+    weekly_block(&sandbox, harness_switch::clock::now() + 86400, 1.0);
+    let before = sandbox.usage_of("acctA");
+    sandbox.set_behavior("acctA", "wait");
+    let started = std::time::Instant::now();
+    let mut child = check_week(&sandbox).spawn().expect("check");
+    loop {
+        if let Some(status) = child.try_wait().expect("check") {
+            assert!(status.success());
+            break;
+        }
+        if started.elapsed() > crate::sandbox::TIMEOUT {
+            std::fs::write(sandbox.fake_dir.join("release"), "").expect("release");
+            child.wait().expect("end");
+            panic!("check did not time out");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(sandbox.fake_note("acctA.checks").lines().count(), 1);
+    assert_eq!(sandbox.usage_of("acctA"), before);
+}
+
+#[test]
+fn a_refused_weekly_recovery_still_records_an_independent_model_limit() {
+    for reset in [Value::Null, (harness_switch::clock::now() + 86400).into()] {
+        let sandbox = Sandbox::new("week-model-limit");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args());
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.read_until_type("control_response");
+        let now = harness_switch::clock::now();
+        let until = now + 3 * 86400;
+        weekly_block(&sandbox, until, 1.0);
+        let mut event = open_week(now);
+        let windows = &mut event["rate_limit_info"]["unifiedWindows"];
+        if reset.is_null() {
+            windows["seven_day"]["status"] = Value::Null;
+        } else {
+            windows["seven_day"]["resetsAt"] = reset;
+        }
+        windows["seven_day_opus"] =
+            serde_json::json!({"status":"rejected","resetsAt":until,"utilization":1.0});
+        sandbox.set_script("acctA", &[event.to_string()]);
+        host.send(&user_message("once"));
+        let (_, status) = host.finish();
+        assert!(status.success());
+        let after = sandbox.usage_of("acctA");
+        assert_eq!(after.blocked_until, Some(until));
+        assert_eq!(after.windows["seven_day"], Window::new(1.0, until));
+        assert_eq!(after.windows["seven_day_opus"], Window::new(1.0, until));
+        assert_eq!(after.windows["five_hour"], Window::new(0.02, now + 3600));
+    }
+}
+
+#[test]
+fn incomplete_or_contradictory_events_cannot_lift_a_weekly_block() {
+    let now = harness_switch::clock::now();
+    for (field, value) in [
+        ("/isUsingOverage", true.into()),
+        ("/isUsingOverage", Value::Null),
+        ("/unifiedWindows/seven_day", Value::Null),
+        ("/unifiedWindows/seven_day", serde_json::json!({})),
+        ("/unifiedWindows/seven_day/status", "rejected".into()),
+        ("/unifiedWindows/seven_day/status", Value::Null),
+        ("/unifiedWindows/seven_day/utilization", (-0.1).into()),
+        ("/unifiedWindows/seven_day/utilization", 1.0.into()),
+        ("/unifiedWindows/seven_day/utilization", Value::Null),
+        ("/unifiedWindows/seven_day/resetsAt", (now - 1).into()),
+        ("/unifiedWindows/seven_day/resetsAt", (now + 60).into()),
+        ("/unifiedWindows/seven_day/resetsAt", "unknown".into()),
+        ("/unifiedWindows/five_hour/status", "rejected".into()),
+        ("/status", Value::Null),
+    ] {
+        let sandbox = Sandbox::new("uncertain-week");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args());
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.read_until_type("control_response");
+        let until = now + 86400;
+        weekly_block(&sandbox, until, 1.0);
+        let mut event = open_week(now);
+        *event["rate_limit_info"].pointer_mut(field).expect("field") = value;
+        sandbox.set_script("acctA", &[event.to_string()]);
+        host.send(&user_message("once"));
+        let (_, status) = host.finish();
+        assert!(status.success());
+        let after = sandbox.usage_of("acctA");
+        assert_eq!(after.blocked_until, Some(until), "{event}");
+        assert_eq!(
+            after.windows["seven_day"],
+            Window::new(1.0, until),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn early_recovery_restores_the_preference_without_moving_a_running_chat() {
+    let sandbox = Sandbox::new("prefer-recovered");
+    sandbox.write_config(&["acctB", "acctA"]);
+    let config = std::fs::read_to_string(&sandbox.config).expect("config");
+    sandbox.write_raw_config(&format!("{config}strategy = 'fill-first'\n"));
+    sandbox.prefer("acctA");
+    let now = harness_switch::clock::now();
+    weekly_block(&sandbox, now + 86400, 0.0);
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    assert_eq!(result_text(&host.seen), "ok from acctB");
+    assert!(sandbox.fake_note("acctA.checks").is_empty());
+
+    std::fs::write(sandbox.fake_dir.join("acctA.usage"), check_answer(now)).expect("answer");
+    assert!(check_week(&sandbox).status().expect("check").success());
+    for (model, expected) in [("sonnet", "acctB"), ("opus", "acctA")] {
+        let new = sandbox
+            .wrapper(&[])
+            .args(["claude", "--model", model, "-p", "new"])
+            .output()
+            .expect("new session");
+        assert!(new.status.success());
+        assert!(
+            new.stdout
+                .starts_with(format!("acct={expected}\n").as_bytes())
+        );
+    }
+
+    host.send(&user_message("keep going"));
+    host.read_until_type("result");
+    let (lines, status) = host.finish();
+    assert!(status.success());
+    assert_eq!(count_type(&lines, "result"), 2);
+    assert_eq!(result_text(&lines), "ok from acctB");
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    assert_eq!(
+        sessions.get(SESSION).expect("binding").account.as_str(),
+        "acctB"
+    );
+}
+
 #[test]
 fn a_preferred_account_that_hits_a_limit_is_tried_only_once() {
     let sandbox = Sandbox::new("prefer-switch");

@@ -24,7 +24,7 @@ use crate::{proc, refresh};
 
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
     let (mut update, reported) = match signal {
-        Signal::Usage(update) => return Some(update),
+        Signal::Usage(update) | Signal::ClaudeWeek(_, update) => return Some(update),
         Signal::FullUsage {
             mut update,
             limited,
