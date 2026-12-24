@@ -8,7 +8,8 @@
 //! from its environment or, as Claude Code applies it, from `settings.json` in its config folder. Like Claude Code, a
 //! stream-json turn appends its user line to
 //! `projects/<session>.jsonl` in `CLAUDE_CONFIG_DIR`, else `~/.claude`. Without `--input-format stream-json` it runs one
-//! turn and reads no stdin. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
+//! turn and reads no stdin, and exits 1 after a script that ends in an error result. With `--output-format json --verbose`
+//! it prints the events of that turn as one JSON array. As Claude Code, `--version` prints `$FAKE_CLAUDE_VERSION`.
 //! `$FAKE_DIR/<name>.behavior` picks what a stream-json turn does: `ok` (default), `limited`, `early` (limited before
 //! the line that names the session), `partway` (limited once it has the start of the next line, of which it reads no
 //! more; a process it leaves behind holds its stdin, reads the rest once `$FAKE_DIR/drain` exists and notes it in
@@ -639,6 +640,9 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
             ));
             if let Some(script) = script_of(name, dir) {
                 script.lines().for_each(emit);
+                if !driven && ends_in_error(&script) {
+                    return 1;
+                }
                 continue;
             }
             match behavior.as_str() {
@@ -693,6 +697,25 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
         }
     }
     0
+}
+
+fn ends_in_error(script: &str) -> bool {
+    let last = script
+        .lines()
+        .last()
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok());
+    last.is_some_and(|event| event["type"] == "result" && event["is_error"] == true)
+}
+
+fn verbose_json(name: &str, dir: &Path, args: &[String]) -> i32 {
+    let session = flag_value(args, "--session-id").unwrap_or_default();
+    let script = script_of(name, dir).expect("a script");
+    let events: Vec<_> = script.lines().collect();
+    emit(&format!(
+        r#"[{{"type":"system","subtype":"init","session_id":"{session}"}},{}]"#,
+        events.join(",")
+    ));
+    i32::from(ends_in_error(&script))
 }
 
 /// Works on for ten seconds whatever happens to its stdout, and holds a lock on `<name>.working` as long as it lives.
@@ -1327,6 +1350,10 @@ fn main() {
         codex_exec_json(&name, &dir, &args)
     } else if args.iter().any(|arg| arg.contains("stream-json")) {
         stream(&name, &dir, &args)
+    } else if flag_value(&args, "--output-format").as_deref() == Some("json")
+        && args.iter().any(|arg| arg == "--verbose")
+    {
+        verbose_json(&name, &dir, &args)
     } else {
         plain(&name)
     };
