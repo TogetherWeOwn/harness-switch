@@ -141,10 +141,8 @@ fn choose<'a>(
     let cands = candidates(setup, &usages, &picking.recent_starts);
     let label = session.unwrap_or("-");
 
-    let unfit = |index| {
-        let ranked = rank::order(&cands, &setup.rules, model, now);
-        rank::unfit(&rank::access(&cands, model, now), index, &ranked, model)
-    };
+    // An account that has not listed its models may well have this one, so that is no reason to leave it.
+    let access = rank::access(&cands, model, now);
     let home = session.map(|session| sessions.home(session));
     let binding = home.as_ref().and_then(|home| home.known.as_ref());
     let reason = match binding {
@@ -154,7 +152,7 @@ fn choose<'a>(
             Some(index) if usages[index].1.disabled() => "account-disabled",
             Some(index) if rank::ended(setup.accounts[index].ends_at, now) => "account-ended",
             Some(index) if usages[index].1.signed_out_at.is_some() => "account-signed-out",
-            Some(index) if unfit(index) => "account-lacks-model",
+            Some(index) if access[index] == rank::Access::Lacks => "account-lacks-model",
             Some(index) if !rank::can_continue(&usages[index].1, model, now) => "account-spent",
             Some(index) => {
                 let account = &setup.accounts[index];

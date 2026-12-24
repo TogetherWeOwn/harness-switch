@@ -324,9 +324,9 @@ pub fn missing_models<'a>(cands: &[Candidate<'a>], now: i64) -> Vec<Option<BTree
     cands.iter().map(missing).collect()
 }
 
-/// Whether a start that names `model` may not stay on or be given to this account: its plan lacks the model, or is not known to
+/// Whether a start that names `model` may not be given to this account: its plan lacks the model, or is not known to
 /// have it while an account that does is among the `ranked` ones.
-pub fn unfit(access: &[Access], index: usize, ranked: &[usize], model: Option<&str>) -> bool {
+fn unfit(access: &[Access], index: usize, ranked: &[usize], model: Option<&str>) -> bool {
     match access[index] {
         Access::Lacks => true,
         Access::Unknown => model.is_some() && ranked.iter().any(|&it| access[it] == Access::Has),
