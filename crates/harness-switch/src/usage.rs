@@ -65,6 +65,8 @@ pub struct Usage {
     pub windows: BTreeMap<String, Window>,
     pub blocked_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub weekly_blocked_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signed_out_at: Option<i64>,
@@ -144,8 +146,115 @@ pub struct UsageUpdate {
     pub blocked_until: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpenWeek(Window);
+
+impl OpenWeek {
+    pub(crate) fn new(used: f64, resets_at: i64) -> Option<Self> {
+        (0.0..1.0)
+            .contains(&used)
+            .then_some(Self(Window::new(used, resets_at)))
+    }
+}
+
+impl Usage {
+    /// Older files can already show zero use while the matching block still holds.
+    pub(crate) fn weekly_block(&self, now: i64) -> Option<i64> {
+        let until = self.blocked_until?;
+        (until > now
+            && self.windows.get("seven_day")?.resets_at == until
+            && !self.disabled()
+            && self.signed_out_at.is_none()
+            && self.unpaid.is_none()
+            && self.updated_at > 0
+            && !self.windows.iter().any(|(name, w)| {
+                name != "seven_day" && rank::family(name).is_none() && w.resets_at == until
+            }))
+        .then_some(until)
+    }
+
+    pub(crate) fn keeps_block(&self, now: i64) -> bool {
+        self.blocked_until.is_some_and(|until| until > now)
+            && self.unpaid.is_none_or(|unpaid| unpaid.until > now)
+    }
+
+    pub(crate) fn update_unblocked_windows(&mut self, update: UsageUpdate, now: i64) {
+        if self.disabled()
+            || self.signed_out_at.is_some()
+            || self.unpaid.is_some()
+            || self.updated_at == 0
+            || self.updated_at > now
+        {
+            return;
+        }
+        let weekly = self.weekly_block(now).is_some();
+        for (name, window) in update.windows {
+            let account_window = rank::family(&name).is_none();
+            if window.resets_at <= now
+                || (account_window && Some(window.resets_at) == self.blocked_until)
+            {
+                continue;
+            }
+            if self.windows.get(&name).is_some_and(|old| {
+                (account_window && Some(old.resets_at) == self.blocked_until)
+                    || (old.used >= 1.0
+                        && old.resets_at > now
+                        && (window.used < 1.0 || window.resets_at <= old.resets_at))
+            }) {
+                continue;
+            }
+            if weekly {
+                self.weekly_blocked_at.get_or_insert(self.updated_at);
+            }
+            self.windows.insert(name, window);
+            self.updated_at = now;
+        }
+    }
+
+    pub(crate) fn recover_week(&mut self, week: OpenWeek, started: i64, now: i64) -> bool {
+        let Some(until) = self.weekly_block(now) else {
+            return false;
+        };
+        let reset = week.0.resets_at;
+        let blocked_at = self.weekly_blocked_at.unwrap_or(self.updated_at);
+        if blocked_at <= 0
+            || blocked_at >= started
+            || blocked_at > self.updated_at
+            || self.updated_at > now
+            || started > now
+            || reset < until
+            || reset > now + WEEK_MINUTES * 60
+        {
+            return false;
+        }
+        self.windows.insert("seven_day".into(), week.0);
+        self.blocked_until = None;
+        self.weekly_blocked_at = None;
+        self.updated_at = now;
+        true
+    }
+}
+
+/// The reset of the recorded week when `update` proves that the week was another account's, as from before another sign-in.
+/// A week keeps its reset while it runs, so one account cannot report two.
+fn wrong_week(
+    recorded: &BTreeMap<String, Window>,
+    update: &BTreeMap<String, Window>,
+    now: i64,
+) -> Option<i64> {
+    let old = recorded.get("seven_day")?.resets_at;
+    let new = update.get("seven_day")?.resets_at;
+    (old > now && old.abs_diff(new) > SAME_RESET as u64).then_some(old)
+}
+
 pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     let mut windows = usage.windows;
+    // An event need not name a model's week, so one it leaves out stays. One that ends with a wrong week is as wrong.
+    if let Some(week) = wrong_week(&windows, &update.windows, now) {
+        windows.retain(|name, old| {
+            rank::family(name).is_none() || (old.resets_at - week).abs() > SAME_RESET
+        });
+    }
     // Codex may report a window under another name than before, as when a plan loses its 5-hour window.
     windows.retain(|name, old| {
         let kind = rank::kind(name, old.minutes);
@@ -163,6 +272,7 @@ pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     Usage {
         windows,
         blocked_until,
+        weekly_blocked_at: None,
         // Only a CLI that is signed in reports usage or a limit.
         signed_out_at: None,
         // Claude Code reports usage in a turn, and a limit, only for an account that is paid for.
@@ -293,6 +403,53 @@ mod tests {
     }
 
     #[test]
+    fn an_open_week_cannot_lift_another_block_or_a_limit_from_a_concurrent_turn() {
+        let until = NOW + 86400;
+        let mut blocked = usage_with(&[("seven_day", window(0.0, until))], Some(until));
+        blocked.updated_at = NOW - 10;
+        let mut same_time = blocked.clone();
+        same_time
+            .windows
+            .insert("five_hour".into(), window(1.0, until));
+        let week = OpenWeek::new(0.31, until + 86400).expect("open week");
+        for mut usage in [
+            same_time,
+            Usage {
+                blocked_until: Some(until - 1),
+                ..blocked.clone()
+            },
+            Usage {
+                updated_at: NOW,
+                ..blocked.clone()
+            },
+            Usage {
+                updated_at: 0,
+                ..blocked.clone()
+            },
+            Usage {
+                disabled_at: Some(NOW - 1),
+                ..blocked.clone()
+            },
+            Usage {
+                disabled_by_user: true,
+                ..blocked.clone()
+            },
+            Usage {
+                signed_out_at: Some(NOW - 1),
+                ..blocked.clone()
+            },
+            Usage {
+                unpaid: Some(Unpaid { wait: 3600, until }),
+                ..blocked
+            },
+        ] {
+            let before = usage.clone();
+            assert!(!usage.recover_week(week, NOW, NOW + 1));
+            assert_eq!(usage, before);
+        }
+    }
+
+    #[test]
     fn apply_merges_windows_and_keeps_untouched_ones() {
         let before = usage_with(
             &[
@@ -309,6 +466,48 @@ mod tests {
         assert_eq!(after.windows["five_hour"], window(0.3, NOW + 20));
         assert_eq!(after.windows["seven_day"], window(0.5, NOW + 10));
         assert_eq!(after.updated_at, NOW);
+    }
+
+    #[test]
+    fn a_week_with_another_reset_takes_only_the_model_weeks_that_end_with_the_old_one_along() {
+        const DAY: i64 = 86_400;
+        let recorded = || {
+            usage_with(
+                &[
+                    ("five_hour", window(0.9, NOW + 3_600)),
+                    ("seven_day", window(0.99, NOW + 2 * DAY)),
+                    ("seven_day_fable", window(0.12, NOW + 2 * DAY)),
+                    ("seven_day_opus", window(1.0, NOW + 5 * DAY)),
+                ],
+                None,
+            )
+        };
+        let kept = |name: &str, resets_at: i64, now: i64| {
+            let update = UsageUpdate {
+                windows: [(name.to_owned(), window(0.17, resets_at))].into(),
+                blocked_until: None,
+            };
+            let windows = apply(recorded(), update, now).windows;
+            let models = windows.into_iter().filter(|(_, old)| old.used != 0.17);
+            models.map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept("seven_day", NOW + 5 * DAY, NOW),
+            ["five_hour", "seven_day_opus"],
+            "a week that still runs cannot get another reset"
+        );
+        let models = ["five_hour", "seven_day_fable", "seven_day_opus"];
+        assert_eq!(kept("seven_day", NOW + 2 * DAY, NOW), models, "same week");
+        assert_eq!(
+            kept("seven_day", NOW + 9 * DAY, NOW + 2 * DAY),
+            models,
+            "the next week"
+        );
+        assert_eq!(
+            kept("five_hour", NOW + 7_200, NOW),
+            ["seven_day", "seven_day_fable", "seven_day_opus"],
+            "a reading that does not name the week"
+        );
     }
 
     #[test]

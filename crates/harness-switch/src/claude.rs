@@ -1,3 +1,5 @@
+pub(crate) mod check_week;
+
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -20,7 +22,7 @@ use crate::rank;
 use crate::rewrite::{
     LazyView, Line, View, entries, field, items, number_field, string, string_field,
 };
-use crate::usage::{UsageUpdate, Window};
+use crate::usage::{OpenWeek, UsageUpdate, Window};
 
 pub static ADAPTER: Adapter = Adapter {
     name: "claude",
@@ -562,6 +564,8 @@ struct RateLimitInfo {
     status: Option<String>,
     resets_at: Option<i64>,
     rate_limit_type: Option<String>,
+    #[serde(default)]
+    is_using_overage: serde_json::Value,
     utilization: Option<f64>,
     #[serde(default)]
     unified_windows: BTreeMap<String, WindowInfo>,
@@ -595,6 +599,32 @@ fn window_of(utilization: Option<f64>, resets_at: Option<i64>, rejected: bool) -
 }
 
 impl RateLimitInfo {
+    fn open_week(&self) -> Option<OpenWeek> {
+        if self.is_using_overage != false || self.status.as_deref() != Some("allowed") {
+            return None;
+        }
+        let kind = self.rate_limit_type.as_deref()?;
+        if !matches!(kind, "five_hour" | "seven_day") {
+            return None;
+        }
+        let primary = self.unified_windows.get(kind)?;
+        if primary.resets_at? != self.resets_at?
+            || self
+                .utilization
+                .is_some_and(|used| Some(used) != primary.utilization)
+            || self.unified_windows.iter().any(|(name, w)| {
+                rank::family(name).is_none()
+                    && (w.status.as_deref() != Some("allowed")
+                        || w.resets_at.is_none()
+                        || !w.utilization.is_some_and(|used| (0.0..1.0).contains(&used)))
+            })
+        {
+            return None;
+        }
+        let week = self.unified_windows.get("seven_day")?;
+        OpenWeek::new(week.utilization?, week.resets_at?)
+    }
+
     fn windows(&self) -> BTreeMap<String, Window> {
         let mut windows: BTreeMap<String, Window> = self
             .unified_windows
@@ -722,10 +752,9 @@ fn classify(line: &[u8]) -> Signal {
         "control_response" => parsed
             .response
             .and_then(|response| {
-                let body = response.response;
-                let usage = body.as_deref().and_then(plan_usage::reading);
-                let servers =
-                    body.and_then(|body| serde_json::from_str::<McpServers>(body.get()).ok());
+                let servers = response
+                    .response
+                    .and_then(|body| serde_json::from_str::<McpServers>(body.get()).ok());
                 Some(Signal::Response {
                     id: response.request_id?,
                     session: None,
@@ -733,7 +762,6 @@ fn classify(line: &[u8]) -> Signal {
                     unauthenticated: false,
                     ends_turn: false,
                     left_out: servers.map(McpServers::left_out).unwrap_or_default(),
-                    usage,
                 })
             })
             .unwrap_or(Signal::Pass),
@@ -764,10 +792,15 @@ fn classify_rate_limit(info: &RateLimitInfo) -> Signal {
     if windows.is_empty() {
         return Signal::Pass;
     }
-    Signal::Usage(UsageUpdate {
+    let update = UsageUpdate {
         windows,
         blocked_until: None,
-    })
+    };
+    if update.windows.contains_key("seven_day") {
+        Signal::ClaudeWeek(info.open_week(), update)
+    } else {
+        Signal::Usage(update)
+    }
 }
 
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
@@ -776,16 +809,22 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
         && !matches!(
             classify(bytes),
             Signal::Usage(_)
+                | Signal::ClaudeWeek(..)
                 | Signal::Rejected(_)
                 | Signal::LimitReached { .. }
                 | Signal::ModelLimitReached { .. }
-                | Signal::Response { usage: Some(_), .. }
+                | Signal::Response { .. }
         )
     {
         return None;
     }
     let mut line = Line::new(bytes)?;
     let root = line.root;
+    if string_field(root, "type").as_deref() == Some("control_response") {
+        let body = field(root, "response").and_then(|r| field(r, "response"))?;
+        plan_usage::pool(&mut line, body, view);
+        return line.finish();
+    }
     let view = view();
     match string_field(root, "type").as_deref() {
         Some("rate_limit_event") => pool_info(&mut line, field(root, "rate_limit_info")?, &view),
@@ -807,10 +846,6 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
             let free_at = || rank::free_at(&view.own, view.model.as_deref(), view.now);
             let shown = view.own.blocked_until.or_else(free_at);
             retime(&mut line, field(root, "result")?, shown, &view);
-        }
-        Some("control_response") => {
-            let body = field(root, "response").and_then(|r| field(r, "response"))?;
-            plan_usage::pool(&mut line, body, &view);
         }
         _ => {}
     }
@@ -965,7 +1000,10 @@ mod tests {
             windows: [("seven_day".to_owned(), window(0.79, 1_797_069_600))].into(),
             blocked_until: None,
         };
-        assert_eq!(classify(WARNING.as_bytes()), Signal::Usage(expected));
+        assert_eq!(
+            classify(WARNING.as_bytes()),
+            Signal::ClaudeWeek(None, expected)
+        );
     }
 
     #[test]
@@ -978,7 +1016,10 @@ mod tests {
             .into(),
             blocked_until: None,
         };
-        assert_eq!(classify(BOTH_WINDOWS.as_bytes()), Signal::Usage(expected));
+        assert_eq!(
+            classify(BOTH_WINDOWS.as_bytes()),
+            Signal::ClaudeWeek(None, expected)
+        );
     }
 
     #[test]
@@ -1044,7 +1085,6 @@ mod tests {
             unauthenticated: false,
             ends_turn: false,
             left_out: Vec::new(),
-            usage: None,
         };
         assert_eq!(
             classify(INITIALIZE_RESPONSE.as_bytes()),
@@ -1291,6 +1331,7 @@ mod tests {
                 blocked_until: Some(SHOWN),
                 ..Default::default()
             },
+            alone: false,
             model: None,
             now: NOW,
         }

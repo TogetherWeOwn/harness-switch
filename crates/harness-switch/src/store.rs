@@ -3,14 +3,26 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::adapter::{self, Adapter};
 use crate::clock;
-use crate::config::{Account, CliSetup};
+use crate::config::{self, Account, CliSetup};
 use crate::launch;
 use crate::rewrite::View;
-use crate::usage::{self, AccountId, Unpaid, Usage, UsageUpdate};
+use crate::usage::{self, AccountId, OpenWeek, Unpaid, Usage, UsageUpdate};
 
 /// An account without a network fails every start, and must not be checked before each.
 const DOUBT_AFTER: i64 = 60;
+
+pub(crate) enum WeekSource<'a> {
+    Turn(Option<OpenWeek>, UsageUpdate),
+    Check(OpenWeek, &'a Usage),
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Preference {
+    pub account: AccountId,
+    pub expires_at: Option<i64>,
+}
 
 /// Per-account usage files plus the decision log for one CLI.
 ///
@@ -40,6 +52,30 @@ impl Store {
         self.dir.join(format!("{id}.json"))
     }
 
+    fn preference_file(&self) -> PathBuf {
+        self.dir
+            .with_file_name(format!("{}-preference.json", self.cli))
+    }
+
+    pub(crate) fn preference(&self) -> Option<Preference> {
+        serde_json::from_slice(&fs::read(self.preference_file()).ok()?).ok()
+    }
+
+    pub(crate) fn prefer(&self, preference: &Preference) -> io::Result<()> {
+        let path = self.preference_file();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_json(&path, preference)
+    }
+
+    pub(crate) fn unprefer(&self) -> io::Result<()> {
+        match fs::remove_file(self.preference_file()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
     /// A missing or corrupt file reads as empty usage.
     pub fn load(&self, id: &AccountId) -> Usage {
         fs::read(self.file(id))
@@ -64,13 +100,71 @@ impl Store {
         View {
             pool: usage::pool(&cands, model, now),
             own: self.load(own),
+            alone: match &setup.accounts[..] {
+                [only] => adapter::lookup(&self.cli)
+                    .and_then(Adapter::default_home)
+                    .is_some_and(|home| config::same_folder(&home, &only.home)),
+                _ => false,
+            },
             model: model.map(str::to_owned),
             now,
         }
     }
 
     pub fn update(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
-        self.change_signed_in(id, now, |usage| usage::apply(usage, update, now))
+        self.change_signed_in(id, now, |mut usage| {
+            if self.cli == "claude" && update.blocked_until.is_none() && usage.keeps_block(now) {
+                usage.update_unblocked_windows(update, now);
+                return usage;
+            }
+            usage::apply(usage, update, now)
+        })
+    }
+
+    pub(crate) fn record_week(
+        &self,
+        id: &AccountId,
+        started: i64,
+        source: WeekSource<'_>,
+    ) -> io::Result<()> {
+        let lock = self.lock_file(id)?;
+        match source {
+            WeekSource::Check(..) => match lock.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => return Ok(()),
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            },
+            WeekSource::Turn(..) => lock.lock()?,
+        }
+        let mut usage = self.load(id);
+        let now = clock::now();
+        let recovered = match source {
+            WeekSource::Check(week, before) => {
+                if before != &usage || !usage.recover_week(week, started, now) {
+                    return Ok(());
+                }
+                true
+            }
+            WeekSource::Turn(_, update) if !usage.keeps_block(now) => {
+                let signed_out = usage.signed_out_at.is_some();
+                write_json(&self.file(id), &usage::apply(usage, update, now))?;
+                if signed_out {
+                    self.log(now, &format!("signed-in account={id}"));
+                }
+                return Ok(());
+            }
+            WeekSource::Turn(week, update) => {
+                let current = update.windows.values().all(|w| w.resets_at > now);
+                usage.update_unblocked_windows(update, now);
+                current && week.is_some_and(|week| usage.recover_week(week, started, now))
+            }
+        };
+        write_json(&self.file(id), &usage)?;
+        drop(lock);
+        if recovered {
+            self.log(now, &format!("weekly-reset account={id}"));
+        }
+        Ok(())
     }
 
     /// A change that takes the mark off a signed-out account, which the log tells.
@@ -82,8 +176,10 @@ impl Store {
     ) -> io::Result<()> {
         let mut was_signed_out = false;
         self.change(id, |usage| {
-            was_signed_out = usage.signed_out_at.is_some();
-            edit(usage)
+            let signed_out = usage.signed_out_at.is_some();
+            let after = edit(usage);
+            was_signed_out = signed_out && after.signed_out_at.is_none();
+            after
         })?;
         if was_signed_out {
             self.log(now, &format!("signed-in account={id}"));
@@ -160,18 +256,6 @@ impl Store {
         })
     }
 
-    /// As [`Self::update`], for an answer about usage. An unpaid account may give one too, so it stays unpaid.
-    pub fn update_answered(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
-        self.change_signed_in(id, now, |usage| match usage.unpaid {
-            None => usage::apply(usage, update, now),
-            unpaid => Usage {
-                blocked_until: usage.blocked_until,
-                unpaid,
-                ..usage::apply(usage, update, now)
-            },
-        })
-    }
-
     /// Keeps starts off an account that is not paid for, and returns until when.
     pub fn unpaid(&self, id: &AccountId, now: i64) -> io::Result<i64> {
         let mut until = now;
@@ -180,6 +264,7 @@ impl Store {
             until = unpaid.until;
             Usage {
                 blocked_until: Some(until),
+                weekly_blocked_at: None,
                 unpaid: Some(unpaid),
                 updated_at: now,
                 ..usage
@@ -241,24 +326,18 @@ impl Store {
     /// Wrappers on one account change its file at once, so the read, edit and write hold that account's lock.
     /// The lock lives in its own file because the rename replaces the usage file.
     fn change(&self, id: &AccountId, edit: impl FnOnce(Usage) -> Usage) -> io::Result<()> {
+        let lock = self.lock_file(id)?;
+        lock.lock()?;
+        write_json(&self.file(id), &edit(self.load(id)))
+    }
+
+    fn lock_file(&self, id: &AccountId) -> io::Result<fs::File> {
         fs::create_dir_all(&self.dir)?;
-        let lock = OpenOptions::new()
+        OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.dir.join(format!(".{id}.lock")))?;
-        lock.lock()?;
-        self.save(id, &edit(self.load(id)))
-    }
-
-    fn save(&self, id: &AccountId, usage: &Usage) -> io::Result<()> {
-        let target = self.file(id);
-        let temp = self.dir.join(format!(".{id}.{}.tmp", std::process::id()));
-        let bytes = serde_json::to_vec(usage).map_err(io::Error::other)?;
-        fs::write(&temp, bytes)?;
-        fs::rename(&temp, &target).inspect_err(|_| {
-            let _ = fs::remove_file(&temp);
-        })
+            .open(self.dir.join(format!(".{id}.lock")))
     }
 
     /// Decisions only: never stream content.
@@ -277,6 +356,15 @@ impl Store {
             );
         }
     }
+}
+
+fn write_json(target: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    let temp = target.with_extension(format!("{}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    fs::write(&temp, bytes)?;
+    fs::rename(&temp, target).inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
 }
 
 #[cfg(test)]
@@ -344,6 +432,7 @@ mod tests {
             Usage {
                 windows: limit.windows,
                 blocked_until: limit.blocked_until,
+                weekly_blocked_at: None,
                 disabled_at: Some(10),
                 signed_out_at: None,
                 doubted_at: None,
@@ -352,6 +441,44 @@ mod tests {
                 disabled_by_user: true,
             }
         );
+    }
+
+    #[test]
+    fn a_repeated_weekly_limit_wins_over_a_turn_that_started_before_it() {
+        let dir = scratch("new-weekly-limit");
+        let store = Store::new(&dir, "claude");
+        let id = AccountId::new("a");
+        let started = clock::now() - 10;
+        let until = started + 86400;
+        let limit = UsageUpdate {
+            windows: [("seven_day".into(), Window::new(1.0, until))].into(),
+            blocked_until: Some(until),
+        };
+        let short = UsageUpdate {
+            windows: [("five_hour".into(), Window::new(0.1, started + 3600))].into(),
+            blocked_until: None,
+        };
+        store
+            .update(&id, limit.clone(), started - 10)
+            .expect("limit");
+        store.update(&id, short.clone(), started).expect("usage");
+        store.update(&id, limit, started + 1).expect("new limit");
+        store.update(&id, short, started + 2).expect("usage");
+        let reset = until + 86400;
+        let reading = UsageUpdate {
+            windows: [("seven_day".into(), Window::new(0.31, reset))].into(),
+            blocked_until: None,
+        };
+        store
+            .record_week(
+                &id,
+                started,
+                WeekSource::Turn(OpenWeek::new(0.31, reset), reading),
+            )
+            .expect("reading");
+        let after = store.load(&id);
+        assert_eq!(after.blocked_until, Some(until));
+        assert_eq!(after.windows["seven_day"], Window::new(1.0, until));
     }
 
     #[test]
@@ -451,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_about_usage_leaves_an_unpaid_account_unpaid_and_a_turn_does_not() {
+    fn an_unpaid_account_waits_until_a_turn_reports_usage() {
         let dir = std::env::temp_dir().join(format!("hs-store-unpaid-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (store, a) = (Store::new(&dir, "claude"), AccountId::new("a"));
@@ -461,10 +588,7 @@ mod tests {
         };
         let until = store.unpaid(&a, 100).expect("unpaid");
         assert_eq!(store.unpaid(&a, 160).expect("same wait"), until);
-        store.update_answered(&a, reading(), 170).expect("answer");
-        let usage = store.load(&a);
-        assert_eq!((usage.windows.len(), usage.blocked_until), (1, Some(until)));
-        assert!(usage.unpaid.is_some());
+        assert!(store.load(&a).unpaid.is_some());
 
         store.test_unpaid(&a, until - 1).expect("during the wait");
         assert_eq!(store.load(&a).blocked_until, Some(until));

@@ -30,4 +30,4 @@ In stream-json mode (T3 Code, the Agent SDK) the session moves to the next accou
 
 ## Which usage does my tool see?
 
-All of that CLI's accounts together. The usage lines your tool reads (Claude Code's rate-limit events and `get_usage` answers, Codex's rate-limit updates, `agy usage --json`) keep the CLI's exact shape, but each window shows the average use across your accounts and the soonest reset. To see one account on its own, run `harness-switch status <cli>` or read it from the usage API, where each account is its own entry ([details](../../README.md#what-your-tool-sees)).
+All of that CLI's accounts together. The usage lines your tool reads (Claude Code's rate-limit events and `get_usage` answers, Codex's rate-limit updates, `agy usage --json`) keep the CLI's exact shape, but each window shows the average use across your accounts and the soonest reset. To see one account on its own, run `harness-switch status <cli>` or read it from the usage API, where each account is its own entry ([details](../../README.md#what-your-tool-sees)). A `get_usage` answer shows no numbers until a turn on one of your accounts has reported usage.

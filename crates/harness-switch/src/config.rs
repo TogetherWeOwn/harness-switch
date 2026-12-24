@@ -309,7 +309,7 @@ fn apply_account_options(
     Ok(())
 }
 
-fn unix_seconds(when: &toml::value::Datetime) -> Option<i64> {
+pub(crate) fn unix_seconds(when: &toml::value::Datetime) -> Option<i64> {
     let date = when.date?;
     let midnight = clock::unix_from_date(date.year.into(), date.month.into(), date.day.into());
     let time = when.time.map_or(0, |time| {
@@ -350,6 +350,10 @@ fn check_unique(adapter: &Adapter, accounts: &[Account]) -> Result<(), ConfigErr
         }
     }
     Ok(())
+}
+
+pub fn same_folder(one: &Path, other: &Path) -> bool {
+    same_folder_key(one) == same_folder_key(other)
 }
 
 fn same_folder_key(home: &Path) -> PathBuf {

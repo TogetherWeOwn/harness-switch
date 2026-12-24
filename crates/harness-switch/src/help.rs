@@ -13,6 +13,7 @@ Usage: harness-switch status [<cli>] [--json]
   --json    the same report as JSON (fields may be added; a renamed or
             removed field raises `version`)
 
+If a preference is set, status shows its expiry and why a start may skip it.
 The table lists, per account: its rank for a new session (- when it takes
 none: blocked, provider-disabled, signed out, full, disabled, cordoned or
 ended), headroom on its tightest window (or blocked, signed out, disabled or
@@ -35,10 +36,12 @@ Examples:
 ";
 
 const ACCOUNT: &str = "\
-Add, list, disable or enable the accounts harness-switch picks from.
+Manage the accounts harness-switch picks from.
 
 Usage:
   harness-switch account add <cli> <name>       add an account, sign it in
+  harness-switch account prefer <cli> <name> [--until <RFC3339>]
+  harness-switch account unprefer <cli>        clear the preference
   harness-switch account list [<cli>]           list accounts and their homes
   harness-switch account disable <cli> <name>   take it out of rotation
   harness-switch account enable <cli> <name>    put it back in rotation
@@ -149,11 +152,35 @@ Examples:
   harness-switch account enable claude work
 ";
 
+const ACCOUNT_PREFER: &str = "\
+Prefer one account for new sessions and resumes with a cold cache.
+
+Usage:
+  harness-switch account prefer <cli> <name> [--until <RFC3339>]
+  harness-switch account unprefer <cli>
+
+Choose a name from `account list <cli>`. This replaces the CLI's preference
+until the given time or, without --until, until you replace or clear it.
+Use a timestamp with a time zone, such as 2030-01-02T15:00:00Z.
+Clearing a preference twice is safe. Neither command changes the config.
+
+A usable warm session stays on its account. The preference beats priority,
+strategy and idle priming. Usage and burst limits still apply. If the account
+cannot take a session, normal selection resumes. The preference applies
+again when the account recovers. See `status <cli>` for the next pick.
+";
+
 pub const COMMANDS: &[(&str, &str)] = &[
     ("status", STATUS),
+    (
+        "check-week",
+        "Usage: harness-switch check-week claude\n\nCheck blocked Claude weeks once, without sending a prompt.\nSchedule this separately from chat starts.\n",
+    ),
     ("account", ACCOUNT),
     ("account add", ACCOUNT_ADD),
     ("account list", ACCOUNT_LIST),
+    ("account prefer", ACCOUNT_PREFER),
+    ("account unprefer", ACCOUNT_PREFER),
     ("account restore", ACCOUNT_RESTORE),
     ("account disable", ACCOUNT_DISABLE),
     ("account enable", ACCOUNT_DISABLE),
@@ -259,7 +286,10 @@ Usage:
   harness-switch-<cli> [args...]          the same, through a link
   <cli> [args...]                         the same, through a link named <cli>
   harness-switch status [<cli>] [--json]  usage per account, next pick
+  harness-switch check-week claude        check weekly blocks once
   harness-switch account add <cli> <name> add an account, sign it in
+  harness-switch account prefer <cli> <name> [--until <RFC3339>]
+  harness-switch account unprefer <cli>        clear the preference
   harness-switch account list [<cli>]     list accounts and their homes
   harness-switch account restore <cli> <name>
                                           pick a disabled account again
@@ -347,6 +377,7 @@ State and logs (in the state folder):
   <cli>.log                one line per pick, stay and switch, with reason
   <cli>/<account>.json     each account's last usage reading, and whether
                            `account disable` took it out of rotation
+  <cli>-preference.json    preferred account and optional expiry
   <cli>-sessions/          which account each session runs on
 {files}
 T3 Code: set the CLI's binary path to harness-switch-<cli> and leave its
@@ -420,7 +451,12 @@ mod tests {
             Command::Status { .. } => "harness-switch status [<cli>] [--json]",
             Command::Help(_) => "harness-switch help [<command>]",
             Command::Version => "harness-switch --version",
+            Command::CheckClaudeWeek => "harness-switch check-week claude",
             Command::AccountAdd { .. } => "harness-switch account add <cli> <name>",
+            Command::AccountPrefer { .. } => {
+                "harness-switch account prefer <cli> <name> [--until <RFC3339>]"
+            }
+            Command::AccountUnprefer { .. } => "harness-switch account unprefer <cli>",
             Command::AccountList { .. } => "harness-switch account list [<cli>]",
             Command::AccountRestore { .. } => "harness-switch account restore <cli> <name>",
             Command::AccountDisable { .. } => "harness-switch account disable <cli> <name>",
@@ -442,10 +478,17 @@ mod tests {
             },
             Command::Help(None),
             Command::Version,
+            Command::CheckClaudeWeek,
             Command::AccountAdd {
                 cli: String::new(),
                 name: String::new(),
             },
+            Command::AccountPrefer {
+                cli: String::new(),
+                name: String::new(),
+                expires_at: None,
+            },
+            Command::AccountUnprefer { cli: String::new() },
             Command::AccountList { cli: None },
             Command::AccountRestore {
                 cli: String::new(),

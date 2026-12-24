@@ -20,7 +20,9 @@
 //! limit once SIGTERM comes. Every behavior refuses a control request or ACP method named
 //! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
-//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`.
+//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`. The file `usage-cache` in
+//! the config folder comes before it: as Claude Code does, the stand-in answers with the usage cached there, whichever
+//! account cached it.
 //! What a CLI prints when it cannot sign in was captured from Claude Code 2.1.356, codex 0.179.0 and agy 1.6.3 with
 //! empty or placeholder sign-ins: `signed-out` has none, `revoked` has one its provider took back, `unauthorized` gets a
 //! 401 that can pass, and `offline` has no network. As Codex, `keyless` is signed in, but its session is on another
@@ -401,9 +403,95 @@ fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
     0
 }
 
-fn usage_answer(name: &str, dir: &Path, subtype: &str) -> Option<String> {
-    let line = fs::read_to_string(dir.join(format!("{name}.usage"))).ok();
-    line.filter(|_| subtype == "get_usage")
+fn claude_config() -> Option<PathBuf> {
+    env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".claude")))
+}
+
+fn check_week(home: &Path, args: &[String], settings: &str) -> i32 {
+    let dir = home
+        .parent()
+        .and_then(Path::parent)
+        .expect("scratch")
+        .join("fake");
+    let name = home.file_name().expect("account").to_string_lossy();
+    let config = claude_config().expect("private config");
+    let cwd = env::current_dir().expect("private working directory");
+    assert_eq!(
+        config.parent().and_then(|p| p.canonicalize().ok()),
+        cwd.canonicalize().ok()
+    );
+    assert_eq!(
+        env::var_os("HOME").map(PathBuf::from).as_deref(),
+        config.parent()
+    );
+    assert!(env::var_os("FAKE_DIR").is_none());
+    assert!(!config.exists());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(settings).expect("settings")["disableAllHooks"],
+        true
+    );
+    for flag in ["--tools", "--setting-sources"] {
+        assert_eq!(flag_value(args, flag).as_deref(), Some(""));
+    }
+    assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
+    let mut input = io::stdin().lock().lines();
+    let request = input.next().expect("one request").expect("read");
+    append(&dir.join(format!("{name}.checks")), &request);
+    let behavior = behavior_of(&name, &dir);
+    if behavior == "wait" {
+        while !dir.join("release").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let request = serde_json::from_str(&request).expect("request");
+    let Some(answer) = usage_answer(&name, &dir, &request) else {
+        return 1;
+    };
+    let now = harness_switch::clock::rfc3339(harness_switch::clock::now());
+    let answer = answer.replace("AS_OF", &now);
+    if behavior == "truncated" {
+        io::stdout()
+            .write_all(answer.as_bytes())
+            .expect("partial reply");
+        return 0;
+    }
+    if behavior == "invalidate" {
+        drop(input);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(io::stdin().lock().lines().next().is_none());
+        });
+        emit(r#"{"type":"system","subtype":"ui_invalidate"}"#);
+        if rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_ok()
+        {
+            return 0;
+        }
+        emit(&answer);
+        assert!(rx.recv().expect("closed stdin"));
+        return 0;
+    }
+    emit(&answer);
+    if behavior != "no-reply" {
+        assert!(input.next().is_none());
+    }
+    i32::from(behavior == "exit1")
+}
+
+fn usage_answer(name: &str, dir: &Path, request: &serde_json::Value) -> Option<String> {
+    if request["request"]["subtype"] != "get_usage" {
+        return None;
+    }
+    let cached = claude_config().map(|config| config.join("usage-cache"));
+    let line = cached
+        .and_then(|cache| fs::read_to_string(cache).ok())
+        .or_else(|| fs::read_to_string(dir.join(format!("{name}.usage"))).ok())?;
+    let id = format!(r#""request_id":{}"#, request["request_id"]);
+    Some(line.replace(r#""request_id":"u1""#, &id))
 }
 
 /// Like Claude Code, takes the last `--settings` and the servers of every `--mcp-config`, which takes all values up to the
@@ -502,7 +590,7 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                 }
                 _ => {}
             }
-            let answer = usage_answer(name, dir, subtype).unwrap_or_else(|| {
+            let answer = usage_answer(name, dir, &value).unwrap_or_else(|| {
                 serde_json::json!({"type": "control_response", "response": response}).to_string()
             });
             for _ in 0..copies {
@@ -510,11 +598,7 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
             }
         } else if line.contains(r#""type":"user""#) {
             copies = 1;
-            if let Some(config) = env::var_os("CLAUDE_CONFIG_DIR")
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| env::home_dir().map(|home| home.join(".claude")))
-            {
+            if let Some(config) = claude_config() {
                 let projects = config.join("projects");
                 let _ = fs::create_dir_all(&projects);
                 append(&projects.join(format!("{session}.jsonl")), &line);
@@ -551,9 +635,8 @@ fn stream(name: &str, dir: &Path, args: &[String]) -> i32 {
                     let next = serde_json::from_str::<serde_json::Value>(&next).unwrap_or_default();
                     let receipt = serde_json::json!({"type": "control_response", "response": {
                         "subtype": "success", "request_id": next["request_id"], "response": {}}});
-                    let subtype = next["request"]["subtype"].as_str().unwrap_or_default();
                     let receipt =
-                        usage_answer(name, dir, subtype).unwrap_or_else(|| receipt.to_string());
+                        usage_answer(name, dir, &next).unwrap_or_else(|| receipt.to_string());
                     let mut lines = vec![REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT];
                     lines.insert(if behavior == "confirming" { 0 } else { 3 }, &receipt);
                     for line in lines {
@@ -639,10 +722,7 @@ fn routed() -> bool {
         "apiKeyHelper",
     ];
     let read = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
-    let config = env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|home| home.join(".claude")))
+    let config = claude_config()
         .and_then(|config| fs::read_to_string(config.join("settings.json")).ok())
         .map(read)
         .unwrap_or_default();
@@ -1190,6 +1270,9 @@ fn main() {
                 format!("{mode:o}"),
             );
         }
+    }
+    if args.iter().any(|arg| arg == "--no-session-persistence") && dir.as_os_str().is_empty() {
+        std::process::exit(check_week(&home, &args, &raw[1].to_string_lossy()));
     }
     let code = if first == Some("auth") && args.get(1).is_some_and(|arg| arg == "status") {
         auth_status(&name, &dir)
