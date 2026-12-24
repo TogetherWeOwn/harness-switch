@@ -23,7 +23,8 @@
 //! limit once SIGTERM comes. Every behavior refuses a control request or ACP method named
 //! `unknown`. As Antigravity, `disabled` ends a print-mode turn with the 403 of an
 //! account its provider disabled and `refusing` refuses to load or resume any session.
-//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage`. The file `usage-cache` in
+//! `$FAKE_DIR/<name>.usage`, when present, is the line that answers Claude Code's `get_usage` and what `agy usage --json`
+//! prints. The file `usage-cache` in
 //! the config folder comes before it: as Claude Code does, the stand-in answers with the usage cached there, whichever
 //! account cached it.
 //! What a CLI prints when it cannot sign in was captured from Claude Code 2.1.356, codex 0.179.0 and agy 1.6.3 with
@@ -944,6 +945,34 @@ fn agy_conversations(home: &Path) -> i32 {
     0
 }
 
+fn agy_acp_at_once(name: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for line in io::stdin().lines().map_while(Result::ok) {
+            scope.spawn(move || {
+                let request: serde_json::Value = serde_json::from_str(&line).expect("json");
+                let method = request["method"].as_str().unwrap_or_default();
+                let mut answer = serde_json::json!({"jsonrpc": "2.0", "id": request["id"]});
+                if method == "session/resume" {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    OPEN.store(true, Ordering::SeqCst);
+                }
+                if method.starts_with("session/") && !OPEN.load(Ordering::SeqCst) {
+                    answer["error"] =
+                        serde_json::json!({"code": -32002, "message": "Session not found"});
+                } else {
+                    answer["result"] = serde_json::json!({"ran": format!("ok from {name}")});
+                }
+                if method == "session/prompt" {
+                    answer["result"]["stopReason"] = "end_turn".into();
+                }
+                emit(&answer.to_string());
+            });
+        }
+    });
+}
+
 /// `agy acp`: answers every request. A prompt streams one update, then ends the turn. With `limited` or `disabled` it only
 /// fails, with the quota error or the 403 as a JSON-RPC error (agy's changelog: a failed ACP turn reports its own
 /// error, such as quota). With `partway` it streams an update before the quota error. `limited` never answers the ids
@@ -959,8 +988,13 @@ fn agy_conversations(home: &Path) -> i32 {
 /// `4 withdraws 43` takes back. `4 exits` ends the CLI.
 /// `deaf` leaves each prompt and `session/list` open until the host cancels or closes something. Then the last one fails with
 /// the quota error, which proves that the cancellation is there, and so does every later prompt.
+/// `at-once` works on every request as soon as it has it, as agy 1.6.4 does, and takes a moment to open a session.
 /// Only `session/new` answers with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
+    if behavior_of(name, dir) == "at-once" {
+        agy_acp_at_once(name);
+        return 0;
+    }
     let mut input = io::stdin().lock();
     let mut prompt = serde_json::Value::Null;
     let mut cancelled = false;
@@ -1212,7 +1246,8 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             0
         }
         Some("usage") => {
-            emit(AGY_USAGE);
+            let own = fs::read_to_string(dir.join(format!("{name}.usage")));
+            emit(own.as_deref().unwrap_or(AGY_USAGE));
             0
         }
         _ if args.iter().any(|arg| arg.contains("json")) => {

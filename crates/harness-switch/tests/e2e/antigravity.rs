@@ -864,8 +864,8 @@ const PROMPT: &str = "session/prompt";
 const NEW: &str = "session/new";
 
 /// `acctA` accepts requests 1 to 3, the third for a model. It leaves 4 open and answers 5, a `method`, with the quota
-/// error. Each account in `later` has a script from the end of its setup on. If the first has two lines, the host cancels 5
-/// in between. The host closes its input right after its last line and gets the replies to 4 and 5 in the order of `end`,
+/// error. Each account in `later` opens the session at once, and has a script from the end of its setup on. If the first has
+/// two lines, the host cancels 5 in between. The host closes its input right after its last line and gets the replies to 4 and 5 in the order of `end`,
 /// also when it uses the ids of 1 and 3 again for them. Only a `code` of 1 tells of a move that failed.
 #[cfg(target_os = "linux")]
 fn check_replies(method: &str, later: &[&[&str]], end: [&str; 2], code: i32) {
@@ -876,7 +876,9 @@ fn check_replies(method: &str, later: &[&[&str]], end: [&str; 2], code: i32) {
         // A later account gets a prompt only after its setup.
         let setup = if method == PROMPT { 4 } else { 5 };
         for (account, lines) in ["acctB", "acctC"].into_iter().zip(later) {
-            script(&sandbox, account, &[&vec![""; setup - 1], *lines].concat());
+            let mut before = vec![""; setup - 1];
+            before[1] = "2 ok";
+            script(&sandbox, account, &[&before, *lines].concat());
         }
         let mut command = sandbox.wrapper(&[]);
         command.args(["agy", "acp"]);
@@ -935,19 +937,19 @@ fn a_limit_answers_an_acp_request_only_if_the_account_that_fails_its_setup_did_n
 #[cfg(target_os = "linux")]
 #[test]
 fn a_limit_answers_no_acp_setup_once_an_account_took_it() {
-    let all = "1 ok, 2 ok, 3 ok, 4 ok, 5 ok";
+    let all = "1 ok, 3 ok, 4 ok, 5 ok";
     // No later account gets the prompt.
-    let prompt = &["1 ok, 2 ok, 3 ok, 4 ok", "5 ok"];
+    let prompt = &["1 ok, 3 ok, 4 ok", "5 ok"];
     check_replies(PROMPT, &[prompt], ["5 quota", "4 ok"], 0);
     check_replies(MODE, &[&[all]], ["4 ok", "5 ok"], 0);
-    let model_last = &["5 ok, 4 ok, 1 ok, 2 ok, 3 ok"];
+    let model_last = &["5 ok, 4 ok, 1 ok, 3 ok"];
     check_replies(MODE, &[model_last], ["5 ok", "4 ok"], 0);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_limit_answers_an_acp_request_only_if_neither_later_account_did() {
-    let all = "1 ok, 2 ok, 3 ok, 4 ok, 5 ok";
+    let all = "1 ok, 3 ok, 4 ok, 5 ok";
     for (next, last, end, code) in [
         ("5 quota", "3 refused", ["4 lost", "5 quota"], 1),
         ("4 ok, 5 quota", "5 ok, 3 refused", ["4 ok", "5 ok"], 1),
@@ -1289,31 +1291,33 @@ fn a_finished_acp_request_keeps_its_answer_when_the_session_moves() {
 #[test]
 fn an_acp_request_that_no_account_got_ends_with_an_error_that_says_so() {
     let sandbox = sandbox("agy-acp-unsent");
-    script(&sandbox, "acctA", &["1 ok", "", "3 quota"]);
-    script(&sandbox, "acctB", &["", "2 asks 43", "1 refused"]);
+    script(&sandbox, "acctA", &["1 ok", "2 ok", "", "4 quota"]);
+    script(&sandbox, "acctB", &["1 ok", "", "3 asks 43", "2 refused"]);
     let mut command = sandbox.wrapper(&[]);
     command.args(["agy", "acp"]);
     let mut host = Host::start(command);
     for (id, method) in [
         (1, "session/load"),
-        (2, "authenticate"),
-        (3, "session/list"),
+        (2, "session/set_model"),
+        (3, "authenticate"),
+        (4, "session/list"),
     ] {
         host.send(&about_the_session(&format!(
             r#""id":{id},"method":"{method}""#
         )));
     }
     host.read_until("the question", |line| id_of(line) == 43);
-    host.send(&prompt("4"));
+    host.send(&prompt("5"));
     host.send(ACCEPT);
     let (lines, status) = host.finish();
     assert_eq!(status.code(), Some(1), "{lines:#?}");
     let expected = [
         (1, "ok"),
-        (3, "quota"),
+        (2, "ok"),
+        (4, "quota"),
         (43, "ok"),
-        (2, "lost"),
-        (4, "unsent"),
+        (3, "lost"),
+        (5, "unsent"),
     ];
     assert_eq!(replies(&lines), expected.map(|(id, how)| (id.into(), how)));
 }

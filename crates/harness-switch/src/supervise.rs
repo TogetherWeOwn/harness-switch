@@ -22,7 +22,7 @@ use crate::proc::{self, Input};
 use crate::rank;
 use crate::sessions::{self, Sessions, Start};
 use crate::store::Store;
-use crate::usage::{AccountId, UsageUpdate};
+use crate::usage::{AccountId, Quota, Usage, UsageUpdate};
 
 /// How long a new CLI may take for its next answer to the replayed setup. The Agent SDK waits as long for each.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
@@ -337,9 +337,18 @@ impl Link {
         }
     }
 
+    /// Whether the current CLI is still opening the session that it moves. `agy` works on several requests at once, and would
+    /// refuse a model for a session it does not have yet.
+    fn opening(&self) -> bool {
+        self.after_setup.is_some()
+            && self.replay.entries.iter().any(|entry| {
+                entry.opens != Opens::Nothing && self.replay.owed.contains(&entry.request_id)
+            })
+    }
+
     fn idle(&self) -> bool {
         let setting_up = self.after_setup.is_some();
-        self.replaying.is_empty()
+        (self.replaying.is_empty() || self.opening())
             && self.next.is_none()
             && self.at_once.is_empty()
             && (setting_up || self.waiting.is_empty() && !self.host_closed)
@@ -431,8 +440,11 @@ impl Link {
 
     /// The next line the current CLI may have.
     fn pop(&mut self) -> Option<HostLine> {
-        self.replaying
-            .pop_front()
+        let setup = match self.opening() {
+            true => None,
+            false => self.replaying.pop_front(),
+        };
+        setup
             .or_else(|| self.at_once.pop_front())
             .or_else(|| match self.after_setup {
                 Some(_) => None,
@@ -738,7 +750,7 @@ struct Supervisor<'a> {
     session: Option<String>,
     /// The sessions the current CLI showed that it has.
     opened: HashSet<String>,
-    /// The model the last switch picked its account for.
+    /// The model the account was picked for, at the start or by the last switch, or that the host chose there since.
     picked_for: Option<String>,
     machine: Machine,
     /// The account is out, but its CLI may be at work. The session moves once that is over.
@@ -798,6 +810,7 @@ pub fn run(
         store,
         sessions,
         session: (adapter.session_id_arg)(&args).filter(|_| !(switching.forks)(&args)),
+        picked_for: model_arg(&args),
         args,
         launch_files,
         shared,
@@ -805,7 +818,6 @@ pub fn run(
         account: first.id.clone(),
         tried: vec![first.id.clone()],
         opened: HashSet::new(),
-        picked_for: None,
         machine: Machine::new(),
         leaving: false,
         signalled,
@@ -901,6 +913,8 @@ impl<'a> Supervisor<'a> {
             }
             let started = link.turn_started;
             drop(guard);
+            // The setup can wait for this answer.
+            self.shared.changed.notify_all();
             self.record(&signal, started);
             let answered = answered.filter(|session| !setting_up && self.opened.contains(session));
             if let Some(session) = answered {
@@ -917,6 +931,7 @@ impl<'a> Supervisor<'a> {
                     let answers = signal.answers().is_some();
                     self.note_answer(signal);
                     lines = shown;
+                    self.leaving |= answers && !setting_up && self.must_make_way();
                     // The host gets this answer only after the move, so what it sends next goes to the next account.
                     if answers && self.leaving && !lock(&self.shared.link).at_work() {
                         switched = self.switch(None, &mut lines);
@@ -1138,8 +1153,26 @@ impl<'a> Supervisor<'a> {
         Ok(replies)
     }
 
+    /// Whether the host has just chosen a model that has no room here, while another account has some. It matters only for a CLI
+    /// whose prompt is lost once it hits the limit.
+    fn must_make_way(&mut self) -> bool {
+        let model = self.model(&lock(&self.shared.link).replay);
+        if self.switching.continue_line.is_some() || model == self.picked_for {
+            return false;
+        }
+        self.picked_for = model;
+        let (model, now) = (self.picked_for.as_deref(), clock::now());
+        let usages = launch::usages(self.setup, self.store, &BTreeMap::new(), model);
+        let cands = launch::candidates(self.setup, &usages, &BTreeMap::new());
+        let stays = |usage: &Usage| rank::can_continue(usage, model, now);
+        let mut own = usages.iter().filter(|(id, _)| id == &self.account);
+        !own.any(|(_, usage)| stays(usage))
+            && rank::pick(&cands, &self.setup.rules, model, now, &self.tried).is_some()
+    }
+
     fn has_room(&self, model: Option<&str>) -> bool {
-        let usages = self.store.load_all(&self.setup.accounts);
+        let quota = self.store.quota(model);
+        let usages = self.store.load_all(&self.setup.accounts, quota);
         let cands = launch::candidates(self.setup, &usages, &BTreeMap::new());
         rank::order(&cands, &self.setup.rules, model, clock::now())
             .into_iter()
@@ -1224,6 +1257,12 @@ impl<'a> Supervisor<'a> {
                 self.update_usage(&self.account, update.clone());
                 return;
             }
+            Signal::FullUsage { .. } => {
+                if let Some(current) = self.current() {
+                    observe::record(self.store, current, signal.clone(), Quota::Main);
+                }
+                return;
+            }
             Signal::SessionId(session) => Some(session.clone()),
             Signal::Response {
                 id,
@@ -1290,8 +1329,7 @@ impl<'a> Supervisor<'a> {
                 ..
             }
             | Signal::Unauthenticated => {
-                let mut accounts = self.setup.accounts.iter();
-                if let Some(current) = accounts.find(|account| account.id == self.account) {
+                if let Some(current) = self.current() {
                     observe::doubt(self.store, current, clock::now());
                 }
                 return;
@@ -1304,6 +1342,11 @@ impl<'a> Supervisor<'a> {
             self.session = Some(session);
         }
         self.bind();
+    }
+
+    fn current(&self) -> Option<&'a Account> {
+        let mut accounts = self.setup.accounts.iter();
+        accounts.find(|account| account.id == self.account)
     }
 
     /// Records the account as the session's own, once its CLI has the session and the setup.
@@ -1357,10 +1400,12 @@ impl<'a> Supervisor<'a> {
                 self.start_over();
             }
         }
+        let model = self.model(&link.replay);
         if let Some(cause) = cause
-            && let Some(current) = self.setup.accounts.iter().find(|a| a.id == self.account)
+            && let Some(current) = self.current()
         {
-            observe::record(self.store, current, cause);
+            let quota = self.store.quota(model.as_deref());
+            observe::record(self.store, current, cause, quota);
         }
         let at_work = link.at_work();
         self.leaving = at_work;
@@ -1414,7 +1459,6 @@ impl<'a> Supervisor<'a> {
             }
             return None;
         };
-        let model = self.model(&link.replay);
         // The next CLI is ready to start before the old one stops, so an account it cannot start on costs nothing.
         let ready = loop {
             let Some(next) = self.reserve(now, model.as_deref()) else {
@@ -1563,7 +1607,7 @@ impl<'a> Supervisor<'a> {
     /// that pick at once see each other.
     fn reserve(&self, now: i64, model: Option<&str>) -> Option<Picked<'a>> {
         let picking = self.sessions.pick(now, self.setup.sticky_seconds);
-        let usages = launch::usages(self.setup, self.store, &picking.census);
+        let usages = launch::usages(self.setup, self.store, &picking.census, model);
         let cands = launch::candidates(self.setup, &usages, &picking.census);
         let next = rank::pick(&cands, &self.setup.rules, model, now, &self.tried)?;
         let mut accounts = self.setup.accounts.iter();

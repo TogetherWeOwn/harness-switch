@@ -10,6 +10,7 @@ use crate::adapter::{Adapter, SignIn, Signal};
 use crate::config::{Account, CliSetup};
 use crate::proc::{self, Output};
 use crate::store::Store;
+use crate::usage::Quota;
 use crate::{clock, observe};
 
 pub const STALE_AFTER: i64 = 600;
@@ -57,8 +58,11 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
     if check.reports_usage {
         for line in output.stdout.split(|&byte| byte == b'\n') {
             let signal = (adapter.classify)(line);
-            reported |= matches!(signal, Signal::Usage(_) | Signal::Rejected(_));
-            observe::record(store, account, signal);
+            reported |= matches!(
+                signal,
+                Signal::Usage(_) | Signal::Rejected(_) | Signal::FullUsage { .. }
+            );
+            observe::record(store, account, signal, Quota::Main);
         }
     }
     if reported {
@@ -70,7 +74,8 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
         // A login finished while the CLI answered, so the answer can be from before it.
         Some(SignIn::Gone) if before.signed_in_at != signed_in_at => Ok(()),
         Some(SignIn::Gone) => {
-            observe::record(store, account, Signal::SignedOut { session: None });
+            let gone = Signal::SignedOut { session: None };
+            observe::record(store, account, gone, Quota::Main);
             Ok(())
         }
         Some(SignIn::Works) if was_signed_out || before.never_signed_in() => {

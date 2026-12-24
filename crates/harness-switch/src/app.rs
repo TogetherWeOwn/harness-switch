@@ -8,7 +8,7 @@ use crate::paths::Paths;
 use crate::sessions::Sessions;
 use crate::status::{AccountReport, Report};
 use crate::store::{Preference, Store};
-use crate::usage::AccountId;
+use crate::usage::{AccountId, Quota};
 use crate::{accounts, clock, help, launch, refresh, status};
 
 fn fail(message: impl std::fmt::Display, code: i32) -> i32 {
@@ -163,7 +163,7 @@ fn set_disabled(cli: &str, name: &str, disabled: bool) -> Result<i32, i32> {
                 usage.disabled_at.is_some()
             )
         );
-        let usages = store.load_all(&setup.accounts);
+        let usages = store.load_all(&setup.accounts, Quota::Main);
         let cands = launch::candidates(&setup, &usages, &Default::default());
         if !cands
             .iter()

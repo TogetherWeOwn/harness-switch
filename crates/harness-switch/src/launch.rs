@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -10,17 +11,18 @@ use crate::proc::StandIn;
 use crate::rank::{self, Candidate, Closed, NextReason};
 use crate::sessions::{Census, Picking, Sessions, Start};
 use crate::store::Store;
-use crate::usage::{AccountId, Usage};
+use crate::usage::{AccountId, Quota, Usage};
 use crate::{accounts, observe, refresh, supervise};
 
-/// The usage a pick goes by. A start that has yet to get a prompt may still test an unpaid account, so that one stays blocked
-/// for the others until then.
+/// The usage a pick for `model` goes by. A start that has yet to get a prompt may still test an unpaid account, so that one
+/// stays blocked for the others until then.
 pub fn usages(
     setup: &CliSetup,
     store: &Store,
     census: &BTreeMap<AccountId, Census>,
+    model: Option<&str>,
 ) -> Vec<(AccountId, Usage)> {
-    let mut usages = store.load_all(&setup.accounts);
+    let mut usages = store.load_all(&setup.accounts, store.quota(model));
     for (id, usage) in &mut usages {
         if usage.unpaid.is_some() {
             let pending = census.get(id).and_then(|count| count.pending_until);
@@ -122,7 +124,7 @@ fn choose<'a>(
     now: i64,
 ) -> Option<Picked<'a>> {
     let picking = sessions.pick(now, setup.sticky_seconds);
-    let usages = usages(setup, store, &picking.census);
+    let usages = usages(setup, store, &picking.census, model);
     let cands = candidates(setup, &usages, &picking.census);
     let label = session.unwrap_or("-");
 
@@ -219,6 +221,32 @@ fn choose<'a>(
     Some(Picked::new(&picking, store, account, false, now))
 }
 
+/// The account a start that only prints usage runs on: the one with the most limits, because the pool can show only in those
+/// the CLI prints. It needs no room, because the start uses none.
+fn choose_for_usage<'a>(
+    setup: &'a CliSetup,
+    store: &Store,
+    sessions: &Sessions,
+    now: i64,
+) -> Option<Picked<'a>> {
+    let picking = sessions.pick(now, setup.sticky_seconds);
+    let usages = usages(setup, store, &picking.census, None);
+    let cands = candidates(setup, &usages, &picking.census);
+    let ranked = rank::order(&cands, &setup.rules, None, now);
+    let place = |index| ranked.iter().position(|&ranked| ranked == index);
+    let limits = |index: usize| store.load(cands[index].id).windows.len();
+    let signed_in = (0..cands.len()).filter(|&index| {
+        rank::takes_new_sessions(&cands[index], now) && cands[index].usage.signed_out_at.is_none()
+    });
+    let index = signed_in.min_by_key(|&index| {
+        let place = place(index).unwrap_or(usize::MAX);
+        (Reverse(limits(index)), place)
+    })?;
+    let account = &setup.accounts[index];
+    store.log(now, &format!("pick account={} reason=usage", account.id));
+    Some(Picked::new(&picking, store, account, false, now))
+}
+
 /// Where `binary` resolves the way a spawn finds it: as given when it names a folder, else the first match on `PATH`.
 /// Windows looks in the running program's own folder before `PATH`.
 pub(crate) fn resolve(binary: &Path) -> Option<PathBuf> {
@@ -271,17 +299,23 @@ pub fn launch(
     setup.rules.needs_week_room = adapter.needs_week_room(&args);
     let setup = &setup;
     let model = adapter::model_arg(&args);
-    let Some(mut picked) = choose(
-        setup,
-        store,
-        sessions,
-        session.as_deref(),
-        model.as_deref(),
-        priming(adapter, &args),
-        clock::now(),
-    ) else {
+    let for_usage = (adapter.shows_usage)(&args)
+        .then(|| choose_for_usage(setup, store, sessions, clock::now()))
+        .flatten();
+    let picked = for_usage.or_else(|| {
+        choose(
+            setup,
+            store,
+            sessions,
+            session.as_deref(),
+            model.as_deref(),
+            priming(adapter, &args),
+            clock::now(),
+        )
+    });
+    let Some(mut picked) = picked else {
         let now = clock::now();
-        let usages = store.load_all(&setup.accounts);
+        let usages = store.load_all(&setup.accounts, Quota::Main);
         let why: Vec<_> = candidates(setup, &usages, &BTreeMap::new())
             .iter()
             .map(|cand| {

@@ -261,6 +261,17 @@ pub fn spent_until(usage: &Usage, kind: &str, now: i64) -> Option<i64> {
     full_until(usage, Some(limited_model(kind)), length(kind), now)
 }
 
+/// Whether a new session passes this account over, because its plan lacks the model and another account has it. When none
+/// does, the CLI itself says so on any of them.
+fn passed_over(cand: &Candidate<'_>, cands: &[Candidate<'_>], now: i64) -> bool {
+    let has_it = |other: &Candidate<'_>| {
+        !other.usage.lacks_model
+            && other.usage.signed_out_at.is_none()
+            && takes_new_sessions(other, now)
+    };
+    cand.usage.lacks_model && cands.iter().any(has_it)
+}
+
 /// When no account a new session may use has room: the one that frees up first, and when. Ties go by config order. A
 /// signed-out one comes last, so its CLI's own error shows only when no account is signed in.
 pub fn soonest_free(
@@ -271,18 +282,18 @@ pub fn soonest_free(
     cands
         .iter()
         .enumerate()
-        .filter(|(_, cand)| takes_new_sessions(cand, now))
+        .filter(|(_, cand)| takes_new_sessions(cand, now) && !passed_over(cand, cands, now))
         .map(|(index, cand)| (index, free_at(cand.usage, model, now).unwrap_or(now)))
         .min_by_key(|&(index, at)| (cands[index].usage.signed_out_at.is_some(), at, index))
 }
 
-/// Indices of the accounts a new session may start on, best first. Blocked, disabled, signed-out, cordoned and ended
-/// accounts are left out.
+/// Indices of the accounts a new session may start on, best first. Blocked, disabled, signed-out, cordoned, ended and
+/// passed-over accounts are left out.
 pub fn order(cands: &[Candidate<'_>], rules: &Rules, model: Option<&str>, now: i64) -> Vec<usize> {
     let mut ranked: Vec<(usize, f64)> = cands
         .iter()
         .enumerate()
-        .filter(|(_, cand)| takes_new_sessions(cand, now))
+        .filter(|(_, cand)| takes_new_sessions(cand, now) && !passed_over(cand, cands, now))
         .filter_map(|(index, cand)| Some((index, headroom(cand.usage, model, now)?)))
         .filter(|&(_, room)| room > 0.0)
         .collect();
@@ -353,7 +364,8 @@ pub fn short_window(usage: &Usage, now: i64) -> ShortWindow {
         .max();
     match last_reset {
         Some(reset) if reset > now => ShortWindow::Running,
-        Some(reset) if usage.updated_at <= reset => ShortWindow::Idle,
+        // The CLI said that nothing has used it, or it reset and no reading came in since.
+        Some(reset) if reset == 0 || usage.updated_at <= reset => ShortWindow::Idle,
         _ => ShortWindow::Unknown,
     }
 }
@@ -926,6 +938,8 @@ mod tests {
             ShortWindow::Unknown,
             "a reading after the reset that does not name the window says nothing about it"
         );
+        let unused = read_at(usage(&[("five_hour", 0.0, 0), week], None), NOW - 5);
+        assert_eq!(short_window(&unused, NOW), ShortWindow::Idle);
         let weekly_only = read_at(usage(&[week], None), NOW - 5);
         assert_eq!(short_window(&weekly_only, NOW), ShortWindow::Unknown);
     }

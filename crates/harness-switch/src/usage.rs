@@ -12,7 +12,8 @@
 //! `"signed_in_at"` is when a finished login or a check last showed a sign-in.
 //! An account whose plan has ended or whose payment is past due has
 //! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports a usage window or a limit's
-//! reset time.
+//! reset time. The windows that limit only Antigravity's Claude and GPT models end in `_3p`, and `"blocked_until_3p"` is
+//! their `blocked_until`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,6 +45,7 @@ const WEEK_MINUTES: i64 = 7 * 24 * 60;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Window {
     pub used: f64,
+    /// 0 while nothing has used the window, because its time starts with the first use.
     pub resets_at: i64,
     /// The window's length, from a CLI that reports it. [`rank::kind`] reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,6 +61,50 @@ impl Window {
             minutes: None,
         }
     }
+
+    pub fn is_unused(&self) -> bool {
+        self.resets_at == 0
+    }
+}
+
+/// The limits a model counts against. `agy` has the same two windows twice: for the Gemini models, which are its default,
+/// and for the Claude and GPT ones, which it calls `3p`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quota {
+    Main,
+    ThirdParty,
+}
+
+const THIRD_PARTY: &str = "_3p";
+
+impl Quota {
+    pub const ALL: [Self; 2] = [Self::Main, Self::ThirdParty];
+
+    /// The name its `window`, such as `seven_day`, is recorded under.
+    pub fn recorded_as(self, window: &str) -> String {
+        match self {
+            Self::Main => window.to_owned(),
+            Self::ThirdParty => format!("{window}{THIRD_PARTY}"),
+        }
+    }
+
+    /// The quota that a `recorded` name belongs to, and the name every quota shares.
+    pub fn of_recorded(recorded: &str) -> (Self, &str) {
+        match recorded.strip_suffix(THIRD_PARTY) {
+            Some(window) => (Self::ThirdParty, window),
+            None => (Self::Main, recorded),
+        }
+    }
+
+    /// Its own among the `recorded` windows, under the names every quota shares.
+    pub(crate) fn windows(self, recorded: &BTreeMap<String, Window>) -> BTreeMap<String, Window> {
+        recorded
+            .iter()
+            .map(|(name, window)| (Self::of_recorded(name), *window))
+            .filter(|((quota, _), _)| *quota == self)
+            .map(|((_, name), window)| (name.to_owned(), window))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -66,6 +112,8 @@ impl Window {
 pub struct Usage {
     pub windows: BTreeMap<String, Window>,
     pub blocked_until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_until_3p: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weekly_blocked_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,6 +132,9 @@ pub struct Usage {
     /// Set by `account disable`, cleared only by `account enable`. No session starts or resumes here meanwhile.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub disabled_by_user: bool,
+    /// Set by [`Usage::of`] alone: the account's plan does not have the models of that quota.
+    #[serde(skip)]
+    pub lacks_model: bool,
 }
 
 /// The wait of an account whose plan has ended or whose payment is past due. Nothing says when it is paid for, so after the
@@ -135,6 +186,23 @@ impl Usage {
         self
     }
 
+    /// What of this limits a model that counts against `quota`: that quota's windows, under the names every quota shares, and
+    /// its block. An account with limits but none of these has a plan without such models.
+    #[must_use]
+    pub fn of(&self, quota: Quota) -> Self {
+        let windows = quota.windows(&self.windows);
+        Self {
+            lacks_model: windows.is_empty() && !self.windows.is_empty(),
+            windows,
+            blocked_until: match quota {
+                Quota::Main => self.blocked_until,
+                Quota::ThirdParty => self.blocked_until_3p,
+            },
+            blocked_until_3p: None,
+            ..self.clone()
+        }
+    }
+
     /// Disabled by its provider or by the user: nothing starts or resumes here, and it is no part of the pool.
     pub fn disabled(&self) -> bool {
         self.disabled_at.is_some() || self.disabled_by_user
@@ -143,7 +211,10 @@ impl Usage {
     /// Nothing has shown yet that the account ever had a sign-in, as after `account add` when its login was not finished.
     /// Only a CLI that is signed in reports usage or a limit.
     pub fn never_signed_in(&self) -> bool {
-        self.signed_in_at.is_none() && self.windows.is_empty() && self.blocked_until.is_none()
+        self.signed_in_at.is_none()
+            && self.windows.is_empty()
+            && self.blocked_until.is_none()
+            && self.blocked_until_3p.is_none()
     }
 
     /// A session failed without saying whether the sign-in is gone, and no reading or check has come in since.
@@ -320,8 +391,11 @@ pub fn replace(usage: Usage, full: UsageUpdate, confirmed_usable: bool, now: i64
         let over = confirmed_usable && waited_for_a_gone_window(until, &full.windows, now);
         until > now && !over
     });
+    let block_3p = usage.blocked_until_3p.filter(|&until| until > now);
+    let spent_3p = full_until(&Quota::ThirdParty.windows(&full.windows), now);
     Usage {
         blocked_until: full.blocked_until.or(block),
+        blocked_until_3p: spent_3p.or(block_3p),
         windows: full.windows,
         // As in [`apply`].
         signed_out_at: None,
@@ -332,17 +406,20 @@ pub fn replace(usage: Usage, full: UsageUpdate, confirmed_usable: bool, now: i64
 
 const UNKNOWN_RESET_WAIT: i64 = 3600;
 
+/// The latest reset among the windows that are full.
+fn full_until(windows: &BTreeMap<String, Window>, now: i64) -> Option<i64> {
+    windows
+        .values()
+        .filter(|window| window.used >= 1.0 && window.resets_at > now)
+        .map(|window| window.resets_at)
+        .max()
+}
+
 /// When a limit lifts: the reset time the CLI reported, else the latest reset among windows that are full,
 /// else a short wait, so a limit never blocks an account for ever.
 pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now: i64) -> i64 {
     reported
-        .or_else(|| {
-            windows
-                .values()
-                .filter(|window| window.used >= 1.0 && window.resets_at > now)
-                .map(|window| window.resets_at)
-                .max()
-        })
+        .or_else(|| full_until(windows, now))
         .unwrap_or(now + UNKNOWN_RESET_WAIT)
 }
 
