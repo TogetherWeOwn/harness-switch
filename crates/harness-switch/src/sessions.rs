@@ -53,6 +53,8 @@ pub struct Sessions {
 /// record a start, so no pick leaves the lock out.
 pub struct Picking<'a> {
     pub census: BTreeMap<AccountId, Census>,
+    /// The picked session's binding, also when it expired and the census has just deleted it.
+    pub binding: Option<Binding>,
     sessions: &'a Sessions,
     /// `None` when the lock could not be taken: the pick still happens.
     _lock: Option<fs::File>,
@@ -136,14 +138,16 @@ impl Sessions {
         }
     }
 
-    /// Waits for this CLI's other picks, then starts one. `ttl` is the census's.
-    pub fn pick(&self, now: i64, ttl: i64) -> Picking<'_> {
+    /// Waits for this CLI's other picks, then starts one for `session`. `ttl` is the census's.
+    pub fn pick(&self, session: Option<&str>, now: i64, ttl: i64) -> Picking<'_> {
         let lock = self
             .lock_picks()
             .inspect_err(|error| eprintln!("harness-switch: cannot lock the account pick: {error}"))
             .ok();
+        let binding = session.and_then(|session| self.get(session));
         Picking {
             census: self.census(now, ttl),
+            binding,
             sessions: self,
             _lock: lock,
         }
@@ -501,9 +505,10 @@ mod tests {
         let a = AccountId::new("a");
         sessions.bind(S1, &a, 1_000).expect("bind");
         let start = |now| {
-            let mut start = sessions
-                .pick(now, 3_600)
-                .start(&store(&sessions), &a, false, now);
+            let mut start =
+                sessions
+                    .pick(None, now, 3_600)
+                    .start(&store(&sessions), &a, false, now);
             start.prompted(now);
         };
         start(1_000);
@@ -558,7 +563,7 @@ mod tests {
             census.get(&a).map_or(0, |count| count.recent_starts)
         };
         let mut start = sessions
-            .pick(6_000, 3_600)
+            .pick(None, 6_000, 3_600)
             .start(&store(&sessions), &a, true, 6_000);
         assert_eq!(counted(6_014), 1);
         assert_eq!(sessions.primes(6_014).accounts, [(a.clone(), 6_000)].into());
@@ -578,7 +583,7 @@ mod tests {
         let sessions = scratch("recording");
         let a = AccountId::new("a");
         let start = sessions
-            .pick(6_000, 3_600)
+            .pick(None, 6_000, 3_600)
             .start(&store(&sessions), &a, false, 6_000);
         let counted = || sessions.census(6_001, 3_600)[&a].recent_starts;
         for written in ["", "a"] {
@@ -594,7 +599,7 @@ mod tests {
         let sessions = scratch("left-behind");
         let a = AccountId::new("a");
         let mut start = sessions
-            .pick(6_000, 3_600)
+            .pick(None, 6_000, 3_600)
             .start(&store(&sessions), &a, true, 6_000);
         let (path, file) = start.marker.take().expect("a marker");
         drop(file);

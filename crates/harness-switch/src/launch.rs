@@ -121,13 +121,12 @@ fn choose<'a>(
     priming: Priming,
     now: i64,
 ) -> Option<Picked<'a>> {
-    let picking = sessions.pick(now, setup.sticky_seconds);
+    let picking = sessions.pick(session, now, setup.sticky_seconds);
     let usages = usages(setup, store, &picking.census);
     let cands = candidates(setup, &usages, &picking.census);
     let label = session.unwrap_or("-");
 
-    let binding = session.and_then(|session| sessions.get(session));
-    let reason = match &binding {
+    let reason = match &picking.binding {
         None => "new",
         Some(binding) if now - binding.seen_at >= setup.sticky_seconds => "cache-cold",
         Some(binding) => match setup.accounts.iter().position(|a| a.id == binding.account) {
