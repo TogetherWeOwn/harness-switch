@@ -19,10 +19,11 @@ use crate::adapter::{Adapter, IsPrompt, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch::Picked;
+use crate::proc::{self, StandIn};
 use crate::sessions::{Sessions, Start};
 use crate::store::{Store, WeekSource};
 use crate::usage::{self, Usage, UsageUpdate};
-use crate::{claude, proc, refresh};
+use crate::{claude, refresh};
 
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
     let (mut update, reported) = match signal {
@@ -180,8 +181,8 @@ fn relay(mut cli: ChildStdin, is_prompt: IsPrompt, start: &Weak<Mutex<Start>>) {
     }
 }
 
-/// Starts the CLI on the picked account and returns the exit code to use. With `stand_in`, the caller can treat this
-/// process as the CLI's own.
+/// Starts the CLI on the picked account and returns the exit code to use. The caller can treat this process as
+/// the CLI's own.
 pub fn run(
     adapter: &Adapter,
     setup: &CliSetup,
@@ -189,7 +190,7 @@ pub fn run(
     sessions: &Sessions,
     args: &[OsString],
     picked: Picked<'_>,
-    stand_in: Option<proc::StandIn>,
+    stand_in: StandIn,
 ) -> i32 {
     let Picked { account, start } = picked;
     let command = match adapter.command(&setup.binary, account, args) {
@@ -201,11 +202,7 @@ pub fn run(
     };
     let prompts = (adapter.prompts)(args);
     let began = clock::now();
-    let command = match &stand_in {
-        Some(stand_in) => stand_in.command(command),
-        None => Ok(command),
-    };
-    let started = command.and_then(|mut command| {
+    let started = stand_in.command(command).and_then(|mut command| {
         if prompts.is_some() {
             command.stdin(Stdio::piped());
         }
@@ -240,8 +237,7 @@ pub fn run(
     let mut line = Vec::new();
     let mut session = None;
     let mut silent = true;
-    let mut host_reads = true;
-    while host_reads {
+    loop {
         line.clear();
         if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
@@ -271,24 +267,18 @@ pub fn run(
         let rewritten =
             (adapter.rewrite)(&line, &|| store.view(setup, &account.id, model.as_deref()));
         let shown = rewritten.as_deref().unwrap_or(&line);
-        host_reads = out.write_all(shown).and_then(|()| out.flush()).is_ok();
+        if out.write_all(shown).and_then(|()| out.flush()).is_err() {
+            break;
+        }
     }
-    let runs_out = host_reads || stand_in.is_some();
-    if runs_out {
-        // A CLI that still writes finds its stdout closed, as it would without this process between.
-        drop(reader);
-        proc::wait_unreaped(&mut child);
-    }
+    // A CLI that still writes finds its stdout closed, as it would without this process between.
+    drop(reader);
+    proc::wait_unreaped(&mut child);
     // Reaped, its pid can become another process's, and the check below can take a while.
     pid.store(0, Ordering::SeqCst);
-    let stood_in = stand_in.map(proc::StandIn::release).is_some();
-    let status = if runs_out {
-        child.wait().ok()
-    } else {
-        proc::terminate(&mut child);
-        None
-    };
-    let code = status.map_or(1, proc::exit_code);
+    stand_in.release();
+    let status = child.wait();
+    let code = status.as_ref().map_or(1, |&status| proc::exit_code(status));
     // `codex exec` without a sign-in says so on stderr only, which is the host's. Claude Code says it on stdout.
     let signed_out = || store.load(&account.id).signed_out_at.is_some();
     if silent && code == 1 && adapter.name != claude::ADAPTER.name && !signed_out() {
@@ -297,13 +287,10 @@ pub fn run(
     if let Some(session) = session {
         sessions.bind_or_warn(&session, &account.id);
     }
-    match status {
-        Some(status) if stood_in => {
-            crate::private::remove_all();
-            proc::end_as(status)
-        }
-        _ => code,
-    }
+    // `end_as` may not return, so what this process leaves behind goes first.
+    drop(start);
+    crate::private::remove_all();
+    status.map_or(1, proc::end_as)
 }
 
 #[cfg(test)]
