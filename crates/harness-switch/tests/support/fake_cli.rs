@@ -404,7 +404,6 @@ fn claude_config() -> Option<PathBuf> {
         .or_else(|| env::home_dir().map(|home| home.join(".claude")))
 }
 
-// A scheduled check inherits no test variables. Locate the notes next to the scratch homes.
 fn check_week(home: &Path, args: &[String], settings: &str) -> i32 {
     let dir = home
         .parent()

@@ -237,7 +237,6 @@ struct Link {
     cancelled: HashSet<String>,
     /// The host's messages whose turn has yet to end.
     turns: usize,
-    /// Earliest outstanding turn. Its reading cannot undo a limit recorded since it started.
     turn_started: Option<i64>,
     interrupts: Vec<Interrupt>,
     replay: ReplayLog,

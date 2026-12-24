@@ -1,9 +1,7 @@
-//! A scheduled Claude Code control request. No host input, shared config, session or pick lock.
-
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,7 +19,11 @@ const REQUEST: &str = concat!(
 );
 const WAIT: Duration = Duration::from_secs(10);
 
-pub(crate) fn run(setup: &CliSetup, state: &Path) -> io::Result<()> {
+pub(crate) fn run(
+    setup: &CliSetup,
+    state: &Path,
+    still_configured: impl Fn() -> bool,
+) -> io::Result<()> {
     fs::create_dir_all(state)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -55,6 +57,9 @@ pub(crate) fn run(setup: &CliSetup, state: &Path) -> io::Result<()> {
         fs::create_dir(&dir)?;
         let answer = check(&setup.binary, &account.home, &dir);
         fs::remove_dir_all(&dir)?;
+        if !still_configured() {
+            break;
+        }
         if let Some(week) = answer {
             store.record_week(&account.id, started, WeekSource::Check(week, &before))?;
         }
@@ -83,8 +88,14 @@ fn check(binary: &Path, home: &Path, dir: &Path) -> Option<OpenWeek> {
         }
         command
     };
-    let text = exchange(isolated().arg("--version"), "", WAIT)?;
-    if claude::version(std::str::from_utf8(&text).ok()?)? < claude::SIGN_IN_SINCE {
+    let version = exchange(isolated().arg("--version"), |input, reader| {
+        drop(input);
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        line.ends_with('\n').then_some(())?;
+        claude::version(&line)
+    })?;
+    if version < claude::SIGN_IN_SINCE {
         return None;
     }
     let mut command = isolated();
@@ -110,38 +121,68 @@ fn check(binary: &Path, home: &Path, dir: &Path) -> Option<OpenWeek> {
             "--no-session-persistence",
         ]);
     let started = clock::now();
-    let bytes = exchange(&mut command, REQUEST, WAIT)?;
-    reading(&serde_json::from_slice(&bytes).ok()?, started, clock::now())
+    let body = exchange(&mut command, usage_reply)?;
+    reading(&body, started, clock::now())
 }
 
-/// Keep stdin open until the answer, then require a clean exit and EOF. A partial reply never counts.
-fn exchange(command: &mut Command, request: &'static str, wait: Duration) -> Option<Vec<u8>> {
+fn usage_reply(mut input: ChildStdin, reader: &mut dyn BufRead) -> Option<Value> {
+    input.write_all(REQUEST.as_bytes()).ok()?;
+    let mut input = Some(input);
+    let mut reply = None;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            return reply;
+        }
+        let event: claude::StdoutLine = serde_json::from_slice(line.strip_suffix(b"\n")?).ok()?;
+        if !event.error.is_null() || event.api_error.is_some() {
+            return None;
+        }
+        match event.r#type.as_str() {
+            "system"
+                if matches!(
+                    event.subtype.as_deref(),
+                    Some("ui_invalidate" | "init" | "status")
+                ) && event.response.is_none() => {}
+            "control_response" if reply.is_none() => {
+                let response = event.response?;
+                if response.request_id.as_deref() != Some("week")
+                    || response.subtype.as_deref() != Some("success")
+                {
+                    return None;
+                }
+                reply = Some(serde_json::from_str(response.response?.get()).ok()?);
+                drop(input.take());
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn exchange<T: Send + 'static>(
+    command: &mut Command,
+    read: fn(ChildStdin, &mut dyn BufRead) -> Option<T>,
+) -> Option<T> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut input = child.stdin.take()?;
+    let input = child.stdin.take()?;
     let output = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut reader = BufReader::new(output.take(256 * 1024));
-        let mut line = Vec::new();
-        if input.write_all(request.as_bytes()).is_err()
-            || reader.read_until(b'\n', &mut line).is_err()
-        {
-            return;
-        }
-        drop(input);
-        if line.ends_with(b"\n")
+        if let Some(answer) = read(input, &mut reader)
             && reader.fill_buf().is_ok_and(|rest| rest.is_empty())
             && reader.get_ref().limit() > 0
         {
-            let _ = tx.send(line);
+            let _ = tx.send(answer);
         }
     });
-    let deadline = Instant::now() + wait;
+    let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(exit)) if exit.success() => {
@@ -188,13 +229,8 @@ fn open_percent(window: &Value) -> Option<f64> {
     .then_some(percent)
 }
 
-fn reading(answer: &Value, started: i64, now: i64) -> Option<OpenWeek> {
-    let response = &answer["response"];
-    let body = &response["response"];
-    if answer["type"] != "control_response"
-        || response["subtype"] != "success"
-        || response["request_id"] != "week"
-        || body["rate_limits_available"] != true
+fn reading(body: &Value, started: i64, now: i64) -> Option<OpenWeek> {
+    if body["rate_limits_available"] != true
         || body["session"]["total_cost_usd"].as_f64()? != 0.0
         || body["session"]["total_api_duration_ms"] != 0
         || !body["session"]["model_usage"].as_object()?.is_empty()

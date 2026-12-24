@@ -1954,7 +1954,17 @@ fn an_open_week_in_a_running_turn_lifts_only_its_weekly_block() {
         weekly_block(&sandbox, until, used);
         sandbox.seed("acctB", &[("seven_day", 0.9, until)], None);
         let done = r#"{"type":"result","subtype":"success","is_error":false}"#;
-        sandbox.set_script("acctA", &[open_week(now).to_string(), done.into()]);
+        let mut script = Vec::new();
+        if used == 0.0 {
+            let mut short = open_week(now);
+            short["rate_limit_info"]["unifiedWindows"]
+                .as_object_mut()
+                .expect("windows")
+                .remove("seven_day");
+            script.push(short.to_string());
+        }
+        script.extend([open_week(now).to_string(), done.into()]);
+        sandbox.set_script("acctA", &script);
         let prompt = user_message("once");
         host.send(&prompt);
         host.read_until_type("result");
@@ -2126,15 +2136,10 @@ fn the_scheduled_check_uses_a_fresh_config_and_only_the_blocked_account() {
     }
 }
 
-#[test]
-fn a_slow_weekly_check_neither_holds_chat_starts_nor_overwrites_a_new_limit() {
-    let sandbox = Sandbox::new("raced-week");
-    sandbox.write_config(&["acctA", "acctB"]);
-    let now = harness_switch::clock::now();
-    weekly_block(&sandbox, now + 86400, 1.0);
+fn waiting_check(sandbox: &Sandbox, now: i64) -> std::process::Child {
     sandbox.set_behavior("acctA", "wait");
     std::fs::write(sandbox.fake_dir.join("acctA.usage"), check_answer(now)).expect("answer");
-    let mut first = check_week(&sandbox).spawn().expect("check");
+    let mut first = check_week(sandbox).spawn().expect("check");
     let started = std::time::Instant::now();
     while sandbox.fake_note("acctA.checks").is_empty() {
         assert!(
@@ -2143,6 +2148,30 @@ fn a_slow_weekly_check_neither_holds_chat_starts_nor_overwrites_a_new_limit() {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    first
+}
+
+#[test]
+fn the_weekly_check_cannot_follow_a_label_to_a_different_home() {
+    let sandbox = Sandbox::new("changed-week-home");
+    sandbox.write_config(&["acctA"]);
+    let now = harness_switch::clock::now();
+    weekly_block(&sandbox, now + 86400, 1.0);
+    let before = sandbox.usage_of("acctA");
+    let mut first = waiting_check(&sandbox, now);
+    sandbox.write_config(&["other/acctA"]);
+    std::fs::write(sandbox.fake_dir.join("release"), "").expect("release");
+    assert!(first.wait().expect("wait").success());
+    assert_eq!(sandbox.usage_of("acctA"), before);
+}
+
+#[test]
+fn a_slow_weekly_check_neither_holds_chat_starts_nor_overwrites_a_new_limit() {
+    let sandbox = Sandbox::new("raced-week");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let now = harness_switch::clock::now();
+    weekly_block(&sandbox, now + 86400, 1.0);
+    let mut first = waiting_check(&sandbox, now);
     assert!(check_week(&sandbox).status().expect("overlap").success());
     let chats = [start(&sandbox), start(&sandbox)];
     for chat in chats {
@@ -2188,6 +2217,40 @@ fn a_weekly_check_that_never_answers_leaves_the_block_in_place() {
     }
     assert_eq!(sandbox.fake_note("acctA.checks").lines().count(), 1);
     assert_eq!(sandbox.usage_of("acctA"), before);
+}
+
+#[test]
+fn a_refused_weekly_recovery_still_records_an_independent_model_limit() {
+    for reset in [Value::Null, (harness_switch::clock::now() + 86400).into()] {
+        let sandbox = Sandbox::new("week-model-limit");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args());
+        let mut host = Host::start(command);
+        host.send(&line_of(INITIALIZE));
+        host.read_until_type("control_response");
+        let now = harness_switch::clock::now();
+        let until = now + 3 * 86400;
+        weekly_block(&sandbox, until, 1.0);
+        let mut event = open_week(now);
+        let windows = &mut event["rate_limit_info"]["unifiedWindows"];
+        if reset.is_null() {
+            windows["seven_day"]["status"] = Value::Null;
+        } else {
+            windows["seven_day"]["resetsAt"] = reset;
+        }
+        windows["seven_day_opus"] =
+            serde_json::json!({"status":"rejected","resetsAt":until,"utilization":1.0});
+        sandbox.set_script("acctA", &[event.to_string()]);
+        host.send(&user_message("once"));
+        let (_, status) = host.finish();
+        assert!(status.success());
+        let after = sandbox.usage_of("acctA");
+        assert_eq!(after.blocked_until, Some(until));
+        assert_eq!(after.windows["seven_day"], Window::new(1.0, until));
+        assert_eq!(after.windows["seven_day_opus"], Window::new(1.0, until));
+        assert_eq!(after.windows["five_hour"], Window::new(0.02, now + 3600));
+    }
 }
 
 #[test]
