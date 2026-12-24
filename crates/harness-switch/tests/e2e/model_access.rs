@@ -9,15 +9,15 @@ use harness_switch::usage::AccountId;
 
 use crate::sandbox::{Host, Sandbox};
 
-const SMALL: &str = "gemini-helium-low\tGemini Helium (Low)\n";
-const LARGE: &str =
+pub const SMALL: &str = "gemini-helium-low\tGemini Helium (Low)\n";
+pub const LARGE: &str =
     "gemini-4-neon-low\tGemini Neon (Low)\ngemini-helium-low\tGemini Helium (Low)\n";
-const CODEX_SMALL: &str = "gpt-6-luna\tGPT-6-Luna\n";
-const CODEX_LARGE: &str = "gpt-6.3-astra\tGPT-6.3-Astra\ngpt-6-luna\tGPT-6-Luna\n";
-const CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
+pub const CODEX_SMALL: &str = "gpt-6-luna\tGPT-6-Luna\n";
+pub const CODEX_LARGE: &str = "gpt-6.3-astra\tGPT-6.3-Astra\ngpt-6-luna\tGPT-6-Luna\n";
+pub const CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
 
 /// Accounts with these models, the earlier ones first in line. One without a list cannot say which it has.
-fn sandbox(name: &str, cli: &'static str, accounts: &[(&str, Option<&str>)]) -> Sandbox {
+pub fn sandbox(name: &str, cli: &'static str, accounts: &[(&str, Option<&str>)]) -> Sandbox {
     let sandbox = Sandbox::for_cli(name, cli);
     let names: Vec<_> = accounts.iter().map(|(account, _)| *account).collect();
     sandbox.write_config(&names);
@@ -33,18 +33,18 @@ fn sandbox(name: &str, cli: &'static str, accounts: &[(&str, Option<&str>)]) -> 
     sandbox
 }
 
-fn set_models(sandbox: &Sandbox, account: &str, models: &str) {
+pub fn set_models(sandbox: &Sandbox, account: &str, models: &str) {
     let file = sandbox.fake_dir.join(format!("{account}.models"));
     fs::write(file, models).expect("models");
 }
 
 /// Makes the next start ask the account's CLI for everything it reports, as after another sign-in.
-fn ask_again(sandbox: &Sandbox, account: &str) {
+pub fn ask_again(sandbox: &Sandbox, account: &str) {
     let account = AccountId::new(account);
     sandbox.store().expire(&account).expect("expire");
 }
 
-fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
+pub fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
     sandbox
         .wrapper(&[])
         .stdin(Stdio::null())
@@ -55,7 +55,7 @@ fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
 }
 
 /// What a run printed to either stream.
-fn printed(output: &Output) -> String {
+pub fn printed(output: &Output) -> String {
     [&output.stdout, &output.stderr]
         .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
         .concat()
@@ -209,7 +209,7 @@ fn a_resumed_chat_leaves_an_account_whose_plan_lacks_its_model() {
 }
 
 /// The chat last ran on `acctA`, five hours ago.
-fn lives_on_a(sandbox: &Sandbox) {
+pub fn lives_on_a(sandbox: &Sandbox) {
     let sessions = Sessions::new(&sandbox.state, sandbox.cli);
     sessions
         .bind(

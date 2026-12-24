@@ -57,6 +57,12 @@
 //! `$FAKE_DIR/<name>.models`, when present, holds the models of the account's plan as `agy models` prints them, an id, a tab
 //! and a name per line. Both CLIs list and take only these then, and note in `<name>.lists` that they listed them. Codex uses
 //! the ids alone. `agy models` leaves `<name>.args` alone. `offline` Codex lists them too, as it does with what it has cached or ships with.
+//! `$FAKE_DIR/<name>.refuses`, when present, holds ids, one per line, that the account's CLI refuses, whether it lists them or
+//! not. With `<name>.api-key` Codex has an API key and lists the models it ships with. `<name>.fails` holds the message that
+//! every turn of Codex fails with. `listless` is `agy` while its own model list fails: it refuses every model then.
+//! What both print for a refused model was captured from codex 0.180.0 and agy 1.6.3 with a server of our own. As Codex
+//! does, the stand-in keeps each session's last turn, in `$FAKE_DIR/<session>.turn`, and resumes a session on the model of
+//! that turn unless its arguments name another.
 //! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
 //! `FAKE_LOGIN_OPEN` keeps `auth login` and `login` open until `$FAKE_DIR/login-done` exists. While `$FAKE_DIR/<name>.hold`
 //! exists, `auth status` and `account/read` hold back the answer they have. They keep a lock on `<name>.working`, write
@@ -159,6 +165,10 @@ fn models_of(name: &str, dir: &Path) -> Option<String> {
 
 /// Whether the account's plan has the model of this id, name or, as `agy` takes it, id without its effort.
 fn has_model(name: &str, dir: &Path, model: &str) -> bool {
+    let refuses = fs::read_to_string(dir.join(format!("{name}.refuses"))).unwrap_or_default();
+    if refuses.lines().any(|refused| refused == model) {
+        return false;
+    }
     models_of(name, dir).is_none_or(|models| {
         models.lines().any(|line| {
             let (id, shown) = line.split_once('\t').expect("an id and a name");
@@ -341,6 +351,9 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     _ => None,
                 };
                 let account = (behavior != "signed-out").then(|| {
+                    if has_api_key(name, dir) {
+                        return serde_json::json!({"type": "apiKey"});
+                    }
                     serde_json::json!({"type": "chatgpt", "email": "nobody@example.com", "planType": "plus"})
                 });
                 let answer = match error {
@@ -360,6 +373,21 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     .map(|(id, shown)| serde_json::json!({"id": id, "model": id, "displayName": shown}))
                     .collect();
                 let answer = serde_json::json!({"id": request["id"], "result": {"data": data}});
+                put_line(name, dir, &answer.to_string());
+            }
+            Some("thread/turns/list") => {
+                append(&dir.join(format!("{name}.asked")), "thread/turns/list");
+                let thread = request["params"]["threadId"].as_str().unwrap_or_default();
+                let turn = last_turn(dir, thread);
+                let answer = match turn {
+                    Some(turn) => {
+                        serde_json::json!({"id": request["id"], "result": {"data": [turn], "nextCursor": null}})
+                    }
+                    None => {
+                        let message = format!("thread not loaded: {thread}");
+                        serde_json::json!({"id": request["id"], "error": {"code": -32600, "message": message}})
+                    }
+                };
                 put_line(name, dir, &answer.to_string());
             }
             Some("account/rateLimits/read") => put_line(
@@ -397,7 +425,10 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     "offline" => Some((CODEX_OFFLINE, "other".into())),
                     _ => None,
                 };
-                if let Some((message, info)) = failure {
+                let model = request["params"]["model"].as_str();
+                let refusal = model.and_then(|model| codex_model_refusal(name, dir, model));
+                let refused = refusal.as_deref().map(|it| (it, "modelNotFound".into()));
+                if let Some((message, info)) = failure.or(refused) {
                     let error = serde_json::json!({"method": "error", "params": {
                         "error": {"message": message, "codexErrorInfo": info},
                         "willRetry": false, "threadId": "t", "turnId": "u"}});
@@ -426,6 +457,77 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
     0
 }
 
+fn has_api_key(name: &str, dir: &Path) -> bool {
+    dir.join(format!("{name}.api-key")).exists()
+}
+
+/// What Codex's service says of a model the account does not have.
+fn codex_model_refusal(name: &str, dir: &Path, model: &str) -> Option<String> {
+    let refusal = if has_api_key(name, dir) {
+        format!("The model `{model}` does not exist or you do not have access to it.")
+    } else {
+        format!("The '{model}' model is not supported when using Codex with a ChatGPT account.")
+    };
+    (!has_model(name, dir, model)).then_some(refusal)
+}
+
+/// The turn that a start of Codex with a prompt runs.
+struct CodexTurn {
+    thread: String,
+    model: Option<String>,
+    failure: Option<String>,
+}
+
+fn last_turn(dir: &Path, thread: &str) -> Option<serde_json::Value> {
+    let kept = fs::read(dir.join(format!("{thread}.turn"))).ok()?;
+    serde_json::from_slice(&kept).ok()
+}
+
+impl CodexTurn {
+    fn of(name: &str, dir: &Path, args: &[String]) -> Self {
+        let resumed = args.iter().rposition(|arg| arg == "resume");
+        let resumed = resumed.and_then(|at| args[at + 1..].iter().find(|it| it.len() == 36));
+        let thread = resumed.cloned().unwrap_or_else(|| CODEX_THREAD.to_owned());
+        let named = flag_value(args, "-m").or_else(|| {
+            let settings = args.windows(2).filter(|pair| pair[0] == "-c");
+            let mut models = settings.filter_map(|pair| pair[1].strip_prefix("model="));
+            Some(models.next_back()?.trim_matches('"').to_owned())
+        });
+        let last = resumed.and_then(|thread| last_turn(dir, thread));
+        let model = named.or_else(|| Some(last?["model"].as_str()?.to_owned()));
+        let fails = fs::read_to_string(dir.join(format!("{name}.fails"))).ok();
+        let refusal = || codex_model_refusal(name, dir, model.as_deref()?);
+        Self {
+            failure: fails.or_else(refusal),
+            thread,
+            model,
+        }
+    }
+
+    fn keep(&self, dir: &Path, failure: Option<&str>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let turn = serde_json::json!({
+            "status": if failure.is_some() { "failed" } else { "completed" },
+            "error": failure.map(|message| serde_json::json!({"message": message, "codexErrorInfo": "other"})),
+            "startedAt": now, "completedAt": now, "model": self.model,
+        });
+        let _ = fs::write(dir.join(format!("{}.turn", self.thread)), turn.to_string());
+    }
+}
+
+/// `codex exec` without `--json`, and the interactive Codex, which shows the error and ends well once the user leaves.
+fn codex_text(name: &str, dir: &Path, args: &[String]) -> i32 {
+    let turn = CodexTurn::of(name, dir, args);
+    turn.keep(dir, turn.failure.as_deref());
+    let Some(failure) = turn.failure else {
+        return plain(name);
+    };
+    eprintln!("ERROR: {failure}\nERROR: {failure}");
+    i32::from(args.iter().any(|arg| arg == "exec"))
+}
+
 fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
     let failure = match behavior_of(name, dir).as_str() {
         "signed-out" => {
@@ -437,22 +539,15 @@ fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
         "keyless" => Some(CODEX_NO_CREDENTIAL),
         _ => None,
     };
-    let model = flag_value(args, "-m").or_else(|| {
-        let settings = args.windows(2).filter(|pair| pair[0] == "-c");
-        let mut models = settings.filter_map(|pair| pair[1].strip_prefix("model="));
-        Some(models.next_back()?.trim_matches('"').to_owned())
-    });
-    let refused = model.filter(|model| !has_model(name, dir, model));
-    let refused = refused.map(|model| {
-        format!("The '{model}' model is not supported when using Codex with a ChatGPT account.")
-    });
-    let failure = failure.map(str::to_owned).or(refused);
-    let thread = flag_value(args, "resume").unwrap_or_else(|| CODEX_THREAD.to_owned());
+    let turn = CodexTurn::of(name, dir, args);
+    let failure = failure.map(str::to_owned).or_else(|| turn.failure.clone());
+    let thread = &turn.thread;
     put_line(
         name,
         dir,
         &format!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#),
     );
+    turn.keep(dir, failure.as_deref());
     if let Some(message) = failure {
         for line in [
             serde_json::json!({"type": "error", "message": message}),
@@ -1421,11 +1516,27 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
     }
     let signed_in = !["signed-out", "revoked", "offline"].contains(&behavior.as_str());
     if let Some(model) = flag_value(args, "--model")
-        && !has_model(name, dir, &model)
+        && (behavior == "listless" || !has_model(name, dir, &model))
     {
-        eprintln!(
-            "error: invalid model selection (--model \"{model}\" --effort \"\"): model {model} is not recognized as a known model or custom model in settings"
+        let mut error = format!(
+            "invalid model selection (--model \"{model}\" --effort \"\"): model {model} is not recognized as a known model or custom model in settings"
         );
+        if behavior != "listless" {
+            let listed = models_of(name, dir).unwrap_or_default();
+            let names = listed.lines().filter_map(|line| line.split_once('\t'));
+            error.push_str("\nAvailable models:");
+            names.for_each(|(_, shown)| error.push_str(&format!("\n  {shown}")));
+        }
+        let result = serde_json::json!({
+            "conversation_id": "", "status": "ERROR", "response": "", "error": error, "num_turns": 0});
+        match flag_value(args, "--output-format").as_deref() {
+            Some("json") => emit(&result.to_string()),
+            Some("stream-json") => {
+                emit(&serde_json::json!({"event": "result", "result": result}).to_string());
+            }
+            _ => {}
+        }
+        eprintln!("error: {error}");
         return 1;
     }
     match args.first().map(String::as_str) {
@@ -1434,7 +1545,7 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
         Some("acp") => agy_acp(name, dir),
         Some("models") => {
             append(&dir.join(format!("{name}.lists")), "models");
-            match models_of(name, dir).filter(|_| signed_in) {
+            match models_of(name, dir).filter(|_| signed_in && behavior != "listless") {
                 Some(models) => emit(&models),
                 None => {
                     eprintln!("{AGY_NO_MODELS}");
@@ -1611,6 +1722,8 @@ fn main() {
         code
     } else if is_codex && args.iter().any(|arg| arg == "--json") {
         codex_exec_json(&name, &dir, &args)
+    } else if is_codex && args.iter().any(|arg| arg == "exec" || arg == "resume") {
+        codex_text(&name, &dir, &args)
     } else if args.iter().any(|arg| arg.contains("stream-json")) {
         stream(&name, &dir, &args)
     } else if flag_value(&args, "--output-format").as_deref() == Some("json")
