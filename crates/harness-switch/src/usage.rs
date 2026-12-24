@@ -11,7 +11,8 @@
 //! session last failed without saying whether the sign-in is gone. It only limits how often that leads to a check.
 //! `"signed_in_at"` is when a finished login or a check last showed a sign-in.
 //! An account whose plan has ended or whose payment is past due has
-//! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports usage or a limit.
+//! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports a usage window or a limit's
+//! reset time.
 
 use std::collections::BTreeMap;
 
@@ -76,6 +77,7 @@ pub struct Usage {
     /// When a finished login or a check last showed that the account has a sign-in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signed_in_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub unpaid: Option<Unpaid>,
     /// 0 when no reading or check has come in since the account was last signed in.
     pub updated_at: i64,
@@ -154,6 +156,14 @@ impl Usage {
 pub struct UsageUpdate {
     pub windows: BTreeMap<String, Window>,
     pub blocked_until: Option<i64>,
+}
+
+impl UsageUpdate {
+    /// Claude Code reports a window, and when a limit resets, only for an account that is paid for. A 429 that can pass
+    /// has neither.
+    pub(crate) fn shows_paid(&self) -> bool {
+        !self.windows.is_empty() || self.blocked_until.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -258,6 +268,7 @@ fn wrong_week(
 }
 
 pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
+    let unpaid = usage.unpaid.filter(|_| !update.shows_paid());
     let mut windows = usage.windows;
     // An event need not name a model's week, so one it leaves out stays. One that ends with a wrong week is as wrong.
     if let Some(week) = wrong_week(&windows, &update.windows, now) {
@@ -277,7 +288,7 @@ pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     let blocked_until = update.blocked_until.or_else(|| {
         usage
             .blocked_until
-            .filter(|&until| until > now && usage.unpaid.is_none())
+            .filter(|&until| until > now && usage.unpaid == unpaid)
     });
     Usage {
         windows,
@@ -285,8 +296,7 @@ pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
         weekly_blocked_at: None,
         // Only a CLI that is signed in reports usage or a limit.
         signed_out_at: None,
-        // Claude Code reports usage in a turn, and a limit, only for an account that is paid for.
-        unpaid: None,
+        unpaid,
         updated_at: now,
         ..usage
     }
@@ -640,6 +650,20 @@ mod tests {
         assert_eq!(block_end(&windows, Some(NOW + 7), NOW), NOW + 7);
         assert_eq!(block_end(&windows, None, NOW), NOW + 100);
         assert_eq!(block_end(&BTreeMap::new(), None, NOW), NOW + 3600);
+    }
+
+    #[test]
+    fn the_state_file_of_an_account_without_marks_names_none() {
+        let json = serde_json::to_string(&Usage::default()).expect("serialize");
+        assert_eq!(
+            json,
+            r#"{"windows":{},"blocked_until":null,"updated_at":0}"#
+        );
+        let older = r#"{"windows":{},"blocked_until":null,"unpaid":null,"updated_at":0}"#;
+        assert_eq!(
+            serde_json::from_str::<Usage>(older).expect("parse"),
+            Usage::default()
+        );
     }
 
     #[test]
