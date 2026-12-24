@@ -10,7 +10,7 @@ use crate::launch;
 use crate::rank::{self, NextReason};
 use crate::sessions::Sessions;
 use crate::store::Store;
-use crate::usage::Usage;
+use crate::usage::{self, Usage};
 
 pub const JSON_VERSION: u32 = 1;
 
@@ -28,7 +28,18 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preference: Option<PreferenceReport>,
     pub next: Option<Next>,
+    /// Per kind of window, over the accounts that new work can go to.
+    pub total_left: Vec<TotalLeft>,
     pub accounts: Vec<AccountReport>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TotalLeft {
+    pub window: String,
+    pub left_percent: f64,
+    /// 100 for each account.
+    pub of_percent: u32,
+    pub accounts: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +110,18 @@ fn windows(usage: &Usage, now: i64) -> Vec<WindowReport> {
             used_percent: percent(window.used),
             resets_at: clock::rfc3339(window.resets_at),
             rolled_over: window.resets_at <= now,
+        })
+        .collect()
+}
+
+fn total_left(cands: &[rank::Candidate<'_>], now: i64) -> Vec<TotalLeft> {
+    usage::left(cands, now)
+        .into_iter()
+        .map(|(window, left)| TotalLeft {
+            window,
+            left_percent: (left.share * 1000.0).round() / 10.0,
+            of_percent: left.accounts * 100,
+            accounts: left.accounts,
         })
         .collect()
 }
@@ -189,6 +212,7 @@ pub fn report(
             account: setup.accounts[index].id.to_string(),
             reason,
         }),
+        total_left: total_left(&cands, now),
         accounts,
     }
 }
@@ -231,6 +255,24 @@ fn windows_text(windows: &[WindowReport]) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// As in `week: 79% left of 200%, 2 accounts`.
+fn total_text(total: &TotalLeft) -> String {
+    let window = match total.window.as_str() {
+        "five_hour" => "5 hours".to_owned(),
+        "seven_day" => "week".to_owned(),
+        "thirty_day" => "30 days".to_owned(),
+        name => rank::family(name).map_or_else(|| name.to_owned(), |model| format!("{model} week")),
+    };
+    let accounts = match total.accounts {
+        1 => "1 account".to_owned(),
+        count => format!("{count} accounts"),
+    };
+    format!(
+        "{window}: {:.0}% left of {}%, {accounts}",
+        total.left_percent, total.of_percent
+    )
 }
 
 fn options_text(account: &AccountReport) -> String {
@@ -355,6 +397,10 @@ pub fn table(report: &Report) -> String {
             "Preferred account {} until {until}, {state}\n",
             pref.account
         ));
+    }
+    for total in &report.total_left {
+        text.push_str(&total_text(total));
+        text.push('\n');
     }
     for row in &rows {
         let cells: Vec<String> = row

@@ -353,6 +353,40 @@ fn status_lists_accounts_and_marks_the_next_one() {
 }
 
 #[test]
+fn status_adds_up_what_the_accounts_that_take_new_work_have_left() {
+    let sandbox = Sandbox::new("status-total");
+    sandbox.write_config(&["acctA", "acctB", "acctC"]);
+    let soon = harness_switch::clock::now() + 5000;
+    let later = soon + 86_400;
+    let of_a = [("five_hour", 0.2, soon), ("seven_day", 0.76, later)];
+    sandbox.seed("acctA", &of_a, None);
+    sandbox.seed("acctB", &[("seven_day", 0.45, later)], None);
+    sandbox.seed("acctC", &[("seven_day", 0.0, later)], None);
+    let run = |args: &[&str]| {
+        let output = sandbox.wrapper(&[]).args(args).output().expect("run");
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        String::from_utf8(output.stdout).expect("utf-8")
+    };
+    run(&["account", "disable", "claude", "acctC"]);
+
+    let text = run(&["status", "claude"]);
+    let totals: Vec<_> = text.lines().filter(|l| l.contains("left of")).collect();
+    assert_eq!(
+        totals,
+        [
+            "5 hours: 80% left of 100%, 1 account",
+            "week: 79% left of 200%, 2 accounts"
+        ]
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&run(&["status", "claude", "--json"])).expect("status JSON");
+    assert_eq!(
+        json["clis"][0]["total_left"][1],
+        serde_json::json!({"window": "seven_day", "left_percent": 79.0, "of_percent": 200, "accounts": 2})
+    );
+}
+
+#[test]
 fn help_and_version_answer_without_a_cli() {
     let sandbox = Sandbox::new("help");
     for flag in ["--help", "--version"] {

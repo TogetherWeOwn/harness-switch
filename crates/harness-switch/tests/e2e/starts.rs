@@ -126,7 +126,7 @@ fn configure(sandbox: &Sandbox, options: &str) {
 }
 
 /// The recent starts on acctA and acctB.
-fn starts(sandbox: &Sandbox) -> [u32; 2] {
+pub(crate) fn starts(sandbox: &Sandbox) -> [u32; 2] {
     let starts = Sessions::new(&sandbox.state, sandbox.cli).recent_starts(clock::now());
     ["acctA", "acctB"].map(|name| {
         let id = harness_switch::usage::AccountId::new(name);
@@ -201,6 +201,22 @@ fn a_killed_status_check_counts_no_start() {
         assert_eq!(starts(&sandbox), [1, 0], "{}: while it runs", cli.cli);
         drop(host);
         assert_eq!(starts(&sandbox), [0, 0], "{}", cli.cli);
+    }
+}
+
+/// The wrapper then ends by that signal too, and still tidies up first.
+#[cfg(unix)]
+#[test]
+fn a_status_check_that_a_signal_ends_leaves_no_marker() {
+    for cli in driven() {
+        let sandbox = cli.sandbox("signalled", 1);
+        let host = cli.open(&sandbox);
+        let pending = sandbox.state.join(format!("{}-sessions/pending", cli.cli));
+        let markers = || std::fs::read_dir(&pending).expect("markers").count();
+        assert_eq!(markers(), 1, "{}: while it runs", cli.cli);
+        host.terminate_wrapper();
+        host.wait();
+        assert_eq!(markers(), 0, "{}", cli.cli);
     }
 }
 

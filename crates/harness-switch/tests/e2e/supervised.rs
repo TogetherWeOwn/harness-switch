@@ -335,6 +335,79 @@ fn a_temporary_429_in_the_test_of_an_unpaid_account_leaves_its_mark_and_wait() {
     assert_eq!(unpaid.wait, 7_200);
 }
 
+/// The events of a 429 and of an answer are those of Claude Code 2.1.356 when the provider sends no usage headers.
+const BUSY: [&str; 3] = [
+    r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","isUsingOverage":false}}"#,
+    r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"busy"}]},"error":"rate_limit","is_api_error_message":true,"api_error_status":429}"#,
+    r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"busy"}"#,
+];
+const NO_USAGE: [&str; 2] = [
+    r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":false}}"#,
+    r#"{"type":"result","subtype":"success","is_error":false,"result":"no usage"}"#,
+];
+
+/// An answer with usage headers.
+fn paid() -> [String; 2] {
+    [
+        format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","resetsAt":{FAR},"rateLimitType":"five_hour","isUsingOverage":false,"unifiedWindows":{{"five_hour":{{"utilization":0.1,"resetsAt":{FAR},"status":"allowed"}}}}}}}}"#
+        ),
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"paid"}"#.to_owned(),
+    ]
+}
+
+const STREAM_OUTPUT: &[&str] = &["--output-format", "stream-json", "--verbose"];
+const VERBOSE_JSON: &[&str] = &["--output-format", "json", "--verbose"];
+
+fn print_as(sandbox: &Sandbox, format: &[&str]) -> std::process::Command {
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["claude", "-p", "hi"]).args(format);
+    command.stdout(std::process::Stdio::piped());
+    command
+}
+
+/// What the CLI prints for `events`, byte for byte.
+fn printed(events: &[String], format: &[&str]) -> String {
+    let init = r#"{"type":"system","subtype":"init","session_id":"""#;
+    match format == VERBOSE_JSON {
+        true => format!("[{init}}},{}]\n", events.join(",")),
+        false => format!("{init},\"model\":\"fake\"}}\n{}\n", events.join("\n")),
+    }
+}
+
+#[test]
+fn after_a_temporary_429_only_a_print_run_that_reports_usage_brings_an_unpaid_account_back() {
+    for (name, format) in [
+        ("billing-print-stream", STREAM_OUTPUT),
+        ("billing-print-json", VERBOSE_JSON),
+    ] {
+        let sandbox = after_the_wait(name);
+        let run = |events: &[String]| {
+            sandbox.set_script("acctA", events);
+            let output = print_as(&sandbox, format).output().expect("run");
+            let stdout = String::from_utf8(output.stdout).expect("utf-8");
+            assert_eq!(stdout, printed(events, format), "{name}");
+            output.status.code()
+        };
+        for (events, code) in [(&BUSY[..], 1), (&NO_USAGE[..], 0)] {
+            let marked = sandbox.usage_of("acctA").unpaid;
+            assert!(marked.is_some());
+            let events: Vec<_> = events.iter().map(|&event| event.to_owned()).collect();
+            assert_eq!(run(&events), Some(code), "{name}");
+            let usage = sandbox.usage_of("acctA");
+            assert_eq!(usage.unpaid, marked, "{name}: {events:?}");
+            assert!(usage.blocked_until.is_some(), "{name}: {events:?}");
+            assert_eq!(result_text(&ask(open(&sandbox))), "ok from acctB", "{name}");
+            end_wait(&sandbox);
+        }
+
+        assert_eq!(run(&paid()), Some(0), "{name}");
+        let usage = sandbox.usage_of("acctA");
+        assert_eq!((usage.unpaid, usage.blocked_until), (None, None), "{name}");
+        assert_eq!(result_text(&ask(open(&sandbox))), "paid", "{name}");
+    }
+}
+
 /// Claude Code can answer from what another account cached, so an answer proves neither a sign-in nor a payment.
 #[test]
 fn a_usage_answer_brings_back_neither_a_signed_out_nor_an_unpaid_account() {
@@ -1637,6 +1710,23 @@ fn the_usage_answer_is_the_same_on_every_account() {
     ];
     assert_eq!(hosts_read(&on_b), expected);
     assert_eq!(hosts_read(&on_a), expected);
+}
+
+#[test]
+fn the_usage_answer_is_full_when_no_account_can_take_work() {
+    let sandbox = Sandbox::new("usage-full");
+    sandbox.write_config(&["acctA", "acctB"]);
+    std::fs::write(sandbox.fake_dir.join("acctB.usage"), USAGE).expect("usage");
+    let spent_week = [("five_hour", 0.0, FAR - 14_400), ("seven_day", 1.0, FAR)];
+    sandbox.seed("acctA", &spent_week, None);
+    let first_free = FAR - 7_200;
+    let spent_hours = [("five_hour", 1.0, first_free), ("seven_day", 0.0, FAR)];
+    sandbox.seed("acctB", &spent_hours, None);
+
+    let limits = rate_limits(&usage_on(&sandbox, "acctB"));
+    assert_eq!(limits["five_hour"]["utilization"], 100);
+    assert_eq!(unix(&limits["five_hour"]["resets_at"]), first_free);
+    assert_eq!(limits["seven_day"]["utilization"], 50);
 }
 
 #[test]

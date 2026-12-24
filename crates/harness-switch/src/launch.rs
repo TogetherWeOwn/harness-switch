@@ -14,7 +14,7 @@ use crate::rank::{self, Candidate, Closed, NextReason};
 use crate::sessions::{Home, Picking, Sessions, Start};
 use crate::store::Store;
 use crate::usage::{AccountId, Usage};
-use crate::{accounts, claude, observe, private, proc, refresh, supervise};
+use crate::{accounts, observe, private, proc, refresh, supervise};
 
 /// How long an interactive run lasts before it counts as one that works, whatever its exit code says then. One that cannot
 /// go on, such as for a missing conversation, has ended by now, and closing the terminal ends a good one with an error.
@@ -333,21 +333,12 @@ pub fn launch(
     if let Some(switching) = adapter.switching.as_ref().filter(moves) {
         return supervise::run(adapter, switching, setup, store, sessions, args, picked);
     }
-    if supervised && adapter.name != claude::ADAPTER.name {
-        return observe::run(adapter, setup, store, sessions, &args, picked, None);
-    }
-    // Without a stand-in, a killed run would leave Claude Code at work. Then its output goes unread instead.
+    // Without a stand-in, a killed run would leave the CLI at work. Then its output goes unread instead.
     if supervised && let Ok(stand_in) = StandIn::start() {
-        return observe::run(
-            adapter,
-            setup,
-            store,
-            sessions,
-            &args,
-            picked,
-            Some(stand_in),
-        );
+        return observe::run(adapter, setup, store, sessions, &args, picked, stand_in);
     }
+    // Then nobody sees its prompts either.
+    picked.start.prompted(clock::now());
     passthrough(adapter, setup, account, &args, picked.home)
 }
 

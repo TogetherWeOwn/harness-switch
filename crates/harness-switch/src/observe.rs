@@ -14,14 +14,17 @@ use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 
+use serde_json::value::RawValue;
+
 use crate::adapter::{Adapter, IsPrompt, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch::Picked;
+use crate::proc::{self, StandIn};
 use crate::sessions::{Sessions, Start};
 use crate::store::{Store, WeekSource};
 use crate::usage::{self, Usage, UsageUpdate};
-use crate::{claude, proc, refresh};
+use crate::{claude, refresh};
 
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
     let (mut update, reported) = match signal {
@@ -139,6 +142,14 @@ pub fn doubt(store: &Store, account: &Account, now: i64) {
     }
 }
 
+/// The events in a stdout line. `claude -p --output-format json --verbose` prints all of a run's in one array as it ends.
+fn events(line: &[u8]) -> Vec<&[u8]> {
+    match serde_json::from_slice::<Vec<&RawValue>>(line) {
+        Ok(events) => events.iter().map(|event| event.get().as_bytes()).collect(),
+        Err(_) => vec![line],
+    }
+}
+
 /// Copies the host's lines to the CLI up to the first prompt, and the bytes after it.
 fn relay(mut cli: ChildStdin, is_prompt: IsPrompt, start: &Weak<Mutex<Start>>) {
     let mut host = io::stdin().lock();
@@ -171,8 +182,8 @@ fn relay(mut cli: ChildStdin, is_prompt: IsPrompt, start: &Weak<Mutex<Start>>) {
     }
 }
 
-/// Starts the CLI on the picked account and returns the exit code to use. With `stand_in`, the caller can treat this
-/// process as the CLI's own.
+/// Starts the CLI on the picked account and returns the exit code to use. The caller can treat this process as
+/// the CLI's own.
 pub fn run(
     adapter: &Adapter,
     setup: &CliSetup,
@@ -180,7 +191,7 @@ pub fn run(
     sessions: &Sessions,
     args: &[OsString],
     picked: Picked<'_>,
-    stand_in: Option<proc::StandIn>,
+    stand_in: StandIn,
 ) -> i32 {
     let Picked {
         account,
@@ -196,11 +207,7 @@ pub fn run(
     };
     let prompts = (adapter.prompts)(args);
     let began = clock::now();
-    let command = match &stand_in {
-        Some(stand_in) => stand_in.command(command),
-        None => Ok(command),
-    };
-    let started = command.and_then(|mut command| {
+    let started = stand_in.command(command).and_then(|mut command| {
         if prompts.is_some() {
             command.stdin(Stdio::piped());
         }
@@ -237,61 +244,59 @@ pub fn run(
         home.ran_on(&account.id, served);
     }
     let mut silent = true;
-    let mut host_reads = true;
-    while host_reads {
+    loop {
         line.clear();
         if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
             break;
         }
         silent = false;
-        let signal = (adapter.classify)(&line);
-        if signal == Signal::TurnStart {
-            let mut start = start.lock().unwrap_or_else(PoisonError::into_inner);
-            start.prompted(clock::now());
-        }
-        let mut news = false;
-        if let Signal::SessionId(named) = &signal {
-            if home.as_ref().is_none_or(|home| !home.is_of(named)) {
-                home = Some(sessions.home(named));
-                served = false;
+        for event in events(&line) {
+            let signal = (adapter.classify)(event);
+            if signal == Signal::TurnStart {
+                let mut start = start.lock().unwrap_or_else(PoisonError::into_inner);
+                start.prompted(clock::now());
             }
-            news = true;
-        }
-        if let Some(home) = &mut home {
-            if !served && home.is_not(&account.id) && (adapter.served)(&line) {
-                served = true;
+            let mut news = false;
+            if let Signal::SessionId(named) = &signal {
+                if home.as_ref().is_none_or(|home| !home.is_of(named)) {
+                    home = Some(sessions.home(named));
+                    served = false;
+                }
                 news = true;
             }
-            if news {
-                home.ran_on(&account.id, served);
-            }
-        }
-        match signal {
-            // No turn of this run is older than the run, so only a block from before it can go.
-            Signal::ClaudeWeek(week, update) => {
-                let source = WeekSource::Turn(week, update);
-                if let Err(error) = store.record_week(&account.id, began, source) {
-                    eprintln!("harness-switch: cannot record usage: {error}");
+            if let Some(home) = &mut home {
+                if !served && home.is_not(&account.id) && (adapter.served)(event) {
+                    served = true;
+                    news = true;
+                }
+                if news {
+                    home.ran_on(&account.id, served);
                 }
             }
-            signal => record(store, account, signal),
+            match signal {
+                // No turn of this run is older than the run, so only a block from before it can go.
+                Signal::ClaudeWeek(week, update) => {
+                    let source = WeekSource::Turn(week, update);
+                    if let Err(error) = store.record_week(&account.id, began, source) {
+                        eprintln!("harness-switch: cannot record usage: {error}");
+                    }
+                }
+                signal => record(store, account, signal),
+            }
         }
         let rewritten =
             (adapter.rewrite)(&line, &|| store.view(setup, &account.id, model.as_deref()));
         let shown = rewritten.as_deref().unwrap_or(&line);
-        host_reads = out.write_all(shown).and_then(|()| out.flush()).is_ok();
+        if out.write_all(shown).and_then(|()| out.flush()).is_err() {
+            break;
+        }
     }
-    let status = if host_reads || stand_in.is_some() {
-        // A CLI that still writes finds its stdout closed, as it would without this process between.
-        drop(reader);
-        child.wait().ok()
-    } else {
-        proc::terminate(&mut child);
-        None
-    };
+    // A CLI that still writes finds its stdout closed, as it would without this process between.
+    drop(reader);
+    let status = child.wait();
     // Its pid can now become another process's, and the check below can take a while.
-    let stood_in = stand_in.map(proc::StandIn::release).is_some();
-    let code = status.map_or(1, proc::exit_code);
+    stand_in.release();
+    let code = status.as_ref().map_or(1, |&status| proc::exit_code(status));
     // `codex exec` without a sign-in says so on stderr only, which is the host's. Claude Code says it on stdout.
     let signed_out = || store.load(&account.id).signed_out_at.is_some();
     if silent && code == 1 && adapter.name != claude::ADAPTER.name && !signed_out() {
@@ -300,13 +305,10 @@ pub fn run(
     if let Some(home) = &mut home {
         home.ran_on(&account.id, served);
     }
-    match status {
-        Some(status) if stood_in => {
-            crate::private::remove_all();
-            proc::end_as(status)
-        }
-        _ => code,
-    }
+    // `end_as` may not return, so what this process leaves behind goes first.
+    drop(start);
+    crate::private::remove_all();
+    status.map_or(1, proc::end_as)
 }
 
 #[cfg(test)]

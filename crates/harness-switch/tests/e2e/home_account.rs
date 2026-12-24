@@ -45,6 +45,22 @@ const CLAUDE_PRINT_JSON: Resume = Resume {
     on_stdin: false,
 };
 
+/// This one prints all its events in one array.
+const CLAUDE_PRINT_JSON_ARRAY: Resume = Resume {
+    name: "claude-print-json-array",
+    cli: "claude",
+    args: &[
+        "claude",
+        "-p",
+        "hi",
+        "--output-format",
+        "json",
+        "--verbose",
+        "--resume",
+    ],
+    on_stdin: false,
+};
+
 const CLAUDE_INTERACTIVE: Resume = Resume {
     name: "claude-interactive",
     cli: "claude",
@@ -144,6 +160,7 @@ fn resumes() -> impl Iterator<Item = &'static Resume> {
     [
         &CLAUDE_PRINT,
         &CLAUDE_PRINT_JSON,
+        &CLAUDE_PRINT_JSON_ARRAY,
         &CLAUDE_INTERACTIVE,
         &CLAUDE_STREAM,
         &CODEX_EXEC_JSON,
