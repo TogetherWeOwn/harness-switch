@@ -218,6 +218,15 @@ impl Replay {
     }
 }
 
+/// The model a request gives a session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    /// `None` when the request names none, because the CLI has only one or because it is new.
+    pub session: Option<String>,
+    /// `None` is the CLI's own default, which depends on the account, so it could be any model.
+    pub model: Option<String>,
+}
+
 /// What a CLI needs to provide for harness-switch to move a running session to another account.
 pub struct Switching {
     /// Whether this start can move to another account. One that cannot is observed instead.
@@ -247,9 +256,8 @@ pub struct Switching {
     pub withdrawn: fn(&str) -> Vec<u8>,
     /// A kept line the old child had accepted as the new child gets it, given the session it moves.
     pub reopen: fn(&[u8], &str) -> Vec<u8>,
-    /// The session's model after a kept line, given the one before it. `None` is the CLI's own default, which depends on
-    /// the account, so it could be any model.
-    pub chosen_model: fn(&[u8], Option<String>) -> Option<String>,
+    /// What a kept line does to its session's model. `None` when it leaves that as it is.
+    pub chosen_model: fn(&[u8]) -> Option<Choice>,
     /// The error the host gets for the request with this id when no child is left to answer it, with this text.
     pub unanswered: fn(&str, &str) -> Vec<u8>,
     /// The answer to the request with this id when the host cancelled it and no child will answer it. The flag tells a

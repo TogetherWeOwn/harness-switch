@@ -29,6 +29,7 @@ pub(crate) mod refresh;
 pub(crate) mod rewrite;
 #[cfg(test)]
 mod scratch;
+pub(crate) mod session_models;
 pub mod sessions;
 pub(crate) mod setup_log;
 pub(crate) mod status;

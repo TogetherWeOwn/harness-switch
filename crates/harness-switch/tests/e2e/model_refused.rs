@@ -8,10 +8,10 @@ use harness_switch::sessions::Sessions;
 use harness_switch::usage::AccountId;
 
 use crate::model_access::{
-    CODEX_LARGE, CODEX_SMALL, CONVERSATION, LARGE, SMALL, ask_again, lives_on_a, printed, run,
-    sandbox, set_models,
+    CODEX_LARGE, CODEX_SMALL, CONVERSATION, LARGE, SMALL, acp, ask_again, lives_on_a, printed,
+    request, run, sandbox, set_models,
 };
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Host, Sandbox};
 
 /// One way to resume a chat, and what harness-switch knows of the models of its `acctA`.
 struct Resume {
@@ -678,4 +678,221 @@ fn status_names_the_models_that_an_account_refused() {
     let accounts = &json["clis"][0]["accounts"];
     assert_eq!(accounts[0]["refused_models"][0], "gpt-6.3-astra");
     assert!(accounts[1]["refused_models"].is_null());
+}
+
+const NEON: &str = "gemini-4-neon-low";
+const HELIUM: &str = "gemini-helium-low";
+/// Another session that `agy acp` can have open.
+const OTHER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
+
+/// A request to `agy acp`: its method, its session and the rest of its parameters.
+type Request = (&'static str, &'static str, String);
+
+fn load(session: &'static str) -> Request {
+    ("session/load", session, r#""cwd":"/w""#.to_owned())
+}
+
+fn set(session: &'static str, model: &str) -> Request {
+    let model = format!(r#""modelId":"{model}""#);
+    ("session/set_model", session, model)
+}
+
+fn option(name: &str, value: &str) -> Request {
+    let option = format!(r#""configId":"{name}","value":"{value}""#);
+    ("session/set_config_option", CONVERSATION, option)
+}
+
+fn prompt(session: &'static str) -> Request {
+    ("session/prompt", session, r#""prompt":[]"#.to_owned())
+}
+
+/// Which models an account still counts as refused after these requests to its `agy acp`. It refused two before, and has two
+/// sessions open. Each request has the number of its place from 1 on as its id, and what the CLI answers once it has it.
+fn still_refused(requests: &[(Request, &str)]) -> Vec<String> {
+    let sandbox = Sandbox::for_cli("refused-acp", "antigravity");
+    sandbox.write_config(&["acctA"]);
+    let account = AccountId::new("acctA");
+    for model in [NEON, HELIUM] {
+        let refused = sandbox.store().refuse_model(&account, model, clock::now());
+        refused.expect("a refusal");
+    }
+    let mut script = vec!["1 ok", "2 ok"];
+    script.extend(requests.iter().map(|(_, answers)| *answers));
+    sandbox.set_behavior("acctA", "scripted");
+    sandbox.set_script("acctA", &[script.join("\n")]);
+
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["agy", "acp"]);
+    let mut host = Host::start(command);
+    let opened = [load(CONVERSATION), load(OTHER)];
+    let requests = opened
+        .iter()
+        .chain(requests.iter().map(|(request, _)| request));
+    for (at, ((method, session, rest), answers)) in requests.zip(&script).enumerate() {
+        let id = at + 1;
+        host.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"sessionId":"{session}",{rest}}}}}"#
+        ));
+        for answer in answers.split(", ").filter(|answer| !answer.is_empty()) {
+            let (id, _) = answer.split_once(' ').expect("an id and an answer");
+            host.read_until(answer, |line| line.contains(&format!(r#""id":{id},"#)));
+        }
+    }
+    let (lines, status) = host.finish();
+    assert_eq!(status.code(), Some(0), "{lines:#?}");
+    let refused = sandbox.usage_of("acctA").models.refused;
+    refused.into_keys().collect()
+}
+
+#[test]
+fn a_prompt_that_agy_acp_answers_ends_the_refusal_of_its_model_alone() {
+    for (case, requests) in [
+        (
+            "its host set the model",
+            vec![
+                (set(CONVERSATION, NEON), "3 ok"),
+                (prompt(CONVERSATION), "4 ended"),
+            ],
+        ),
+        (
+            "its host set it as an option, and then another option",
+            vec![
+                (option("model", NEON), "3 ok"),
+                (option("mode", HELIUM), "4 ok"),
+                (prompt(CONVERSATION), "5 ended"),
+            ],
+        ),
+        (
+            "the last model that the CLI took counts",
+            vec![
+                (set(CONVERSATION, HELIUM), "3 ok"),
+                (set(CONVERSATION, NEON), "4 ok"),
+                (set(CONVERSATION, HELIUM), "5 no such model"),
+                (prompt(CONVERSATION), "6 ended"),
+            ],
+        ),
+        (
+            "each session has its own",
+            vec![
+                (set(CONVERSATION, NEON), "3 ok"),
+                (set(OTHER, HELIUM), "4 ok"),
+                (prompt(CONVERSATION), "5 ended"),
+            ],
+        ),
+        (
+            "a later prompt is answered",
+            vec![
+                (set(CONVERSATION, NEON), "3 ok"),
+                (prompt(CONVERSATION), "4 cancelled"),
+                (prompt(CONVERSATION), "5 overloaded"),
+                (prompt(CONVERSATION), "6 ended"),
+            ],
+        ),
+    ] {
+        assert_eq!(still_refused(&requests), [HELIUM], "{case}");
+    }
+}
+
+#[test]
+fn nothing_else_in_agy_acp_ends_a_refusal() {
+    let chosen = || (set(CONVERSATION, NEON), "3 ok");
+    for (case, requests) in [
+        ("only the model was set", vec![chosen()]),
+        (
+            "on its default model",
+            vec![(prompt(CONVERSATION), "3 ended")],
+        ),
+        (
+            "the prompt was cancelled",
+            vec![chosen(), (prompt(CONVERSATION), "4 cancelled")],
+        ),
+        (
+            "the prompt failed",
+            vec![chosen(), (prompt(CONVERSATION), "4 overloaded")],
+        ),
+        (
+            "the CLI refused the model",
+            vec![
+                (set(CONVERSATION, NEON), "3 no such model"),
+                (prompt(CONVERSATION), "4 ended"),
+            ],
+        ),
+        (
+            "another session's prompt",
+            vec![chosen(), (prompt(OTHER), "4 ended")],
+        ),
+        (
+            "the session was opened anew, on its default model",
+            vec![
+                chosen(),
+                (load(CONVERSATION), "4 ok"),
+                (prompt(CONVERSATION), "5 ended"),
+            ],
+        ),
+        (
+            "the model was set while the prompt ran",
+            vec![
+                (prompt(CONVERSATION), ""),
+                (set(CONVERSATION, NEON), "4 ok, 3 ended"),
+            ],
+        ),
+        (
+            "another model was set while the prompt ran",
+            vec![
+                chosen(),
+                (prompt(CONVERSATION), ""),
+                (set(CONVERSATION, HELIUM), "5 ok, 4 ended"),
+            ],
+        ),
+        (
+            "the prompt did not wait for the model",
+            vec![
+                (set(CONVERSATION, NEON), ""),
+                (prompt(CONVERSATION), "3 ok, 4 ended"),
+            ],
+        ),
+    ] {
+        assert_eq!(still_refused(&requests), [NEON, HELIUM], "{case}");
+    }
+}
+
+/// The next account gets the model in its setup, which it accepts before it has answered a prompt on it.
+#[test]
+fn a_session_that_moves_ends_a_refusal_there_once_a_prompt_is_answered() {
+    for (then, refused) in [("limited", true), ("ok", false)] {
+        let plans = [("acctA", Some(LARGE)), ("acctB", Some(LARGE))];
+        let sandbox = sandbox("refused-acp-move", "antigravity", &plans);
+        run(&sandbox, &["agy", "-p", "hi"]);
+        let long_ago = clock::now() - 3_700;
+        for account in ["acctA", "acctB"] {
+            let account = AccountId::new(account);
+            let noted = sandbox.store().refuse_model(&account, NEON, long_ago);
+            noted.expect("a refusal");
+        }
+        sandbox.set_behavior("acctA", "limited");
+        sandbox.set_behavior("acctB", then);
+        let mut host = acp(&sandbox);
+        request(
+            &mut host,
+            2,
+            "session/set_model",
+            &set(CONVERSATION, NEON).2,
+        );
+        for id in [3, 4] {
+            request(&mut host, id, "session/prompt", r#""prompt":[]"#);
+        }
+        host.finish();
+        let got = sandbox.fake_note("acctB.stdin");
+        assert_eq!(got.matches("session/set_model").count(), 1, "{got}");
+        assert_eq!(got.matches("session/prompt").count(), 1, "{got}");
+        let is_refused = |account: &str| {
+            let models = sandbox.usage_of(account).models;
+            models.refused_at(NEON).is_some()
+        };
+        assert_eq!(
+            [is_refused("acctA"), is_refused("acctB")],
+            [true, refused],
+            "{then}"
+        );
+    }
 }

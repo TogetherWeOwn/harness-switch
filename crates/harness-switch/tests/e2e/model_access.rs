@@ -268,7 +268,7 @@ fn a_chat_that_only_sees_the_limit_of_the_account_with_its_model_keeps_its_home(
     assert!(answer.contains("ok from acctA"), "{answer}");
 }
 
-fn acp(sandbox: &Sandbox) -> Host {
+pub fn acp(sandbox: &Sandbox) -> Host {
     let mut command = sandbox.wrapper(&[]);
     command.args(["agy", "acp"]);
     let mut host = Host::start(command);
@@ -281,7 +281,7 @@ fn acp(sandbox: &Sandbox) -> Host {
 }
 
 /// The lines up to the answer.
-fn request(host: &mut Host, id: u32, method: &str, params: &str) -> String {
+pub fn request(host: &mut Host, id: u32, method: &str, params: &str) -> String {
     let before = host.seen.len();
     host.send(&format!(
         r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"sessionId":"{CONVERSATION}",{params}}}}}"#

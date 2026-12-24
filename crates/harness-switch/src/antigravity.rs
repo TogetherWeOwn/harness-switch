@@ -25,7 +25,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::adapter::{
-    Adapter, Cancels, Check, HomeVia, IsPrompt, ModelList, Opens, Replay, SignIn, Signal,
+    Adapter, Cancels, Check, Choice, HomeVia, IsPrompt, ModelList, Opens, Replay, SignIn, Signal,
     Switching, model_arg,
 };
 use crate::proc::Output;
@@ -733,20 +733,21 @@ fn reopen(line: &[u8], session: &str) -> Vec<u8> {
 }
 
 /// A session starts on the CLI's own default model, also when it is resumed.
-fn chosen_model(line: &[u8], model: Option<String>) -> Option<String> {
-    let Some(line) = Line::new(line) else {
-        return model;
-    };
+fn chosen_model(line: &[u8]) -> Option<Choice> {
+    let line = Line::new(line)?;
     let message = entries(line.root);
-    let named = |key| string_field(message.get("params")?, key);
-    match message.get("method").and_then(|it| string(it)).as_deref() {
-        Some("session/set_model") => named("modelId"),
-        Some("session/set_config_option") if named("configId").as_deref() == Some("model") => {
+    let params = message.get("params");
+    let named = |key| string_field(params?, key);
+    let model = match message.get("method").and_then(|it| string(it))?.as_str() {
+        "session/set_model" => named("modelId"),
+        "session/set_config_option" if named("configId").as_deref() == Some("model") => {
             named("value")
         }
-        Some("session/new" | "session/load" | "session/resume") => None,
-        _ => model,
-    }
+        "session/new" | "session/load" | "session/resume" => None,
+        _ => return None,
+    };
+    let session = session_in(params);
+    Some(Choice { session, model })
 }
 
 fn unanswered(id: &str, error: &str) -> Vec<u8> {
@@ -935,22 +936,26 @@ mod tests {
             let params = format!(r#""configId":"{id}","value":"{value}""#);
             line("session/set_config_option", &params)
         };
-        let before = || Some("before".to_owned());
+        let to = |model: Option<&str>| {
+            Some(Choice {
+                session: Some("s".to_owned()),
+                model: model.map(str::to_owned),
+            })
+        };
         for (line, expected) in [
-            (option("model", "claude-opus-5-5"), Some("claude-opus-5-5")),
-            (option("mode", "plan"), Some("before")),
+            (
+                option("model", "claude-opus-5-5"),
+                to(Some("claude-opus-5-5")),
+            ),
+            (option("mode", "plan"), None),
             (
                 line("session/set_model", r#""modelId":"gemini-4-neon""#),
-                Some("gemini-4-neon"),
+                to(Some("gemini-4-neon")),
             ),
-            (line("session/load", r#""cwd":"/w""#), None),
-            (
-                line("session/set_mode", r#""modeId":"plan""#),
-                Some("before"),
-            ),
+            (line("session/load", r#""cwd":"/w""#), to(None)),
+            (line("session/set_mode", r#""modeId":"plan""#), None),
         ] {
-            let model = chosen_model(line.as_bytes(), before());
-            assert_eq!(model.as_deref(), expected, "{line}");
+            assert_eq!(chosen_model(line.as_bytes()), expected, "{line}");
         }
     }
 

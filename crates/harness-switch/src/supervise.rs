@@ -20,6 +20,7 @@ use crate::observe;
 use crate::private::LaunchFile;
 use crate::proc::{self, Input, OwnedChild, SignalForwarder, StdioConfig};
 use crate::rank;
+use crate::session_models::SessionModels;
 use crate::sessions::{self, Home, Sessions, Start};
 use crate::setup_log::{SetupLog, SetupRequest};
 use crate::store::Store;
@@ -52,6 +53,8 @@ struct ReplayLog {
     /// The ids of all requests that the current CLI has in full and has yet to answer, also of those whose answer the host
     /// has already.
     owed: HashSet<String>,
+    /// The models that the current CLI's prompts run on.
+    models: SessionModels,
 }
 
 impl ReplayLog {
@@ -76,6 +79,23 @@ impl ReplayLog {
             Replay::Cancel(_) | Replay::Turn | Replay::Answer { .. } | Replay::No => return false,
         }
         true
+    }
+
+    /// The current CLI gets `line`, and with a request it owes an answer. A write without room says so again.
+    fn owes(&mut self, switching: &Switching, line: &HostLine) {
+        let Some(id) = line.replay.request_id() else {
+            return;
+        };
+        if !self.owed.insert(id.to_owned()) {
+            return;
+        }
+        if let Replay::Prompt { session, .. } = &line.replay {
+            if let Some(session) = session {
+                self.models.prompt(id, session);
+            }
+        } else if let Some(choice) = (switching.chosen_model)(&line.bytes) {
+            self.models.choose(id, choice);
+        }
     }
 
     /// The current CLI did not get the noted request `id` after all.
@@ -270,13 +290,13 @@ fn spawn(command: &Command, forwarder: &SignalForwarder) -> io::Result<Spawned> 
 
 /// Gives each CLI its replay and then the host's lines. A CLI whose output nobody reads stops reading its input, so the
 /// thread that reads the output must never wait for room in this pipe, nor for a lock held meanwhile.
-fn feed(shared: &Shared) {
+fn feed(switching: &Switching, shared: &Shared) {
     loop {
         let mut link = shared.wait_while(|link| link.input.is_none() || link.idle());
         let Some(input) = link.input.clone() else {
             continue;
         };
-        match link.write(&input) {
+        match link.write(switching, &input) {
             Ok(()) => shared.changed.notify_all(),
             Err(error) if matches!(error.kind(), WouldBlock | Interrupted) => {
                 drop(link);
@@ -430,7 +450,7 @@ impl Link {
     }
 
     /// Writes as much as the current CLI has room for, or closes its stdin when the host is done.
-    fn write(&mut self, input: &Input) -> io::Result<()> {
+    fn write(&mut self, switching: &Switching, input: &Input) -> io::Result<()> {
         if self.next.is_none() {
             self.next = self.pop();
         }
@@ -449,8 +469,7 @@ impl Link {
         if !next.recorded {
             next.recorded = self.replay.note(next);
         }
-        let id = next.replay.request_id();
-        self.replay.owed.extend(id.map(str::to_owned));
+        self.replay.owes(switching, next);
         input.write(&next.bytes[last..])?;
         if let Some(start) = &mut self.start
             && start.pending()
@@ -787,7 +806,7 @@ pub fn run(
     let driven = (switching.driven)(&args);
     thread::spawn(move || pump_stdin(switching, driven, &pump_shared));
     let feed_shared = Arc::clone(&shared);
-    thread::spawn(move || feed(&feed_shared));
+    thread::spawn(move || feed(switching, &feed_shared));
 
     let mut supervisor = Supervisor {
         adapter,
@@ -900,6 +919,9 @@ impl<'a> Supervisor<'a> {
             {
                 continue;
             }
+            let accepted = matches!(signal, Signal::Response { refused: false, .. });
+            let id = signal.answers();
+            let ran_on = id.and_then(|id| link.replay.models.answer(id, accepted));
             let answered = link.replay.answered_prompt(&signal);
             if signal == Signal::TurnEnd {
                 link.end_turn();
@@ -924,6 +946,7 @@ impl<'a> Supervisor<'a> {
             if let Some(session) = answered {
                 if signal.ends_turn_well() {
                     self.served.insert(session.clone());
+                    observe::serve_model(self.store, &self.account, ran_on.as_deref());
                 }
                 self.bind_to(&session);
             }
@@ -1179,7 +1202,7 @@ impl<'a> Supervisor<'a> {
             .replay
             .entries
             .open(id)
-            .and_then(|request| (self.switching.chosen_model)(&request.line, None));
+            .and_then(|request| (self.switching.chosen_model)(&request.line)?.model);
         if refused.is_none() || refused != self.model(&link.replay) || link.at_work() {
             return false;
         }
@@ -1224,12 +1247,13 @@ impl<'a> Supervisor<'a> {
     /// The model the session runs after the start and everything a later CLI gets again, in that order. A request still
     /// open counts too: a later CLI gets it as well.
     fn model(&self, replay: &ReplayLog) -> Option<String> {
-        replay
-            .entries
-            .iter()
-            .fold((self.adapter.model_arg)(&self.args), |model, entry| {
-                (self.switching.chosen_model)(&entry.line, model)
-            })
+        replay.entries.iter().fold(
+            (self.adapter.model_arg)(&self.args),
+            |model, entry| match (self.switching.chosen_model)(&entry.line) {
+                Some(choice) => choice.model,
+                None => model,
+            },
+        )
     }
 
     fn start_over(&mut self) {
@@ -1599,6 +1623,7 @@ impl<'a> Supervisor<'a> {
         let others = others.iter().filter_map(Replay::request_id);
         lost.extend(others.map(|id| link.lose(self.switching, id)));
         link.replay.owed.clear();
+        link.replay.models = SessionModels::default();
         let mut replayed = VecDeque::new();
         let mut setup = VecDeque::new();
         for entry in link.replay.entries.iter() {
@@ -1695,6 +1720,27 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_is_written_twice_counts_once_for_the_model_of_a_prompt() {
+        let switching = crate::antigravity::ADAPTER.switching.as_ref();
+        let switching = switching.expect("agy acp can switch");
+        let mut log = ReplayLog::default();
+        for (id, method, rest) in [
+            ("1", "session/set_model", r#","modelId":"m""#),
+            ("2", "session/prompt", ""),
+        ] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"sessionId":"s"{rest}}}}}"#
+            );
+            let replay = (switching.replay)(line.as_bytes());
+            let line = HostLine::again(line.into_bytes(), replay);
+            log.owes(switching, &line);
+            log.owes(switching, &line);
+            let model = log.models.answer(id, true);
+            assert_eq!(model.as_deref(), (id == "2").then_some("m"));
+        }
+    }
+
+    #[test]
     fn a_line_whose_last_byte_could_not_be_written_goes_to_the_next_cli() {
         use std::process::Stdio;
 
@@ -1725,7 +1771,8 @@ mod tests {
                 replay: Replay::Turn,
                 recorded: false,
             });
-            let _ = link.write(&input);
+            let switching = crate::claude::ADAPTER.switching.as_ref();
+            let _ = link.write(switching.expect("claude can switch"), &input);
             input.landed(Duration::from_secs(60));
             assert!(link.end_input().is_none());
             assert_eq!(link.waiting.len(), usize::from(gone));

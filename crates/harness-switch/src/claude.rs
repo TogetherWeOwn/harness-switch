@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::adapter::{
-    Adapter, Cancels, Check, HomeVia, IsPrompt, Opens, Replay, SignIn, Signal, Switching,
+    Adapter, Cancels, Check, Choice, HomeVia, IsPrompt, Opens, Replay, SignIn, Signal, Switching,
     model_arg, named_model,
 };
 use crate::clock::{self, MONTHS};
@@ -512,19 +512,17 @@ fn replay(line: &[u8]) -> Replay {
 
 /// Both requests can name a model. Without a name, or with `null` or `default`, Claude Code goes back to its own default
 /// model, not to the one it was started with. Settings that say nothing about the model leave it as it is.
-fn chosen_model(line: &[u8], before: Option<String>) -> Option<String> {
-    match control_request(line) {
-        Some((_, body)) if body.subtype == "set_model" => {
-            body.model.as_deref().and_then(named_model)
-        }
-        Some((_, body)) if body.subtype == "apply_flag_settings" => {
-            match body.settings.get("model") {
-                Some(model) => model.as_str().and_then(named_model),
-                None => before,
-            }
-        }
-        _ => before,
-    }
+fn chosen_model(line: &[u8]) -> Option<Choice> {
+    let (_, body) = control_request(line)?;
+    let model = match body.subtype.as_str() {
+        "set_model" => body.model.as_deref(),
+        "apply_flag_settings" => body.settings.get("model")?.as_str(),
+        _ => return None,
+    };
+    Some(Choice {
+        session: None,
+        model: model.and_then(named_model),
+    })
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1244,7 +1242,10 @@ mod tests {
         ] {
             let line =
                 format!(r#"{{"type":"control_request","request_id":"r","request":{request}}}"#);
-            let model = chosen_model(line.as_bytes(), Some("before".to_owned()));
+            let model = match chosen_model(line.as_bytes()) {
+                Some(choice) => choice.model,
+                None => Some("before".to_owned()),
+            };
             assert_eq!(model.as_deref(), expected, "{request}");
         }
     }
