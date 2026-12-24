@@ -364,7 +364,7 @@ pub fn launch(
 
 fn passthrough(adapter: &Adapter, setup: &CliSetup, account: &Account, args: &[OsString]) -> i32 {
     match adapter.command(&setup.binary, account, args) {
-        Ok(mut command) if crate::private::held() => run_and_wait(&mut command, setup),
+        Ok(command) if crate::private::held() => run_and_wait(&command, setup),
         Ok(mut command) => run_in_place(&mut command, setup),
         Err(error) => {
             eprintln!("harness-switch: {error}");
@@ -373,7 +373,7 @@ fn passthrough(adapter: &Adapter, setup: &CliSetup, account: &Account, args: &[O
     }
 }
 
-fn run_and_wait(command: &mut Command, setup: &CliSetup) -> i32 {
+fn run_and_wait(command: &Command, setup: &CliSetup) -> i32 {
     crate::proc::run_in_foreground(command).unwrap_or_else(|error| {
         eprintln!(
             "harness-switch: cannot start {}: {error}",
@@ -398,7 +398,7 @@ fn run_in_place(command: &mut Command, setup: &CliSetup) -> i32 {
 /// Windows cannot replace a process, so the CLI runs as a child that shares our stdio and console.
 #[cfg(not(unix))]
 fn run_in_place(command: &mut Command, setup: &CliSetup) -> i32 {
-    match command.status() {
+    match crate::proc::run_status(command) {
         Ok(status) => crate::proc::exit_code(status),
         Err(error) => {
             eprintln!(

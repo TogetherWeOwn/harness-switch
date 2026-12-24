@@ -15,6 +15,9 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 dbg_macro = "deny"
+# Enforced with `#![deny(clippy::disallowed_methods)]` in harness-switch library/binary sources,
+# leaving e2e test harnesses free to spawn and signal the wrapper under test.
+disallowed_methods = "allow"
 todo = "deny"
 unimplemented = "deny"
 unwrap_used = "warn"
