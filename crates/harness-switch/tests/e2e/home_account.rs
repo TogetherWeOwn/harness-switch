@@ -630,6 +630,47 @@ fn a_start_that_ends_later_does_not_undo_the_move_of_another_one() {
     }
 }
 
+/// All of it takes less than a second, so the times in the chat's file are often the same.
+#[test]
+fn a_start_that_ends_later_does_not_take_a_chat_that_came_back_to_its_account() {
+    for resume in resumes() {
+        for (between, ends, home) in [
+            (&["acctC", "acctA"][..], "ok", "acctA"),
+            (&["acctC", "acctA"], "failing", "acctA"),
+            (&["acctA"], "ok", "acctB"),
+            (&["acctA"], "failing", "acctA"),
+        ] {
+            let case = format!("{} {between:?} {ends}", resume.name);
+            let chat = Chat::on_a(resume, "home-came-back", 5 * HOUR, "");
+            chat.sandbox.write_config(&["acctA", "acctB", "acctC"]);
+            chat.uses("acctA", 1.0, 6 * DAY);
+            chat.uses("acctC", 0.1, 5 * DAY);
+            chat.sandbox.set_behavior("acctB", "busy");
+            let slow = chat.begin(SESSION);
+            wait_until(&case, || chat.busy_on_b().is_some());
+
+            for &next in between {
+                for account in ["acctA", "acctB", "acctC"] {
+                    let used = if account == next { 0.1 } else { 1.0 };
+                    chat.uses(account, used, 5 * DAY);
+                }
+                assert_eq!(chat.resumes_on(), next, "{case}");
+                assert_eq!(chat.home(), next, "{case}");
+            }
+
+            chat.sandbox.set_behavior("acctB", ends);
+            let ended = slow.wait_with_output().expect("output").status;
+            let code = if ends == "ok" { 0 } else { 3 };
+            assert_eq!(ended.code(), Some(code), "{case}");
+            for account in ["acctA", "acctB", "acctC"] {
+                chat.uses(account, 0.1, 5 * DAY);
+            }
+            chat.sandbox.set_behavior("acctB", "ok");
+            assert_eq!(chat.resumes_on(), home, "{case}");
+        }
+    }
+}
+
 fn wait_until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done() {

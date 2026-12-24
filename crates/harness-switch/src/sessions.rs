@@ -593,6 +593,59 @@ mod tests {
     }
 
     #[test]
+    fn a_late_answer_leaves_a_session_that_went_away_and_came_back() {
+        let sessions = scratch("back");
+        let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
+        let on_file = || sessions.get(S1).expect("a home").account;
+        sessions.bind(S1, &a, 10).expect("bind");
+        let (mut failed, mut answered) = (sessions.home(S1), sessions.home(S1));
+        // Within one second, so no time tells the two stays on `a` apart.
+        sessions.bind(S1, &c, 10).expect("move");
+        sessions.bind(S1, &a, 10).expect("move back");
+        failed.ran_on(&b, false);
+        assert_eq!(on_file(), a);
+        answered.ran_on(&b, true);
+        assert_eq!(on_file(), a);
+        answered.ran_on(&b, true);
+        assert_eq!(on_file(), a);
+        sessions.home(S1).ran_on(&b, true);
+        assert_eq!(on_file(), b);
+    }
+
+    #[test]
+    fn activity_on_the_home_does_not_stop_a_move() {
+        let sessions = scratch("activity");
+        let (a, b) = (AccountId::new("a"), AccountId::new("b"));
+        sessions.bind(S1, &a, 10).expect("bind");
+        let mut away = sessions.home(S1);
+        sessions.bind(S1, &a, 20).expect("activity");
+        away.ran_on(&b, true);
+        assert_eq!(sessions.get(S1).expect("a home").account, b);
+    }
+
+    #[test]
+    fn a_file_of_an_older_version_follows_the_same_rules() {
+        const OLD: &str = r#"{"account":"a","bound_at":10,"seen_at":20}"#;
+        let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
+        for (between, home) in [(vec![], &b), (vec![&a], &b), (vec![&c, &a], &a)] {
+            let sessions = scratch("older");
+            fs::create_dir_all(&sessions.dir).expect("folder");
+            fs::write(sessions.file(S1).expect("file"), OLD).expect("old file");
+            let mut away = sessions.home(S1);
+            assert_eq!(away.known.as_ref().map(|known| &known.account), Some(&a));
+            for account in &between {
+                sessions.bind(S1, account, 10).expect("bind");
+            }
+            away.ran_on(&b, true);
+            assert_eq!(
+                &sessions.get(S1).expect("a home").account,
+                home,
+                "{between:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_first_run_that_never_ran_takes_back_only_its_own_record() {
         let sessions = scratch("never");
         let (a, b) = (AccountId::new("a"), AccountId::new("b"));
