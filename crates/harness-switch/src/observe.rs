@@ -46,6 +46,10 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
         }
         _ => return None,
     };
+    // A guessed end would pass for a reported one and end the unpaid state.
+    if current.unpaid.is_some() && reported.is_none() && !update.shows_paid() {
+        return Some(update);
+    }
     let mut windows = current.windows.clone();
     windows.extend(update.windows.clone());
     update.blocked_until = Some(usage::block_end(&windows, reported, now));

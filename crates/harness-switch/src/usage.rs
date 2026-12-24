@@ -10,7 +10,8 @@
 //! which a reading, a check that finds it signed in and `harness-switch account add` clear. `"doubted_at"` is when a
 //! session last failed without saying whether the sign-in is gone. It only limits how often that leads to a check.
 //! An account whose plan has ended or whose payment is past due has
-//! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports usage or a limit.
+//! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports a usage window or a limit's
+//! reset time.
 
 use std::collections::BTreeMap;
 
@@ -72,6 +73,7 @@ pub struct Usage {
     pub signed_out_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doubted_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub unpaid: Option<Unpaid>,
     /// 0 when no reading or check has come in since the account was last signed in.
     pub updated_at: i64,
@@ -144,6 +146,14 @@ impl Usage {
 pub struct UsageUpdate {
     pub windows: BTreeMap<String, Window>,
     pub blocked_until: Option<i64>,
+}
+
+impl UsageUpdate {
+    /// Claude Code reports a window, and when a limit resets, only for an account that is paid for. A 429 that can pass
+    /// has neither.
+    pub(crate) fn shows_paid(&self) -> bool {
+        !self.windows.is_empty() || self.blocked_until.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -248,6 +258,7 @@ fn wrong_week(
 }
 
 pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
+    let unpaid = usage.unpaid.filter(|_| !update.shows_paid());
     let mut windows = usage.windows;
     // An event need not name a model's week, so one it leaves out stays. One that ends with a wrong week is as wrong.
     if let Some(week) = wrong_week(&windows, &update.windows, now) {
@@ -267,7 +278,7 @@ pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
     let blocked_until = update.blocked_until.or_else(|| {
         usage
             .blocked_until
-            .filter(|&until| until > now && usage.unpaid.is_none())
+            .filter(|&until| until > now && usage.unpaid == unpaid)
     });
     Usage {
         windows,
@@ -275,8 +286,7 @@ pub fn apply(usage: Usage, update: UsageUpdate, now: i64) -> Usage {
         weekly_blocked_at: None,
         // Only a CLI that is signed in reports usage or a limit.
         signed_out_at: None,
-        // Claude Code reports usage in a turn, and a limit, only for an account that is paid for.
-        unpaid: None,
+        unpaid,
         updated_at: now,
         ..usage
     }
