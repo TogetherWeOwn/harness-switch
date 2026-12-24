@@ -1982,6 +1982,44 @@ fn an_open_week_in_a_running_turn_lifts_only_its_weekly_block() {
     }
 }
 
+#[test]
+fn a_weekly_reading_updates_usage_during_an_unrelated_five_hour_block() {
+    let sandbox = Sandbox::new("week-during-short-block");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut host = Host::start(command);
+    host.send(&line_of(INITIALIZE));
+    host.read_until_type("control_response");
+    let now = harness_switch::clock::now();
+    let until = now + 1800;
+    let old_week = now + 3 * 86400;
+    sandbox.seed(
+        "acctA",
+        &[
+            ("five_hour", 1.0, until),
+            ("seven_day", 0.1, old_week),
+            ("seven_day_sonnet", 1.0, old_week),
+        ],
+        Some(until),
+    );
+    sandbox.set_script("acctA", &[open_week(now).to_string()]);
+    host.send(&user_message("once"));
+    let (_, status) = host.finish();
+    assert!(status.success());
+    let after = sandbox.usage_of("acctA");
+    assert_eq!(
+        after.windows["seven_day"],
+        Window::new(0.31, now + 5 * 86400)
+    );
+    assert_eq!(after.blocked_until, Some(until));
+    assert_eq!(after.windows["five_hour"], Window::new(1.0, until));
+    assert_eq!(
+        after.windows["seven_day_sonnet"],
+        Window::new(1.0, old_week)
+    );
+}
+
 fn check_week(sandbox: &Sandbox) -> std::process::Command {
     let mut check = sandbox.wrapper(&[]);
     check.args(["check-week", "claude"]);
@@ -1994,6 +2032,49 @@ fn check_answer(now: i64) -> String {
         .replace("2099-12-30T17:32:27.971074+00:00", "AS_OF")
         .replace("2099-12-25T00:00:00+00:00", &rfc3339(now - 86400))
         .replace("2100-01-01T00:00:00+00:00", &rfc3339(now + 6 * 86400))
+}
+
+#[test]
+fn the_weekly_check_waits_through_ui_invalidation_for_one_complete_reply() {
+    let sandbox = Sandbox::new("week-stream");
+    sandbox.write_config(&["acctA"]);
+    let now = harness_switch::clock::now();
+    weekly_block(&sandbox, now + 86400, 0.0);
+    let before = sandbox.usage_of("acctA");
+    let answer = check_answer(now);
+    let notice = r#"{"type":"system","subtype":"ui_invalidate"}"#;
+    let file = sandbox.fake_dir.join("acctA.usage");
+    for (behavior, stream) in [
+        ("no-reply", notice.to_owned()),
+        ("truncated", format!("{notice}\n{answer}")),
+        ("ok", format!("{notice}\n{answer}\n{answer}")),
+        ("ok", format!("bad json\n{answer}")),
+        ("ok", format!("{answer}\nbad json")),
+        ("ok", format!("{}\n{answer}", answer.replace("u1", "other"))),
+        (
+            "ok",
+            format!("{answer}\n{}", answer.replace("success", "error")),
+        ),
+        (
+            "ok",
+            format!("{}\n{answer}", r#"{"type":"system","subtype":"error"}"#),
+        ),
+        (
+            "ok",
+            format!("{}{answer}", format!("{notice}\n").repeat(7000)),
+        ),
+    ] {
+        sandbox.set_behavior("acctA", behavior);
+        std::fs::write(&file, stream).expect("stream");
+        assert!(check_week(&sandbox).status().expect("check").success());
+        assert_eq!(sandbox.usage_of("acctA"), before, "{behavior}");
+    }
+    sandbox.set_behavior("acctA", "invalidate");
+    std::fs::write(file, answer).expect("reply");
+    assert!(check_week(&sandbox).status().expect("check").success());
+    let after = sandbox.usage_of("acctA");
+    assert_eq!(after.blocked_until, None);
+    assert_eq!(after.windows["seven_day"].resets_at, now + 6 * 86400);
 }
 
 #[test]

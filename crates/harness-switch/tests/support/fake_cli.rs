@@ -446,8 +446,34 @@ fn check_week(home: &Path, args: &[String], settings: &str) -> i32 {
         return 1;
     };
     let now = harness_switch::clock::rfc3339(harness_switch::clock::now());
-    emit(&answer.replace("AS_OF", &now));
-    assert!(input.next().is_none());
+    let answer = answer.replace("AS_OF", &now);
+    if behavior == "truncated" {
+        io::stdout()
+            .write_all(answer.as_bytes())
+            .expect("partial reply");
+        return 0;
+    }
+    if behavior == "invalidate" {
+        drop(input);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(io::stdin().lock().lines().next().is_none());
+        });
+        emit(r#"{"type":"system","subtype":"ui_invalidate"}"#);
+        if rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_ok()
+        {
+            return 0;
+        }
+        emit(&answer);
+        assert!(rx.recv().expect("closed stdin"));
+        return 0;
+    }
+    emit(&answer);
+    if behavior != "no-reply" {
+        assert!(input.next().is_none());
+    }
     i32::from(behavior == "exit1")
 }
 
