@@ -102,6 +102,15 @@ fn is_weekly(kind: &str) -> bool {
     kind.starts_with("seven_day") || kind == "thirty_day"
 }
 
+/// Where a kind of window comes by length: up to a day, a week or 30 days.
+fn length(kind: &str) -> u8 {
+    match kind {
+        "thirty_day" => 2,
+        week if is_weekly(week) => 1,
+        _ => 0,
+    }
+}
+
 /// The model family a window limits on its own, as `opus` for `seven_day_opus`.
 pub fn family(name: &str) -> Option<&str> {
     name.strip_prefix("seven_day_")
@@ -218,15 +227,38 @@ pub fn takes_new_sessions(cand: &Candidate<'_>, now: i64) -> bool {
     closed(cand, now).is_none()
 }
 
+/// The latest reset among the full windows that limit `model` and are at least as long as `shortest`.
+fn full_until(usage: &Usage, model: Option<&str>, shortest: u8, now: i64) -> Option<i64> {
+    live(usage, model, now)
+        .filter(|(kind, window)| window.used >= 1.0 && length(kind) >= shortest)
+        .map(|(_, window)| window.resets_at)
+        .max()
+}
+
 /// When a new session could run here again: the end of a live block or the latest reset among the full windows that
 /// limit `model`, whichever comes later. `None` when nothing holds the account back now.
 pub fn free_at(usage: &Usage, model: Option<&str>, now: i64) -> Option<i64> {
     let block = usage.blocked_until.filter(|&until| until > now);
-    let full = live(usage, model, now)
-        .filter(|(_, window)| window.used >= 1.0)
-        .map(|(_, window)| window.resets_at)
-        .max();
-    block.max(full)
+    block.max(full_until(usage, model, 0, now))
+}
+
+/// Stands for a model that has no week of its own.
+pub const OTHER_MODEL: &str = "";
+
+/// The model whose work a window of `kind` limits.
+pub fn limited_model(kind: &str) -> &str {
+    family(kind).unwrap_or(OTHER_MODEL)
+}
+
+/// Whether this account has no shorter window than one of `kind`.
+pub fn is_shortest(usage: &Usage, kind: &str) -> bool {
+    let mut windows = usage.windows.iter();
+    windows.all(|(name, window)| length(self::kind(name, window.minutes)) >= length(kind))
+}
+
+/// Until when nothing that this account's window of `kind` has left can be used, because it or a longer one is full.
+pub fn spent_until(usage: &Usage, kind: &str, now: i64) -> Option<i64> {
+    full_until(usage, Some(limited_model(kind)), length(kind), now)
 }
 
 /// When no account a new session may use has room: the one that frees up first, and when. Ties go by config order. A

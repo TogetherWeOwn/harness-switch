@@ -13,7 +13,7 @@
 //! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports a usage window or a limit's
 //! reset time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -336,11 +336,16 @@ pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now:
         .unwrap_or(now + UNKNOWN_RESET_WAIT)
 }
 
+/// The most a window shows while an account can still take the work it limits. Apps stop at 100, also when they round.
+const NOT_FULL: f64 = 0.99;
+
 /// Every account of one CLI that new work can go to, taken together. A disabled, signed-out, cordoned or ended account
 /// neither adds usage nor keeps the pool from being out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pool {
-    /// Per [`rank::kind`] of window: the mean use over the accounts that report it, and its soonest reset still ahead.
+    /// Per [`rank::kind`] of window: the mean use over the accounts that report it, and its soonest reset still ahead. A
+    /// share that an account cannot use counts as used ([`rank::spent_until`]). A window is full only when no account can
+    /// take the work it limits, and then its reset is when the first one can again.
     pub windows: BTreeMap<String, Window>,
     /// When no account can take `model`'s work: when the first one can again, as [`crate::rank::free_at`] says.
     pub all_out_until: Option<i64>,
@@ -352,17 +357,31 @@ pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
         .filter(|cand| rank::takes_new_sessions(cand, now) && cand.usage.signed_out_at.is_none())
         .map(|cand| cand.usage)
         .collect();
+    let out_until = |model: Option<&str>| {
+        open.iter()
+            .map(|usage| rank::free_at(usage, model, now))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|until| until.into_iter().min())
+    };
     let mut seen = BTreeMap::<&str, Vec<Window>>::new();
+    // A CLI's line has only the windows of its own account, so a full pool shows in the shortest one of every account.
+    let mut shortest = BTreeSet::new();
     for usage in &open {
         for (name, window) in &usage.windows {
-            seen.entry(rank::kind(name, window.minutes))
+            let kind = rank::kind(name, window.minutes);
+            let spent = rank::spent_until(usage, kind, now);
+            seen.entry(kind)
                 .or_default()
-                .push(*window);
+                .push(spent.map_or(*window, |until| Window::new(1.0, until)));
+            if rank::is_shortest(usage, kind) {
+                shortest.insert(kind);
+            }
         }
     }
+    let others_out = out_until(Some(rank::OTHER_MODEL)).is_some();
     let windows = seen
         .into_iter()
-        .filter_map(|(name, windows)| {
+        .filter_map(|(kind, windows)| {
             let ahead: Vec<_> = windows.iter().filter(|w| w.resets_at > now).collect();
             let used = ahead.iter().map(|w| w.used).sum::<f64>() / windows.len() as f64;
             let soonest = |used_only: bool| {
@@ -372,18 +391,24 @@ pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
                     .map(|w| w.resets_at)
                     .min()
             };
-            let resets_at = soonest(true).or_else(|| soonest(false))?;
-            Some((name.to_owned(), Window::new(used, resets_at)))
+            // A model's own week shows that only this model has no account left.
+            let shows_full = match rank::family(kind) {
+                Some(_) => !others_out,
+                None => shortest.contains(kind),
+            };
+            let shown = match out_until(Some(rank::limited_model(kind))) {
+                Some(until) if used >= 1.0 || shows_full => Window::new(1.0, until),
+                _ => {
+                    let resets_at = soonest(true).or_else(|| soonest(false))?;
+                    Window::new(used.min(NOT_FULL), resets_at)
+                }
+            };
+            Some((kind.to_owned(), shown))
         })
         .collect();
-    let all_out_until = open
-        .iter()
-        .map(|usage| rank::free_at(usage, model, now))
-        .collect::<Option<Vec<_>>>()
-        .and_then(|until| until.into_iter().min());
     Pool {
         windows,
-        all_out_until,
+        all_out_until: out_until(model),
     }
 }
 
@@ -602,9 +627,30 @@ mod tests {
         let full = pooled(&[week_is_full.clone(), with_five_hours(1.0)]).windows;
         assert_eq!(full["five_hour"], window(1.0, NOW + 3 * HOUR));
         assert_eq!(full["seven_day"], window(0.5, NOW + 2 * DAY));
+        let both_full = |hours, days| {
+            let hours = ("five_hour", window(1.0, NOW + hours * HOUR));
+            let days = ("seven_day", window(1.0, NOW + days * DAY));
+            pooled(&[usage_with(&[hours, days], None), week_is_full.clone()]).windows
+        };
+        for windows in [both_full(1, 1), both_full(30, 1)] {
+            let until = windows["five_hour"].resets_at;
+            assert_eq!(windows["five_hour"].used, 1.0);
+            assert_eq!(windows["seven_day"], window(1.0, until));
+        }
         let open = pooled(&[week_is_full, with_five_hours(0.4)]).windows;
         assert_eq!(open["five_hour"], window(0.7, NOW + 3 * HOUR));
         assert_eq!(open["seven_day"], window(0.5, NOW + 2 * DAY));
+    }
+
+    #[test]
+    fn a_lone_account_keeps_its_own_figures_beside_a_full_window() {
+        let own = [
+            ("five_hour", window(1.0, NOW + HOUR)),
+            ("seven_day", window(0.3, NOW + DAY)),
+            ("seven_day_opus", window(0.1, NOW + DAY)),
+        ];
+        let usage = usage_with(&own, None);
+        assert_eq!(pooled(std::slice::from_ref(&usage)).windows, usage.windows);
     }
 
     #[test]
@@ -646,6 +692,11 @@ mod tests {
             ),
             (vec![("seven_day", 0.996, 2 * DAY)], None),
             (vec![("seven_day", 1.0, 2 * DAY)], None),
+            (vec![("five_hour", 0.2, -1)], Some(2 * HOUR)),
+            (
+                vec![("five_hour", 1.0, HOUR), ("seven_day_opus", 0.1, DAY)],
+                None,
+            ),
             (vec![("thirty_day", 0.1, 9 * DAY)], None),
             (vec![("thirty_day", 1.0, 9 * DAY)], None),
             (

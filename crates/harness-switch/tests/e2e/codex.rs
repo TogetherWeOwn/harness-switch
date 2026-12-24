@@ -139,7 +139,11 @@ fn app_server_limit_blocks_the_account_without_switching_and_the_next_launch_use
     sandbox.set_behavior("acctA", "limited");
     let lines = run_app_server(&sandbox, &[]);
 
-    let expected = String::from_utf8(written_by(&sandbox, "acctA")).expect("utf-8");
+    let printed = String::from_utf8(written_by(&sandbox, "acctA")).expect("utf-8");
+    let full = r#""usedPercent":100"#;
+    assert!(printed.contains(full));
+    // acctB can still take work, although it has no reading.
+    let expected = printed.replace(full, r#""usedPercent":99"#);
     assert_eq!(format!("{}\n", lines.join("\n")), expected);
     assert!(expected.contains("usageLimitExceeded"));
     assert!(sandbox.fake_note("acctB.args").is_empty());
