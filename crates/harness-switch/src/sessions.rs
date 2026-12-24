@@ -6,7 +6,8 @@
 //! a file name never holds anything else. Files are replaced by rename, like the usage files. A launch reads only the file of
 //! its own session, so it takes no longer with thousands of them. A run on another account than the one on file changes
 //! that only once the account has served the session ([`Home`]). `"last_run"` holds what the next start has to know of a run
-//! whose output nobody read, or whose model an account refused ([`LastRun`]).
+//! whose output nobody read, or whose model an account refused ([`LastRun`]). `"last_run_by"` and `"written_by"` say which
+//! runs that and the whole file are from ([`RunId`]).
 //!
 //! A launch or switch drops a start marker in `<state>/<cli>-sessions/starts/`, holding just the account id, once its CLI
 //! gets a prompt. A priming pick then claims its minute in `<state>/<cli>-sessions/primes/<minute>.prime`, holding the
@@ -23,6 +24,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +61,21 @@ pub struct Binding {
     pub moves: u64,
     #[serde(default, skip_serializing_if = "LastRun::is_plain")]
     pub last_run: LastRun,
+    /// The run that `last_run` is from.
+    #[serde(default)]
+    pub last_run_by: RunId,
+    /// The run that wrote this last. Two can write the same otherwise.
+    #[serde(default)]
+    pub written_by: RunId,
+}
+
+/// One run of harness-switch with a session. Of two, the one that began later is greater, and the one that files of older
+/// versions leave out is the least.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RunId {
+    /// In microseconds. No two runs of one process have the same.
+    began: i64,
+    process: u32,
 }
 
 /// What the next start of a session has to know of its last run. Most runs leave nothing here.
@@ -78,6 +95,20 @@ pub struct Unread {
     pub account: AccountId,
     /// In milliseconds. The turn before it can be from the same second.
     pub since: i64,
+}
+
+impl RunId {
+    fn new() -> Self {
+        static LAST: AtomicI64 = AtomicI64::new(0);
+        let now = clock::now_us();
+        let after = |last: i64| now.max(last + 1);
+        let next = |last| Some(after(last));
+        let last = LAST.fetch_update(Ordering::SeqCst, Ordering::SeqCst, next);
+        Self {
+            began: last.map_or(now, after),
+            process: std::process::id(),
+        }
+    }
 }
 
 impl LastRun {
@@ -139,10 +170,13 @@ struct Pending {
 pub struct Home {
     sessions: Sessions,
     session: String,
+    run: RunId,
     /// What the file said when the run began, or what the run has written since.
     pub known: Option<Binding>,
-    /// What this run leaves for the next start. [`Home::ran_on`] writes it.
+    /// What this run leaves for the next start. [`Home::ran_on`] writes it, unless a run that began later has left something.
     pub last_run: LastRun,
+    /// Everything in the file is from this run.
+    is_first: bool,
 }
 
 /// Claude and Codex session ids are UUIDs. Anything else is never used as a file name.
@@ -177,23 +211,31 @@ impl Sessions {
 
     /// Records that `session` now runs on `account`. Re-binding to the same account keeps its start time.
     pub fn bind(&self, session: &str, account: &AccountId, now: i64) -> io::Result<()> {
-        self.bind_after(session, account, now, LastRun::default())
+        let (old, run) = (self.get(session), RunId::new());
+        self.bind_after(old, session, account, now, run, LastRun::default())
     }
 
+    /// Records that `run` has `session` on `account`, after the `old` record.
     fn bind_after(
         &self,
+        old: Option<Binding>,
         session: &str,
         account: &AccountId,
         now: i64,
+        run: RunId,
         last_run: LastRun,
     ) -> io::Result<()> {
         let Some(target) = self.file(session) else {
             return Ok(());
         };
-        let (bound_at, moves) = match self.get(session) {
+        let (bound_at, moves) = match &old {
             Some(old) if &old.account == account => (old.bound_at, old.moves),
             Some(old) => (now, old.moves.wrapping_add(1)),
             None => (now, 0),
+        };
+        let (last_run_by, last_run) = match old {
+            Some(old) if old.last_run_by > run => (old.last_run_by, old.last_run),
+            _ => (run, last_run),
         };
         self.save(
             session,
@@ -204,6 +246,8 @@ impl Sessions {
                 seen_at: now,
                 moves,
                 last_run,
+                last_run_by,
+                written_by: run,
             },
         )
     }
@@ -213,8 +257,10 @@ impl Sessions {
         Home {
             sessions: self.clone(),
             session: session.to_owned(),
+            run: RunId::new(),
             known: self.get(session),
             last_run: LastRun::default(),
+            is_first: false,
         }
     }
 
@@ -487,7 +533,8 @@ impl Home {
             return self.leave_word();
         }
         let _lock = self.sessions.lock_picks();
-        if let Some(now) = self.sessions.get(&self.session)
+        let now = self.sessions.get(&self.session);
+        if let Some(now) = &now
             && &now.account != account
             && !self
                 .known
@@ -496,14 +543,17 @@ impl Home {
         {
             return;
         }
-        let last_run = self.last_run.clone();
-        let bound = self
-            .sessions
-            .bind_after(&self.session, account, clock::now(), last_run);
+        let own = |now: &Binding| self.is_first && now.written_by == self.run;
+        self.is_first = now.as_ref().is_none_or(own);
+        let (run, last_run) = (self.run, self.last_run.clone());
+        let bound =
+            self.sessions
+                .bind_after(now, &self.session, account, clock::now(), run, last_run);
         self.wrote(bound);
     }
 
-    /// Writes only `last_run`, for a run that leaves the session where it lives.
+    /// Writes only `last_run`, for a run that leaves the session where it lives. A run that began later may have left
+    /// something too, and that stays.
     pub fn leave_word(&mut self) {
         let news = |known: &Binding| known.last_run != self.last_run;
         if !self.known.as_ref().is_some_and(news) {
@@ -514,10 +564,15 @@ impl Home {
         let known = self.known.as_ref();
         if let Some((now, known)) = now.zip(known)
             && now.continues(known)
+            && now.last_run_by <= self.run
             && let Some(target) = self.sessions.file(&self.session)
         {
-            let last_run = self.last_run.clone();
-            let binding = Binding { last_run, ..now };
+            let binding = Binding {
+                last_run: self.last_run.clone(),
+                last_run_by: self.run,
+                written_by: self.run,
+                ..now
+            };
             let saved = self.sessions.save(&self.session, &target, &binding);
             self.wrote(saved);
         }
@@ -530,12 +585,24 @@ impl Home {
         }
     }
 
-    /// The first run of the session could not be started after all, so it has no home yet.
+    /// The first run of the session could not be started after all. Without another run the session has no home yet. Else
+    /// only what this one left for the next start goes.
     pub fn never_ran(&mut self) {
         let _lock = self.sessions.lock_picks();
-        let known = self.known.take();
-        if known.is_some() && self.sessions.get(&self.session) == known {
-            let _ = self.sessions.file(&self.session).map(fs::remove_file);
+        self.known = None;
+        let now = self.sessions.get(&self.session);
+        let Some((now, target)) = now.zip(self.sessions.file(&self.session)) else {
+            return;
+        };
+        if self.is_first && now.written_by == self.run {
+            let _ = fs::remove_file(target);
+        } else if now.last_run_by == self.run {
+            let binding = Binding {
+                last_run: LastRun::default(),
+                last_run_by: RunId::default(),
+                ..now
+            };
+            let _ = self.sessions.save(&self.session, &target, &binding);
         }
     }
 }
@@ -642,16 +709,9 @@ mod tests {
         sessions.bind(S1, &a, 10).expect("bind");
         sessions.bind(S1, &a, 20).expect("rebind");
         sessions.bind(S1, &a, 30).expect("activity");
-        assert_eq!(
-            sessions.get(S1),
-            Some(Binding {
-                account: a,
-                bound_at: 10,
-                seen_at: 30,
-                moves: 0,
-                last_run: LastRun::default(),
-            })
-        );
+        let bound = sessions.get(S1).expect("a home");
+        assert_eq!((bound.account, bound.last_run), (a, LastRun::default()));
+        assert_eq!((bound.bound_at, bound.seen_at, bound.moves), (10, 30, 0));
         sessions.bind(S1, &b, 40).expect("move");
         let moved = sessions.get(S1).expect("a home");
         assert_eq!((moved.bound_at, moved.moves), (40, 1));
@@ -750,6 +810,102 @@ mod tests {
         sessions.bind(S1, &b, 50).expect("another run");
         run.never_ran();
         assert_eq!(sessions.get(S1).map(|binding| binding.account), Some(b));
+    }
+
+    /// What a run on `a` leaves whose output nobody read.
+    fn word(model: &str) -> LastRun {
+        let unread = Unread {
+            account: AccountId::new("a"),
+            since: 7,
+        };
+        LastRun {
+            model: Some(model.to_owned()),
+            unread: Some(unread),
+        }
+    }
+
+    #[test]
+    fn a_run_that_ends_late_leaves_the_word_of_one_that_began_after_it() {
+        let a = AccountId::new("a");
+        for late in [LastRun::default(), word("old")] {
+            let (_dir, sessions) = scratch("late-word");
+            let on_file = || sessions.get(S1).expect("a home").last_run;
+            sessions.bind(S1, &a, 10).expect("bind");
+            let (mut older, mut newer) = (sessions.home(S1), sessions.home(S1));
+            older.last_run = late;
+            older.ran_on(&a, false);
+            newer.last_run = word("new");
+            newer.ran_on(&a, false);
+            assert_eq!(on_file(), word("new"));
+
+            older.ran_on(&a, true);
+            assert_eq!(
+                on_file(),
+                word("new"),
+                "activity after {:?}",
+                older.last_run
+            );
+            older.last_run.model = Some("older".to_owned());
+            older.leave_word();
+            assert_eq!(on_file(), word("new"), "only a word");
+
+            newer.last_run = LastRun::default();
+            newer.ran_on(&a, true);
+            assert_eq!(on_file(), LastRun::default(), "its own to take back");
+            older.ran_on(&a, true);
+            assert_eq!(on_file(), LastRun::default(), "and nothing left is news");
+
+            let mut next = sessions.home(S1);
+            next.last_run = word("next");
+            next.leave_word();
+            assert_eq!(on_file(), word("next"));
+        }
+    }
+
+    #[test]
+    fn a_move_leaves_the_word_of_a_run_that_began_after_it() {
+        let (a, b) = (AccountId::new("a"), AccountId::new("b"));
+        for moves_last in [false, true] {
+            let (_dir, sessions) = scratch("moved-word");
+            sessions.bind(S1, &a, 10).expect("bind");
+            let mut runs = [sessions.home(S1), sessions.home(S1)];
+            let (away, at_home) = (usize::from(moves_last), usize::from(!moves_last));
+            runs[at_home].last_run = word("home");
+            runs[at_home].ran_on(&a, false);
+            runs[away].last_run = word("away");
+            runs[away].ran_on(&b, true);
+            let moved = sessions.get(S1).expect("a home");
+            let said = word(if moves_last { "away" } else { "home" });
+            assert_eq!((moved.account, moved.moves), (b.clone(), 1));
+            assert_eq!(moved.last_run, said, "moves last: {moves_last}");
+        }
+    }
+
+    /// Two first runs of one session on one account, within one second. Whichever began first or wrote first, the one that
+    /// cannot start leaves what the other one wrote.
+    #[test]
+    fn a_first_run_that_never_ran_leaves_the_record_of_another_first_run() {
+        let a = AccountId::new("a");
+        for (failed, writes) in [
+            (0, &[0, 1][..]),
+            (0, &[1, 0]),
+            (0, &[0, 1, 0]),
+            (1, &[0, 1]),
+            (1, &[1, 0]),
+        ] {
+            let (_dir, sessions) = scratch("never-other");
+            let mut runs = [sessions.home(S1), sessions.home(S1)];
+            for &run in writes {
+                runs[run].ran_on(&a, false);
+            }
+            runs[failed].never_ran();
+            let case = format!("run {failed} failed after the writes of {writes:?}");
+            assert!(sessions.get(S1).is_some(), "{case}");
+            runs[1 - failed].last_run = word("ran");
+            runs[1 - failed].ran_on(&a, true);
+            let left = sessions.get(S1).expect("a home").last_run;
+            assert_eq!(left, word("ran"), "{case}");
+        }
     }
 
     #[test]
