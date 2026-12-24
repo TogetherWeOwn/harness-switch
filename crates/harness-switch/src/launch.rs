@@ -396,6 +396,7 @@ mod tests {
     const S2: &str = "1c9f7b63-4e8f-4b2a-9d35-7a2f0e8c6b41";
 
     struct World {
+        dir: PathBuf,
         setup: CliSetup,
         store: Store,
         sessions: Sessions,
@@ -459,6 +460,7 @@ mod tests {
             setup,
             store,
             sessions: Sessions::new(&dir, "claude"),
+            dir,
         }
     }
 
@@ -568,13 +570,34 @@ mod tests {
     }
 
     #[test]
-    fn a_session_idle_past_the_sticky_period_counts_as_new() {
-        let world = world("prime-cold", true);
-        world
-            .sessions
-            .bind(S1, &AccountId::new("busy"), NOW - 3600)
-            .expect("bind");
-        assert_eq!(world.start(Some(S1), Priming::ColdOnly, NOW), "idle");
+    fn a_continued_session_primes_only_once_its_cache_is_known_to_be_cold() {
+        for (name, idle, picked, logged) in [
+            ("warm", Some(3_599), "busy", "stay account=busy"),
+            ("boundary", Some(3_600), "idle", "reason=cache-cold"),
+            ("expired", Some(3_601), "idle", "reason=cache-cold"),
+            ("long-expired", Some(7_200), "idle", "reason=cache-cold"),
+            ("unknown", None, "busy", "reason=new"),
+        ] {
+            let world = world(&format!("resume-{name}"), true);
+            let bind = |session, idle| {
+                world
+                    .sessions
+                    .bind(session, &AccountId::new("busy"), NOW - idle)
+                    .expect("bind");
+            };
+            bind(S2, 7_200);
+            if let Some(idle) = idle {
+                bind(S1, idle);
+            }
+            assert_eq!(
+                world.start(Some(S1), Priming::ColdOnly, NOW),
+                picked,
+                "{name}"
+            );
+            let log = std::fs::read_to_string(world.dir.join("claude.log")).expect("log");
+            assert!(log.contains(logged), "{name}: {log}");
+            assert_eq!(world.sessions.get(S2), None, "{name}: cleaned up");
+        }
     }
 
     #[test]

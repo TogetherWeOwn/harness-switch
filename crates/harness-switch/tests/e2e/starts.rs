@@ -358,6 +358,58 @@ fn of_launches_at_the_same_moment_only_one_primes() {
     drop(open);
 }
 
+#[test]
+fn a_resume_primes_only_when_its_known_session_has_been_idle_long_enough() {
+    let claude = claude();
+    let resumed = "0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30";
+    let forgotten = "1c9f7b63-4e8f-4b2a-9d35-7a2f0e8c6b41";
+    for (name, idle, logged_as) in [
+        ("warm", Some(3_000), " stay account=acctA "),
+        (
+            "boundary",
+            Some(3_600),
+            " prime account=acctB reason=cache-cold ",
+        ),
+        (
+            "expired",
+            Some(7_200),
+            " prime account=acctB reason=cache-cold ",
+        ),
+        ("unknown", None, " pick account=acctA reason=new "),
+    ] {
+        let sandbox = priming(&format!("resume-{name}"));
+        let sessions = Sessions::new(&sandbox.state, "claude");
+        let bind = |session, idle| {
+            let account = harness_switch::usage::AccountId::new("acctA");
+            sessions
+                .bind(session, &account, clock::now() - idle)
+                .expect("bind");
+        };
+        bind(forgotten, 7_200);
+        if let Some(idle) = idle {
+            bind(resumed, idle);
+        }
+        let mut command = sandbox.wrapper(&[]);
+        command.args(claude.args).args(["--resume", resumed]);
+        let mut chat = Host::start(command);
+        claude.prompt(&mut chat);
+        chat.finish();
+        assert_eq!(
+            logged(&sandbox, logged_as),
+            1,
+            "{name}: {}",
+            sandbox.decision_log()
+        );
+        let expected = if logged_as.contains("acctB") {
+            [0, 1]
+        } else {
+            [1, 0]
+        };
+        assert_eq!(starts(&sandbox), expected, "{name}");
+        assert_eq!(sessions.get(forgotten), None, "{name}: cleaned up");
+    }
+}
+
 /// The session moves with its setup alone, and the host's next prompt may never come.
 #[cfg(target_os = "linux")]
 #[test]
