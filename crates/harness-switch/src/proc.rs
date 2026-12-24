@@ -286,6 +286,8 @@ mod imp {
         /// The CLI has ended, so there is nothing left to kill.
         pub fn release(mut self) {
             let _ = self.line.write_all(b"ended\n");
+            // A CLI that ended before it told its pid leaves the watcher waiting for one more line.
+            drop(self.line);
             let _ = self.watcher.wait();
         }
     }
@@ -523,5 +525,23 @@ mod imp {
     pub fn wait_in_foreground(child: &mut Child) -> i32 {
         let _ = ctrlc::set_handler(|| {});
         child.wait().map_or(1, exit_code)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// As when a signal ends the CLI's process before it could tell the watcher its pid.
+    #[test]
+    fn a_stand_in_that_never_learned_a_pid_lets_go() {
+        let stand_in = StandIn::start().expect("watcher");
+        let (done, released) = mpsc::channel();
+        std::thread::spawn(move || {
+            stand_in.release();
+            let _ = done.send(());
+        });
+        let released = released.recv_timeout(Duration::from_secs(5));
+        released.expect("the watcher still waits");
     }
 }
