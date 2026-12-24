@@ -55,6 +55,8 @@ struct ReplayLog {
     owed: HashSet<String>,
     /// The models that the current CLI's prompts run on.
     models: SessionModels,
+    /// Whether `owed` and `models` have the line on its way to the current CLI.
+    has_next: bool,
 }
 
 impl ReplayLog {
@@ -81,14 +83,16 @@ impl ReplayLog {
         true
     }
 
-    /// The current CLI gets `line`, and with a request it owes an answer. A write without room says so again.
+    /// The current CLI gets `line`, and with a request it owes an answer. A write that is not done yet says so again, and
+    /// on Windows the CLI can have answered by then.
     fn owes(&mut self, switching: &Switching, line: &HostLine) {
+        if std::mem::replace(&mut self.has_next, true) {
+            return;
+        }
         let Some(id) = line.replay.request_id() else {
             return;
         };
-        if !self.owed.insert(id.to_owned()) {
-            return;
-        }
+        self.owed.insert(id.to_owned());
         if let Replay::Prompt { session, .. } = &line.replay {
             if let Some(session) = session {
                 self.models.prompt(id, session);
@@ -479,6 +483,7 @@ impl Link {
         }
         self.next = None;
         self.sent = 0;
+        self.replay.has_next = false;
         Ok(())
     }
 
@@ -632,6 +637,7 @@ impl Link {
         self.at_once.clear();
         self.replaying.clear();
         self.sent = 0;
+        self.replay.has_next = false;
         next.filter(|_| landed.is_none())
     }
 }
@@ -1720,7 +1726,7 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_is_written_twice_counts_once_for_the_model_of_a_prompt() {
+    fn a_line_whose_write_is_reported_after_its_answer_counts_once() {
         let switching = crate::antigravity::ADAPTER.switching.as_ref();
         let switching = switching.expect("agy acp can switch");
         let mut log = ReplayLog::default();
@@ -1734,9 +1740,12 @@ mod tests {
             let replay = (switching.replay)(line.as_bytes());
             let line = HostLine::again(line.into_bytes(), replay);
             log.owes(switching, &line);
-            log.owes(switching, &line);
+            assert!(log.owed.remove(id));
             let model = log.models.answer(id, true);
             assert_eq!(model.as_deref(), (id == "2").then_some("m"));
+            log.owes(switching, &line);
+            assert!(log.owed.is_empty(), "{id}");
+            log.has_next = false;
         }
     }
 

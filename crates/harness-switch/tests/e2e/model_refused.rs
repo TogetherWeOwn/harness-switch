@@ -708,7 +708,8 @@ fn prompt(session: &'static str) -> Request {
 
 /// Which models an account still counts as refused after these requests to its `agy acp`. It refused two before, and has two
 /// sessions open. Each request has the number of its place from 1 on as its id, and what the CLI answers once it has it.
-fn still_refused(requests: &[(Request, &str)]) -> Vec<String> {
+/// Windows reports each write from a thread of its own, which can be `late`: after the CLI's answer.
+fn still_refused(late: bool, requests: &[(Request, &str)]) -> Vec<String> {
     let sandbox = Sandbox::for_cli("refused-acp", "antigravity");
     sandbox.write_config(&["acctA"]);
     let account = AccountId::new("acctA");
@@ -721,8 +722,10 @@ fn still_refused(requests: &[(Request, &str)]) -> Vec<String> {
     sandbox.set_behavior("acctA", "scripted");
     sandbox.set_script("acctA", &[script.join("\n")]);
 
+    let held = sandbox.root.join("held");
     let mut command = sandbox.wrapper(&[]);
     command.args(["agy", "acp"]);
+    command.env("HARNESS_SWITCH_TEST_HELD_REPORT", &held);
     let mut host = Host::start(command);
     let opened = [load(CONVERSATION), load(OTHER)];
     let requests = opened
@@ -730,12 +733,18 @@ fn still_refused(requests: &[(Request, &str)]) -> Vec<String> {
         .chain(requests.iter().map(|(request, _)| request));
     for (at, ((method, session, rest), answers)) in requests.zip(&script).enumerate() {
         let id = at + 1;
+        if late {
+            std::fs::write(&held, "").expect("hold the next report back");
+        }
         host.send(&format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"sessionId":"{session}",{rest}}}}}"#
         ));
         for answer in answers.split(", ").filter(|answer| !answer.is_empty()) {
             let (id, _) = answer.split_once(' ').expect("an id and an answer");
             host.read_until(answer, |line| line.contains(&format!(r#""id":{id},"#)));
+        }
+        if late {
+            std::fs::remove_file(&held).expect("let the report go on");
         }
     }
     let (lines, status) = host.finish();
@@ -789,7 +798,13 @@ fn a_prompt_that_agy_acp_answers_ends_the_refusal_of_its_model_alone() {
             ],
         ),
     ] {
-        assert_eq!(still_refused(&requests), [HELIUM], "{case}");
+        for late in [false, true] {
+            assert_eq!(
+                still_refused(late, &requests),
+                [HELIUM],
+                "{case}, late: {late}"
+            );
+        }
     }
 }
 
@@ -852,7 +867,7 @@ fn nothing_else_in_agy_acp_ends_a_refusal() {
             ],
         ),
     ] {
-        assert_eq!(still_refused(&requests), [NEON, HELIUM], "{case}");
+        assert_eq!(still_refused(false, &requests), [NEON, HELIUM], "{case}");
     }
 }
 
