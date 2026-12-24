@@ -2518,6 +2518,99 @@ fn a_slow_weekly_check_neither_holds_chat_starts_nor_overwrites_a_new_limit() {
     );
 }
 
+/// The fake CLIs that `wrapper` started, with those that they started.
+#[cfg(unix)]
+fn fake_clis(wrapper: u32) -> Vec<nix::unistd::Pid> {
+    let all = crate::sandbox::processes();
+    let mut family = vec![wrapper];
+    let mut clis = Vec::new();
+    while let Some(parent) = family.pop() {
+        for child in all.iter().filter(|process| process.parent == parent) {
+            family.push(child.pid.as_raw().unsigned_abs());
+            if child.program == "hs-fake-cli" && !child.state.starts_with('Z') {
+                clis.push(child.pid);
+            }
+        }
+    }
+    clis
+}
+
+/// Each case leaves a fake CLI waiting for something that a failed test no longer gives it.
+#[cfg(unix)]
+#[test]
+fn a_test_that_panics_leaves_no_waiting_cli_and_no_folder_behind() {
+    type Start = fn(&Sandbox) -> Running;
+    fn stream(sandbox: &Sandbox, behavior: &str) -> Running {
+        sandbox.set_behavior("acctA", behavior);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(sandbox.stream_args());
+        command.stdin(std::process::Stdio::piped());
+        command.stdout(std::process::Stdio::null());
+        let mut wrapper = Running(command.spawn().expect("run"));
+        // `partway` waits for the start of the line after its turn.
+        let input = [&line_of(INITIALIZE), &user_message("hi"), "more\n"].join("\n");
+        let stdin = wrapper.stdin.as_mut().expect("stdin");
+        std::io::Write::write_all(stdin, input.as_bytes()).expect("send");
+        wrapper
+    }
+    let cases: [(&str, usize, Start); 7] = [
+        ("a weekly check", 1, |sandbox| {
+            let now = harness_switch::clock::now();
+            weekly_block(sandbox, now + 86400, 1.0);
+            waiting_check(sandbox, now)
+        }),
+        ("--version", 1, |sandbox| {
+            let mut command = print_command(sandbox);
+            command.env("FAKE_VERSION_GATE", sandbox.root.join("version"));
+            Running(command.spawn().expect("run"))
+        }),
+        ("a login", 1, |sandbox| {
+            let mut command = sandbox.wrapper(&[]);
+            command.args(["account", "add", "claude", "acctB"]);
+            command.env("FAKE_LOGIN_OPEN", "1");
+            Running(command.spawn().expect("run"))
+        }),
+        ("held", 1, |sandbox| stream(sandbox, "held")),
+        ("stopping", 1, |sandbox| stream(sandbox, "stopping")),
+        ("partway", 2, |sandbox| stream(sandbox, "partway")),
+        ("outlived", 2, |sandbox| stream(sandbox, "outlived")),
+    ];
+    for (case, count, start) in cases {
+        let (mut root, mut clis) = (PathBuf::new(), Vec::new());
+        let test = std::panic::AssertUnwindSafe(|| {
+            let sandbox = Sandbox::new("panic-waiting");
+            root.clone_from(&sandbox.root);
+            sandbox.write_config(&["acctA"]);
+            let wrapper = start(&sandbox);
+            let started = std::time::Instant::now();
+            // The CLI answers `--version` before it starts, so only one that stays is waiting.
+            let mut before = Vec::new();
+            while clis.len() != count || clis != before {
+                assert!(
+                    started.elapsed() < crate::sandbox::TIMEOUT,
+                    "{case}: {clis:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                before = std::mem::replace(&mut clis, fake_clis(wrapper.id()));
+            }
+            std::panic::resume_unwind(Box::new("the test failed"));
+        });
+        let panic = std::panic::catch_unwind(test).expect_err("a panic");
+        assert_eq!(panic.downcast_ref(), Some(&"the test failed"), "{case}");
+        assert!(!root.exists(), "{case}: {} is left", root.display());
+        let alive = || {
+            let mut all = crate::sandbox::processes();
+            all.retain(|process| clis.contains(&process.pid) && !process.state.starts_with('Z'));
+            all.len()
+        };
+        let ended = (0..60).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            alive() == 0
+        });
+        assert!(ended, "{case}: {} of {clis:?} still wait", alive());
+    }
+}
+
 #[test]
 fn a_weekly_check_that_never_answers_leaves_the_block_in_place() {
     let sandbox = Sandbox::new("week-timeout");

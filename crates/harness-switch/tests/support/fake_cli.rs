@@ -55,6 +55,8 @@
 //! exists, `auth status` and `account/read` hold back the answer they have. They keep a lock on `<name>.working`, write
 //! `<name>.held` first and `<name>.answered` once they go on.
 //! `FAKE_IGNORE_APP_DATA_DIR` makes it behave like an agy that ignores the flag.
+//! Whatever it waits for, it ends once `$FAKE_DIR` is gone: a test that failed gives it nothing more. Until then it holds a
+//! shared lock on the file `alive` next to `$FAKE_DIR`.
 
 use std::env;
 use std::ffi::OsString;
@@ -95,6 +97,24 @@ const AGY_LIMIT: &str = "You have exhausted your quota on this model.";
 const AGY_FLAG: &str = "--app_data_dir=";
 const AGY_CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
 const AGY_LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
+
+/// Holds the lock that the sandbox waits for, and ends this process once `dir` is gone.
+fn end_with(dir: &Path) {
+    let dir = dir.to_owned();
+    let alive = fs::File::open(dir.with_file_name("alive"));
+    let held = alive.and_then(|file| file.lock_shared().map(|()| file));
+    let gone = move || matches!(dir.try_exists(), Ok(false));
+    if gone() {
+        std::process::exit(1);
+    }
+    std::thread::spawn(move || {
+        let _held = held;
+        while !gone() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::process::exit(1);
+    });
+}
 
 /// Writes the line, or several, at once. So what stands behind a quota error is there when the wrapper reads the error.
 fn emit(line: &str) {
@@ -490,6 +510,7 @@ fn check_week(home: &Path, args: &[String], settings: &str) -> i32 {
         .and_then(Path::parent)
         .expect("scratch")
         .join("fake");
+    end_with(&dir);
     let name = home.file_name().expect("account").to_string_lossy();
     let config = claude_config().expect("private config");
     let cwd = env::current_dir().expect("private working directory");
@@ -1408,6 +1429,9 @@ fn main() {
         args.drain(..2.min(args.len()));
     }
     let dir = PathBuf::from(env::var_os("FAKE_DIR").unwrap_or_default());
+    if !dir.as_os_str().is_empty() {
+        end_with(&dir);
+    }
     if let Ok(name) = env::var("FAKE_LEFT_BY") {
         return left_behind(&dir.join(format!("{name}.left")), &dir.join("drain"));
     }
