@@ -297,6 +297,8 @@ If no account is left, your tool gets the CLI's own limit message, with the time
 
 Antigravity never gets the same prompt twice. Every account shares `conversations/` and `brain/`, so a conversation can go on on another account, but nothing in `agy`'s quota message proves that the prompt did nothing before it. In `agy acp` your tool gets the quota message for that prompt, stderr says to check the outcome, and the session moves to the best account not yet tried, where your next prompt runs. In print mode with json or stream-json output (`agy -p <prompt> --output-format stream-json`) the run ends with the quota message, also when it counts no output tokens, and stderr says the same. What you pipe into it reaches `agy` unchanged. harness-switch marks the account blocked, so the next start, such as one with `--conversation <id>`, uses another one. With `--input-format stream-json` it only marks the account blocked. With text output it does not see the limit, so a later start learns of it from `agy usage --json`.
 
+`agy acp` ends a prompt that failed like one it answered, and the error is only text in the reply. harness-switch reads that text. The quota message counts as the limit. A prompt that brought nothing but an error, such as a missing sign-in or model, does not move the conversation: the next start goes by the account it had before, until an account answers a prompt.
+
 ### Check every unanswered message after a switch
 
 When Claude Code changes accounts, any message you sent that has no reply yet may not have run. There are two cases. In both, harness-switch does not send the message to the next account, because the old one may have acted on it.

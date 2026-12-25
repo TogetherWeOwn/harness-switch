@@ -159,6 +159,18 @@ pub enum Cancels {
     Turn,
 }
 
+/// What a line shows of a session's turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// Work of the model.
+    Work,
+    /// The CLI's own words that the turn failed.
+    Failure {
+        /// Because the account hit its usage limit.
+        limit: bool,
+    },
+}
+
 /// Which session a request opens once the CLI accepts it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Opens {
@@ -216,6 +228,8 @@ pub struct Switching {
     /// The message that carries on a turn whose limit names no request. `None` when nothing does, so it ends there.
     pub continue_line: Option<fn(&str) -> Vec<u8>>,
     pub replay: fn(&[u8]) -> Replay,
+    /// What a stdout line shows of a turn, with its session, for a CLI that ends a failed prompt as it ends an answered one.
+    pub shown: fn(&[u8]) -> Option<(String, Shown)>,
     /// Makes an id from a number, of the same kind as the id it replaces.
     pub new_id: fn(&str, u32) -> String,
     /// A request, its answer or its cancellation with this request id. `None` when it has that id or cannot have it.

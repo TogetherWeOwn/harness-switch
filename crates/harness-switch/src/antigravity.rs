@@ -25,7 +25,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::adapter::{
-    Adapter, Cancels, Check, HomeVia, IsPrompt, ModelList, Opens, Replay, SignIn, Signal,
+    Adapter, Cancels, Check, HomeVia, IsPrompt, ModelList, Opens, Replay, Shown, SignIn, Signal,
     Switching, model_arg,
 };
 use crate::proc::Output;
@@ -68,6 +68,7 @@ pub static ADAPTER: Adapter = Adapter {
         driven: is_acp,
         continue_line: None,
         replay,
+        shown,
         new_id,
         with_id,
         with_about,
@@ -449,6 +450,33 @@ fn classify_acp(line: &[u8]) -> Signal {
         ends_turn: result.is_some_and(|result| string_field(result, "stopReason").is_some()),
         left_out: Vec::new(),
     }
+}
+
+/// `agy acp` answers a prompt that failed with `end_turn` too, and shows the error in a chunk like the model's own. Its format
+/// for that chunk is `"\n⚠ %s\n"` (seen in 1.6.4). A reply of the model that starts with the sign has another shape, unless it
+/// is one chunk with both line breaks.
+fn shown(line: &[u8]) -> Option<(String, Shown)> {
+    if !contains(line, br#""session/update""#) {
+        return None;
+    }
+    let line = Line::new(line)?;
+    let params = field(line.root, "params");
+    let update = field(params?, "update")?;
+    let shown = match string_field(update, "sessionUpdate")?.as_str() {
+        "agent_message_chunk" => {
+            let text = field(update, "content").and_then(|content| string_field(content, "text"));
+            let error = text.as_deref().and_then(|text| text.strip_prefix("\n⚠ "));
+            match error.and_then(|error| error.strip_suffix('\n')) {
+                Some(error) => Shown::Failure {
+                    limit: error.contains(LIMIT_MESSAGE),
+                },
+                None => Shown::Work,
+            }
+        }
+        "agent_thought_chunk" | "tool_call" | "tool_call_update" | "plan" => Shown::Work,
+        _ => return None,
+    };
+    Some((session_in(params.as_ref())?, shown))
 }
 
 fn classify(line: &[u8]) -> Signal {
@@ -1262,6 +1290,55 @@ mod tests {
         );
         let prose = br#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"content":{"text":"You have exhausted your quota on this model."}}}}"#;
         assert_eq!(classify(prose), Signal::Pass);
+    }
+
+    #[test]
+    fn a_turn_shows_the_work_of_the_model_or_the_error_that_ended_it() {
+        let shows = |kind: &str, text: &str| {
+            let update = format!(
+                r#"{{"sessionUpdate":"{kind}","content":{{"type":"text","text":"{text}"}}}}"#
+            );
+            let params = format!(r#"{{"sessionId":"{CONVERSATION}","update":{update}}}"#);
+            let line =
+                format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{params}}}"#);
+            shown(line.as_bytes()).map(|(session, shown)| {
+                assert_eq!(session, CONVERSATION);
+                shown
+            })
+        };
+        let message = |text: &str| shows("agent_message_chunk", text);
+        let failure = |limit| Some(Shown::Failure { limit });
+        let quota = format!(r"\n⚠ {LIMIT_MESSAGE}\n");
+        assert_eq!(message(&quota), failure(true));
+        // Print mode puts this in front.
+        let with_code = format!(r"\n⚠ RESOURCE_EXHAUSTED (code 429): {LIMIT_MESSAGE}\n");
+        assert_eq!(message(&with_code), failure(true));
+        assert_eq!(message(r"\n⚠ The model was not found.\n"), failure(false));
+        for text in [
+            LIMIT_MESSAGE,
+            &format!("⚠ {LIMIT_MESSAGE}"),
+            &format!(r"⚠ {LIMIT_MESSAGE}\n"),
+            &format!(r"\n⚠ {LIMIT_MESSAGE}"),
+            &format!(r"So:\n⚠ {LIMIT_MESSAGE}\n"),
+            r"\n⚠\n",
+            r"\ud800",
+            "",
+        ] {
+            assert_eq!(message(text), Some(Shown::Work), "{text}");
+        }
+        for kind in [
+            "agent_thought_chunk",
+            "tool_call",
+            "tool_call_update",
+            "plan",
+        ] {
+            assert_eq!(shows(kind, &quota), Some(Shown::Work), "{kind}");
+        }
+        for kind in ["user_message_chunk", "usage_update", "session_info_update"] {
+            assert_eq!(shows(kind, "x"), None, "{kind}");
+        }
+        assert_eq!(shown(br#"{"jsonrpc":"2.0","result":{},"id":3}"#), None);
+        assert_eq!(shown(br#"{"method":"session/update"}"#), None);
     }
 
     #[test]
