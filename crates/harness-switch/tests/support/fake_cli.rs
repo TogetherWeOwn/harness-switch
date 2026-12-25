@@ -42,7 +42,8 @@
 //! `exec --json` has named its session and does not end. Both honor `working`. `app-server` opens a thread per
 //! `thread/start` and `thread/resume` ([`CodexThread`]). In a thread opened so, also while `limited`, a turn whose text is
 //! `wait` stays open until a `turn/steer` and one whose text is `ask` until the host answers its question, `background`
-//! leaves a command that runs until `$FAKE_DIR/command-done` exists, and every other request is served meanwhile.
+//! leaves a command that runs until `$FAKE_DIR/command-done` exists, `spawn` leaves a finished multi-agent v2 subagent, named
+//! in `<thread>.parent`, whose goal no request can change, and every other request is served meanwhile.
 //! `turn/start` in a thread it has not opened fails. While `$FAKE_DIR/<name>.slow` exists, it writes `<name>.starting` and
 //! holds back its answer to `initialize`. `broken` ends it there, and `lossy` never changes a setting. Each account keeps
 //! the goals of its threads in `<name>.goals`, and while `$FAKE_DIR/<name>.goalless` exists, goals are turned off there. While
@@ -337,8 +338,10 @@ impl CodexThread {
         } else {
             "idle"
         };
+        let parent = fs::read_to_string(dir.join(format!("{}.parent", self.id))).ok();
         serde_json::json!({
-            "id": self.id, "name": self.name, "ephemeral": false, "path": self.file(dir), "status": {"type": status}})
+            "id": self.id, "name": self.name, "ephemeral": false, "path": self.file(dir), "status": {"type": status},
+            "parentThreadId": parent})
     }
 
     /// What Codex answers to `method`, when it is about the thread's own state.
@@ -391,6 +394,11 @@ fn codex_goal(name: &str, dir: &Path, request: &serde_json::Value) -> Option<ser
     let mut goals: serde_json::Value = serde_json::from_str(&saved).unwrap_or_default();
     let params = &request["params"];
     let thread = params["threadId"].as_str()?;
+    if method != "get" && dir.join(format!("{thread}.parent")).exists() {
+        let error = serde_json::json!({
+            "code": -32600, "message": "direct app-server input is not allowed for multi-agent v2 sub-agents"});
+        return Some(serde_json::json!({"id": request["id"], "error": error}));
+    }
     let result = match method {
         "get" => serde_json::json!({"goal": goals[thread]}),
         "set" => {
@@ -669,13 +677,17 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     text => {
                         let background = text == Some("background");
                         open.command |= background;
-                        codex_turn(
-                            name,
-                            dir,
-                            thread,
-                            &turn,
-                            behavior == "limited" && !background,
-                        );
+                        let spawns = text == Some("spawn");
+                        if spawns {
+                            let id = format!("01a2a402-0000-7000-8000-00000000010{}", opened.len());
+                            let child = CodexThread::open(id, &serde_json::Value::Null);
+                            append(&child.file(dir), "turn");
+                            fs::write(dir.join(format!("{}.parent", child.id)), thread)
+                                .expect("name the parent");
+                            opened.push(child);
+                        }
+                        let limited = behavior == "limited" && !background && !spawns;
+                        codex_turn(name, dir, thread, &turn, limited);
                     }
                 }
             }

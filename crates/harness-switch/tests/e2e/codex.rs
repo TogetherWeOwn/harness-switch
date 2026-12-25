@@ -935,6 +935,51 @@ fn chats_without_a_goal_move_to_an_account_where_goals_are_turned_off() {
     chats.assert_goes_on_on_the_other_account();
 }
 
+/// Codex takes no goal and no end of one for a multi-agent v2 subagent.
+#[test]
+fn chats_with_a_subagent_go_on_where_they_were_when_the_move_fails() {
+    for (behavior, goal_on) in [
+        ("lossy", None),
+        ("ok", Some("acctA")),
+        ("ok", Some("acctB")),
+    ] {
+        let sandbox = sandbox("app-server-subagent");
+        sandbox.set_behavior("acctB", behavior);
+        let mut chats = TwoChats::start(&sandbox);
+        chats.prompt(30, "spawn");
+        let loaded = request(31, "thread/loaded/list", serde_json::json!({}));
+        chats.host.send(&loaded);
+        let loaded = answer_of(&mut chats.host, 31)["result"]["data"].take();
+        let subagent = loaded[2].as_str().expect("the subagent").to_owned();
+        let its_goal = serde_json::json!({"objective": "ship it", "status": "paused"});
+        if let Some(account) = goal_on {
+            let goals = serde_json::json!({subagent.as_str(): its_goal});
+            let file = sandbox.fake_dir.join(format!("{account}.goals"));
+            fs::write(file, goals.to_string()).expect("give the subagent a goal");
+        }
+        chats.hit_the_limit("turn");
+        sandbox.set_behavior("acctA", "ok");
+        chats.finish_busy();
+        chats.wait_for_log("switch-skipped account=acctA reason=no-account-left");
+
+        chats.host.send(&turn(32, &chats.busy, "still there?"));
+        let started = answer_of(&mut chats.host, 32);
+        assert!(started["result"]["turn"].is_object(), "{started}");
+        let next = chats.prompt(33, "Continue where you left off.");
+        assert_eq!(text_of(&next), "ok from acctA", "{behavior} {goal_on:?}");
+        let kept = goal(&mut chats.host, 34, "get", &subagent);
+        let has = goal_on == Some("acctA");
+        assert_eq!(kept["goal"].is_object(), has, "{behavior} {goal_on:?}");
+        chats.assert_no_request_went_twice();
+        let log = sandbox.decision_log();
+        assert!(
+            log.contains("switch-skipped account=acctB reason=cannot-start"),
+            "{log}"
+        );
+        assert_eq!(chats.host.finish().1.code(), Some(0));
+    }
+}
+
 #[test]
 fn when_the_other_account_does_not_take_the_chats_they_go_on_where_they_were() {
     for (behavior, why) in [
