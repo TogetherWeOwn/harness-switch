@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Read;
 
 use harness_switch::sessions::Sessions;
+use harness_switch::usage::AccountId;
 
 use crate::sandbox::{Host, Running, Sandbox};
 
@@ -746,9 +747,11 @@ fn a_limited_app_server_chat_goes_on_on_another_account_once_no_other_chat_works
             "initialize",
             "initialized",
             "thread/resume",
+            "thread/goal/get",
             "thread/resume",
             "thread/settings/update",
             "thread/resume",
+            "thread/goal/get",
             "turn/start"
         ]
     );
@@ -762,7 +765,7 @@ fn a_limited_app_server_chat_goes_on_on_another_account_once_no_other_chat_works
         "the host's own MCP servers come along"
     );
     assert_eq!(
-        to_new[4]["params"],
+        to_new[5]["params"],
         serde_json::json!({"threadId": chats.busy, "sandboxPolicy": sandbox_policy()}),
         "a resume alone loses the sandbox"
     );
@@ -817,6 +820,39 @@ fn a_question_keeps_the_chats_on_their_account_until_the_host_answers_it() {
     assert_eq!((answers("acctA"), answers("acctB")), (1, 0));
 }
 
+fn wait_for_note(sandbox: &Sandbox, file: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while sandbox.fake_note(file).is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no {file}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn what_the_host_asks_while_the_old_app_server_ends_goes_to_the_new_one() {
+    let sandbox = sandbox("app-server-request-at-the-end");
+    let lingers = sandbox.fake_dir.join("acctA.lingers");
+    fs::write(&lingers, "").expect("hold the old process");
+    let mut chats = TwoChats::start(&sandbox);
+    chats.hit_the_limit("turn");
+    chats.assert_busy_turn_is_whole();
+    wait_for_note(&sandbox, "acctA.lingering");
+    chats
+        .host
+        .send(&request(10, "model/list", serde_json::json!({})));
+    chats.host.send(&turn(11, &chats.busy, "more"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(sandbox.fake_note("acctB.args").is_empty(), "too late");
+    fs::remove_file(&lingers).expect("let the old process end");
+    for id in [10, 11] {
+        answer_of(&mut chats.host, id);
+    }
+    chats.assert_goes_on_on_the_other_account();
+    let to_new = requests_to(&sandbox, "acctB");
+    let ids = to_new.iter().filter_map(|line| line["id"].as_u64());
+    assert_eq!(ids.collect::<Vec<_>>(), [10, 11, 20]);
+}
+
 #[test]
 fn what_the_host_asks_while_the_accounts_change_waits_for_the_new_one_in_order() {
     let sandbox = sandbox("app-server-request-in-between");
@@ -825,11 +861,7 @@ fn what_the_host_asks_while_the_accounts_change_waits_for_the_new_one_in_order()
     let mut chats = TwoChats::start(&sandbox);
     chats.hit_the_limit("turn");
     chats.assert_busy_turn_is_whole();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while sandbox.fake_note("acctB.starting").is_empty() {
-        assert!(std::time::Instant::now() < deadline, "acctB never starts");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_for_note(&sandbox, "acctB.starting");
     chats
         .host
         .send(&request(10, "model/list", serde_json::json!({})));
@@ -849,6 +881,103 @@ fn what_the_host_asks_while_the_accounts_change_waits_for_the_new_one_in_order()
         .filter_map(|line| line["id"].as_u64())
         .collect();
     assert_eq!(ids, [10, 11, 12, 20]);
+}
+
+/// What Codex answers to `get`, `set` or `clear` for the goal of `chat`.
+fn goal(host: &mut Host, id: u32, what: &str, chat: &str) -> serde_json::Value {
+    let mut params = serde_json::json!({"threadId": chat});
+    if what == "set" {
+        params["objective"] = "ship it".into();
+        params["status"] = "paused".into();
+    }
+    host.send(&request(id, &format!("thread/goal/{what}"), params));
+    answer_of(host, id)["result"].take()
+}
+
+/// Each account keeps its own copy of a goal, so the first one still has what was deleted on the second.
+#[test]
+fn chats_come_back_to_an_account_with_the_goals_they_have_by_then() {
+    let sandbox = sandbox("app-server-goals");
+    sandbox.set_behavior("acctB", "limited");
+    let mut chats = TwoChats::start(&sandbox);
+    let (deleted, kept) = (chats.limited.clone(), chats.busy.clone());
+    goal(&mut chats.host, 30, "set", &deleted);
+    goal(&mut chats.host, 31, "set", &kept);
+    chats.hit_the_limit("turn");
+    chats.finish_busy();
+    chats.limited_turn();
+    for (id, chat) in [(32, &deleted), (33, &kept)] {
+        let on_b = goal(&mut chats.host, id, "get", chat);
+        assert_eq!(on_b["goal"]["objective"], "ship it");
+    }
+    goal(&mut chats.host, 34, "clear", &deleted);
+
+    sandbox.set_behavior("acctA", "ok");
+    let limit = sandbox.store().file(&AccountId::new("acctA"));
+    fs::remove_file(limit).expect("end the limit of acctA");
+    chats.prompt(35, "hi");
+    let log = sandbox.decision_log();
+    assert!(log.contains("switch from=acctB to=acctA chats=2"), "{log}");
+    let back = goal(&mut chats.host, 36, "get", &deleted);
+    assert_eq!(back, serde_json::json!({"goal": null}));
+    let back = goal(&mut chats.host, 37, "get", &kept);
+    assert_eq!(back["goal"]["objective"], "ship it");
+    chats.assert_no_request_went_twice();
+}
+
+#[test]
+fn chats_without_a_goal_move_to_an_account_where_goals_are_turned_off() {
+    let sandbox = sandbox("app-server-goals-off");
+    fs::write(sandbox.fake_dir.join("acctB.goalless"), "").expect("turn goals off");
+    let mut chats = TwoChats::start(&sandbox);
+    chats.hit_the_limit("turn");
+    chats.assert_busy_turn_is_whole();
+    chats.assert_goes_on_on_the_other_account();
+}
+
+/// Codex takes no goal and no end of one for a multi-agent v2 subagent.
+#[test]
+fn chats_with_a_subagent_go_on_where_they_were_when_the_move_fails() {
+    for (behavior, goal_on) in [
+        ("lossy", None),
+        ("ok", Some("acctA")),
+        ("ok", Some("acctB")),
+    ] {
+        let sandbox = sandbox("app-server-subagent");
+        sandbox.set_behavior("acctB", behavior);
+        let mut chats = TwoChats::start(&sandbox);
+        chats.prompt(30, "spawn");
+        let loaded = request(31, "thread/loaded/list", serde_json::json!({}));
+        chats.host.send(&loaded);
+        let loaded = answer_of(&mut chats.host, 31)["result"]["data"].take();
+        let subagent = loaded[2].as_str().expect("the subagent").to_owned();
+        let its_goal = serde_json::json!({"objective": "ship it", "status": "paused"});
+        if let Some(account) = goal_on {
+            let goals = serde_json::json!({subagent.as_str(): its_goal});
+            let file = sandbox.fake_dir.join(format!("{account}.goals"));
+            fs::write(file, goals.to_string()).expect("give the subagent a goal");
+        }
+        chats.hit_the_limit("turn");
+        sandbox.set_behavior("acctA", "ok");
+        chats.finish_busy();
+        chats.wait_for_log("switch-skipped account=acctA reason=no-account-left");
+
+        chats.host.send(&turn(32, &chats.busy, "still there?"));
+        let started = answer_of(&mut chats.host, 32);
+        assert!(started["result"]["turn"].is_object(), "{started}");
+        let next = chats.prompt(33, "Continue where you left off.");
+        assert_eq!(text_of(&next), "ok from acctA", "{behavior} {goal_on:?}");
+        let kept = goal(&mut chats.host, 34, "get", &subagent);
+        let has = goal_on == Some("acctA");
+        assert_eq!(kept["goal"].is_object(), has, "{behavior} {goal_on:?}");
+        chats.assert_no_request_went_twice();
+        let log = sandbox.decision_log();
+        assert!(
+            log.contains("switch-skipped account=acctB reason=cannot-start"),
+            "{log}"
+        );
+        assert_eq!(chats.host.finish().1.code(), Some(0));
+    }
 }
 
 #[test]

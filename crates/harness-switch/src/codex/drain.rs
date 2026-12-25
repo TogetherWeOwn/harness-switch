@@ -28,9 +28,10 @@ use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::launch::{self, Picked};
 use crate::proc::{self, OwnedChild, SignalForwarder, StandIn, StdioConfig};
+use crate::rewrite::View;
 use crate::sessions::{Picking, Sessions, Start};
 use crate::store::Store;
-use crate::usage::{AccountId, Quota, Usage};
+use crate::usage::{AccountId, Quota, Usage, Window};
 use crate::{accounts, observe, rank, refresh};
 
 /// How long the host may see nothing of a limit. The other turns on that account end at their next model request, so most
@@ -124,10 +125,28 @@ fn next_line(input: &mut impl BufRead) -> Option<Vec<u8>> {
 struct Held {
     chat: String,
     since: Instant,
+    /// The same moment, for the times in the lines.
+    written: i64,
     lines: Vec<Vec<u8>>,
     /// The account of the limit and its usage then. A turn that began earlier can still report less than a full window.
     account: AccountId,
     usage: Usage,
+}
+
+impl Held {
+    /// What its lines show, by the `view` of now. Codex names no date for a time on the day it writes, and T3 Code takes that
+    /// day from the end of the turn. So a line that waited past midnight still counts from the day Codex wrote it.
+    fn view(&self, mut view: View, can_go_on: bool) -> View {
+        let full = |window: &Window| window.used >= 1.0;
+        if self.usage.windows.values().any(full) {
+            view.own = self.usage.clone();
+        }
+        if can_go_on {
+            view.pool.all_out_until = Some(view.now + SOON);
+        }
+        view.now = self.written;
+        view
+    }
 }
 
 /// Takes the chats out of `held` that the host has waited for long enough at `now`.
@@ -396,6 +415,7 @@ impl<'a> Drain<'a> {
                 self.held.push(Held {
                     chat,
                     since: Instant::now(),
+                    written: clock::now(),
                     lines: vec![line],
                     account: self.account.id.clone(),
                     usage: self.store.load(&self.account.id),
@@ -447,16 +467,9 @@ impl<'a> Drain<'a> {
     fn show_limit(&mut self, held: Vec<Held>, can_go_on: bool) {
         for held in held {
             let view = || {
-                let mut view = self
-                    .store
-                    .view(self.setup, &held.account, self.model.as_deref());
-                if held.usage.windows.values().any(|window| window.used >= 1.0) {
-                    view.own = held.usage.clone();
-                }
-                if can_go_on {
-                    view.pool.all_out_until = Some(view.now + SOON);
-                }
-                view
+                let model = self.model.as_deref();
+                let now = self.store.view(self.setup, &held.account, model);
+                held.view(now, can_go_on)
             };
             let rewrite = |line| (self.adapter.rewrite)(line, &view);
             let shown: Vec<_> = held.lines.iter().map(|line| rewrite(line)).collect();
@@ -593,9 +606,10 @@ impl<'a> Drain<'a> {
         }
     }
 
+    /// The chat's goal, null without one, or `None` on an account where goals are turned off.
     fn goal(&mut self, id: &str, until: Instant) -> Result<Option<Value>, Stay> {
         match self.ask("thread/goal/get", json!({"threadId": id}), until) {
-            Ok(mut answer) => Ok(Some(answer["goal"].take()).filter(Value::is_object)),
+            Ok(mut answer) => Ok(Some(answer["goal"].take())),
             Err(Stay::Always(why)) if why.ends_with("goals feature is disabled") => Ok(None),
             Err(stay) => Err(stay),
         }
@@ -760,8 +774,9 @@ impl<'a> Drain<'a> {
             if let Some(params) = chat.name(&now) {
                 self.ask("thread/name/set", params, until)?;
             }
-            if let Some(params) = chat.goal() {
-                self.ask("thread/goal/set", params, until)?;
+            let goal = self.goal(&chat.id, until)?.unwrap_or_default();
+            if let Some((method, params)) = chat.goal(&goal) {
+                self.ask(method, params, until)?;
             }
         }
         Ok(())
@@ -809,6 +824,7 @@ fn whole_list<'v>(method: &str, answer: &'v Value) -> Result<&'v Vec<Value>, Sta
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::Pool;
 
     #[test]
     fn a_host_waits_ten_minutes_for_the_end_of_a_limited_turn_and_no_longer() {
@@ -816,6 +832,7 @@ mod tests {
         let held = |chat: &str, after: u64| Held {
             chat: chat.into(),
             since: start + Duration::from_secs(after),
+            written: 0,
             lines: Vec::new(),
             account: AccountId::new("A"),
             usage: Usage::default(),
@@ -825,5 +842,54 @@ mod tests {
         let late = overdue(&mut all, start + Duration::from_secs(600));
         assert_eq!(late.len(), 1);
         assert_eq!((&*late[0].chat, &*all[0].chat), ("first", "second"));
+    }
+
+    #[test]
+    fn a_limit_that_waited_past_midnight_names_the_day_of_its_new_reset() {
+        let midnight = clock::unix_from_date(2026, 12, 10);
+        let shown = |reset: &str, resets_at: i64, now: i64| {
+            let line = json!({"method": "error", "params": {"error": {
+                "message": format!("You’ve hit your usage limit. Try again at {reset}."),
+                "codexErrorInfo": "usageLimitExceeded"}}});
+            let mut usage = Usage::default();
+            let full = Window::new(1.0, resets_at);
+            usage.windows.insert("primary".into(), full);
+            let held = Held {
+                chat: "a".into(),
+                since: Instant::now(),
+                written: midnight - 300,
+                lines: Vec::new(),
+                account: AccountId::new("A"),
+                usage,
+            };
+            let view = || {
+                let view = View {
+                    pool: Pool::default(),
+                    own: Usage::default(),
+                    alone: false,
+                    model: None,
+                    now,
+                };
+                held.view(view, true)
+            };
+            let line = (crate::codex::ADAPTER.rewrite)(line.to_string().as_bytes(), &view);
+            let line: Value = serde_json::from_slice(&line.expect("a new time")).expect("json");
+            let message = line["params"]["error"]["message"].as_str();
+            message.map(|text| text.rsplit_once(" at ").expect("a time").1.to_owned())
+        };
+        let days_later = midnight + 2 * 86_400 + 3 * 3600 + 4 * 60;
+        for (reset, resets_at) in [
+            ("Dec 12th, 2026 3:04 AM", days_later),
+            ("11:58 PM", midnight - 120),
+        ] {
+            let after = shown(reset, resets_at, midnight + 60);
+            assert_eq!(
+                after.as_deref(),
+                Some("Dec 10th, 2026 12:01 AM."),
+                "{reset}"
+            );
+            let before = shown(reset, resets_at, midnight - 180);
+            assert_eq!(before.as_deref(), Some("11:57 PM."), "{reset}");
+        }
     }
 }
