@@ -6,7 +6,8 @@ use std::process::Command;
 
 use crate::adapter::{Adapter, Switching};
 use crate::clock;
-use crate::config::{Account, CliSetup};
+use crate::config::{self, Account, CliSetup};
+use crate::paths::Paths;
 use crate::proc::StandIn;
 use crate::rank::{self, Candidate, Closed, NextReason};
 use crate::sessions::{Census, Picking, Sessions, Start};
@@ -53,15 +54,48 @@ pub fn candidates<'a>(
         .collect()
 }
 
-/// The best account that is not `out` for work that has to go on now.
-pub fn next_account<'a>(
+/// `setup` with the accounts and rules that the config has now. A session can run for days, and even the check before a start
+/// takes time, so the user can have changed them since. The binary stays the one that runs. No check has asked about an account
+/// that is new here, so one that has yet to show a sign-in is left out. Its login can still be open.
+fn current<'a>(
+    adapter: &Adapter,
     setup: &'a CliSetup,
+    store: &Store,
+) -> Result<&'a CliSetup, String> {
+    let paths = Paths::from_env().map_err(|error| error.to_string())?;
+    let config = config::load(&paths.config_file).map_err(|error| error.to_string())?;
+    let root = paths.accounts_root(adapter.name);
+    let mut now = config::resolve(adapter, config.get(adapter.name), &root)
+        .map_err(|error| error.to_string())?;
+    now.binary.clone_from(&setup.binary);
+    now.rules.needs_week_room = setup.rules.needs_week_room;
+    let known = |account: &Account| setup.accounts.iter().any(|it| it.id == account.id);
+    now.accounts
+        .retain(|account| known(account) || !store.load(&account.id).never_signed_in());
+    // The account that a move picks is used until the process ends, so its setup has to last as long. There is one for each
+    // change of the config at most.
+    Ok(if now == *setup {
+        setup
+    } else {
+        Box::leak(Box::new(now))
+    })
+}
+
+/// The best account that is not `out` for work that has to go on now. Brings `setup` up to date first. With a config that
+/// cannot be read there is none, as for a start.
+pub fn next_account<'a>(
+    adapter: &Adapter,
+    setup: &mut &'a CliSetup,
     store: &Store,
     picking: &Picking<'_>,
     model: Option<&str>,
     out: &[AccountId],
     now: i64,
 ) -> Option<&'a Account> {
+    *setup = current(adapter, setup, store)
+        .inspect_err(|error| eprintln!("harness-switch: {error}"))
+        .ok()?;
+    let setup = *setup;
     let usages = usages(setup, store, &picking.census, model);
     let cands = candidates(setup, &usages, &picking.census);
     let next = rank::pick(&cands, &setup.rules, model, now, out)?;
@@ -317,7 +351,13 @@ pub fn launch(
         return run_in_place(Command::new(&setup.binary).args(&args), setup);
     }
     refresh::stale(adapter, setup, store);
-    let mut setup = setup.clone();
+    let mut setup = match current(adapter, setup, store) {
+        Ok(setup) => setup.clone(),
+        Err(error) => {
+            eprintln!("harness-switch: {error}");
+            return 1;
+        }
+    };
     setup.rules.needs_week_room = adapter.needs_week_room(&args);
     let setup = &setup;
     let model = (adapter.model_arg)(&args);

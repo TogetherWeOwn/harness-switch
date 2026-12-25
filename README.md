@@ -208,6 +208,8 @@ ends_at = 2026-12-20              # a cancelled plan's last day (date or date-ti
 cordon = true                     # no new sessions; sessions already here stay
 ```
 
+A change to the config, or an account you add, counts from the next start and the next move. So a session that already runs can move to an account you added since, once that is signed in, and stays off one you removed, cordoned or whose `ends_at` has passed. While harness-switch cannot read the file, nothing starts or moves. A `codex app-server` that started with a single account moves only after a restart.
+
 <a id="what-counts-as-a-start"></a>
 
 **A start counts from its first prompt.** Apps also start a CLI only to read usage, models or commands, and close it again. Such a status check takes no place in storm control and primes nothing. Until a start has its first prompt, it counts for at most 15 seconds and only while it runs, so several chats that start at once still spread out before any of them has sent anything. A start that waits longer counts again from its first prompt. The first prompt is:

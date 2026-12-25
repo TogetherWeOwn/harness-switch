@@ -108,6 +108,57 @@ fn limit_on_the_first_account_moves_the_session_to_the_second() {
     assert_eq!(binding.account.as_str(), "acctB");
 }
 
+#[test]
+fn a_running_session_stays_off_an_account_that_the_config_has_closed_since() {
+    for (homes, options) in [
+        (&["acctA"][..], ""),
+        (
+            &["acctA", "acctB"],
+            "[claude.accounts.acctB]\ncordon = true",
+        ),
+        (
+            &["acctA", "acctB"],
+            "[claude.accounts.acctB]\nends_at = 2020-01-01",
+        ),
+        (&["acctA", "acctB"], "[claude.accounts"),
+    ] {
+        let sandbox = Sandbox::new("closed-since");
+        sandbox.write_config(&["acctA", "acctB"]);
+        let mut host = start(&sandbox);
+        host.read_until_type("result");
+
+        sandbox.write_config(homes);
+        let config = std::fs::read_to_string(&sandbox.config).expect("config");
+        sandbox.write_raw_config(&format!("{config}{options}\n"));
+        let limit = [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].map(line_of);
+        sandbox.set_script("acctA", &limit);
+        host.send(&user_message("more"));
+        host.read_until_type("result");
+        let text = result_text(&host.finish().0);
+        assert!(text.contains("hit your weekly limit"), "{options}: {text}");
+        assert_eq!(sandbox.fake_note("acctB.args"), "", "{options}");
+    }
+}
+
+#[test]
+fn a_running_session_moves_to_an_account_added_since_once_that_is_signed_in() {
+    let sandbox = Sandbox::new("added-since");
+    sandbox.write_config(&["acctA"]);
+    sandbox.set_behavior("acctA", "limited");
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+
+    sandbox.write_config(&["acctA", "acctB"]);
+    let config = std::fs::read_to_string(&sandbox.config).expect("config");
+    let login_open = sandbox.home_of("login-open");
+    let homes = format!("homes = ['{}', ", login_open.display());
+    sandbox.write_raw_config(&config.replace("homes = [", &homes));
+    host.send(&user_message("more"));
+    host.read_until_type("result");
+    assert_eq!(result_text(&host.finish().0), "ok from acctB");
+    assert_eq!(sandbox.fake_note("login-open.args"), "");
+}
+
 /// Both wordings, and the lines around them, as Claude Code 2.1.356 prints them.
 const PAST_DUE: &str = "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at <billing page>";
 const PLAN_ENDED: &str = "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at <billing page>";

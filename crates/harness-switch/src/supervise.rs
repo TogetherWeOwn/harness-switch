@@ -1708,10 +1708,17 @@ impl<'a> Supervisor<'a> {
 
     /// The best account this turn has not tried, with its start recorded under the pick lock, so switches and launches
     /// that pick at once see each other.
-    fn reserve(&self, now: i64, model: Option<&str>) -> Option<Picked<'a>> {
+    fn reserve(&mut self, now: i64, model: Option<&str>) -> Option<Picked<'a>> {
         let picking = self.sessions.pick(now, self.setup.sticky_seconds);
-        let account =
-            launch::next_account(self.setup, self.store, &picking, model, &self.tried, now)?;
+        let account = launch::next_account(
+            self.adapter,
+            &mut self.setup,
+            self.store,
+            &picking,
+            model,
+            &self.tried,
+            now,
+        )?;
         Some(Picked::new(&picking, self.store, account, false, now))
     }
 }

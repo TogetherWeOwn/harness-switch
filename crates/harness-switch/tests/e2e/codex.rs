@@ -1075,6 +1075,34 @@ fn with_every_account_out_an_app_server_chat_shows_the_soonest_reset_while_anoth
     chats.is_all_on_the_first_account();
 }
 
+#[test]
+fn waiting_chats_stay_off_an_account_that_the_config_has_closed_since() {
+    let sandbox = sandbox("app-server-closed-since");
+    let mut chats = TwoChats::start(&sandbox);
+    chats.hit_the_limit("turn");
+    sandbox.write_config(&["acctA"]);
+    chats.assert_busy_turn_is_whole();
+    let limits = limits_of(&chats.limited_turn());
+    assert!(
+        limits.len() == 2 && limits.iter().all(|it| it.ends_with(OWN_RESET)),
+        "{limits:?}"
+    );
+    chats.is_all_on_the_first_account();
+}
+
+#[test]
+fn chats_move_to_an_account_added_since_when_all_others_are_out() {
+    let sandbox = sandbox("app-server-added-since");
+    sandbox.seed("acctB", &[("primary", 1.0, FAR_RESET)], Some(FAR_RESET));
+    let mut chats = TwoChats::start(&sandbox);
+    sandbox.write_config(&["acctA", "acctB", "acctC"]);
+    chats.hit_the_limit("turn");
+    chats.assert_busy_turn_is_whole();
+    chats.limited_turn();
+    let next = chats.prompt(20, "Continue where you left off.");
+    assert_eq!(text_of(&next), "ok from acctC");
+}
+
 #[cfg(unix)]
 #[test]
 fn killing_a_wrapper_that_changed_accounts_kills_the_new_cli_too() {
