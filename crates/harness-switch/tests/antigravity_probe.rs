@@ -107,7 +107,9 @@ impl ProbeSandbox {
         let id = AccountId::new("acctA");
         let now = harness_switch::clock::now();
         store.sign_in(&id, now).expect("seed sign-in");
-        store.record_models(&id, Default::default(), now).expect("seed models");
+        store
+            .record_models(&id, Default::default(), now)
+            .expect("seed models");
         store
             .update(
                 &id,
@@ -348,7 +350,10 @@ fn slow_but_correct_after_saved_pass_succeeds_without_reprobing() {
     let (second, reprobed) = sandbox.run_print_with_armed_gate();
     assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr));
     assert_eq!(text(&second.stdout).trim(), "acct=ok");
-    assert!(!reprobed, "second start re-ran conversations list instead of reusing saved verdict");
+    assert!(
+        !reprobed,
+        "second start re-ran conversations list instead of reusing saved verdict"
+    );
     assert_eq!(sandbox.probe_count(), 1);
     assert_eq!(sandbox.start_count(), 2);
 }
@@ -387,7 +392,11 @@ fn several_starts_at_once_run_the_probe_only_once() {
         );
         assert_eq!(text(&output.stdout).trim(), "acct=ok");
     }
-    assert_eq!(sandbox.probe_count(), 1, "parallel starts ran the probe more than once");
+    assert_eq!(
+        sandbox.probe_count(),
+        1,
+        "parallel starts ran the probe more than once"
+    );
     assert_eq!(sandbox.start_count(), 4);
 }
 
@@ -402,7 +411,10 @@ fn wrong_folder_listed_refuses_to_start() {
         let output = sandbox.run_print();
         assert_ne!(output.status.code(), Some(0), "attempt {attempt}");
         let stderr = text(&output.stderr);
-        assert!(stderr.contains("ignores --app_data_dir"), "attempt {attempt}: {stderr}");
+        assert!(
+            stderr.contains("ignores --app_data_dir"),
+            "attempt {attempt}: {stderr}"
+        );
         assert_eq!(sandbox.start_count(), 0, "attempt {attempt}");
     }
     assert_eq!(sandbox.probe_count(), 2);
@@ -424,7 +436,10 @@ fn agy_replaced_after_saved_pass_is_rechecked() {
     let second = sandbox.run_print();
     assert_ne!(second.status.code(), Some(0));
     let second_err = text(&second.stderr);
-    assert!(second_err.contains("ignores --app_data_dir"), "{second_err}");
+    assert!(
+        second_err.contains("ignores --app_data_dir"),
+        "{second_err}"
+    );
     assert_eq!(sandbox.probe_count(), 2);
     assert_eq!(sandbox.start_count(), 1);
 
@@ -436,14 +451,20 @@ fn agy_replaced_after_saved_pass_is_rechecked() {
 
     let (fourth, reprobed) = sandbox.run_print_with_armed_gate();
     assert_eq!(fourth.status.code(), Some(0), "{}", text(&fourth.stderr));
-    assert!(!reprobed, "unchanged replacement v3 should reuse its saved verdict");
+    assert!(
+        !reprobed,
+        "unchanged replacement v3 should reuse its saved verdict"
+    );
     assert_eq!(sandbox.probe_count(), 3);
 
     overwrite_script_in_place(&agy, &fake_agy_script(false, "v4"));
     let fifth = sandbox.run_print();
     assert_ne!(fifth.status.code(), Some(0));
     let fifth_err = text(&fifth.stderr);
-    assert!(fifth_err.contains("ignores --app_data_dir"), "{fifth_err}");
+    assert!(
+        fifth_err.contains("ignores --app_data_dir"),
+        "{fifth_err}"
+    );
     assert_eq!(sandbox.probe_count(), 4);
     assert_eq!(sandbox.start_count(), 3);
 }
@@ -470,7 +491,10 @@ fn shim_target_replaced_after_saved_pass_is_rechecked() {
     let third = sandbox.run_print();
     assert_ne!(third.status.code(), Some(0));
     let third_err = text(&third.stderr);
-    assert!(third_err.contains("ignores --app_data_dir"), "{third_err}");
+    assert!(
+        third_err.contains("ignores --app_data_dir"),
+        "{third_err}"
+    );
     assert_eq!(sandbox.probe_count(), 2);
     assert_eq!(sandbox.start_count(), 2);
 }
@@ -485,7 +509,10 @@ fn unanswered_probe_refuses_to_start_and_says_what_to_do_next() {
     let output = sandbox.run_print();
     assert_ne!(output.status.code(), Some(0));
     let stderr = text(&output.stderr);
-    assert!(stderr.contains("conversations list did not answer"), "{stderr}");
+    assert!(
+        stderr.contains("conversations list did not answer"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("ignores --app_data_dir"), "{stderr}");
     assert!(
         stderr.contains("run `") && stderr.contains("conversations list`"),
