@@ -67,6 +67,7 @@ pub static ADAPTER: Adapter = Adapter {
         driven: |_| true,
         continue_line: Some(continue_line),
         replay,
+        shown: |_| None,
         new_id: |_, number| format!("harness-switch-{number}"),
         with_id,
         // Its questions name no request of the host.

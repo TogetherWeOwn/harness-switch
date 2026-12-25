@@ -1309,10 +1309,12 @@ fn agy_acp_at_once(name: &str) {
 /// either.
 /// `scripted` does only what its script says. Line n of the script is for when it has read n lines, and names the lines
 /// to answer and how, such as `4 ok, 3 refused`. `4 acts` does what line 4 asks, which it notes in `<account>.acts`, and
-/// shows that in an update. `4 acts unseen` shows nothing. `4 asks 43` shows a form about line 4 under the id 43, which
-/// `4 withdraws 43` takes back. `4 exits` ends the CLI.
+/// shows that in an update. `4 acts unseen` shows nothing. `4 fails` ends it as an answered prompt, with an error as its
+/// text. `4 asks 43` shows a form about line 4 under the id 43, which `4 withdraws 43` takes back. `4 exits` ends the CLI.
 /// `deaf` leaves each prompt and `session/list` open until the host cancels or closes something. Then the last one fails with
 /// the quota error, which proves that the cancellation is there, and so does every later prompt.
+/// `turns` shows its script for every prompt, with the prompt's id for `$ID`. For the line `wait` it reads the host's next line.
+/// Like agy, it shows the history of a session it loads, which is in `<account>.history`.
 /// `at-once` works on every request as soon as it has it, as agy 1.6.4 does, and takes a moment to open a session.
 /// Only `session/new` answers with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
@@ -1353,6 +1355,15 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                     }
                     continue;
                 }
+                if how == "fails" {
+                    lines.push(
+                        serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
+                        "params": {"sessionId": AGY_CONVERSATION, "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "\n⚠ The model was not found.\n"}}}})
+                        .to_string(),
+                    );
+                }
                 if let Some(question) = how.strip_prefix("asks ") {
                     lines.push(format!(
                         r#"{{"jsonrpc":"2.0","method":"elicitation/create","params":{{"requestId":{id}}},"id":{question}}}"#
@@ -1368,7 +1379,7 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                 let message = if how == "quota" { AGY_LIMIT } else { how };
                 let (key, end) = match how {
                     "ok" => ("result", serde_json::json!({})),
-                    "ended" => ("result", serde_json::json!({"stopReason": "end_turn"})),
+                    "ended" | "fails" => ("result", serde_json::json!({"stopReason": "end_turn"})),
                     "cancelled" => ("result", serde_json::json!({"stopReason": "cancelled"})),
                     "opened" => ("result", serde_json::json!({"sessionId": AGY_LATER})),
                     _ => (
@@ -1383,6 +1394,23 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
             }
             if exits {
                 return 0;
+            }
+            continue;
+        }
+        if request["method"] == "session/load"
+            && let Ok(history) = fs::read_to_string(dir.join(format!("{name}.history")))
+        {
+            emit(&history);
+        }
+        if request["method"] == "session/prompt" && behavior_of(name, dir) == "turns" {
+            for shown in script_of(name, dir).unwrap_or_default().lines() {
+                if shown == "wait" {
+                    let mut next = String::new();
+                    let _ = input.read_line(&mut next);
+                    append(&dir.join(format!("{name}.stdin")), next.trim_end());
+                } else {
+                    emit(&shown.replace("$ID", &id.to_string()));
+                }
             }
             continue;
         }

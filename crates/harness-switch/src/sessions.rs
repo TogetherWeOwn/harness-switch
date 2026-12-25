@@ -182,6 +182,10 @@ pub struct Home {
     pub last_run: LastRun,
     /// What the file said there before this run. `Some` once the file counts the run.
     replaced: Option<(RunId, LastRun)>,
+    /// An account has served the session in this run.
+    served: bool,
+    /// A prompt failed, and no account has served the session in this run. Until one does, the run records nothing.
+    failed: bool,
 }
 
 /// Claude and Codex session ids are UUIDs. Anything else is never used as a file name.
@@ -268,6 +272,8 @@ impl Sessions {
             known: self.get(session),
             last_run: LastRun::default(),
             replaced: None,
+            served: false,
+            failed: false,
         }
     }
 
@@ -536,6 +542,11 @@ impl Home {
     /// since stays where it is now, also when it is back on the home known here. A file that cannot be written costs at most
     /// a move to another account, so the CLI goes on.
     pub fn ran_on(&mut self, account: &AccountId, served: bool) {
+        self.served |= served;
+        self.failed &= !served;
+        if self.failed {
+            return;
+        }
         if self.is_not(account) && !served {
             return self.leave_word();
         }
@@ -596,15 +607,23 @@ impl Home {
         }
     }
 
+    /// The account that has the session failed a prompt and showed no work of the model. If no account has served the session in
+    /// this run, what the run wrote goes, as if it never ran. So a new session has no home until an account serves it.
+    pub fn failed(&mut self) {
+        if !self.served {
+            self.never_ran();
+            self.failed = true;
+        }
+    }
+
     /// The run could not be started after all, so what it wrote goes. Without another run the session has no home yet.
     pub fn never_ran(&mut self) {
         let _lock = self.sessions.lock_picks();
         let Some(before) = self.replaced.take() else {
             return;
         };
-        self.known = self.sessions.get(&self.session);
-        let known = self.known.clone();
-        let Some((mut now, target)) = known.zip(self.sessions.file(&self.session)) else {
+        let now = self.sessions.get(&self.session);
+        let Some((mut now, target)) = now.zip(self.sessions.file(&self.session)) else {
             return;
         };
         now.runs = now.runs.saturating_sub(1);
@@ -616,8 +635,10 @@ impl Home {
         if now.last_run_by == self.run {
             (now.last_run_by, now.last_run) = before;
         }
-        let saved = self.sessions.save(&self.session, &target, &now);
-        self.wrote(saved);
+        // `known` stays, so a session that another run has moved since is still told apart.
+        if let Err(error) = self.sessions.save(&self.session, &target, &now) {
+            eprintln!("harness-switch: cannot record the session: {error}");
+        }
     }
 }
 
@@ -824,6 +845,60 @@ mod tests {
         sessions.bind(S1, &b, 50).expect("another run");
         run.never_ran();
         assert_eq!(sessions.get(S1).map(|binding| binding.account), Some(b));
+    }
+
+    #[test]
+    fn a_new_session_whose_prompt_failed_has_no_home_until_an_account_serves_it() {
+        let (_dir, sessions) = scratch("failed-new");
+        let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
+        let on_file = || sessions.get(S1).map(|binding| binding.account);
+        let mut run = sessions.home(S1);
+        run.ran_on(&a, false);
+        assert_eq!(on_file().as_ref(), Some(&a));
+        for account in [&a, &b] {
+            run.failed();
+            run.ran_on(account, false);
+            assert_eq!(on_file(), None, "{account}");
+        }
+        run.ran_on(&b, true);
+        assert_eq!(on_file().as_ref(), Some(&b));
+        // An account has served it by now, so no later failure takes the record back.
+        for account in [&b, &c] {
+            run.ran_on(account, false);
+            run.failed();
+            assert_eq!(on_file().as_ref(), Some(&b), "{account}");
+        }
+    }
+
+    #[test]
+    fn a_failed_prompt_leaves_the_home_that_the_session_had() {
+        let (_dir, sessions) = scratch("failed-home");
+        let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
+        let on_file = || sessions.get(S1).expect("a home");
+        sessions.bind(S1, &a, 10).expect("bind");
+        let before = on_file();
+        for (account, moved) in [(&a, false), (&b, false), (&a, true)] {
+            let mut run = sessions.home(S1);
+            run.ran_on(account, false);
+            if moved {
+                sessions.bind(S1, &c, 20).expect("another run moves it");
+            }
+            run.failed();
+            run.ran_on(account, false);
+            let home = on_file();
+            assert_eq!(&home.account, if moved { &c } else { &a });
+            assert_eq!(home.runs, before.runs + u32::from(moved), "{account}");
+            // Its late answer does not take the session back.
+            if moved {
+                run.ran_on(account, true);
+                assert_eq!(on_file().account, c);
+            }
+        }
+        let mut run = sessions.home(S1);
+        run.ran_on(&b, false);
+        run.failed();
+        run.ran_on(&b, true);
+        assert_eq!(on_file().account, b);
     }
 
     /// What a run on `a` leaves whose output nobody read.

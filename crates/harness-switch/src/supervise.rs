@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::adapter::{
-    Adapter, Cancels, IsPrompt, Opens, Replay, Signal, Switching, UNANSWERED, UNSENT,
+    Adapter, Cancels, IsPrompt, Opens, Replay, Shown, Signal, Switching, UNANSWERED, UNSENT,
 };
 use crate::clock;
 use crate::config::{Account, CliSetup};
@@ -57,6 +57,23 @@ struct ReplayLog {
     models: SessionModels,
     /// Whether `owed` and `models` have the line on its way to the current CLI.
     has_next: bool,
+    /// What the current CLI has shown of the open prompt of a session.
+    turns: HashMap<String, Turn>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Turn {
+    /// The model has worked on it.
+    worked: bool,
+    /// What the CLI showed last.
+    last: Option<Shown>,
+}
+
+impl Turn {
+    /// The CLI showed nothing but an error, so the turn is no answer, however it ends.
+    fn failed(&self) -> bool {
+        !self.worked && self.last.is_some()
+    }
 }
 
 impl ReplayLog {
@@ -154,6 +171,20 @@ impl ReplayLog {
         match self.other(id)? {
             Replay::Prompt { session, .. } => session.clone(),
             _ => None,
+        }
+    }
+
+    /// Notes what the current CLI shows of a turn. Without an open prompt it is the history of the session, and so it is while
+    /// the CLI opens the session.
+    fn show(&mut self, session: String, shown: Shown) {
+        let prompts = |other: &Replay| matches!(other, Replay::Prompt { session: Some(of), .. } if *of == session);
+        let opens =
+            |entry: &SetupRequest| matches!(&entry.opens, Opens::Session(of) if *of == session);
+        let mut open = self.entries.iter().filter(|entry| !entry.answered);
+        if self.others.iter().any(prompts) && !open.any(opens) {
+            let turn = self.turns.entry(session).or_default();
+            turn.worked |= shown == Shown::Work;
+            turn.last = Some(shown);
         }
     }
 
@@ -877,7 +908,8 @@ impl<'a> Supervisor<'a> {
             // With no replacement, Claude can repeat the assistant error in the final result.
             // Try once per turn, including when only the result carries the error.
             let mut limit_ends_turn = false;
-            let signal = match (self.adapter.classify)(&line) {
+            let shown = (self.switching.shown)(&line);
+            let mut signal = match (self.adapter.classify)(&line) {
                 Signal::BillingSuspended { turn_end: true, .. } if billing_reported => {
                     Signal::TurnEnd
                 }
@@ -928,7 +960,25 @@ impl<'a> Supervisor<'a> {
             let accepted = matches!(signal, Signal::Response { refused: false, .. });
             let id = signal.answers();
             let ran_on = id.and_then(|id| link.replay.models.answer(id, accepted));
+            if let Some((session, shown)) = shown {
+                link.replay.show(session, shown);
+            }
             let answered = link.replay.answered_prompt(&signal);
+            let turn = answered
+                .as_ref()
+                .and_then(|it| link.replay.turns.remove(it));
+            let turn = turn.unwrap_or_default();
+            // Also when the quota ended it, after a part of the answer.
+            let ended_well = signal.ends_turn_well();
+            if let (Signal::Response { id, .. }, Some(Shown::Failure { limit: true })) =
+                (&signal, turn.last)
+            {
+                signal = Signal::LimitReached {
+                    resets_at: None,
+                    session: None,
+                    request_id: Some(id.clone()),
+                };
+            }
             if signal == Signal::TurnEnd {
                 link.end_turn();
             }
@@ -950,11 +1000,15 @@ impl<'a> Supervisor<'a> {
             }
             let answered = answered.filter(|session| !setting_up && self.opened.contains(session));
             if let Some(session) = answered {
-                if signal.ends_turn_well() {
-                    self.served.insert(session.clone());
-                    observe::serve_model(self.store, &self.account, ran_on.as_deref());
+                if turn.failed() {
+                    self.home(&session).failed();
+                } else {
+                    if ended_well {
+                        self.served.insert(session.clone());
+                        observe::serve_model(self.store, &self.account, ran_on.as_deref());
+                    }
+                    self.bind_to(&session);
                 }
-                self.bind_to(&session);
             }
             // What the host gets now.
             let mut lines = Vec::new();
@@ -1439,9 +1493,13 @@ impl<'a> Supervisor<'a> {
 
     /// A session that lives on another account moves once this one has served it. That its CLI opened it proves nothing yet.
     fn bind_to(&mut self, session: &str) {
+        let (account, served) = (self.account.clone(), self.served.contains(session));
+        self.home(session).ran_on(&account, served);
+    }
+
+    fn home(&mut self, session: &str) -> &mut Home {
         let home = self.homes.entry(session.to_owned());
-        let home = home.or_insert_with(|| self.sessions.home(session));
-        home.ran_on(&self.account, self.served.contains(session));
+        home.or_insert_with(|| self.sessions.home(session))
     }
 
     /// Whether it is still open if the account serves the latest session, and that decides where the session lives.
@@ -1630,6 +1688,7 @@ impl<'a> Supervisor<'a> {
         lost.extend(others.map(|id| link.lose(self.switching, id)));
         link.replay.owed.clear();
         link.replay.models = SessionModels::default();
+        link.replay.turns.clear();
         let mut replayed = VecDeque::new();
         let mut setup = VecDeque::new();
         for entry in link.replay.entries.iter() {
