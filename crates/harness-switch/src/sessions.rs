@@ -136,6 +136,27 @@ impl Sessions {
         }
     }
 
+    /// Puts back the binding that `session` had `before` this process bound it to `account`. One to another account that
+    /// some other process made since then stays.
+    pub fn restore(
+        &self,
+        session: &str,
+        account: &AccountId,
+        before: Option<&Binding>,
+    ) -> io::Result<()> {
+        let now = self.get(session);
+        let (Some(target), true) = (
+            self.file(session),
+            now.is_some_and(|now| &now.account == account),
+        ) else {
+            return Ok(());
+        };
+        match before {
+            Some(before) => self.save(session, &target, before),
+            None => fs::remove_file(target),
+        }
+    }
+
     /// Waits for this CLI's other picks, then starts one. `ttl` is the census's.
     pub fn pick(&self, now: i64, ttl: i64) -> Picking<'_> {
         let lock = self
@@ -480,6 +501,27 @@ mod tests {
         );
         sessions.bind(S1, &b, 40).expect("move");
         assert_eq!(sessions.get(S1).map(|binding| binding.bound_at), Some(40));
+    }
+
+    #[test]
+    fn a_restored_session_has_its_earlier_binding_unless_another_account_took_it() {
+        let (_dir, sessions) = scratch("restore");
+        let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
+        sessions.bind(S1, &a, 10).expect("bind");
+        let before = sessions.get(S1);
+        sessions.bind(S1, &b, 20).expect("move");
+        sessions.restore(S1, &b, before.as_ref()).expect("restore");
+        assert_eq!(sessions.get(S1), before);
+
+        sessions.bind(S1, &c, 30).expect("another process");
+        let taken = sessions.get(S1);
+        sessions.restore(S1, &b, before.as_ref()).expect("nothing");
+        assert_eq!(sessions.get(S1), taken);
+
+        sessions.restore(S1, &c, None).expect("no binding");
+        assert_eq!(sessions.get(S1), None);
+        sessions.restore(S1, &c, None).expect("nothing to do");
+        sessions.restore("../../escape", &c, None).expect("ignored");
     }
 
     #[test]

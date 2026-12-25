@@ -1093,6 +1093,7 @@ fn agy_acp_at_once(name: &str) {
 /// `deaf` leaves each prompt and `session/list` open until the host cancels or closes something. Then the last one fails with
 /// the quota error, which proves that the cancellation is there, and so does every later prompt.
 /// `turns` shows its script for every prompt, with the prompt's id for `$ID`. For the line `wait` it reads the host's next line.
+/// Like agy, it shows the history of a session it loads, which is in `<account>.history`.
 /// `at-once` works on every request as soon as it has it, as agy 1.6.4 does, and takes a moment to open a session.
 /// Only `session/new` answers with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
@@ -1164,6 +1165,11 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                 return 0;
             }
             continue;
+        }
+        if request["method"] == "session/load"
+            && let Ok(history) = fs::read_to_string(dir.join(format!("{name}.history")))
+        {
+            emit(&history);
         }
         if request["method"] == "session/prompt" && behavior_of(name, dir) == "turns" {
             for shown in script_of(name, dir).unwrap_or_default().lines() {

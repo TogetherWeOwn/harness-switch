@@ -47,13 +47,17 @@ fn sandbox(name: &str, accounts: &[&str]) -> Sandbox {
     sandbox
 }
 
-/// The chat lives on `acctA`, which is full for now.
+/// The chat lives on `acctA`, which is full for now. Any other account shows its history when it loads the chat.
 fn full_at_home(name: &str, accounts: &[&str]) -> Sandbox {
     let sandbox = sandbox(name, accounts);
     assert!(resume(&sandbox).contains("ok from acctA"));
     assert_eq!(home(&sandbox).as_deref(), Some("acctA"));
     let far = harness_switch::clock::now() + 3_600;
     sandbox.seed("acctA", &[], Some(far));
+    for account in &accounts[1..] {
+        let history = sandbox.fake_dir.join(format!("{account}.history"));
+        std::fs::write(history, says("ok from acctA")).expect("history");
+    }
     sandbox
 }
 
@@ -124,7 +128,8 @@ fn one_turn_on_b(sandbox: &Sandbox, turn: &[String]) -> Vec<String> {
     sandbox.set_behavior("acctB", "ok");
     assert_eq!(prompts(sandbox, "acctA"), 0);
     assert_eq!(prompts(sandbox, "acctB"), 1);
-    lines[1..].to_vec()
+    let loaded = lines.iter().position(|line| id_of(line) == 1);
+    lines[loaded.expect("the load's answer") + 1..].to_vec()
 }
 
 #[test]
@@ -283,11 +288,13 @@ fn a_cancelled_prompt_that_ran_into_the_quota_ends_as_cancelled_and_runs_nowhere
 }
 
 #[test]
-fn a_cancelled_prompt_does_not_make_up_for_a_failed_one() {
+fn a_cancelled_prompt_neither_makes_up_for_a_failed_one_nor_repeats_its_limit() {
     let sandbox = full_at_home("agy-failed-then-cancelled", &["acctA", "acctB"]);
-    turns(&sandbox, "acctB", &ended(&[MODEL]));
+    turns(&sandbox, "acctB", &ended(&[QUOTA]));
     let mut host = acp(&sandbox, "session/load");
     ask(&mut host, 2, "session/prompt");
+    assert!(blocked(&sandbox, "acctB"));
+    has_room(&sandbox, "acctB");
     turns(&sandbox, "acctB", &["wait".to_owned(), stops("cancelled")]);
     host.send(&request(3, "session/prompt"));
     host.send(CANCEL);
@@ -295,7 +302,30 @@ fn a_cancelled_prompt_does_not_make_up_for_a_failed_one() {
     ask(&mut host, 4, "session/set_mode");
     host.finish();
     assert_eq!(home(&sandbox).as_deref(), Some("acctA"));
+    assert!(!blocked(&sandbox, "acctB"));
     assert_eq!(prompts(&sandbox, "acctA"), 0);
+}
+
+/// `acctB` works on a prompt that the host cancels, and then runs out in another request.
+#[test]
+fn work_on_a_prompt_that_a_move_cut_off_is_no_answer_of_the_next_account() {
+    let accounts = ["acctA", "acctB", "acctC"];
+    let sandbox = full_at_home("agy-failed-cut-off", &accounts);
+    let out = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"You have exhausted your quota on this model."}}"#;
+    let wait = || "wait".to_owned();
+    let turn = [says("Half of it."), wait(), wait(), out.to_owned()];
+    turns(&sandbox, "acctB", &turn);
+    turns(&sandbox, "acctC", &ended(&[MODEL]));
+    let mut host = acp(&sandbox, "session/load");
+    host.send(&request(2, "session/prompt"));
+    host.read_until("the work", |line| line.contains("Half of it."));
+    host.send(CANCEL);
+    ask(&mut host, 3, "session/list");
+    ask(&mut host, 4, "session/prompt");
+    host.finish();
+    assert_eq!(home(&sandbox).as_deref(), Some("acctA"));
+    let got = accounts.map(|account| prompts(&sandbox, account));
+    assert_eq!(got, [0, 1, 1]);
 }
 
 #[test]
