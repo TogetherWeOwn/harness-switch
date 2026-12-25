@@ -112,6 +112,7 @@ run_case macos-observed-watcher-foreign      NoForeignSignal || fail=1
 run_case macos-observed-full                 NoOrphan        || fail=1
 run_case macos-switched-foreign              PASS            || fail=1
 run_case macos-switched                      NoOrphan        || fail=1
+run_case macos-moved                         PASS            || fail=1
 
 echo "== New single-owner design: Windows =="
 run_case windows-observed-foreign            PASS            || fail=1

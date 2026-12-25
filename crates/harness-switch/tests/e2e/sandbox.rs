@@ -209,11 +209,16 @@ impl Sandbox {
     /// Whether the `working` CLI of `account` ends within three seconds.
     #[cfg(unix)]
     pub fn stops_working(&self, account: &str) -> bool {
-        let working = self.fake_dir.join(format!("{account}.working"));
-        let working = fs::File::open(working).expect("the CLI at work");
+        self.lets_go(&format!("{account}.working"))
+    }
+
+    /// Whether the CLI that holds the lock on this file ends within three seconds.
+    #[cfg(unix)]
+    pub fn lets_go(&self, file: &str) -> bool {
+        let held = fs::File::open(self.fake_dir.join(file)).expect("the CLI's lock");
         (0..300).any(|_| {
             thread::sleep(Duration::from_millis(10));
-            working.try_lock().is_ok()
+            held.try_lock().is_ok()
         })
     }
 

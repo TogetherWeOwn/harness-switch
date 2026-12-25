@@ -12,7 +12,7 @@ use crate::rank::{self, Candidate, Closed, NextReason};
 use crate::sessions::{Census, Picking, Sessions, Start};
 use crate::store::Store;
 use crate::usage::{AccountId, Quota, Usage};
-use crate::{accounts, observe, refresh, supervise};
+use crate::{accounts, codex, observe, refresh, supervise};
 
 /// The usage a pick for `model` goes by. A start that has yet to get a prompt may still test an unpaid account, so that one
 /// stays blocked for the others until then.
@@ -51,6 +51,21 @@ pub fn candidates<'a>(
             recent_starts: census.get(id).map_or(0, |count| count.recent_starts),
         })
         .collect()
+}
+
+/// The best account that is not `out` for work that has to go on now.
+pub fn next_account<'a>(
+    setup: &'a CliSetup,
+    store: &Store,
+    picking: &Picking<'_>,
+    model: Option<&str>,
+    out: &[AccountId],
+    now: i64,
+) -> Option<&'a Account> {
+    let usages = usages(setup, store, &picking.census, model);
+    let cands = candidates(setup, &usages, &picking.census);
+    let next = rank::pick(&cands, &setup.rules, model, now, out)?;
+    setup.accounts.iter().find(|account| &account.id == next)
 }
 
 /// The account a CLI starts on, with that start recorded.
@@ -355,6 +370,9 @@ pub fn launch(
     }
     // Without a stand-in, a killed run would leave the CLI at work. Then its output goes unread instead.
     if supervised && let Ok(stand_in) = StandIn::start() {
+        if codex::drain::serves(adapter, setup, &args) {
+            return codex::drain::run(adapter, setup, store, sessions, &args, picked, stand_in);
+        }
         return observe::run(adapter, setup, store, sessions, &args, picked, stand_in);
     }
     // Then nobody sees its prompts either.
