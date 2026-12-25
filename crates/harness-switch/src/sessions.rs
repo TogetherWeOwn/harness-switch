@@ -136,23 +136,16 @@ impl Sessions {
         }
     }
 
-    /// Puts back the binding that `session` had `before` this process bound it to `account`. One to another account that
-    /// some other process made since then stays.
-    pub fn restore(
-        &self,
-        session: &str,
-        account: &AccountId,
-        before: Option<&Binding>,
-    ) -> io::Result<()> {
-        let now = self.get(session);
-        let (Some(target), true) = (
-            self.file(session),
-            now.is_some_and(|now| &now.account == account),
-        ) else {
+    /// Puts back an earlier `binding` of `session`, as it was, or none.
+    pub fn restore(&self, session: &str, binding: Option<&Binding>) -> io::Result<()> {
+        let Some(target) = self.file(session) else {
             return Ok(());
         };
-        match before {
-            Some(before) => self.save(session, &target, before),
+        if self.get(session).as_ref() == binding {
+            return Ok(());
+        }
+        match binding {
+            Some(binding) => self.save(session, &target, binding),
             None => fs::remove_file(target),
         }
     }
@@ -504,24 +497,20 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_session_has_its_earlier_binding_unless_another_account_took_it() {
+    fn a_restored_session_has_its_earlier_binding_or_none() {
         let (_dir, sessions) = scratch("restore");
-        let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
-        sessions.bind(S1, &a, 10).expect("bind");
+        sessions.bind(S1, &AccountId::new("a"), 10).expect("bind");
         let before = sessions.get(S1);
-        sessions.bind(S1, &b, 20).expect("move");
-        sessions.restore(S1, &b, before.as_ref()).expect("restore");
+        sessions.bind(S1, &AccountId::new("b"), 20).expect("move");
+        sessions.restore(S1, before.as_ref()).expect("restore");
         assert_eq!(sessions.get(S1), before);
 
-        sessions.bind(S1, &c, 30).expect("another process");
-        let taken = sessions.get(S1);
-        sessions.restore(S1, &b, before.as_ref()).expect("nothing");
-        assert_eq!(sessions.get(S1), taken);
-
-        sessions.restore(S1, &c, None).expect("no binding");
+        sessions.restore(S1, None).expect("no binding");
         assert_eq!(sessions.get(S1), None);
-        sessions.restore(S1, &c, None).expect("nothing to do");
-        sessions.restore("../../escape", &c, None).expect("ignored");
+        sessions.restore(S1, None).expect("nothing to do");
+        sessions
+            .restore("../../escape", before.as_ref())
+            .expect("ignored");
     }
 
     #[test]

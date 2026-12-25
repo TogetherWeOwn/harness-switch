@@ -1310,6 +1310,9 @@ mod tests {
         let failure = |limit| Some(Shown::Failure { limit });
         let quota = format!(r"\n⚠ {LIMIT_MESSAGE}\n");
         assert_eq!(message(&quota), failure(true));
+        // Print mode puts this in front.
+        let with_code = format!(r"\n⚠ RESOURCE_EXHAUSTED (code 429): {LIMIT_MESSAGE}\n");
+        assert_eq!(message(&with_code), failure(true));
         assert_eq!(message(r"\n⚠ The model was not found.\n"), failure(false));
         for text in [
             LIMIT_MESSAGE,

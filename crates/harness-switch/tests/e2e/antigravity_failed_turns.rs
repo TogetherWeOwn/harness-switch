@@ -9,6 +9,7 @@
 use std::process::Stdio;
 
 use harness_switch::sessions::Sessions;
+use harness_switch::usage::AccountId;
 
 use crate::sandbox::{Host, Sandbox};
 
@@ -180,6 +181,18 @@ fn a_chat_moves_with_an_answer_also_one_that_starts_with_a_warning_sign() {
 }
 
 #[test]
+fn a_prompt_that_fails_after_an_answer_leaves_the_chat_on_the_account_that_answered() {
+    let sandbox = full_at_home("agy-answered-then-failed", &["acctA", "acctB"]);
+    turns(&sandbox, "acctB", &ended(&["ok"]));
+    let mut host = acp(&sandbox, "session/load");
+    ask(&mut host, 2, "session/prompt");
+    turns(&sandbox, "acctB", &ended(&[MODEL]));
+    ask(&mut host, 3, "session/prompt");
+    host.finish();
+    assert_eq!(home(&sandbox).as_deref(), Some("acctB"));
+}
+
+#[test]
 fn a_chat_moves_with_a_part_of_an_answer_and_the_quota_that_ended_it_counts() {
     let thought = serde_json::json!({"content": {"type": "text", "text": "Let me see."}});
     let thought = update("agent_thought_chunk", &thought);
@@ -304,6 +317,46 @@ fn a_cancelled_prompt_neither_makes_up_for_a_failed_one_nor_repeats_its_limit() 
     assert_eq!(home(&sandbox).as_deref(), Some("acctA"));
     assert!(!blocked(&sandbox, "acctB"));
     assert_eq!(prompts(&sandbox, "acctA"), 0);
+}
+
+/// The host sends its prompt without waiting for the load, so the CLI shows the history while the prompt is open.
+#[test]
+fn history_shown_before_the_load_is_answered_is_no_answer_to_a_prompt_sent_with_it() {
+    for (prompt, expected) in [("2 fails", "acctA"), ("2 acts, 2 ended", "acctB")] {
+        let sandbox = full_at_home("agy-failed-history", &["acctA", "acctB"]);
+        sandbox.set_behavior("acctB", "scripted");
+        let script = [String::new(), format!("1 acts, 1 ok, {prompt}")];
+        sandbox.set_script("acctB", &script);
+        let mut command = sandbox.wrapper(&[]);
+        command.args(["agy", "acp"]);
+        let mut host = Host::start(command);
+        host.send(&request(1, "session/load"));
+        host.send(&request(2, "session/prompt"));
+        host.read_until("the prompt's end", |line| id_of(line) == 2);
+        host.finish();
+        assert_eq!(home(&sandbox).as_deref(), Some(expected), "{prompt}");
+    }
+}
+
+#[test]
+fn a_failed_prompt_takes_nothing_from_an_account_that_answered_the_chat_in_another_process() {
+    let accounts = ["acctA", "acctB", "acctC"];
+    for elsewhere in &accounts[1..] {
+        let sandbox = full_at_home("agy-failed-elsewhere", &accounts);
+        turns(&sandbox, "acctB", &ended(&[MODEL]));
+        let mut host = acp(&sandbox, "session/load");
+        assert_eq!(home(&sandbox).as_deref(), Some("acctB"));
+        // Bindings have whole seconds, so this one is later.
+        let later = harness_switch::clock::now() + 2;
+        Sessions::new(&sandbox.state, "antigravity")
+            .bind(CHAT, &AccountId::new(*elsewhere), later)
+            .expect("the other process binds the chat");
+        for id in [2, 3] {
+            ask(&mut host, id, "session/prompt");
+            assert_eq!(home(&sandbox).as_deref(), Some(*elsewhere));
+        }
+        host.finish();
+    }
 }
 
 /// `acctB` works on a prompt that the host cancels, and then runs out in another request.

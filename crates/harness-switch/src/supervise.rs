@@ -143,10 +143,14 @@ impl ReplayLog {
         }
     }
 
-    /// Notes what the current CLI shows of a turn. Without an open prompt it is the history of the session.
+    /// Notes what the current CLI shows of a turn. Without an open prompt it is the history of the session, and so it is while
+    /// the CLI opens the session.
     fn show(&mut self, session: String, shown: Shown) {
         let prompts = |other: &Replay| matches!(other, Replay::Prompt { session: Some(of), .. } if *of == session);
-        if self.others.iter().any(prompts) {
+        let opens =
+            |entry: &SetupRequest| matches!(&entry.opens, Opens::Session(of) if *of == session);
+        let mut open = self.entries.iter().filter(|entry| !entry.answered);
+        if self.others.iter().any(prompts) && !open.any(opens) {
             let turn = self.turns.entry(session).or_default();
             turn.worked |= shown == Shown::Work;
             turn.last = Some(shown);
@@ -724,8 +728,12 @@ struct Moving {
 }
 
 /// What a session's binding goes back to when a prompt fails before the account has answered one.
+#[derive(Default)]
 struct Home {
+    /// The latest one that this run did not make.
     before: Option<Binding>,
+    /// The latest one that this run made.
+    made: Option<Binding>,
     /// A prompt failed, and no account has answered one since. Until then nothing else binds the session.
     failed: bool,
 }
@@ -1425,17 +1433,22 @@ impl<'a> Supervisor<'a> {
     }
 
     fn bind_to(&mut self, session: &str) {
-        if !self.home(session).failed {
+        let mut home = self.home(session);
+        if !home.failed {
             self.sessions.bind_or_warn(session, &self.account);
+            home.made = self.sessions.get(session);
         }
+        self.homes.insert(session.to_owned(), home);
     }
 
-    fn home(&mut self, session: &str) -> &mut Home {
-        let home = self.homes.entry(session.to_owned());
-        home.or_insert_with(|| Home {
-            before: self.sessions.get(session),
-            failed: false,
-        })
+    /// Takes out the home of `session`. Another process can have bound the session since the last look.
+    fn home(&mut self, session: &str) -> Home {
+        let mut home = self.homes.remove(session).unwrap_or_default();
+        let now = self.sessions.get(session);
+        if now != home.made {
+            home.before = now;
+        }
+        home
     }
 
     /// The account answered a prompt of the session, so the session lives there now.
@@ -1446,15 +1459,12 @@ impl<'a> Supervisor<'a> {
 
     /// A prompt of the session failed. The account it had keeps it until one answers.
     fn keep_home(&mut self, session: &str) {
-        let home = self.home(session);
+        let mut home = self.home(session);
         home.failed = true;
-        let before = home.before.clone();
-        let restored = self
-            .sessions
-            .restore(session, &self.account, before.as_ref());
-        if let Err(error) = restored {
+        if let Err(error) = self.sessions.restore(session, home.before.as_ref()) {
             eprintln!("harness-switch: cannot record the session: {error}");
         }
+        self.homes.insert(session.to_owned(), home);
     }
 
     fn update_usage(&self, account: &AccountId, update: UsageUpdate) {
