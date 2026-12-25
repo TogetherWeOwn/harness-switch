@@ -334,6 +334,7 @@ T3 Code runs all Codex chats in one `codex app-server`, and that process has one
 
 - harness-switch never ends a turn or a command to move a chat. While a dev server runs in the background of one chat, all chats stay where they are. An active goal, a chat without a first message and a chat your app has just closed hold them back too.
 - What your app sends during the change waits and goes to the new app server in order.
+- Until your app hears of the limit, it still sees that chat's turn as running, so it sends a message into the chat as `turn/steer`. Codex refuses that message because the turn has ended, and your app has to send it again. T3 Code puts it in its queue.
 - Each chat keeps its history, instructions, model, folder, permissions, MCP servers, name and goal. A goal's counters start again, and so do MCP servers that run as a local command.
 - After ten minutes of waiting, your app gets the limit with the account's own reset, as it does when you send something to the limited chat before the change. The chats still move once none is busy, but T3 Code goes on by itself only at that reset. Send a message to go on earlier.
 - The chats stay on their account when your app did something in that app server that would not come along, such as a sign-in. An account that cannot take the chats is left out, and they go on where they were.
