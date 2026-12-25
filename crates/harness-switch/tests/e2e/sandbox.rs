@@ -1,11 +1,11 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -304,6 +304,31 @@ pub fn user_message(text: &str) -> String {
 /// A child that a failed test does not leave behind, not even one that hangs. It could put the test's folder back.
 pub struct Running(pub Child);
 
+impl Running {
+    /// `Child::wait_with_output`, with the child guarded until it has ended.
+    pub fn output(mut self) -> Output {
+        fn rest(pipe: Option<impl Read>) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut bytes).expect("read the output");
+            }
+            bytes
+        }
+        drop(self.stdin.take());
+        let (stdout, stderr) = (self.stdout.take(), self.stderr.take());
+        let (stdout, stderr) = thread::scope(|scope| {
+            let stderr = scope.spawn(|| rest(stderr));
+            (rest(stdout), stderr.join().expect("stderr"))
+        });
+        let status = self.wait().expect("wait");
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+}
+
 impl Deref for Running {
     type Target = Child;
 
@@ -361,24 +386,32 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn start(mut command: Command) -> Self {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start wrapper");
-        let stdout = child.stdout.take().expect("stdout");
-        let (tx, lines) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
+    pub fn start(command: Command) -> Self {
+        Self::start_with(command, |child, lines| {
+            let stdout = child.stdout.take().expect("stdout");
+            thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if lines.send(line).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        })
+    }
+
+    fn start_with(mut command: Command, read: impl FnOnce(&mut Child, Sender<String>)) -> Self {
+        let mut child = Running(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("start wrapper"),
+        );
+        let (tx, lines) = mpsc::channel();
+        read(&mut child, tx);
         let stdin = child.stdin.take();
         Self {
-            child: Running(child),
+            child,
             stdin,
             lines,
             seen: Vec::new(),
@@ -572,4 +605,55 @@ fn a_cli_that_is_about_to_end_cannot_put_the_folder_back() {
     drop(sandbox);
     cli.join().expect("the CLI ends");
     assert!(!root.exists(), "{} is left", root.display());
+}
+
+#[test]
+fn a_host_that_fails_as_it_starts_ends_its_wrapper_and_leaves_no_folder_behind() {
+    let neighbour = Sandbox::new("host-failed");
+    let kept = neighbour.root.join("kept");
+    fs::write(&kept, "kept").expect("a file of another test");
+    let sandbox = Sandbox::new("host-failed");
+    let root = sandbox.root.clone();
+    sandbox.write_config(&["acctA"]);
+    let mut command = sandbox.wrapper(&[]);
+    command.args(sandbox.stream_args());
+    let mut started = None;
+    let start = std::panic::AssertUnwindSafe(|| {
+        Host::start_with(command, |child, _| {
+            started = child.stdin.take().map(|stdin| (child.id(), stdin));
+            std::panic::resume_unwind(Box::new("no thread"));
+        })
+    });
+    let panic = std::panic::catch_unwind(start).err().expect("a panic");
+    assert_eq!(panic.downcast_ref(), Some(&"no thread"));
+    let (pid, mut stdin) = started.expect("the wrapper's stdin");
+    #[cfg(unix)]
+    {
+        use nix::{errno::Errno, sys::wait, unistd::Pid};
+        let wrapper = Pid::from_raw(i32::try_from(pid).expect("pid"));
+        let left = wait::waitpid(wrapper, Some(wait::WaitPidFlag::WNOHANG));
+        assert_eq!(left, Err(Errno::ECHILD), "nobody waited for the wrapper");
+    }
+    // The wrapper reads this for as long as it runs. A child that another test just forked can hold it for a moment.
+    let ended = (0..100).any(|_| {
+        thread::sleep(Duration::from_millis(10));
+        stdin.write_all(b"\n").is_err()
+    });
+    assert!(ended, "the wrapper {pid} still runs");
+    drop(sandbox);
+    assert!(!root.exists(), "{} is left", root.display());
+    let kept = fs::read_to_string(kept).expect("the other test's file");
+    assert_eq!(kept, "kept");
+}
+
+#[test]
+fn a_guarded_child_gives_all_it_printed_and_its_exit_code() {
+    let sandbox = Sandbox::new("guarded-output");
+    let mut command = sandbox.wrapper(&[]);
+    command.arg("--help").stdin(Stdio::piped());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let plain = command.output().expect("run wrapper");
+    let guarded = Running(command.spawn().expect("run wrapper")).output();
+    assert!(!plain.stdout.is_empty());
+    assert_eq!(guarded, plain);
 }
