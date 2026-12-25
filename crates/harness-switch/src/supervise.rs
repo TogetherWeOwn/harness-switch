@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind::{Interrupted, WouldBlock};
 use std::io::{self, BufRead, BufReader, Write};
@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::adapter::{
-    Adapter, Cancels, IsPrompt, Opens, Replay, Signal, Switching, UNANSWERED, UNSENT,
+    Adapter, Cancels, IsPrompt, Opens, Replay, Shown, Signal, Switching, UNANSWERED, UNSENT,
 };
 use crate::clock;
 use crate::config::{Account, CliSetup};
@@ -20,7 +20,7 @@ use crate::observe;
 use crate::private::LaunchFile;
 use crate::proc::{self, Input, OwnedChild, SignalForwarder, StdioConfig};
 use crate::rank;
-use crate::sessions::{self, Sessions, Start};
+use crate::sessions::{self, Binding, Sessions, Start};
 use crate::setup_log::{SetupLog, SetupRequest};
 use crate::store::Store;
 use crate::usage::{AccountId, Quota, Usage, UsageUpdate};
@@ -52,6 +52,16 @@ struct ReplayLog {
     /// The ids of all requests that the current CLI has in full and has yet to answer, also of those whose answer the host
     /// has already.
     owed: HashSet<String>,
+    /// What the current CLI has shown of the open prompt of a session.
+    turns: HashMap<String, Turn>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Turn {
+    /// The model has worked on it.
+    worked: bool,
+    /// What the CLI showed last.
+    last: Option<Shown>,
 }
 
 impl ReplayLog {
@@ -130,6 +140,20 @@ impl ReplayLog {
         match self.other(id)? {
             Replay::Prompt { session, .. } => session.clone(),
             _ => None,
+        }
+    }
+
+    /// Notes what the current CLI shows of a turn. Without an open prompt it is the history of the session, and so it is while
+    /// the CLI opens the session.
+    fn show(&mut self, session: String, shown: Shown) {
+        let prompts = |other: &Replay| matches!(other, Replay::Prompt { session: Some(of), .. } if *of == session);
+        let opens =
+            |entry: &SetupRequest| matches!(&entry.opens, Opens::Session(of) if *of == session);
+        let mut open = self.entries.iter().filter(|entry| !entry.answered);
+        if self.others.iter().any(prompts) && !open.any(opens) {
+            let turn = self.turns.entry(session).or_default();
+            turn.worked |= shown == Shown::Work;
+            turn.last = Some(shown);
         }
     }
 
@@ -703,6 +727,17 @@ struct Moving {
     uncertain: bool,
 }
 
+/// What a session's binding goes back to when a prompt fails before the account has answered one.
+#[derive(Default)]
+struct Home {
+    /// The latest one that this run did not make.
+    before: Option<Binding>,
+    /// The latest one that this run made.
+    made: Option<Binding>,
+    /// A prompt failed, and no account has answered one since. Until then nothing else binds the session.
+    failed: bool,
+}
+
 /// Why the wrapper stopped a new CLI.
 struct GivenUp {
     why: String,
@@ -728,6 +763,8 @@ struct Supervisor<'a> {
     session: Option<String>,
     /// The sessions the current CLI showed that it has.
     opened: HashSet<String>,
+    /// Of the sessions this run bound, those whose account has yet to answer a prompt since.
+    homes: HashMap<String, Home>,
     /// The model the account was picked for, at the start or by the last switch, or that the host chose there since.
     picked_for: Option<String>,
     machine: Machine,
@@ -797,6 +834,7 @@ pub fn run(
         account: first.id.clone(),
         tried: vec![first.id.clone()],
         opened: HashSet::new(),
+        homes: HashMap::new(),
         machine: Machine::new(),
         leaving: false,
         signalled,
@@ -838,7 +876,8 @@ impl<'a> Supervisor<'a> {
             // With no replacement, Claude can repeat the assistant error in the final result.
             // Try once per turn, including when only the result carries the error.
             let mut limit_ends_turn = false;
-            let signal = match (self.adapter.classify)(&line) {
+            let shown = (self.switching.shown)(&line);
+            let mut signal = match (self.adapter.classify)(&line) {
                 Signal::BillingSuspended { turn_end: true, .. } if billing_reported => {
                     Signal::TurnEnd
                 }
@@ -886,7 +925,23 @@ impl<'a> Supervisor<'a> {
             {
                 continue;
             }
+            if let Some((session, shown)) = shown {
+                link.replay.show(session, shown);
+            }
             let answered = link.replay.answered_prompt(&signal);
+            let turn = answered
+                .as_ref()
+                .and_then(|it| link.replay.turns.remove(it));
+            let turn = turn.unwrap_or_default();
+            if let (Signal::Response { id, .. }, Some(Shown::Failure { limit: true })) =
+                (&signal, turn.last)
+            {
+                signal = Signal::LimitReached {
+                    resets_at: None,
+                    session: None,
+                    request_id: Some(id.clone()),
+                };
+            }
             if signal == Signal::TurnEnd {
                 link.end_turn();
             }
@@ -897,7 +952,11 @@ impl<'a> Supervisor<'a> {
             self.record(&signal, started);
             let answered = answered.filter(|session| !setting_up && self.opened.contains(session));
             if let Some(session) = answered {
-                self.bind_to(&session);
+                match turn {
+                    Turn { worked: true, .. } => self.settle(&session),
+                    Turn { last: Some(_), .. } => self.keep_home(&session),
+                    Turn { last: None, .. } => self.bind_to(&session),
+                }
             }
             // What the host gets now.
             let mut lines = Vec::new();
@@ -1114,7 +1173,7 @@ impl<'a> Supervisor<'a> {
     /// Lets a new CLI run turns once it has answered its whole setup, or says why none may run there. The host has heard of a
     /// refused open request, but it can leave the CLI without the session the host last `prompted`, or on another model than
     /// the one its account was picked for. Returns the answers to what the host cancelled meanwhile.
-    fn start_turn(&self, prompted: Option<&String>) -> Result<Vec<Lost>, &'static str> {
+    fn start_turn(&mut self, prompted: Option<&String>) -> Result<Vec<Lost>, &'static str> {
         let mut guard = lock(&self.shared.link);
         let link = &mut *guard;
         if self.machine.setting_up() || link.after_setup.is_none() {
@@ -1364,17 +1423,48 @@ impl<'a> Supervisor<'a> {
     }
 
     /// Records the account as the session's own, once its CLI has the session and the setup.
-    fn bind(&self) {
+    fn bind(&mut self) {
         if !self.machine.setting_up()
-            && let Some(session) = &self.session
-            && self.opened.contains(session)
+            && let Some(session) = self.session.clone()
+            && self.opened.contains(&session)
         {
-            self.bind_to(session);
+            self.bind_to(&session);
         }
     }
 
-    fn bind_to(&self, session: &str) {
+    fn bind_to(&mut self, session: &str) {
+        let mut home = self.home(session);
+        if !home.failed {
+            self.sessions.bind_or_warn(session, &self.account);
+            home.made = self.sessions.get(session);
+        }
+        self.homes.insert(session.to_owned(), home);
+    }
+
+    /// Takes out the home of `session`. Another process can have bound the session since the last look.
+    fn home(&mut self, session: &str) -> Home {
+        let mut home = self.homes.remove(session).unwrap_or_default();
+        let now = self.sessions.get(session);
+        if now != home.made {
+            home.before = now;
+        }
+        home
+    }
+
+    /// The account answered a prompt of the session, so the session lives there now.
+    fn settle(&mut self, session: &str) {
         self.sessions.bind_or_warn(session, &self.account);
+        self.homes.remove(session);
+    }
+
+    /// A prompt of the session failed. The account it had keeps it until one answers.
+    fn keep_home(&mut self, session: &str) {
+        let mut home = self.home(session);
+        home.failed = true;
+        if let Err(error) = self.sessions.restore(session, home.before.as_ref()) {
+            eprintln!("harness-switch: cannot record the session: {error}");
+        }
+        self.homes.insert(session.to_owned(), home);
     }
 
     fn update_usage(&self, account: &AccountId, update: UsageUpdate) {
@@ -1553,6 +1643,7 @@ impl<'a> Supervisor<'a> {
         let others = others.iter().filter_map(Replay::request_id);
         lost.extend(others.map(|id| link.lose(self.switching, id)));
         link.replay.owed.clear();
+        link.replay.turns.clear();
         let mut replayed = VecDeque::new();
         let mut setup = VecDeque::new();
         for entry in link.replay.entries.iter() {

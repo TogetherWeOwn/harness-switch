@@ -136,6 +136,20 @@ impl Sessions {
         }
     }
 
+    /// Puts back an earlier `binding` of `session`, as it was, or none.
+    pub fn restore(&self, session: &str, binding: Option<&Binding>) -> io::Result<()> {
+        let Some(target) = self.file(session) else {
+            return Ok(());
+        };
+        if self.get(session).as_ref() == binding {
+            return Ok(());
+        }
+        match binding {
+            Some(binding) => self.save(session, &target, binding),
+            None => fs::remove_file(target),
+        }
+    }
+
     /// Waits for this CLI's other picks, then starts one. `ttl` is the census's.
     pub fn pick(&self, now: i64, ttl: i64) -> Picking<'_> {
         let lock = self
@@ -480,6 +494,23 @@ mod tests {
         );
         sessions.bind(S1, &b, 40).expect("move");
         assert_eq!(sessions.get(S1).map(|binding| binding.bound_at), Some(40));
+    }
+
+    #[test]
+    fn a_restored_session_has_its_earlier_binding_or_none() {
+        let (_dir, sessions) = scratch("restore");
+        sessions.bind(S1, &AccountId::new("a"), 10).expect("bind");
+        let before = sessions.get(S1);
+        sessions.bind(S1, &AccountId::new("b"), 20).expect("move");
+        sessions.restore(S1, before.as_ref()).expect("restore");
+        assert_eq!(sessions.get(S1), before);
+
+        sessions.restore(S1, None).expect("no binding");
+        assert_eq!(sessions.get(S1), None);
+        sessions.restore(S1, None).expect("nothing to do");
+        sessions
+            .restore("../../escape", before.as_ref())
+            .expect("ignored");
     }
 
     #[test]
