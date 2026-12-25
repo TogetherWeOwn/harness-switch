@@ -792,14 +792,10 @@ mod tests {
             lock_wait: Duration,
         ) -> (Result<(), String>, Vec<String>) {
             let mut notices = Vec::new();
-            let result = verify_with_runner(
-                program,
-                state_dir,
-                wait,
-                lock_wait,
-                ask_direct,
-                |notice| notices.push(notice.to_owned()),
-            );
+            let result =
+                verify_with_runner(program, state_dir, wait, lock_wait, ask_direct, |notice| {
+                    notices.push(notice.to_owned())
+                });
             (result, notices)
         }
 
@@ -935,13 +931,11 @@ exit 0
             let wait = Duration::from_millis(250);
             let lock_wait = Duration::from_secs(2);
             let results = thread::scope(|scope| {
-                let first = scope.spawn(|| {
-                    verify_direct(agy.as_os_str(), Some(&state), wait, lock_wait).0
-                });
+                let first =
+                    scope.spawn(|| verify_direct(agy.as_os_str(), Some(&state), wait, lock_wait).0);
                 wait_for_file(&dir.join("gate.asked"));
-                let second = scope.spawn(|| {
-                    verify_direct(agy.as_os_str(), Some(&state), wait, lock_wait).0
-                });
+                let second =
+                    scope.spawn(|| verify_direct(agy.as_os_str(), Some(&state), wait, lock_wait).0);
                 [first.join().expect("first"), second.join().expect("second")]
             });
             for res in results {
