@@ -494,6 +494,473 @@ fn app_server_shows_the_pool_and_when_every_account_is_out_the_soonest_reset() {
     assert_eq!(sandbox.usage_of("acctA").blocked_until, Some(FAR_RESET));
 }
 
+/// Two chats of one app server on acctA, which is at its limit, while acctB has room. The turn of `busy` runs.
+struct TwoChats<'a> {
+    sandbox: &'a Sandbox,
+    host: Host,
+    limited: String,
+    busy: String,
+    busy_turn: String,
+}
+
+fn request(id: u32, method: &str, params: serde_json::Value) -> String {
+    serde_json::json!({"id": id, "method": method, "params": params}).to_string()
+}
+
+fn turn(id: u32, thread: &str, text: &str) -> String {
+    let input = serde_json::json!([{"type": "text", "text": text}]);
+    request(
+        id,
+        "turn/start",
+        serde_json::json!({"threadId": thread, "input": input}),
+    )
+}
+
+/// What the busy chat may do on the machine, as only its last turn said it.
+fn sandbox_policy() -> serde_json::Value {
+    serde_json::json!({"type": "workspaceWrite", "networkAccess": false, "writableRoots": ["/w"]})
+}
+
+impl<'a> TwoChats<'a> {
+    fn start(sandbox: &'a Sandbox) -> Self {
+        Self::start_with(sandbox, "wait")
+    }
+
+    /// `text` is the prompt of the busy chat.
+    fn start_with(sandbox: &'a Sandbox, text: &str) -> Self {
+        sandbox.set_behavior("acctA", "limited");
+        let stderr = fs::File::create(sandbox.fake_dir.join("stderr")).expect("stderr");
+        let mut command = sandbox.wrapper(&[]);
+        command.args(["codex", "app-server"]).stderr(stderr);
+        let mut host = Host::start(command);
+        host.send(INITIALIZE);
+        host.send(r#"{"method":"initialized"}"#);
+        let mut open = |id, params| {
+            host.send(&request(id, "thread/start", params));
+            answer_of(&mut host, id)["result"]["thread"]["id"]
+                .as_str()
+                .expect("a thread")
+                .to_owned()
+        };
+        let config = serde_json::json!({"mcp_servers.host": {"url": "stub"}});
+        let limited = open(2, serde_json::json!({"config": config}));
+        let busy = open(3, serde_json::json!({}));
+        let mut prompt: serde_json::Value =
+            serde_json::from_str(&turn(4, &busy, text)).expect("json");
+        prompt["params"]["sandboxPolicy"] = sandbox_policy();
+        host.send(&prompt.to_string());
+        let busy_turn = answer_of(&mut host, 4)["result"]["turn"]["id"]
+            .as_str()
+            .expect("a turn")
+            .to_owned();
+        Self {
+            sandbox,
+            host,
+            limited,
+            busy,
+            busy_turn,
+        }
+    }
+
+    /// Sends a prompt to the chat at the limit and waits until the log says why the host has yet to hear of it.
+    fn hit_the_limit(&mut self, waits_for: &str) {
+        self.host.send(&turn(5, &self.limited, "hi"));
+        answer_of(&mut self.host, 5);
+        self.wait_for_log(&format!("switch-waits account=acctA reason={waits_for}"));
+    }
+
+    fn wait_for_log(&self, entry: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !self.sandbox.decision_log().contains(entry) {
+            let log = self.sandbox.decision_log();
+            assert!(std::time::Instant::now() < deadline, "no {entry} in {log}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Everything the host has got of the limited chat so far, once its turn is over.
+    fn limited_turn(&mut self) -> Vec<serde_json::Value> {
+        let limited = self.limited.clone();
+        let ends = |line: &str| line.contains("turn/completed") && line.contains(&limited);
+        if !self.host.seen.iter().any(|line| ends(line)) {
+            self.host.read_until("the end of the turn", ends);
+        }
+        let seen = json(&self.host.seen);
+        let of_limited = |line: &serde_json::Value| line["params"]["threadId"] == limited.as_str();
+        seen.into_iter().filter(of_limited).collect()
+    }
+
+    /// What the app gets for a prompt in the chat that was at the limit, up to the end of the turn.
+    fn prompt(&mut self, id: u32, text: &str) -> Vec<serde_json::Value> {
+        let from = self.host.seen.len();
+        self.host.send(&turn(id, &self.limited, text));
+        let ends = |line: &str| line.contains("turn/completed") && line.contains(&self.limited);
+        self.host.read_until("the end of the turn", ends);
+        let seen = json(&self.host.seen[from..]);
+        let of_limited = |line: &serde_json::Value| line["params"]["threadId"] == *self.limited;
+        seen.into_iter().filter(of_limited).collect()
+    }
+
+    /// Lets the turn that ran through the other chat's limit go on, and returns what it still prints.
+    fn finish_busy(&mut self) -> Vec<serde_json::Value> {
+        let from = self.host.seen.len();
+        let params = serde_json::json!({"threadId": self.busy, "expectedTurnId": self.busy_turn, "input": []});
+        self.host.send(&request(9, "turn/steer", params));
+        let ends = |line: &str| line.contains("turn/completed") && line.contains(&self.busy);
+        self.host
+            .read_until("the end of the other chat's turn", ends);
+        json(&self.host.seen[from..])
+    }
+
+    /// The running turn ends as it would without the other chat's limit: once, completed, on the account it began on.
+    fn assert_busy_turn_is_whole(&mut self) {
+        let of_busy = |line: &&serde_json::Value| line["params"]["threadId"] == self.busy.as_str();
+        let before = json(&self.host.seen);
+        let methods: Vec<_> = before
+            .iter()
+            .filter(of_busy)
+            .map(|it| &it["method"])
+            .collect();
+        assert_eq!(methods, ["turn/started"], "nothing ended it");
+        let after = self.finish_busy();
+        let done = after.last().expect("the end of the turn");
+        assert_eq!(done["params"]["turn"]["id"], self.busy_turn.as_str());
+        assert_eq!(done["params"]["turn"]["status"], "completed");
+        assert_eq!(text_of(&after), "ok from acctA");
+    }
+
+    /// The limited chat goes on on acctB, with one limit before that whose reset is now.
+    fn assert_goes_on_on_the_other_account(&mut self) {
+        let held = self.limited_turn();
+        let limits = limits_of(&held);
+        assert!(
+            matches!(&limits[..], [error, end] if error == end && says_now(error)),
+            "{limits:?}"
+        );
+        let next = self.prompt(20, "Continue where you left off.");
+        assert_eq!(
+            (text_of(&next).as_str(), limits_of(&next)),
+            ("ok from acctB", vec![])
+        );
+        self.assert_no_request_went_twice();
+    }
+
+    /// Each request of the host's reached one process, got one answer, and nothing of the wrapper's own reached the host.
+    fn assert_no_request_went_twice(&self) {
+        let seen = json(&self.host.seen);
+        let got: Vec<_> = ["acctA", "acctB"]
+            .iter()
+            .flat_map(|account| requests_to(self.sandbox, account))
+            .collect();
+        let sent = got.iter().filter(|line| line["id"].is_number());
+        for request in sent.filter(|line| line["method"].is_string()) {
+            let id = &request["id"];
+            let times = got.iter().filter(|line| line["id"] == *id).count();
+            let answers = seen.iter().filter(|line| line["id"] == *id).count();
+            assert_eq!((times, answers), (1, 1), "{request}");
+        }
+        assert_eq!(seen.iter().find(|line| is_the_wrappers(line)), None);
+        let overlap = self.sandbox.fake_note("overlap");
+        assert_eq!(overlap, "", "only one process may have the chats");
+    }
+
+    fn is_all_on_the_first_account(&self) {
+        assert!(self.sandbox.fake_note("acctB.args").is_empty());
+        assert!(!self.sandbox.decision_log().contains("switch from="));
+    }
+}
+
+fn requests_to(sandbox: &Sandbox, account: &str) -> Vec<serde_json::Value> {
+    let lines = sandbox.fake_note(&format!("{account}.stdin"));
+    json(&lines.lines().map(str::to_owned).collect::<Vec<_>>())
+}
+
+/// Whether this is a request of the wrapper's own, or its answer. Other lines can hold the same text, such as in a path.
+fn is_the_wrappers(line: &serde_json::Value) -> bool {
+    let id = line["id"].as_str();
+    id.is_some_and(|id| id.starts_with("harness-switch/"))
+}
+
+fn json(lines: &[String]) -> Vec<serde_json::Value> {
+    let parse = |line: &String| serde_json::from_str(line).expect("json");
+    lines.iter().map(parse).collect()
+}
+
+fn answer_of(host: &mut Host, id: u32) -> serde_json::Value {
+    let is_answer = |line: &str| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|line| line["id"] == id && line["method"].is_null())
+    };
+    host.read_until("an answer", is_answer);
+    serde_json::from_str(host.seen.last().expect("the answer")).expect("json")
+}
+
+fn text_of(lines: &[serde_json::Value]) -> String {
+    let deltas = lines
+        .iter()
+        .filter_map(|line| line["params"]["delta"].as_str());
+    deltas.collect()
+}
+
+/// The text of each limit, both in the error and at the end of the turn, which T3 Code reads when the two differ.
+fn limits_of(lines: &[serde_json::Value]) -> Vec<String> {
+    let errors = lines
+        .iter()
+        .flat_map(|line| [&line["params"]["error"], &line["params"]["turn"]["error"]]);
+    errors
+        .filter(|error| error["codexErrorInfo"] == "usageLimitExceeded")
+        .map(|error| error["message"].as_str().expect("a message").to_owned())
+        .collect()
+}
+
+/// Whether the reset in this limit is at most a minute away, in the UTC of the stub.
+fn says_now(limit: &str) -> bool {
+    let now = harness_switch::clock::now();
+    (-60..=70).any(|after| {
+        let minutes = (now + after).rem_euclid(DAY) / 60;
+        let (hour, minute) = (minutes / 60, minutes % 60);
+        let half = if hour < 12 { "AM" } else { "PM" };
+        let hour = (hour + 11) % 12 + 1;
+        limit.ends_with(&format!("ry again at {hour}:{minute:02} {half}."))
+    })
+}
+
+const OWN_RESET: &str = "Try again at Jan 1st, 2100 12:00 AM.";
+
+#[test]
+fn a_limited_app_server_chat_goes_on_on_another_account_once_no_other_chat_works() {
+    let sandbox = sandbox("app-server-two-chats");
+    let mut chats = TwoChats::start(&sandbox);
+    chats.hit_the_limit("turn");
+    chats.is_all_on_the_first_account();
+    chats.assert_busy_turn_is_whole();
+    chats.assert_goes_on_on_the_other_account();
+
+    let to_new = requests_to(&sandbox, "acctB");
+    let methods: Vec<_> = to_new
+        .iter()
+        .filter_map(|it| it["method"].as_str())
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "initialized",
+            "thread/resume",
+            "thread/resume",
+            "thread/settings/update",
+            "thread/resume",
+            "turn/start"
+        ]
+    );
+    assert_eq!(
+        to_new[2]["params"],
+        serde_json::json!({
+            "threadId": chats.limited,
+            "excludeTurns": true,
+            "config": {"mcp_servers.host": {"url": "stub"}},
+        }),
+        "the host's own MCP servers come along"
+    );
+    assert_eq!(
+        to_new[4]["params"],
+        serde_json::json!({"threadId": chats.busy, "sandboxPolicy": sandbox_policy()}),
+        "a resume alone loses the sandbox"
+    );
+    let log = sandbox.decision_log();
+    assert!(log.contains("switch from=acctA to=acctB chats=2"), "{log}");
+    assert!(!log.contains("switch-forced"), "it ended by itself: {log}");
+    assert_eq!(chats.host.finish().1.code(), Some(0));
+}
+
+#[test]
+fn an_app_server_that_does_not_end_with_its_input_is_stopped_before_the_next_one_starts() {
+    let sandbox = sandbox("app-server-lingers");
+    fs::write(sandbox.fake_dir.join("acctA.lingers"), "").expect("keep it");
+    let mut chats = TwoChats::start(&sandbox);
+    chats.hit_the_limit("turn");
+    chats.assert_busy_turn_is_whole();
+    chats.assert_goes_on_on_the_other_account();
+    let log = sandbox.decision_log();
+    assert!(log.contains("switch-forced account=acctA"), "{log}");
+}
+
+#[test]
+fn a_background_command_keeps_the_chats_on_their_account_until_it_ends() {
+    let sandbox = sandbox("app-server-background");
+    let mut chats = TwoChats::start_with(&sandbox, "background");
+    chats.hit_the_limit("background-command");
+    chats.is_all_on_the_first_account();
+    fs::write(sandbox.fake_dir.join("command-done"), "").expect("end the command");
+    chats.assert_goes_on_on_the_other_account();
+}
+
+#[test]
+fn a_question_keeps_the_chats_on_their_account_until_the_host_answers_it() {
+    let sandbox = sandbox("app-server-question");
+    let mut chats = TwoChats::start_with(&sandbox, "ask");
+    chats.hit_the_limit("turn");
+    // The lines themselves say it, so Codex is not asked. Everything else goes on.
+    chats
+        .host
+        .send(&request(6, "model/list", serde_json::json!({})));
+    answer_of(&mut chats.host, 6);
+    chats.is_all_on_the_first_account();
+    assert!(!requests_to(&sandbox, "acctA").iter().any(is_the_wrappers));
+    chats
+        .host
+        .send(r#"{"id":"question","result":{"answers":{}}}"#);
+    chats.assert_goes_on_on_the_other_account();
+    let answers = |account| {
+        let got = requests_to(&sandbox, account);
+        got.iter().filter(|line| line["id"] == "question").count()
+    };
+    assert_eq!((answers("acctA"), answers("acctB")), (1, 0));
+}
+
+#[test]
+fn what_the_host_asks_while_the_accounts_change_waits_for_the_new_one_in_order() {
+    let sandbox = sandbox("app-server-request-in-between");
+    let slow = sandbox.fake_dir.join("acctB.slow");
+    fs::write(&slow, "").expect("hold the new process");
+    let mut chats = TwoChats::start(&sandbox);
+    chats.hit_the_limit("turn");
+    chats.assert_busy_turn_is_whole();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while sandbox.fake_note("acctB.starting").is_empty() {
+        assert!(std::time::Instant::now() < deadline, "acctB never starts");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    chats
+        .host
+        .send(&request(10, "model/list", serde_json::json!({})));
+    chats.host.send(&turn(11, &chats.busy, "more"));
+    chats
+        .host
+        .send(&request(12, "model/list", serde_json::json!({})));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    fs::remove_file(&slow).expect("let the new process go on");
+    for id in [10, 11, 12] {
+        answer_of(&mut chats.host, id);
+    }
+    chats.assert_goes_on_on_the_other_account();
+    let to_new = requests_to(&sandbox, "acctB");
+    let ids: Vec<_> = to_new
+        .iter()
+        .filter_map(|line| line["id"].as_u64())
+        .collect();
+    assert_eq!(ids, [10, 11, 12, 20]);
+}
+
+#[test]
+fn when_the_other_account_does_not_take_the_chats_they_go_on_where_they_were() {
+    for (behavior, why) in [
+        ("broken", "codex-ended"),
+        ("lossy", "a chat would lose its sandbox"),
+    ] {
+        let sandbox = sandbox("app-server-no-start");
+        sandbox.set_behavior("acctB", behavior);
+        let mut chats = TwoChats::start(&sandbox);
+        chats.hit_the_limit("turn");
+        chats.assert_busy_turn_is_whole();
+        let limits = limits_of(&chats.limited_turn());
+        assert!(
+            matches!(&limits[..], [error, end] if error == end && error.ends_with(OWN_RESET)),
+            "{behavior}: {limits:?}"
+        );
+        // The chats are open there again, with what they may do.
+        sandbox.set_behavior("acctB", "ok");
+        chats.host.send(&turn(10, &chats.busy, "wait"));
+        answer_of(&mut chats.host, 10);
+        let back = requests_to(&sandbox, "acctA");
+        let restored = back
+            .iter()
+            .filter(|line| line["method"] == "thread/settings/update");
+        let restored: Vec<_> = restored
+            .map(|line| &line["params"]["sandboxPolicy"])
+            .collect();
+        assert_eq!(restored, [&sandbox_policy()], "{behavior}");
+        chats.assert_no_request_went_twice();
+        let log = sandbox.decision_log();
+        assert!(
+            log.contains("switch-skipped account=acctB reason=cannot-start"),
+            "{log}"
+        );
+        assert!(
+            log.contains("switch-skipped account=acctA reason=no-account-left"),
+            "{log}"
+        );
+        assert_eq!(chats.host.finish().1.code(), Some(0));
+        let stderr = sandbox.fake_note("stderr");
+        assert!(stderr.contains(why), "{behavior}: {stderr}");
+    }
+}
+
+#[test]
+fn a_host_that_acts_on_the_limited_chat_gets_the_limit_as_codex_wrote_it() {
+    let sandbox = sandbox("app-server-touched");
+    let mut chats = TwoChats::start(&sandbox);
+    chats.hit_the_limit("turn");
+    let params = serde_json::json!({"threadId": chats.limited, "turnId": "acctA-turn-2"});
+    chats.host.send(&request(6, "turn/interrupt", params));
+    let limits = limits_of(&chats.limited_turn());
+    assert!(
+        limits.len() == 2 && limits.iter().all(|it| it.ends_with(OWN_RESET)),
+        "{limits:?}"
+    );
+    // The chats still leave, so the next prompt does not end at the same limit.
+    chats.finish_busy();
+    chats.wait_for_log("switch from=acctA to=acctB");
+    let next = chats.prompt(20, "again");
+    assert_eq!(text_of(&next), "ok from acctB");
+}
+
+#[test]
+fn an_app_server_with_something_that_would_not_come_along_keeps_its_chats() {
+    let sandbox = sandbox("app-server-keeps");
+    let mut chats = TwoChats::start_with(&sandbox, "background");
+    chats
+        .host
+        .send(&request(6, "process/spawn", serde_json::json!({})));
+    let limits = limits_of(&chats.prompt(5, "hi"));
+    assert!(
+        limits.len() == 2 && limits.iter().all(|it| it.ends_with(OWN_RESET)),
+        "{limits:?}"
+    );
+    chats.is_all_on_the_first_account();
+    assert!(!requests_to(&sandbox, "acctA").iter().any(is_the_wrappers));
+}
+
+#[test]
+fn with_every_account_out_an_app_server_chat_shows_the_soonest_reset_while_another_chat_runs() {
+    let sandbox = sandbox("app-server-two-chats-out");
+    let sooner = FAR_RESET - 5 * 3600;
+    sandbox.seed("acctB", &[("primary", 1.0, sooner)], Some(sooner));
+    let mut chats = TwoChats::start(&sandbox);
+    let limits = limits_of(&chats.prompt(5, "hi"));
+    let soonest = "Try again at Dec 31st, 2099 7:00 PM.";
+    assert!(
+        matches!(&limits[..], [error, end] if error == end && error.ends_with(soonest)),
+        "{limits:?}"
+    );
+    chats.assert_busy_turn_is_whole();
+    chats.is_all_on_the_first_account();
+}
+
+#[cfg(unix)]
+#[test]
+fn killing_a_wrapper_that_changed_accounts_kills_the_new_cli_too() {
+    let sandbox = sandbox("app-server-moved-killed");
+    let mut chats = TwoChats::start(&sandbox);
+    chats.hit_the_limit("turn");
+    chats.assert_busy_turn_is_whole();
+    chats.assert_goes_on_on_the_other_account();
+    let serving = fs::File::open(sandbox.fake_dir.join("serving")).expect("the CLI's lock");
+    assert!(serving.try_lock().is_err());
+    chats.host.kill_wrapper();
+    assert!(sandbox.lets_go("serving"), "the CLI works on alone");
+}
+
 /// Codex 0.179.0's answer to `account/rateLimits/read` on a plan with no 5-hour window.
 const WEEKLY_ONLY: &str = include_str!("../fixtures/codex_rate_limits_response_weekly_only.json");
 const HOUR: i64 = 3_600;

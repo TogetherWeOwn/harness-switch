@@ -1,14 +1,14 @@
 # harness-switch
 
-One entry per AI harness CLI that starts the official CLI on the best subscription account (by default the one whose weekly usage expires soonest) and keeps each session on its account so its prompt cache is reused. For Claude Code and Antigravity it also moves a running session to the next account when one hits its usage limit. Claude Code, Codex and Antigravity are supported today. Muse and Devin are planned, one adapter each.
+One entry per AI harness CLI that starts the official CLI on the best subscription account (by default the one whose weekly usage expires soonest) and keeps each session on its account so its prompt cache is reused. For Claude Code and Antigravity it also moves a running session to the next account when one hits its usage limit. The chats of `codex app-server`, which T3 Code uses, [move together once none of them is busy](#codex-chats-move-together). Claude Code, Codex and Antigravity are supported today. Muse and Devin are planned, one adapter each.
 
 | CLI | Entry | Account is chosen | Usage comes from | When the account hits its limit |
 | --- | --- | --- | --- | --- |
 | Claude Code | `harness-switch claude` | at launch | `rate_limit_event` lines in stream-json output | the session moves to the next account |
-| Codex | `harness-switch codex` | at launch | `account/rateLimits/updated` from `codex app-server` | the account is marked blocked until its reset, so the next launch uses another one; the running session is not moved |
+| Codex | `harness-switch codex` | at launch | `account/rateLimits/updated` from `codex app-server` | the chats of a `codex app-server` [move together](#codex-chats-move-together) to the next account once none of them is busy; any other run ends, and the next start uses another account |
 | Antigravity | `harness-switch antigravity` (or `agy`) | at launch | `agy usage --json`, which harness-switch runs on each account whose record is over 10 minutes old before a launch | an `agy acp` session moves to the next account and the prompt that hit the limit ends; a print run (`-p`) ends, and the next start uses another account |
 
-A Codex session can go on on another account: with Codex 0.179.0, a session resumed on a second ChatGPT account knew its earlier turns, its session file lost and repeated nothing, and its MCP server worked. harness-switch does not move a running one yet, because one `codex app-server` runs many sessions at once. Your next `codex exec resume <id>` moves it instead, when its account is out. Codex's `codex exec --json` output carries no usage numbers, only the limit message, so there the next launch learns only that the account is blocked.
+A Codex session can go on on another account: with Codex 0.179.0, a session resumed on a second ChatGPT account knew its earlier turns, its session file lost and repeated nothing, and its MCP server worked. One `codex app-server` runs many sessions at once, so harness-switch [moves them together](#codex-chats-move-together). It does not move any other running Codex session. Your next `codex exec resume <id>` moves it instead, when its account is out. Codex's `codex exec --json` output carries no usage numbers, only the limit message, so there the next launch learns only that the account is blocked.
 
 Antigravity sessions report no quota, so harness-switch asks `agy` itself: `agy usage --json` prints what is left of each account's limits, and harness-switch records it. A paid account has four: a five-hour and a weekly one for the Gemini models, and the same two for the Claude and GPT models. It never asks Google itself; only `agy` does. See [Antigravity accounts](#antigravity-accounts) for how its accounts are kept apart.
 
@@ -137,7 +137,7 @@ ln -sf ~/.local/bin/harness-switch ~/.local/share/harness-switch/t3/claude/versi
 
 and set T3 Code's Claude binary path to that link. Keep the link outside `~/.local/share/claude/`, which Claude Code's installer manages.
 
-The same works for Codex: point the Codex entry's binary path at `harness-switch-codex` (T3 Code starts `codex app-server`, one process for all threads, so the account is chosen when that process starts).
+The same works for Codex: point the Codex entry's binary path at `harness-switch-codex` (T3 Code starts `codex app-server`, one process for all threads, so all of them are on one account and [move together](#codex-chats-move-together)).
 
 For Antigravity, link `harness-switch-agy` (`ln -sf ~/.local/bin/harness-switch ~/.local/bin/harness-switch-agy`) and use it where you would run `agy`, including `agy acp`. `--version`, `update`, `changelog`, `help` and `agy acp --login` skip the account pick.
 
@@ -194,7 +194,7 @@ A short throttle or an overloaded error never moves a session: only a spent usag
 
 1. the models their plan has, as described [below](#models-and-plans);
 2. `priority`, lowest first;
-3. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. A running session that harness-switch cannot move to another account stops when any window runs out, so for it the weekly window must be under it too. That is every Codex session and every Antigravity one except `agy acp`, for which `harness-switch status` shows the ranks. Claude Code always goes by the short window alone. When every account is over it, this step is skipped;
+3. whether the five-hour (short) window is under `new_session_max_used`, so a long job does not start where it will be forced off minutes later. A running session that harness-switch cannot move to another account stops when any window runs out, so for it the weekly window must be under it too. That is every Antigravity session except `agy acp`, and every Codex one, because even an app server's chats move only once none of them is busy. For these `harness-switch status` shows the ranks. Claude Code always goes by the short window alone. When every account is over it, this step is skipped;
 4. storm control: an account that took `storm_starts_per_minute` starts (new, resumed or switched sessions) in the last minute goes behind the others, so a burst of sessions moved off a spent account spreads out instead of landing on one fresh account at once. Starts at the same moment take turns to pick, so each one counts the others. [Only a start with a prompt counts](#what-counts-as-a-start) for longer than a moment;
 5. the `strategy`:
    - `drain-soonest` (default): earliest deadline first. The deadline is the weekly reset, or `ends_at` when that comes first. Weekly usage that would expire unspent is spent first. For a session that cannot move, that stops at `new_session_max_used` while another account is under it. Accounts with no weekly reading come after known ones.
@@ -205,7 +205,7 @@ A short throttle or an overloaded error never moves a session: only a spent usag
 <a id="models-and-plans"></a>**A start goes where its model is.**
 
 - A start that names a model (`--model`, for Codex also `-m` or `-c model=`) goes only to accounts whose CLI lists it, while one of them has room. This also holds for a resumed session and for an `agy acp` session that moves after a limit. An account whose CLI has not listed its models yet comes next, but a session that last ran there stays unless the account [refused](#refused-models) the model. One that lacks the model is used only when no other account in the pool may have it. When the accounts that have it are out, the start shows their limit message rather than run where the plan lacks the model.
-- A start that names no model goes to an account that has every model another account has, even before one with a better `priority`. `codex app-server` and `agy acp` start before your tool can name a model, and `codex app-server` cannot move afterwards. An account with fewer models is used once the others have no room.
+- A start that names no model goes to an account that has every model another account has, even before one with a better `priority`. `codex app-server` and `agy acp` start before your tool can name a model, and `codex app-server` moves afterwards only at a limit. An account with fewer models is used once the others have no room.
 - When your tool picks a model in `agy acp` that the account's `agy` refuses, and an account that has it has room, the session moves there and your tool gets that account's answer.
 - When no account in the pool is known to have the model, the start goes as one without a model, and your tool gets the CLI's own message.
 
@@ -328,6 +328,17 @@ Antigravity never gets the same prompt twice. Every account shares `conversation
 
 <a id="agy-acp-errors"></a>`agy acp` ends a prompt that failed like one it answered, and the error is only text in the reply. harness-switch reads that text. The quota message counts as the limit. A prompt that brought nothing but an error, such as a missing sign-in or model, does not move the conversation: the next start goes by the account it had before, until an account answers a prompt.
 
+### Codex chats move together
+
+T3 Code runs all Codex chats in one `codex app-server`, and that process has one account. When a chat hits the limit while another account has room, harness-switch waits until no chat has a running turn, an open question or approval, or a background command. Then it ends the app server, starts one on the other account and opens the same chats there. Only then does your app hear of the limit, with a reset that is a few seconds away, so T3 Code goes on by itself.
+
+- harness-switch never ends a turn or a command to move a chat. While a dev server runs in the background of one chat, all chats stay where they are. An active goal, a chat without a first message and a chat your app has just closed hold them back too.
+- What your app sends during the change waits and goes to the new app server in order.
+- Each chat keeps its history, instructions, model, folder, permissions, MCP servers, name and goal. A goal's counters start again, and so do MCP servers that run as a local command.
+- After ten minutes of waiting, your app gets the limit with the account's own reset, as it does when you send something to the limited chat before the change. The chats still move once none is busy, but T3 Code goes on by itself only at that reset. Send a message to go on earlier.
+- The chats stay on their account when your app did something in that app server that would not come along, such as a sign-in. An account that cannot take the chats is left out, and they go on where they were.
+- `<state folder>/codex.log` has a `switch-waits` line for each thing the chats wait for, a `switch-skipped` line when they stay, and a `switch from=` line when they moved.
+
 ### Check every unanswered message after a switch
 
 When Claude Code changes accounts, any message you sent that has no reply yet may not have run. There are two cases. In both, harness-switch does not send the message to the next account, because the old one may have acted on it.
@@ -360,7 +371,7 @@ Your tool talks to harness-switch as it would to the CLI: the same commands, fla
 - On Windows, harness-switch can stop the old account's CLI before Windows has confirmed that it got the last line your tool sent. The next account does not get that line, because the old one may have acted on it. For a request your tool gets the error that it may have run. For a message, see [Check every unanswered message after a switch](#check-every-unanswered-message-after-a-switch).
 - Any other mode (the interactive terminal UI, `claude -p` without `--input-format stream-json`, `agy` with it) picks the account at start only and cannot switch mid-session.
 - T3 Code reads some Antigravity files straight from its own profile folder (subagent transcripts, the model a turn ran on). Through harness-switch those files are in the shared account folders, so T3 Code shows none of them, and it shows no Antigravity usage for that instance; `harness-switch status antigravity` and the usage API do.
-- Codex never switches mid-session. When an account hits its limit the turn ends with Codex's own limit message, and the next launch uses another account. A running `codex app-server` stays on its account, so its sessions move only when your tool starts a new one. Only the account-wide limit blocks an account; a limit on a single model does not.
+- Codex switches only in a `codex app-server` that your tool talks to over stdin, and [only once none of its chats is busy](#codex-chats-move-together). In any other mode the turn ends with Codex's own limit message, and the next launch uses another account. Only the account-wide limit blocks an account; a limit on a single model does not.
 - Usage is known only for accounts that have run through harness-switch in stream-json mode (Codex: `app-server` or `exec --json`). A fresh account shows no data until its first run. Antigravity is the exception: harness-switch asks `agy usage --json` before a launch and on `status`.
 - A lost sign-in shows only in the modes above and in Antigravity's usage check. The interactive terminal UI and text output say it to you alone, so harness-switch goes on picking the account. For Antigravity it is found on Linux and macOS, from what `agy` 1.6.3 writes to its log, because without a network `agy` asks for a sign-in in the same words.
 - harness-switch does not read which model `agy` uses by default. When that is a Claude or GPT model and neither the start nor your tool names one, the session is ranked by the Gemini limits, and its quota message blocks those.

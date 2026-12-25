@@ -830,9 +830,17 @@ mod imp {
                 return Ok(self.status);
             }
             #[cfg(not(target_os = "linux"))]
-            if self.following.is_some() {
-                // Never reap a child whose macOS watcher has not been released yet.
-                return Ok(None);
+            if let Some(following) = self.following.take() {
+                // The macOS watcher goes by the pid, so it lets go before the child is reaped.
+                let pid = self
+                    .handle
+                    .locked_pid()
+                    .and_then(|locked| *locked.lock().unwrap_or_else(PoisonError::into_inner));
+                if !pid.is_some_and(|pid| wait_ended_within(pid, Duration::ZERO)) {
+                    self.following = Some(following);
+                    return Ok(None);
+                }
+                following.release();
             }
             match &self.handle {
                 SignalHandle::LockedPid(locked) => {

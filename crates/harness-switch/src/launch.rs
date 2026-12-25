@@ -15,7 +15,7 @@ use crate::rank::{self, Candidate, Closed, NextReason};
 use crate::sessions::{Home, LastRun, Picking, Sessions, Start, Unread};
 use crate::store::Store;
 use crate::usage::{AccountId, Quota, Usage};
-use crate::{accounts, observe, private, proc, refresh, supervise};
+use crate::{accounts, codex, observe, private, proc, refresh, supervise};
 
 /// How long an interactive run lasts before it counts as one that works, whatever its exit code says then. One that cannot
 /// go on, such as for a missing conversation, has ended by now, and closing the terminal ends a good one with an error.
@@ -58,6 +58,21 @@ pub fn candidates<'a>(
             recent_starts: recent_starts.get(id).copied().unwrap_or(0),
         })
         .collect()
+}
+
+/// The best account that is not `out` for work that has to go on now.
+pub fn next_account<'a>(
+    setup: &'a CliSetup,
+    store: &Store,
+    picking: &Picking<'_>,
+    model: Option<&str>,
+    out: &[AccountId],
+    now: i64,
+) -> Option<&'a Account> {
+    let usages = usages(setup, store, &picking.pending_until, model);
+    let cands = candidates(setup, &usages, &picking.recent_starts);
+    let next = rank::pick(&cands, &setup.rules, model, now, out)?;
+    setup.accounts.iter().find(|account| &account.id == next)
 }
 
 /// The account a CLI starts on, with that start recorded.
@@ -396,6 +411,9 @@ pub fn launch(
     }
     // Without a stand-in, a killed run would leave the CLI at work. Then its output goes unread instead.
     if supervised && let Ok(stand_in) = StandIn::start() {
+        if codex::drain::serves(adapter, setup, &args) {
+            return codex::drain::run(adapter, setup, store, sessions, &args, picked, stand_in);
+        }
         return observe::run(adapter, setup, store, sessions, &args, picked, stand_in);
     }
     // Then nobody sees its prompts either.

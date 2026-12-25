@@ -25,11 +25,24 @@ pub fn wrapper_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_harness-switch"))
 }
 
-/// A hard link, not a copy: writing an executable while parallel tests fork can fail with "text file busy".
+/// The test process never writes the executable itself. A child that a parallel test forks holds the open file until it
+/// starts its own program, and Linux refuses to start a file open for writing with "text file busy".
 pub fn link_or_copy(from: &Path, to: &Path) {
+    // The build and the test folders can be on different filesystems, as with Cargo's `build.build-dir`.
     if fs::hard_link(from, to).is_err() {
-        fs::copy(from, to).expect("copy executable");
+        copy(from, to);
     }
+}
+
+#[cfg(unix)]
+fn copy(from: &Path, to: &Path) {
+    let copied = Command::new("cp").args([from, to]).status();
+    assert!(copied.expect("run cp").success(), "copy executable");
+}
+
+#[cfg(not(unix))]
+fn copy(from: &Path, to: &Path) {
+    fs::copy(from, to).expect("copy executable");
 }
 
 pub fn fake_exe() -> PathBuf {
@@ -192,11 +205,16 @@ impl Sandbox {
     /// Whether the `working` CLI of `account` ends within three seconds.
     #[cfg(unix)]
     pub fn stops_working(&self, account: &str) -> bool {
-        let working = self.fake_dir.join(format!("{account}.working"));
-        let working = fs::File::open(working).expect("the CLI at work");
+        self.lets_go(&format!("{account}.working"))
+    }
+
+    /// Whether the CLI that holds the lock on this file ends within three seconds.
+    #[cfg(unix)]
+    pub fn lets_go(&self, file: &str) -> bool {
+        let held = fs::File::open(self.fake_dir.join(file)).expect("the CLI's lock");
         (0..300).any(|_| {
             thread::sleep(Duration::from_millis(10));
-            working.try_lock().is_ok()
+            held.try_lock().is_ok()
         })
     }
 
