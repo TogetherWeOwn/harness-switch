@@ -491,6 +491,166 @@ fn app_server_shows_the_pool_and_when_every_account_is_out_the_soonest_reset() {
     assert_eq!(sandbox.usage_of("acctA").blocked_until, Some(FAR_RESET));
 }
 
+/// An app with two chats in one `codex app-server` on acctA, which is at its limit. A turn of the second one still runs.
+struct TwoChats {
+    host: Host,
+    limited: String,
+    busy: String,
+    busy_turn: String,
+}
+
+fn request(id: u32, method: &str, params: serde_json::Value) -> String {
+    serde_json::json!({"id": id, "method": method, "params": params}).to_string()
+}
+
+fn turn(id: u32, thread: &str, text: &str) -> String {
+    let input = serde_json::json!([{"type": "text", "text": text}]);
+    request(
+        id,
+        "turn/start",
+        serde_json::json!({"threadId": thread, "input": input}),
+    )
+}
+
+impl TwoChats {
+    fn start(sandbox: &Sandbox) -> Self {
+        sandbox.set_behavior("acctA", "limited");
+        let mut command = sandbox.wrapper(&[]);
+        command.args(["codex", "app-server"]);
+        let mut host = Host::start(command);
+        host.send(INITIALIZE);
+        let mut open = |id| {
+            host.send(&request(id, "thread/start", serde_json::json!({})));
+            answer_of(&mut host, id)["result"]["thread"]["id"]
+                .as_str()
+                .expect("a thread")
+                .to_owned()
+        };
+        let (limited, busy) = (open(2), open(3));
+        host.send(&turn(4, &busy, "wait"));
+        let busy_turn = answer_of(&mut host, 4)["result"]["turn"]["id"]
+            .as_str()
+            .expect("a turn")
+            .to_owned();
+        Self {
+            host,
+            limited,
+            busy,
+            busy_turn,
+        }
+    }
+
+    /// What the app gets for a prompt in the chat that is at the limit, up to the end of the turn.
+    fn prompt(&mut self, id: u32, text: &str) -> Vec<serde_json::Value> {
+        let from = self.host.seen.len();
+        self.host.send(&turn(id, &self.limited, text));
+        let ends = |line: &str| line.contains("turn/completed") && line.contains(&self.limited);
+        self.host.read_until("the end of the turn", ends);
+        json(&self.host.seen[from..])
+    }
+
+    /// Lets the turn that ran through the other chat's limit go on, and returns what it still prints.
+    fn finish_busy(&mut self) -> Vec<serde_json::Value> {
+        let from = self.host.seen.len();
+        let params = serde_json::json!({"threadId": self.busy, "expectedTurnId": self.busy_turn, "input": []});
+        self.host.send(&request(9, "turn/steer", params));
+        let ends = |line: &str| line.contains("turn/completed") && line.contains(&self.busy);
+        self.host
+            .read_until("the end of the other chat's turn", ends);
+        json(&self.host.seen[from..])
+    }
+
+    /// The running turn ends as it would without the other chat's limit: once, completed, on the account it began on.
+    fn assert_busy_turn_is_whole(&mut self) {
+        let of_busy = |line: &&serde_json::Value| line["params"]["threadId"] == self.busy.as_str();
+        let before = json(&self.host.seen);
+        let methods: Vec<_> = before
+            .iter()
+            .filter(of_busy)
+            .map(|it| &it["method"])
+            .collect();
+        assert_eq!(methods, ["turn/started"], "nothing ended it");
+        let after = self.finish_busy();
+        let done = after.last().expect("the end of the turn");
+        assert_eq!(done["params"]["turn"]["id"], self.busy_turn.as_str());
+        assert_eq!(done["params"]["turn"]["status"], "completed");
+        assert_eq!(text_of(&after), "ok from acctA");
+    }
+}
+
+fn json(lines: &[String]) -> Vec<serde_json::Value> {
+    let parse = |line: &String| serde_json::from_str(line).expect("json");
+    lines.iter().map(parse).collect()
+}
+
+fn answer_of(host: &mut Host, id: u32) -> serde_json::Value {
+    let is_answer = |line: &str| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|line| line["id"] == id && line["method"].is_null())
+    };
+    host.read_until("an answer", is_answer);
+    serde_json::from_str(host.seen.last().expect("the answer")).expect("json")
+}
+
+fn text_of(lines: &[serde_json::Value]) -> String {
+    let deltas = lines
+        .iter()
+        .filter_map(|line| line["params"]["delta"].as_str());
+    deltas.collect()
+}
+
+fn limit_of(lines: &[serde_json::Value]) -> Option<&str> {
+    let errors = lines.iter().map(|line| &line["params"]["error"]);
+    let mut limits = errors.filter(|error| error["codexErrorInfo"] == "usageLimitExceeded");
+    limits.next()?["message"].as_str()
+}
+
+#[test]
+#[ignore = "fails until a running Codex chat can move: https://github.com/TogetherWeOwn/harness-switch/issues/94"]
+fn a_limited_app_server_chat_goes_on_on_another_account_while_another_chat_runs() {
+    let sandbox = sandbox("app-server-two-chats");
+    let mut chats = TwoChats::start(&sandbox);
+    let first = chats.prompt(5, "hi");
+    let next = chats.prompt(6, "Continue where you left off.");
+    chats.assert_busy_turn_is_whole();
+    let (first, next) = (
+        (text_of(&first), limit_of(&first)),
+        (text_of(&next), limit_of(&next)),
+    );
+    assert!(
+        first.0 == "ok from acctB" || next.0 == "ok from acctB",
+        "acctB has room, but the chat got {first:?} and then {next:?}"
+    );
+}
+
+#[test]
+fn an_app_server_chats_limit_leaves_another_chats_running_turn_alone() {
+    let sandbox = sandbox("app-server-other-chat");
+    let mut chats = TwoChats::start(&sandbox);
+    chats.prompt(5, "hi");
+    chats.assert_busy_turn_is_whole();
+    assert_eq!(chats.host.finish().1.code(), Some(0));
+}
+
+#[test]
+fn with_every_account_out_an_app_server_chat_shows_the_soonest_reset_while_another_chat_runs() {
+    let sandbox = sandbox("app-server-two-chats-out");
+    let sooner = FAR_RESET - 5 * 3600;
+    sandbox.seed("acctB", &[("primary", 1.0, sooner)], Some(sooner));
+    let mut chats = TwoChats::start(&sandbox);
+    let seen = chats.prompt(5, "hi");
+    let message = limit_of(&seen).expect("the limit");
+    assert!(
+        message.contains("Try again at Dec 31st, 2099 7:00 PM."),
+        "{message}"
+    );
+    chats.assert_busy_turn_is_whole();
+    assert!(
+        sandbox.fake_note("acctB.args").is_empty(),
+        "nothing to start there"
+    );
+}
+
 /// Codex 0.179.0's answer to `account/rateLimits/read` on a plan with no 5-hour window.
 const WEEKLY_ONLY: &str = include_str!("../fixtures/codex_rate_limits_response_weekly_only.json");
 const HOUR: i64 = 3_600;
