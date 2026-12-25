@@ -956,7 +956,7 @@ fn settings_of_all(host: &mut Host, id: u32) -> Vec<serde_json::Value> {
 
 /// An account that never had a multi-agent v2 subagent has to hear of it before it opens the chat that started it. Codex then
 /// opens the subagent as that chat is, and takes no setting for it. `changes` is what the host sets in that chat meanwhile.
-fn subagents_and_then(sandbox: &Sandbox, changes: &[serde_json::Value]) -> TwoChats<'_> {
+fn subagents_and_then<'a>(sandbox: &'a Sandbox, changes: &[serde_json::Value]) -> TwoChats<'a> {
     let mut chats = TwoChats::start(sandbox);
     chats.prompt(30, "spawn spawn");
     for (id, change) in (31..).zip(changes) {
