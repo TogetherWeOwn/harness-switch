@@ -956,6 +956,8 @@ fn a_limited_chat_goes_on_on_another_account_with_its_subagents() {
         answer_of(&mut chats.host, 31);
         chats.hit_the_limit("turn");
         chats.assert_busy_turn_is_whole();
+        let limit = |line: &str| line.contains("turn/completed") && line.contains("usageLimit");
+        chats.host.read_until("the limit", limit);
         chats.assert_goes_on_on_the_other_account();
 
         let loaded = request(32, "thread/loaded/list", serde_json::json!({}));
