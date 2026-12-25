@@ -91,8 +91,10 @@ fn stalled_lock_notice(program: &OsStr, lock_wait: Duration) -> String {
     )
 }
 
+type VerdictSlot = Arc<OnceLock<Result<(), String>>>;
+
 struct ProcessVerdicts {
-    slots: Mutex<BTreeMap<String, Arc<OnceLock<Result<(), String>>>>>,
+    slots: Mutex<BTreeMap<String, VerdictSlot>>,
 }
 
 impl ProcessVerdicts {
