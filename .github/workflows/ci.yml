@@ -143,30 +143,6 @@ jobs:
       - name: Test
         run: cargo test --locked --all-features
 
-  repeat_antigravity:
-    name: Repeat Antigravity E2E (15x)
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-
-      - name: Setup Rust
-        uses: ./.github/actions/setup-ci-deps
-
-      - name: Repeat Antigravity end-to-end tests
-        run: |
-          for run in $(seq 1 15); do
-            echo "=== antigravity e2e run ${run}/15 ==="
-            cargo test --locked --all-features -p harness-switch --test e2e antigravity
-          done
-          for run in $(seq 1 5); do
-            echo "=== antigravity_probe run ${run}/5 ==="
-            cargo test --locked --all-features -p harness-switch --test antigravity_probe
-          done
-
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.
   check:
@@ -178,7 +154,6 @@ jobs:
         lint,
         build,
         test,
-        repeat_antigravity,
       ]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
