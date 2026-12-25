@@ -461,10 +461,7 @@ fn agy_replaced_after_saved_pass_is_rechecked() {
     let fifth = sandbox.run_print();
     assert_ne!(fifth.status.code(), Some(0));
     let fifth_err = text(&fifth.stderr);
-    assert!(
-        fifth_err.contains("ignores --app_data_dir"),
-        "{fifth_err}"
-    );
+    assert!(fifth_err.contains("ignores --app_data_dir"), "{fifth_err}");
     assert_eq!(sandbox.probe_count(), 4);
     assert_eq!(sandbox.start_count(), 3);
 }
@@ -491,10 +488,7 @@ fn shim_target_replaced_after_saved_pass_is_rechecked() {
     let third = sandbox.run_print();
     assert_ne!(third.status.code(), Some(0));
     let third_err = text(&third.stderr);
-    assert!(
-        third_err.contains("ignores --app_data_dir"),
-        "{third_err}"
-    );
+    assert!(third_err.contains("ignores --app_data_dir"), "{third_err}");
     assert_eq!(sandbox.probe_count(), 2);
     assert_eq!(sandbox.start_count(), 2);
 }

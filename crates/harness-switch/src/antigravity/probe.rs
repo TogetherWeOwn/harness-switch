@@ -125,6 +125,17 @@ pub(crate) fn verify_with_store(
     state_dir: Option<&Path>,
     wait: Duration,
 ) -> Result<(), String> {
+    verify_with_runner(program, state_dir, wait, |cmd, wait| {
+        proc::ask(cmd, "", wait, |_| true)
+    })
+}
+
+fn verify_with_runner(
+    program: &OsStr,
+    state_dir: Option<&Path>,
+    wait: Duration,
+    mut run_probe: impl FnMut(&Command, Duration) -> Option<Output>,
+) -> Result<(), String> {
     if let Some(dir) = state_dir
         && let Some(identity) = BinaryIdentity::of(program)
         && load_matching_verdict(dir, &identity)
@@ -144,7 +155,7 @@ pub(crate) fn verify_with_store(
 
     for attempt in 0..2 {
         let before = BinaryIdentity::of(program);
-        let proof = probe_once(program, wait).into_result(program)?;
+        let proof = probe_once(program, wait, &mut run_probe).into_result(program)?;
         let after = BinaryIdentity::of(program);
         match (before, after) {
             (Some(before), Some(after)) if before == after => {
@@ -192,7 +203,11 @@ impl Drop for ProbeDir {
     }
 }
 
-fn probe_once(program: &OsStr, wait: Duration) -> ProbeVerdict {
+fn probe_once(
+    program: &OsStr,
+    wait: Duration,
+    run_probe: &mut impl FnMut(&Command, Duration) -> Option<Output>,
+) -> ProbeVerdict {
     let probe = match ProbeDir::create() {
         Ok(probe) => probe,
         Err(error) => {
@@ -209,7 +224,7 @@ fn probe_once(program: &OsStr, wait: Duration) -> ProbeVerdict {
         .args(["conversations", "list"])
         .env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
     let started = Instant::now();
-    let Some(output) = proc::ask(&command, "", wait, |_| true) else {
+    let Some(output) = run_probe(&command, wait) else {
         return ProbeVerdict::Unanswered {
             waited: wait,
             timed_out: started.elapsed() >= wait,
@@ -385,7 +400,7 @@ fn shim_targets(
     let mut push_file = |path: &Path| {
         if let Ok(canonical) = fs::canonicalize(path)
             && canonical != primary
-            && fs::metadata(&canonical).is_ok_and(|m| m.is_file())
+            && is_executable_path(&canonical)
             && !candidates.contains(&canonical)
         {
             candidates.push(canonical);
@@ -529,9 +544,10 @@ mod tests {
         }
         .into_result(prog)
         .expect_err("refused");
-        let expected_prefix =
-            "cannot check agy's per-account home: /usr/local/bin/agy conversations list \
-             did not answer";
+        let expected_prefix = concat!(
+            "cannot check agy's per-account home: ",
+            "/usr/local/bin/agy conversations list did not answer",
+        );
         assert!(timeout_err.contains(expected_prefix), "{timeout_err}");
         assert!(timeout_err.contains("within 30s"), "{timeout_err}");
         assert!(
@@ -592,9 +608,77 @@ mod tests {
 
     #[cfg(unix)]
     mod unix_tests {
+        use std::process::Stdio;
+        use std::sync::mpsc::{self, RecvTimeoutError, Sender};
         use std::thread;
 
+        use crate::proc::{OwnedChild, StdioConfig};
+
         use super::*;
+
+        fn read_pipe(
+            mut pipe: impl Read + Send + 'static,
+            is_stdout: bool,
+            tx: Sender<(bool, Vec<u8>)>,
+        ) {
+            thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = pipe.read(&mut buf).unwrap_or(0);
+                    if tx.send((is_stdout, buf[..n].to_vec())).is_err() || n == 0 {
+                        return;
+                    }
+                }
+            });
+        }
+
+        /// Mirrors `proc::ask` using `OwnedChild::spawn_direct` because inside `cargo test --lib`
+        /// on Linux `/proc/self/exe` is the test harness rather than `harness-switch`.
+        fn ask_direct(command: &Command, wait: Duration) -> Option<Output> {
+            const POLL: Duration = Duration::from_millis(20);
+            const DRAIN: Duration = Duration::from_secs(2);
+            let stdio = StdioConfig {
+                stdin: Stdio::null(),
+                stdout: Stdio::piped(),
+                stderr: Stdio::piped(),
+            };
+            let mut child = OwnedChild::spawn_direct(command, stdio, None).ok()?;
+            let (tx, rx) = mpsc::channel();
+            read_pipe(child.take_stdout()?, true, tx.clone());
+            read_pipe(child.take_stderr()?, false, tx);
+            let mut output = Output::default();
+            let mut stdout_open = true;
+            let mut exited = false;
+            let mut deadline = Instant::now() + wait;
+            loop {
+                match rx.recv_timeout(POLL) {
+                    Ok((true, bytes)) if bytes.is_empty() => stdout_open = false,
+                    Ok((true, bytes)) => output.stdout.extend(bytes),
+                    Ok((false, bytes)) => output.stderr.extend(bytes),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) if exited => return Some(output),
+                    Err(RecvTimeoutError::Disconnected) => thread::sleep(POLL),
+                }
+                if !exited && !matches!(child.try_wait(), Ok(None)) {
+                    exited = true;
+                    deadline = Instant::now() + DRAIN;
+                }
+                if Instant::now() >= deadline {
+                    if !exited {
+                        child.terminate();
+                    }
+                    return (exited && !stdout_open).then_some(output);
+                }
+            }
+        }
+
+        fn verify_direct(
+            program: &OsStr,
+            state_dir: Option<&Path>,
+            wait: Duration,
+        ) -> Result<(), String> {
+            verify_with_runner(program, state_dir, wait, ask_direct)
+        }
 
         /// Installs an executable script via a child process so the test runner never holds a
         /// write descriptor to it while sibling threads fork.
@@ -609,7 +693,9 @@ mod tests {
             ])
             .arg(&src)
             .arg(path);
-            let status = proc::run_status(&cmd).expect("install script");
+            let mut child = OwnedChild::spawn_direct(&cmd, StdioConfig::inherit(), None)
+                .expect("spawn script installer");
+            let status = child.wait().expect("install script");
             let _ = fs::remove_file(&src);
             assert!(status.success());
         }
@@ -694,7 +780,7 @@ exit 0
 
             fs::write(dir.join("gate.hold"), "").expect("hold");
             let tight = Duration::from_millis(120);
-            let err = verify_with_store(agy.as_os_str(), Some(&state), tight)
+            let err = verify_direct(agy.as_os_str(), Some(&state), tight)
                 .expect_err("tight wait must refuse");
             assert!(err.contains("did not answer within 120ms"), "{err}");
             assert!(err.contains("conversations list`"), "{err}");
@@ -709,7 +795,7 @@ exit 0
                 fs::write(gate_dir.join("gate.open"), "").expect("open gate");
             });
             let longer = Duration::from_secs(3);
-            let result = verify_with_store(agy.as_os_str(), Some(&state), longer);
+            let result = verify_direct(agy.as_os_str(), Some(&state), longer);
             result.expect("longer wait succeeds");
             releaser.join().expect("releaser");
             assert!(state.join(VERDICT_FILE).exists());
@@ -725,7 +811,7 @@ exit 0
             fs::write(dir.join("gate.hold"), "").expect("hold");
 
             let wait = Duration::from_millis(150);
-            let err = verify_with_store(agy.as_os_str(), Some(&state), wait)
+            let err = verify_direct(agy.as_os_str(), Some(&state), wait)
                 .expect_err("hanging agy must fail");
             assert!(err.contains("did not answer within 150ms"), "{err}");
             assert!(err.contains("wait for the machine to settle"), "{err}");
@@ -743,13 +829,13 @@ exit 0
             let agy = dir.join("agy");
             let wait = Duration::from_secs(3);
             install_script(&agy, &gated_script(&dir, "stderr_fail", "v1"));
-            let err = verify_with_store(agy.as_os_str(), Some(&state), wait)
+            let err = verify_direct(agy.as_os_str(), Some(&state), wait)
                 .expect_err("stderr failure refused");
             assert!(err.contains("boom: database locked"), "{err}");
             assert!(!err.contains("ignores --app_data_dir"), "{err}");
 
             install_script(&agy, &gated_script(&dir, "ignore", "v2"));
-            let err = verify_with_store(agy.as_os_str(), Some(&state), wait)
+            let err = verify_direct(agy.as_os_str(), Some(&state), wait)
                 .expect_err("wrong folder refused");
             assert!(err.contains("ignores --app_data_dir"), "{err}");
         }
@@ -773,7 +859,7 @@ exit 0
             });
 
             let wait = Duration::from_secs(3);
-            let err = verify_with_store(agy.as_os_str(), Some(&state), wait)
+            let err = verify_direct(agy.as_os_str(), Some(&state), wait)
                 .expect_err("swapped broken binary must be refused");
             swapper.join().expect("swapper");
             assert!(err.contains("ignores --app_data_dir"), "{err}");
@@ -803,7 +889,7 @@ exit 0
                     let agy = agy.as_os_str();
                     let state = state.as_path();
                     scope.spawn(move || {
-                        let result = verify_with_store(agy, Some(state), wait);
+                        let result = verify_direct(agy, Some(state), wait);
                         result.expect("concurrent start");
                     });
                 }
@@ -815,9 +901,34 @@ exit 0
             fs::write(&blocked_state, b"file").expect("file");
             install_script(&agy, &gated_script(&dir, "ignore", "v2"));
             let _ = fs::remove_file(dir.join("gate.hold"));
-            let err = verify_with_store(agy.as_os_str(), Some(&blocked_state), wait)
+            let err = verify_direct(agy.as_os_str(), Some(&blocked_state), wait)
                 .expect_err("unwritable state dir must still refuse broken agy");
             assert!(err.contains("ignores --app_data_dir"), "{err}");
+        }
+
+        #[test]
+        fn shim_identity_tracks_executable_targets_and_ignores_non_executable_files() {
+            let dir = Scratch::new("agy-probe-shim-id");
+            fs::create_dir_all(&*dir).expect("mkdir");
+            let target = dir.join("real-agy");
+            let log = dir.join("probe.log");
+            let shim = dir.join("agy");
+            install_script(&target, "#!/bin/sh\necho v1\n");
+            let body = format!(
+                "#!/bin/sh\necho hi >> '{}'\nexec '{}' \"$@\"\n",
+                log.display(),
+                target.display()
+            );
+            install_script(&shim, &body);
+
+            let before = BinaryIdentity::of(shim.as_os_str()).expect("before");
+            fs::write(&log, b"entry 1\n").expect("write log");
+            let after_log = BinaryIdentity::of(shim.as_os_str()).expect("after log");
+            assert_eq!(before, after_log);
+
+            install_script(&target, "#!/bin/sh\necho v2\n");
+            let after_target = BinaryIdentity::of(shim.as_os_str()).expect("after target");
+            assert_ne!(before, after_target);
         }
     }
 }
