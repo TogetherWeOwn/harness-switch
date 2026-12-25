@@ -374,6 +374,7 @@ impl Chats {
 pub struct Chat {
     pub id: String,
     repeated: Map<String, Value>,
+    /// Null without a goal, `None` when the account did not say.
     goal: Option<Value>,
     live: Value,
 }
@@ -422,9 +423,13 @@ impl Chat {
             .then(|| json!({"threadId": self.id, "name": name}))
     }
 
-    /// The parameters of the `thread/goal/set` that a goal needs, for the same reason. Its counters start again.
-    pub fn goal(&self) -> Option<Value> {
+    /// The request that gives the account the chat's goal, for the same reason. Its counters start again. Without a goal, one
+    /// that the account still has from earlier goes away.
+    pub fn goal(&self) -> Option<(&'static str, Value)> {
         let goal = self.goal.as_ref()?;
+        if goal.is_null() {
+            return Some(("thread/goal/clear", json!({"threadId": self.id})));
+        }
         let mut params = json!({
             "threadId": self.id,
             "objective": goal["objective"],
@@ -433,7 +438,7 @@ impl Chat {
         if !goal["tokenBudget"].is_null() {
             params["tokenBudget"] = goal["tokenBudget"].clone();
         }
-        Some(params)
+        Some(("thread/goal/set", params))
     }
 }
 
@@ -588,18 +593,19 @@ mod tests {
     }
 
     #[test]
-    fn a_name_and_a_goal_go_along_and_only_when_there_is_one() {
+    fn a_name_and_a_goal_go_along_and_a_missing_goal_only_when_it_is_known() {
         let mut chats = Chats::default();
         open(&mut chats, 1, "a", json!({}));
+        let chat = |goal| {
+            let live = live(json!({"type": "readOnly"}));
+            let chat = chats.chat("a", &HashMap::new(), goal, live);
+            chat.expect("a chat")
+        };
+        let clear = ("thread/goal/clear", json!({"threadId": "a"}));
+        assert_eq!(chat(Some(Value::Null)).goal(), Some(clear));
+        assert_eq!(chat(None).goal(), None, "goals are off");
         let goal = json!({"objective": "o", "status": "usageLimited", "tokenBudget": null, "tokensUsed": 5});
-        let chat = chats
-            .chat(
-                "a",
-                &HashMap::new(),
-                Some(goal),
-                live(json!({"type": "readOnly"})),
-            )
-            .expect("a chat");
+        let chat = chat(Some(goal));
         let unnamed = json!({"thread": {"name": null}});
         assert_eq!(
             chat.name(&unnamed),
@@ -608,7 +614,10 @@ mod tests {
         assert_eq!(chat.name(&json!({"thread": {"name": "n"}})), None);
         assert_eq!(
             chat.goal(),
-            Some(json!({"threadId": "a", "objective": "o", "status": "usageLimited"}))
+            Some((
+                "thread/goal/set",
+                json!({"threadId": "a", "objective": "o", "status": "usageLimited"})
+            ))
         );
     }
 

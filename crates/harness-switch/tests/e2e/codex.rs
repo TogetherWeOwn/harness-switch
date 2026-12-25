@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Read;
 
 use harness_switch::sessions::Sessions;
+use harness_switch::usage::AccountId;
 
 use crate::sandbox::{Host, Running, Sandbox};
 
@@ -746,9 +747,11 @@ fn a_limited_app_server_chat_goes_on_on_another_account_once_no_other_chat_works
             "initialize",
             "initialized",
             "thread/resume",
+            "thread/goal/clear",
             "thread/resume",
             "thread/settings/update",
             "thread/resume",
+            "thread/goal/clear",
             "turn/start"
         ]
     );
@@ -762,7 +765,7 @@ fn a_limited_app_server_chat_goes_on_on_another_account_once_no_other_chat_works
         "the host's own MCP servers come along"
     );
     assert_eq!(
-        to_new[4]["params"],
+        to_new[5]["params"],
         serde_json::json!({"threadId": chats.busy, "sandboxPolicy": sandbox_policy()}),
         "a resume alone loses the sandbox"
     );
@@ -849,6 +852,58 @@ fn what_the_host_asks_while_the_accounts_change_waits_for_the_new_one_in_order()
         .filter_map(|line| line["id"].as_u64())
         .collect();
     assert_eq!(ids, [10, 11, 12, 20]);
+}
+
+/// What Codex answers to `get`, `set` or `clear` for the goal of `chat`.
+fn goal(host: &mut Host, id: u32, what: &str, chat: &str) -> serde_json::Value {
+    let mut params = serde_json::json!({"threadId": chat});
+    if what == "set" {
+        params["objective"] = "ship it".into();
+        params["status"] = "paused".into();
+    }
+    host.send(&request(id, &format!("thread/goal/{what}"), params));
+    answer_of(host, id)["result"].take()
+}
+
+/// Each account keeps its own copy of a goal, so the first one still has what was deleted on the second.
+#[test]
+fn chats_come_back_to_an_account_with_the_goals_they_have_by_then() {
+    let sandbox = sandbox("app-server-goals");
+    sandbox.set_behavior("acctB", "limited");
+    let mut chats = TwoChats::start(&sandbox);
+    let (deleted, kept) = (chats.limited.clone(), chats.busy.clone());
+    goal(&mut chats.host, 30, "set", &deleted);
+    goal(&mut chats.host, 31, "set", &kept);
+    chats.hit_the_limit("turn");
+    chats.finish_busy();
+    chats.limited_turn();
+    for (id, chat) in [(32, &deleted), (33, &kept)] {
+        let on_b = goal(&mut chats.host, id, "get", chat);
+        assert_eq!(on_b["goal"]["objective"], "ship it");
+    }
+    goal(&mut chats.host, 34, "clear", &deleted);
+
+    sandbox.set_behavior("acctA", "ok");
+    let limit = sandbox.store().file(&AccountId::new("acctA"));
+    fs::remove_file(limit).expect("end the limit of acctA");
+    chats.prompt(35, "hi");
+    let log = sandbox.decision_log();
+    assert!(log.contains("switch from=acctB to=acctA chats=2"), "{log}");
+    let back = goal(&mut chats.host, 36, "get", &deleted);
+    assert_eq!(back, serde_json::json!({"goal": null}));
+    let back = goal(&mut chats.host, 37, "get", &kept);
+    assert_eq!(back["goal"]["objective"], "ship it");
+    chats.assert_no_request_went_twice();
+}
+
+#[test]
+fn chats_without_a_goal_move_to_an_account_where_goals_are_turned_off() {
+    let sandbox = sandbox("app-server-goals-off");
+    fs::write(sandbox.fake_dir.join("acctB.goalless"), "").expect("turn goals off");
+    let mut chats = TwoChats::start(&sandbox);
+    chats.hit_the_limit("turn");
+    chats.assert_busy_turn_is_whole();
+    chats.assert_goes_on_on_the_other_account();
 }
 
 #[test]
