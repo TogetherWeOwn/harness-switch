@@ -168,6 +168,25 @@ impl ProbeSandbox {
         command
     }
 
+    fn make_stale(&self) {
+        let store = Store::new(&self.state, "antigravity");
+        let id = AccountId::new("acctA");
+        store
+            .update(
+                &id,
+                UsageUpdate {
+                    windows: [
+                        ("five_hour".to_owned(), Window::new(0.1, FAR_RESET)),
+                        ("seven_day".to_owned(), Window::new(0.1, FAR_RESET)),
+                    ]
+                    .into(),
+                    blocked_until: None,
+                },
+                1,
+            )
+            .expect("seed stale usage");
+    }
+
     fn run_print(&self) -> Output {
         let child = Running(
             self.wrapper()
@@ -301,6 +320,13 @@ if [ "${{1:-}}" = "conversations" ] && [ "${{2:-}}" = "list" ]; then
   if [ -f "$fake_dir/gate.hold" ]; then
     : > "$fake_dir/gate.asked"
     while [ ! -f "$fake_dir/gate.open" ] && [ -d "$fake_dir" ]; do
+      sleep 0.02
+    done
+  fi
+  if [ -f "$fake_dir/gate.indexed" ]; then
+    n=$(wc -l < "$fake_dir/probes.log" | tr -d ' \t')
+    : > "$fake_dir/gate.asked.$n"
+    while [ ! -f "$fake_dir/gate.open.$n" ] && [ -d "$fake_dir" ]; do
       sleep 0.02
     done
   fi
@@ -513,4 +539,372 @@ fn unanswered_probe_refuses_to_start_and_says_what_to_do_next() {
         "error should tell the user what to run next: {stderr}"
     );
     assert_eq!(sandbox.start_count(), 0);
+}
+
+const PAD_HEAD_LINE: &str =
+    "# 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+const PAD_TAIL_LINE: &str =
+    "# fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n";
+
+type LauncherSetup = fn(&ProbeSandbox, &Path) -> Box<dyn FnOnce()>;
+
+fn replace_with_broken(path: PathBuf) -> Box<dyn FnOnce()> {
+    Box::new(move || {
+        install_script(&path, &fake_agy_script(false, "v2"));
+    })
+}
+
+fn restore_mtime(reference: &Path, target: &Path) {
+    let status = Command::new("touch")
+        .arg("-r")
+        .arg(reference)
+        .arg(target)
+        .status()
+        .expect("run touch -r");
+    assert!(status.success(), "touch -r failed");
+}
+
+fn padded_agy_script(honors: bool) -> String {
+    let pad_head = PAD_HEAD_LINE.repeat(120);
+    let pad_tail = PAD_TAIL_LINE.repeat(1000);
+    let body = fake_agy_script(honors, "v1");
+    let rest = body.strip_prefix("#!/bin/sh\n").expect("shebang");
+    format!("#!/bin/sh\n{pad_head}{rest}{pad_tail}")
+}
+
+fn install_compiled_launcher(path: &Path, target_file: &Path, scratch: &Path) {
+    let src = scratch.join("launcher.c");
+    let tmp = scratch.join("launcher.bin");
+    let target = target_file
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let code = format!(
+        r#"#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {{
+    (void)argc;
+    char buf[4096];
+    FILE *f = fopen("{target}", "r");
+    if (!f || !fgets(buf, sizeof(buf), f)) {{
+        return 127;
+    }}
+    fclose(f);
+    size_t n = strlen(buf);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {{
+        buf[--n] = '\0';
+    }}
+    execv(buf, argv);
+    return 127;
+}}
+"#
+    );
+    fs::write(&src, code).expect("write launcher.c");
+    let status = Command::new("cc")
+        .args(["-O2", "-o"])
+        .arg(&tmp)
+        .arg(&src)
+        .status()
+        .expect("compile launcher");
+    assert!(status.success(), "cc failed compiling launcher");
+    fs::rename(&tmp, path).expect("install compiled launcher");
+}
+
+#[test]
+fn compiled_launcher_catches_agy_update() {
+    let sandbox = ProbeSandbox::new("compiled-launcher");
+    let v1 = sandbox.root.join("agy-1.6.4");
+    let v2 = sandbox.root.join("agy-1.6.5");
+    let active = sandbox.root.join("active-target");
+    let launcher = sandbox.agy_path();
+    install_script(&v1, &fake_agy_script(true, "v1"));
+    install_script(&v2, &fake_agy_script(false, "v2"));
+    fs::write(&active, format!("{}\n", v1.display())).expect("select v1");
+    install_compiled_launcher(&launcher, &active, &sandbox.temp);
+    sandbox.write_config(&launcher);
+
+    let first = sandbox.run_print();
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
+    assert_eq!(text(&first.stdout).trim(), "acct=ok");
+    assert_eq!(sandbox.start_count(), 1);
+
+    fs::write(&active, format!("{}\n", v2.display())).expect("select v2");
+    let second = sandbox.run_print();
+    assert_ne!(
+        second.status.code(),
+        Some(0),
+        "compiled launcher missed update to broken agy"
+    );
+    let err = text(&second.stderr);
+    assert!(err.contains("ignores --app_data_dir"), "{err}");
+    assert_eq!(sandbox.start_count(), 1);
+}
+
+#[test]
+fn unchanged_shell_launchers_catch_agy_update() {
+    let mut failures = Vec::new();
+    let cases: &[(&str, LauncherSetup)] = &[
+        ("home_local_bin", |sandbox, shim| {
+            let dir = sandbox.home.join(".local").join("bin");
+            fs::create_dir_all(&dir).expect("mkdir .local/bin");
+            let real = dir.join("agy");
+            install_script(&real, &fake_agy_script(true, "v1"));
+            let body = "#!/bin/sh\nexec \"$HOME/.local/bin/agy\" \"$@\"\n";
+            install_script(shim, body);
+            replace_with_broken(real)
+        }),
+        ("path_other_name", |sandbox, shim| {
+            let real = sandbox.bin.join("agy-real");
+            install_script(&real, &fake_agy_script(true, "v1"));
+            install_script(shim, "#!/bin/sh\nexec agy-real \"$@\"\n");
+            replace_with_broken(real)
+        }),
+        ("dirname_relative", |sandbox, shim| {
+            let real = sandbox.bin.join("agy.bin");
+            install_script(&real, &fake_agy_script(true, "v1"));
+            let body = "#!/bin/sh\nexec \"$(dirname \"$0\")/agy.bin\" \"$@\"\n";
+            install_script(shim, body);
+            replace_with_broken(real)
+        }),
+        ("cd_and_dot_slash", |sandbox, shim| {
+            let other = sandbox.root.join("other");
+            fs::create_dir_all(&other).expect("mkdir other");
+            let real = other.join("agy");
+            install_script(&real, &fake_agy_script(true, "v1"));
+            let dir = other.display();
+            let body = format!("#!/bin/sh\ncd '{dir}' && exec ./agy \"$@\"\n");
+            install_script(shim, &body);
+            replace_with_broken(real)
+        }),
+        ("script_to_script", |sandbox, shim| {
+            let mid = sandbox.root.join("shim-mid");
+            let real = sandbox.root.join("real-agy");
+            install_script(&real, &fake_agy_script(true, "v1"));
+            let real_path = real.display();
+            let mid_path = mid.display();
+            let mid_body = format!("#!/bin/sh\nexec '{real_path}' \"$@\"\n");
+            let shim_body = format!("#!/bin/sh\nexec '{mid_path}' \"$@\"\n");
+            install_script(&mid, &mid_body);
+            install_script(shim, &shim_body);
+            replace_with_broken(real)
+        }),
+        ("settings_file", |sandbox, shim| {
+            let v1 = sandbox.root.join("agy-v1");
+            let v2 = sandbox.root.join("agy-v2");
+            let cfg = sandbox.root.join("active-target");
+            install_script(&v1, &fake_agy_script(true, "v1"));
+            install_script(&v2, &fake_agy_script(false, "v2"));
+            fs::write(&cfg, format!("{}\n", v1.display())).expect("write cfg");
+            let body = format!(
+                "#!/bin/sh\nread -r target < '{}'\nexec \"$target\" \"$@\"\n",
+                cfg.display()
+            );
+            install_script(shim, &body);
+            Box::new(move || {
+                fs::write(&cfg, format!("{}\n", v2.display())).expect("update cfg");
+            })
+        }),
+        ("over_64kib_script", |sandbox, shim| {
+            let real = sandbox.root.join("real-agy");
+            install_script(&real, &fake_agy_script(true, "v1"));
+            let pad = PAD_HEAD_LINE.repeat(1050);
+            let real_path = real.display();
+            let body = format!("#!/bin/sh\n{pad}exec '{real_path}' \"$@\"\n");
+            install_script(shim, &body);
+            replace_with_broken(real)
+        }),
+    ];
+
+    for (name, setup) in cases {
+        let sandbox = ProbeSandbox::new(name);
+        let shim = sandbox.agy_path();
+        let update = setup(&sandbox, &shim);
+        sandbox.write_config(&shim);
+
+        let first = sandbox.run_print();
+        assert_eq!(
+            first.status.code(),
+            Some(0),
+            "{name} first start: {}",
+            text(&first.stderr)
+        );
+        assert_eq!(sandbox.start_count(), 1, "{name}");
+
+        update();
+        let second = sandbox.run_print();
+        let err = text(&second.stderr);
+        if second.status.code() == Some(0)
+            || !err.contains("ignores --app_data_dir")
+            || sandbox.start_count() != 1
+        {
+            failures.push(format!(
+                "{name}: code={:?}, starts={}, stderr={err:?}",
+                second.status.code(),
+                sandbox.start_count()
+            ));
+        }
+    }
+
+    let sandbox = ProbeSandbox::new("env-var-target");
+    let v1 = sandbox.root.join("agy-v1");
+    let v2 = sandbox.root.join("agy-v2");
+    let shim = sandbox.agy_path();
+    install_script(&v1, &fake_agy_script(true, "v1"));
+    install_script(&v2, &fake_agy_script(false, "v2"));
+    install_script(&shim, "#!/bin/sh\nexec \"$AGY_TARGET\" \"$@\"\n");
+    sandbox.write_config(&shim);
+
+    let first = Running(
+        sandbox
+            .wrapper()
+            .env("AGY_TARGET", &v1)
+            .args(["antigravity", "-p", "hi"])
+            .spawn()
+            .expect("spawn env v1"),
+    )
+    .output();
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
+    let second = Running(
+        sandbox
+            .wrapper()
+            .env("AGY_TARGET", &v2)
+            .args(["antigravity", "-p", "hi"])
+            .spawn()
+            .expect("spawn env v2"),
+    )
+    .output();
+    let err = text(&second.stderr);
+    if second.status.code() == Some(0)
+        || !err.contains("ignores --app_data_dir")
+        || sandbox.start_count() != 1
+    {
+        failures.push(format!(
+            "env_var_target: code={:?}, starts={}, stderr={err:?}",
+            second.status.code(),
+            sandbox.start_count()
+        ));
+    }
+
+    assert!(
+        failures.is_empty(),
+        "launchers missed agy update:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn in_place_overwrite_with_restored_mtime_is_refused() {
+    for (name, v1, v2) in [
+        (
+            "small-restored-mtime",
+            fake_agy_script(true, "v1"),
+            fake_agy_script(false, "v1"),
+        ),
+        (
+            "large-restored-mtime",
+            padded_agy_script(true),
+            padded_agy_script(false),
+        ),
+    ] {
+        assert_eq!(v1.len(), v2.len(), "{name} should keep byte size identical");
+        let sandbox = ProbeSandbox::new(name);
+        let agy = sandbox.agy_path();
+        let stamp_ref = sandbox.root.join("mtime-ref");
+        install_script(&agy, &v1);
+        fs::write(&stamp_ref, "").expect("create mtime ref");
+        restore_mtime(&agy, &stamp_ref);
+        sandbox.write_config(&agy);
+
+        let first = sandbox.run_print();
+        assert_eq!(
+            first.status.code(),
+            Some(0),
+            "{name}: {}",
+            text(&first.stderr)
+        );
+        assert_eq!(sandbox.start_count(), 1, "{name}");
+
+        overwrite_script_in_place(&agy, &v2);
+        restore_mtime(&stamp_ref, &agy);
+        let second = sandbox.run_print();
+        assert_ne!(
+            second.status.code(),
+            Some(0),
+            "{name} missed in-place overwrite with restored mtime"
+        );
+        let err = text(&second.stderr);
+        assert!(err.contains("ignores --app_data_dir"), "{name}: {err}");
+        assert_eq!(sandbox.start_count(), 1, "{name}");
+    }
+}
+
+#[test]
+fn hard_link_during_probe_does_not_fail_start() {
+    let sandbox = ProbeSandbox::new("hard-link");
+    let agy = sandbox.agy_path();
+    install_script(&agy, &fake_agy_script(true, "v1"));
+    sandbox.write_config(&agy);
+    fs::write(sandbox.fake.join("gate.indexed"), "").expect("arm indexed gate");
+
+    let mut child = Running(
+        sandbox
+            .wrapper()
+            .args(["antigravity", "-p", "hi"])
+            .spawn()
+            .expect("spawn wrapper"),
+    );
+
+    let started = Instant::now();
+    let mut handled = 0usize;
+    loop {
+        let next = handled + 1;
+        let asked = sandbox.fake.join(format!("gate.asked.{next}"));
+        if asked.exists() {
+            thread::sleep(Duration::from_millis(25));
+            let link = sandbox.root.join(format!("agy-link-{next}"));
+            fs::hard_link(&agy, &link).expect("create hard link");
+            let open = sandbox.fake.join(format!("gate.open.{next}"));
+            fs::write(open, "").expect("open indexed gate");
+            handled = next;
+        }
+        if child.try_wait().expect("poll wrapper").is_some() {
+            break;
+        }
+        assert!(started.elapsed() < TIMEOUT, "hard-link probe start hung");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let output = child.output();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "hard link during probe failed start: {}",
+        text(&output.stderr)
+    );
+    assert_eq!(text(&output.stdout).trim(), "acct=ok");
+    assert_eq!(sandbox.probe_count(), 1);
+    assert_eq!(sandbox.start_count(), 1);
+}
+
+#[test]
+fn stale_usage_start_with_broken_agy_probes_only_once() {
+    let sandbox = ProbeSandbox::new("stale-once");
+    let agy = sandbox.agy_path();
+    install_script(&agy, &fake_agy_script(false, "v1"));
+    sandbox.write_config(&agy);
+    sandbox.make_stale();
+
+    let output = sandbox.run_print();
+    assert_ne!(output.status.code(), Some(0));
+    let err = text(&output.stderr);
+    assert!(err.contains("ignores --app_data_dir"), "{err}");
+    assert_eq!(sandbox.start_count(), 0);
+    assert_eq!(
+        sandbox.probe_count(),
+        1,
+        "one start probed a failing agy more than once"
+    );
 }
