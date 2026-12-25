@@ -7,12 +7,14 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::ops::{Deref, DerefMut};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{Signal, kill};
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 
 const WRAPPER: &str = env!("CARGO_BIN_EXE_harness-switch");
@@ -225,6 +227,35 @@ fn kill_and_reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// A wrapper that a failed test does not leave behind. It could put the scratch folder back.
+///
+/// A wrapper under `strace` outlives a killed `strace`, so such a start has a process group of its own.
+struct Running(Child);
+
+impl Deref for Running {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for Running {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let group = i32::try_from(self.0.id()).expect("pid fits i32");
+            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+        }
+        kill_and_reap(&mut self.0);
+    }
+}
+
 /// Switched sessions (`supervise.rs`) bind their CLI to the wrapper via `PR_SET_PDEATHSIG(SIGKILL)`.
 /// A CLI busy in a turn (not reading stdin, so stdin EOF does not stop it) must die when the
 /// wrapper receives `SIGKILL`.
@@ -261,6 +292,7 @@ fn sigkill_to_switched_wrapper_leaves_no_orphaned_cli() {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn wrapper");
 
         let mut stdin = child.stdin.take().expect("stdin");
@@ -333,6 +365,7 @@ fn foreground_passthrough_survives_sigchld_ign_and_dies_with_sigkill() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn foreground passthrough");
 
         let cli_pid = wait_for_pid_file(&pid_file, Duration::from_secs(3))
@@ -368,6 +401,7 @@ fn sigkill_to_check_week_leaves_no_orphaned_cli() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn check-week");
 
         let cli_pid = wait_for_pid_file(&pid_file, Duration::from_secs(5))
@@ -426,7 +460,9 @@ fn linux_wrapper_signals_only_via_pidfd_and_arms_pdeathsig() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
+        .map(Running)
         .expect("spawn traced switched session");
 
     let mut stdin = child.stdin.take().expect("stdin");
@@ -542,7 +578,9 @@ fn linux_pidfd_enosys_fallback_switches_and_forwards_cleanly() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
+        .map(Running)
         .expect("spawn ENOSYS traced switched session");
 
     let mut stdin = child.stdin.take().expect("stdin");
@@ -684,6 +722,7 @@ fn observed_runs_under_sigchld_ign_forward_and_die_cleanly() {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn observed wrapper");
 
         let cli_pid = wait_for_pid_file(&pid_file, Duration::from_secs(3))
@@ -827,6 +866,7 @@ fn switched_sigterm_during_replacement_reaches_new_cli() {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn switched wrapper");
 
         let mut stdin = child.stdin.take().expect("stdin");
