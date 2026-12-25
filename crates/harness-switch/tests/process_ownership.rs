@@ -79,15 +79,13 @@ impl Scratch {
     }
 
     fn write_stub_cli(&self, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.root.join(name);
         let script = format!(
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"2.1.144 (Claude Code)\"; exit 0; fi\n\
              for arg in \"$@\"; do if [ \"$arg\" = \"status\" ]; then echo '{{\"loggedIn\":true}}'; exit 0; fi; done\n\
              {body}\n"
         );
-        fs::write(&path, script).expect("write stub cli");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod stub cli");
+        install_script(&path, &script);
         path
     }
 
@@ -135,6 +133,18 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// The test process never opens the started file for writing. A child that a parallel test forks holds an open file until
+/// it starts its own program, and Linux refuses to start a file open for writing with "text file busy".
+fn install_script(path: &Path, script: &str) {
+    let draft = path.with_added_extension("draft");
+    fs::write(&draft, script).expect("write script draft");
+    let installed = Command::new("install")
+        .args(["-m", "755"])
+        .args([draft.as_path(), path])
+        .status();
+    assert!(installed.expect("run install").success(), "install script");
 }
 
 fn direct_children(parent_pid: u32) -> Vec<(u32, String)> {
@@ -708,8 +718,6 @@ fn observed_runs_under_sigchld_ign_forward_and_die_cleanly() {
 /// parallel child spawns (`status` refreshing multiple accounts at once) do not block each other.
 #[test]
 fn linux_become_leaks_no_extra_fds_and_parallel_spawns_do_not_hang() {
-    use std::os::unix::fs::PermissionsExt;
-
     fn read_sorted_fds(path: &Path) -> Vec<u32> {
         let mut fds: Vec<u32> = fs::read_to_string(path)
             .expect("read recorded fds")
@@ -732,8 +740,7 @@ fn linux_become_leaks_no_extra_fds_and_parallel_spawns_do_not_hang() {
          echo '{{\"loggedIn\":true}}'\n",
         fd_dir.display()
     );
-    fs::write(&probe, script).expect("write fd probe");
-    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("chmod fd probe");
+    install_script(&probe, &script);
 
     // Measure the baseline fds seen by a direct spawn of the same shell script (accounts for
     // `/bin/sh`'s own script/redirection fds such as dash's 10/11 and any runner-inherited fds).
