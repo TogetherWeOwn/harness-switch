@@ -7,12 +7,14 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::ops::{Deref, DerefMut};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{Signal, kill};
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 
 const WRAPPER: &str = env!("CARGO_BIN_EXE_harness-switch");
@@ -79,15 +81,13 @@ impl Scratch {
     }
 
     fn write_stub_cli(&self, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.root.join(name);
         let script = format!(
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"2.1.144 (Claude Code)\"; exit 0; fi\n\
              for arg in \"$@\"; do if [ \"$arg\" = \"status\" ]; then echo '{{\"loggedIn\":true}}'; exit 0; fi; done\n\
              {body}\n"
         );
-        fs::write(&path, script).expect("write stub cli");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod stub cli");
+        install_script(&path, &script);
         path
     }
 
@@ -123,6 +123,8 @@ impl Scratch {
         cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.home)
+            // A killed `check-week` leaves its folder there.
+            .env("TMPDIR", &self.root)
             .env("FAKE_DIR", &self.fake)
             .env("HARNESS_SWITCH_CONFIG", &self.config)
             .env("HARNESS_SWITCH_STATE_DIR", &self.state)
@@ -135,6 +137,53 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// A start that ends with its test, also when that panics. `strace` lets the wrapper go when it is killed itself, so a
+/// traced start needs a process group of its own, which ends as a whole.
+struct Running(Child);
+
+impl Deref for Running {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for Running {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Once it has been waited for, its number can belong to another process.
+        if !matches!(self.0.try_wait(), Ok(None)) {
+            return;
+        }
+        let group = Pid::from_raw(i32::try_from(self.0.id()).expect("pid fits i32"));
+        let _ = killpg(group, Signal::SIGKILL);
+        kill_and_reap(&mut self.0);
+        // Nobody waits for the others in the group, and the folder goes next.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while killpg(group, None).is_ok() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// The test process never opens the started file for writing. A child that a parallel test forks holds an open file until
+/// it starts its own program, and Linux refuses to start a file open for writing with "text file busy".
+fn install_script(path: &Path, script: &str) {
+    let draft = path.with_added_extension("draft");
+    fs::write(&draft, script).expect("write script draft");
+    let installed = Command::new("install")
+        .args(["-m", "755"])
+        .args([draft.as_path(), path])
+        .status();
+    assert!(installed.expect("run install").success(), "install script");
 }
 
 fn direct_children(parent_pid: u32) -> Vec<(u32, String)> {
@@ -225,6 +274,60 @@ fn kill_and_reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+#[test]
+fn a_test_that_panics_after_a_start_leaves_no_process_and_no_folder() {
+    let trace = [STRACE, "-f", "-qq", "-o", "/dev/null", "-e", "trace=prctl"];
+    let strace_ok = Command::new(STRACE)
+        .args(&trace[1..])
+        .arg("true")
+        .status()
+        .is_ok_and(|status| status.success());
+    for traced in [false, true] {
+        if traced && !strace_ok {
+            continue;
+        }
+        let (mut root, mut pids) = (PathBuf::new(), Vec::new());
+        let test = std::panic::AssertUnwindSafe(|| {
+            let scratch = Scratch::new("panics");
+            root.clone_from(&scratch.root);
+            let pid_file = scratch.root.join("cli.pid");
+            let hold = scratch.write_stub_cli(
+                "stub-hold.sh",
+                &format!("echo $$ > \"{}\"; exec sleep 60", pid_file.display()),
+            );
+            scratch.write_config_with_binary("claude", &hold, &["acctA"]);
+            let mut command = scratch.wrapper_cmd(if traced { &trace } else { &[] });
+            if traced {
+                command.process_group(0);
+            }
+            let child = command
+                .args(["claude", "-p", "hi", "--output-format", "stream-json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .map(Running)
+                .expect("spawn wrapper");
+            pids.push(child.id());
+            pids.extend(wait_for_pid_file(&pid_file, Duration::from_secs(5)));
+            if traced {
+                let wrapper = wait_for_child(child.id(), "harness-switch", Duration::from_secs(3));
+                pids.extend(wrapper);
+            }
+            std::panic::resume_unwind(Box::new("the test failed"));
+        });
+        assert!(std::panic::catch_unwind(test).is_err());
+        assert_eq!(pids.len(), 2 + usize::from(traced), "traced: {traced}");
+        for pid in pids {
+            let gone = wait_gone(pid, Duration::from_secs(2));
+            if !gone {
+                send_sig(pid, Signal::SIGKILL);
+            }
+            assert!(gone, "traced: {traced}: {pid} is left");
+        }
+        assert!(!root.exists(), "traced: {traced}: the folder is left");
+    }
+}
+
 /// Switched sessions (`supervise.rs`) bind their CLI to the wrapper via `PR_SET_PDEATHSIG(SIGKILL)`.
 /// A CLI busy in a turn (not reading stdin, so stdin EOF does not stop it) must die when the
 /// wrapper receives `SIGKILL`.
@@ -261,6 +364,7 @@ fn sigkill_to_switched_wrapper_leaves_no_orphaned_cli() {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn wrapper");
 
         let mut stdin = child.stdin.take().expect("stdin");
@@ -333,6 +437,7 @@ fn foreground_passthrough_survives_sigchld_ign_and_dies_with_sigkill() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn foreground passthrough");
 
         let cli_pid = wait_for_pid_file(&pid_file, Duration::from_secs(3))
@@ -433,6 +538,7 @@ fn sigkill_to_check_week_leaves_no_orphaned_cli() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn check-week");
 
         let cli_pid = wait_for_pid_file(&pid_file, Duration::from_secs(5))
@@ -479,6 +585,7 @@ fn linux_wrapper_signals_only_via_pidfd_and_arms_pdeathsig() {
     ];
     let mut child = scratch
         .wrapper_cmd(&prefix)
+        .process_group(0)
         .args([
             "claude",
             "-p",
@@ -492,6 +599,7 @@ fn linux_wrapper_signals_only_via_pidfd_and_arms_pdeathsig() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
+        .map(Running)
         .expect("spawn traced switched session");
 
     let mut stdin = child.stdin.take().expect("stdin");
@@ -595,6 +703,7 @@ fn linux_pidfd_enosys_fallback_switches_and_forwards_cleanly() {
     ];
     let mut child = scratch
         .wrapper_cmd(&prefix)
+        .process_group(0)
         .args([
             "claude",
             "-p",
@@ -608,6 +717,7 @@ fn linux_pidfd_enosys_fallback_switches_and_forwards_cleanly() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
+        .map(Running)
         .expect("spawn ENOSYS traced switched session");
 
     let mut stdin = child.stdin.take().expect("stdin");
@@ -749,6 +859,7 @@ fn observed_runs_under_sigchld_ign_forward_and_die_cleanly() {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn observed wrapper");
 
         let cli_pid = wait_for_pid_file(&pid_file, Duration::from_secs(3))
@@ -773,8 +884,6 @@ fn observed_runs_under_sigchld_ign_forward_and_die_cleanly() {
 /// parallel child spawns (`status` refreshing multiple accounts at once) do not block each other.
 #[test]
 fn linux_become_leaks_no_extra_fds_and_parallel_spawns_do_not_hang() {
-    use std::os::unix::fs::PermissionsExt;
-
     fn read_sorted_fds(path: &Path) -> Vec<u32> {
         let mut fds: Vec<u32> = fs::read_to_string(path)
             .expect("read recorded fds")
@@ -797,8 +906,7 @@ fn linux_become_leaks_no_extra_fds_and_parallel_spawns_do_not_hang() {
          echo '{{\"loggedIn\":true}}'\n",
         fd_dir.display()
     );
-    fs::write(&probe, script).expect("write fd probe");
-    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("chmod fd probe");
+    install_script(&probe, &script);
 
     // Measure the baseline fds seen by a direct spawn of the same shell script (accounts for
     // `/bin/sh`'s own script/redirection fds such as dash's 10/11 and any runner-inherited fds).
@@ -892,6 +1000,7 @@ fn switched_sigterm_during_replacement_reaches_new_cli() {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn switched wrapper");
 
         let mut stdin = child.stdin.take().expect("stdin");

@@ -2,6 +2,8 @@ use std::fs;
 use std::process::Output;
 
 use crate::sandbox::Sandbox;
+#[cfg(unix)]
+use crate::sandbox::write_exec;
 
 fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
     sandbox
@@ -513,7 +515,6 @@ fn preference_yields_to_usage_and_recovers_without_being_set_again() {
 #[cfg(unix)]
 #[test]
 fn account_add_reports_missing_unexecutable_and_bad_interpreter_clis_as_failed_starts() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     fn run_clean(home: &std::path::Path, path_env: &std::ffi::OsStr, cli: &str) -> Output {
@@ -542,10 +543,7 @@ fn account_add_reports_missing_unexecutable_and_bad_interpreter_clis_as_failed_s
         let sandbox = Sandbox::new(&format!("add-fail-start-{label}"));
         if let Some((body, mode)) = script {
             for bin in ["claude", "agy", "codex"] {
-                let path = sandbox.bin.join(bin);
-                fs::write(&path, body).expect("write broken cli");
-                fs::set_permissions(&path, fs::Permissions::from_mode(*mode))
-                    .expect("chmod broken cli");
+                write_exec(&sandbox.bin.join(bin), body.as_bytes(), *mode);
             }
         }
         let path_env = sandbox.bin.as_os_str();
@@ -596,16 +594,13 @@ fn account_add_reports_missing_unexecutable_and_bad_interpreter_clis_as_failed_s
 #[cfg(unix)]
 #[test]
 fn account_add_keeps_real_cli_empty_output_and_nonzero_exit_distinct_from_failed_exec() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     for exit_code in [0, 1, 127] {
         let sandbox = Sandbox::new(&format!("add-real-empty-{exit_code}"));
         let body = format!("#!/bin/sh\nexit {exit_code}\n");
         for bin in ["claude", "agy", "codex"] {
-            let path = sandbox.bin.join(bin);
-            fs::write(&path, &body).expect("write stub cli");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod stub cli");
+            write_exec(&sandbox.bin.join(bin), body.as_bytes(), 0o755);
         }
         let path_env = format!("{}:/usr/bin:/bin", sandbox.bin.display());
 
@@ -675,13 +670,7 @@ fn account_add_keeps_real_cli_empty_output_and_nonzero_exit_distinct_from_failed
 #[cfg(target_os = "linux")]
 #[test]
 fn account_add_reports_enoexec_without_shell_fallback_and_preserves_path_and_observed_behavior() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
-
-    fn write_exec(path: &std::path::Path, bytes: &[u8], mode: u32) {
-        fs::write(path, bytes).expect("write test binary");
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod test binary");
-    }
 
     fn run_clean(
         home: &std::path::Path,
