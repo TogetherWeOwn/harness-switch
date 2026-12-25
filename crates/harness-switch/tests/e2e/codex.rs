@@ -935,6 +935,52 @@ fn chats_without_a_goal_move_to_an_account_where_goals_are_turned_off() {
     chats.assert_goes_on_on_the_other_account();
 }
 
+/// An account that never had a multi-agent v2 subagent has to hear of it before it opens the chat that started it. Codex then
+/// opens the subagent as that chat is, and takes no setting for it.
+#[test]
+fn a_limited_chat_goes_on_on_another_account_with_its_subagents() {
+    for changed in [false, true] {
+        let sandbox = sandbox("app-server-subagents-move");
+        let mut chats = TwoChats::start(&sandbox);
+        chats.prompt(30, "spawn spawn");
+        let full = serde_json::json!({"type": "dangerFullAccess"});
+        let own = if changed {
+            sandbox_policy()
+        } else {
+            full.clone()
+        };
+        let params = serde_json::json!({"threadId": chats.limited, "sandboxPolicy": own});
+        chats
+            .host
+            .send(&request(31, "thread/settings/update", params));
+        answer_of(&mut chats.host, 31);
+        chats.hit_the_limit("turn");
+        chats.assert_busy_turn_is_whole();
+        chats.assert_goes_on_on_the_other_account();
+
+        let loaded = request(32, "thread/loaded/list", serde_json::json!({}));
+        chats.host.send(&loaded);
+        let loaded = answer_of(&mut chats.host, 32)["result"]["data"].take();
+        let loaded: Vec<_> = loaded.as_array().expect("a list").iter().collect();
+        assert_eq!(loaded.len(), 4, "two chats, a subagent and its subagent");
+        for (id, chat) in (33..).zip(loaded) {
+            let params = serde_json::json!({"threadId": chat, "excludeTurns": true});
+            chats.host.send(&request(id, "thread/resume", params));
+            let shown = answer_of(&mut chats.host, id);
+            let expected = if *chat == *chats.limited {
+                &own
+            } else if *chat == *chats.busy {
+                &sandbox_policy()
+            } else {
+                &full
+            };
+            assert_eq!(shown["result"]["sandbox"], *expected, "{changed} {chat}");
+        }
+        chats.assert_no_request_went_twice();
+        assert_eq!(chats.host.finish().1.code(), Some(0));
+    }
+}
+
 /// Codex takes no goal and no end of one for a multi-agent v2 subagent.
 #[test]
 fn chats_with_a_subagent_go_on_where_they_were_when_the_move_fails() {

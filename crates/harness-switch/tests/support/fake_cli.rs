@@ -43,7 +43,10 @@
 //! `thread/start` and `thread/resume` ([`CodexThread`]). In a thread opened so, also while `limited`, a turn whose text is
 //! `wait` stays open until a `turn/steer` and one whose text is `ask` until the host answers its question, `background`
 //! leaves a command that runs until `$FAKE_DIR/command-done` exists, `spawn` leaves a finished multi-agent v2 subagent, named
-//! in `<thread>.parent`, whose goal no request can change, and every other request is served meanwhile.
+//! in `<thread>.parent`, and `spawn spawn` one that has a subagent too. As Codex, it takes no goal and no setting for
+//! those. It opens one only under its open parent, as that is then, and only when the account had it in `<name>.subagents`
+//! before the first chat of the family opened. An account notes one there that it starts or that `thread/read` names. Every
+//! other request is served meanwhile.
 //! `turn/start` in a thread it has not opened fails. While `$FAKE_DIR/<name>.slow` exists, it writes `<name>.starting` and
 //! holds back its answer to `initialize`. `broken` ends it there, and `lossy` never changes a setting. Each account keeps
 //! the goals of its threads in `<name>.goals`, and while `$FAKE_DIR/<name>.goalless` exists, goals are turned off there. While
@@ -338,10 +341,10 @@ impl CodexThread {
         } else {
             "idle"
         };
-        let parent = fs::read_to_string(dir.join(format!("{}.parent", self.id))).ok();
+        let parent = codex_parent(dir, &self.id);
         serde_json::json!({
             "id": self.id, "name": self.name, "ephemeral": false, "path": self.file(dir), "status": {"type": status},
-            "parentThreadId": parent})
+            "canAcceptDirectInput": parent.is_none(), "parentThreadId": parent})
     }
 
     /// What Codex answers to `method`, when it is about the thread's own state.
@@ -382,6 +385,11 @@ impl CodexThread {
     }
 }
 
+/// The parent of a thread that is a multi-agent v2 subagent.
+fn codex_parent(dir: &Path, thread: &str) -> Option<String> {
+    fs::read_to_string(dir.join(format!("{thread}.parent"))).ok()
+}
+
 /// What Codex answers to a request for the goal of an opened thread.
 fn codex_goal(name: &str, dir: &Path, request: &serde_json::Value) -> Option<serde_json::Value> {
     let method = request["method"].as_str()?.strip_prefix("thread/goal/")?;
@@ -394,10 +402,8 @@ fn codex_goal(name: &str, dir: &Path, request: &serde_json::Value) -> Option<ser
     let mut goals: serde_json::Value = serde_json::from_str(&saved).unwrap_or_default();
     let params = &request["params"];
     let thread = params["threadId"].as_str()?;
-    if method != "get" && dir.join(format!("{thread}.parent")).exists() {
-        let error = serde_json::json!({
-            "code": -32600, "message": "direct app-server input is not allowed for multi-agent v2 sub-agents"});
-        return Some(serde_json::json!({"id": request["id"], "error": error}));
+    if method != "get" && codex_parent(dir, thread).is_some() {
+        return Some(serde_json::json!({"id": request["id"], "error": codex_no_input()}));
     }
     let result = match method {
         "get" => serde_json::json!({"goal": goals[thread]}),
@@ -410,6 +416,11 @@ fn codex_goal(name: &str, dir: &Path, request: &serde_json::Value) -> Option<ser
     };
     fs::write(path, goals.to_string()).expect("save the goals");
     Some(serde_json::json!({"id": request["id"], "result": result}))
+}
+
+fn codex_no_input() -> serde_json::Value {
+    serde_json::json!({
+        "code": -32600, "message": "direct app-server input is not allowed for multi-agent v2 sub-agents"})
 }
 
 /// `line`, which a fixture or a constant gives for one thread, for `thread` and its turn `turn` instead.
@@ -484,6 +495,8 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
     let mut raw = Vec::new();
     let mut lists_models = false;
     let mut opened: Vec<CodexThread> = Vec::new();
+    let subagents = dir.join(format!("{name}.subagents"));
+    let mut known = String::new();
     let mut _serving = None;
     let mut turns = 0;
     while matches!(input.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
@@ -505,6 +518,14 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
         if of_thread.is_some()
             && let Some(answer) = codex_goal(name, dir, &request)
         {
+            put_line(name, dir, &answer.to_string());
+            continue;
+        }
+        if let Some(thread) = &of_thread
+            && request["method"] == "thread/settings/update"
+            && codex_parent(dir, &thread.id).is_some()
+        {
+            let answer = serde_json::json!({"id": request["id"], "error": codex_no_input()});
             put_line(name, dir, &answer.to_string());
             continue;
         }
@@ -618,12 +639,37 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     }
                 }
             }
+            Some("thread/read") => {
+                let thread = params["threadId"].as_str().unwrap_or_default();
+                let parent = codex_parent(dir, thread);
+                if parent.is_some() {
+                    append(&subagents, thread);
+                }
+                let shown = serde_json::json!({
+                    "id": thread, "status": {"type": "notLoaded"}, "parentThreadId": parent});
+                let answer = serde_json::json!({"id": request["id"], "result": {"thread": shown}});
+                put_line(name, dir, &answer.to_string());
+            }
             Some(method @ ("thread/start" | "thread/resume")) => {
                 let thread = match request["params"]["threadId"].as_str() {
                     Some(thread) if method == "thread/resume" => thread.to_owned(),
                     _ => format!("01a2a402-0000-7000-8000-00000000010{}", opened.len()),
                 };
+                let parent = codex_parent(dir, &thread);
                 let mut thread = CodexThread::open(thread, params);
+                if let Some(parent) = parent {
+                    let parent = opened.iter().find(|open| open.id == parent);
+                    let Some(parent) = parent.filter(|_| known.contains(&thread.id)) else {
+                        let error = serde_json::json!({
+                            "code": -32600, "message": "cannot resume an unloaded multi-agent v2 sub-agent through its parent; resume the parent first, or use thread/read to inspect it"});
+                        let answer = serde_json::json!({"id": request["id"], "error": error});
+                        put_line(name, dir, &answer.to_string());
+                        continue;
+                    };
+                    thread.live = parent.live.clone();
+                } else {
+                    known = fs::read_to_string(&subagents).unwrap_or_default();
+                }
                 let result = thread.answer(dir, method, params, false);
                 put_line(
                     name,
@@ -677,13 +723,19 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     text => {
                         let background = text == Some("background");
                         open.command |= background;
-                        let spawns = text == Some("spawn");
-                        if spawns {
+                        let depth = text.map_or(0, |text| text.matches("spawn").count());
+                        let spawns = depth > 0;
+                        let live = open.live.clone();
+                        let mut parent = thread.to_owned();
+                        for _ in 0..depth {
                             let id = format!("01a2a402-0000-7000-8000-00000000010{}", opened.len());
-                            let child = CodexThread::open(id, &serde_json::Value::Null);
+                            let mut child = CodexThread::open(id, &serde_json::Value::Null);
+                            child.live = live.clone();
                             append(&child.file(dir), "turn");
-                            fs::write(dir.join(format!("{}.parent", child.id)), thread)
+                            append(&subagents, &child.id);
+                            fs::write(dir.join(format!("{}.parent", child.id)), &parent)
                                 .expect("name the parent");
+                            parent.clone_from(&child.id);
                             opened.push(child);
                         }
                         let limited = behavior == "limited" && !background && !spawns;
