@@ -27,7 +27,7 @@ The wrapper opens no sockets at all and links no HTTP client. The usage API, `cr
 
 ## Observe or switch is a property of the adapter
 
-An adapter with `switching: None` (Codex) is observed, never switched: its JSON-lines stdout is copied line for line while usage and limit lines are recorded, and its stderr is the CLI's own. So is its stdin, unless the host's prompts come there: `codex app-server` gets a copy of the host's bytes, so that its first prompt makes the start count. A CLI gets `Some(Switching)` only after resuming a session on another account is proven for it. For Codex 0.179.0 it is, in both directions and with the encrypted reasoning items of the other account in the history. It has no `Switching` yet because one `app-server` runs many threads, a limit notification names a thread and a turn but no request, and the host opens its threads after the account is picked. So a limit marks the account blocked and the next launch picks another. [What a move of one thread would have to keep](#what-moving-one-codex-thread-needs) is below. A Claude Code print run without `--input-format stream-json` is observed the same way: its prompt is in its arguments, so another account would run it again. So is one with `--output-format json`. With verbose output it prints all its events in one array as it ends, so they are read one by one and the array is passed on unchanged. Without `--verbose`, Claude Code's settings decide whether it prints that array or only a result. Many files can hold them, so harness-switch goes by the output: it reads an array, passes a lone result on unread, and never primes with such a start.
+An adapter with `switching: None` (Codex) is observed, not switched: its JSON-lines stdout is copied line for line while usage and limit lines are recorded, and its stderr is the CLI's own. So is its stdin, unless the host's prompts come there: `codex app-server` gets a copy of the host's bytes, so that its first prompt makes the start count. A CLI gets `Some(Switching)` only after resuming a session on another account is proven for it. For Codex 0.179.0 it is, in both directions and with the encrypted reasoning items of the other account in the history. It has no `Switching`, which moves one session, because one `app-server` runs many threads. Its chats [move together](#moving-the-chats-of-a-codex-app-server) instead. For any other Codex start a limit marks the account blocked and the next launch picks another. A Claude Code print run without `--input-format stream-json` is observed the same way: its prompt is in its arguments, so another account would run it again. So is one with `--output-format json`. With verbose output it prints all its events in one array as it ends, so they are read one by one and the array is passed on unchanged. Without `--verbose`, Claude Code's settings decide whether it prints that array or only a result. Many files can hold them, so harness-switch goes by the output: it reads an array, passes a lone result on unread, and never primes with such a start.
 
 Every child process that `harness-switch` starts runs behind a single owner, `proc::OwnedChild`. Raw process IDs do not escape `proc.rs`. `crates/harness-switch/clippy.toml` and `#![deny(clippy::disallowed_methods)]` forbid spawning, reading a child PID, signalling, or reaping a `std::process::Child` outside `proc.rs`. On Unix, `OwnedChild` installs a `SIGCHLD` handler before spawning so an inherited `SIG_IGN` does not auto-reap an ended child and free its PID early.
 
@@ -89,18 +89,34 @@ A caller can write its settings and MCP servers to files for one start and remov
 
 The version floor is the only check of the variable at start, because asking Claude Code itself (`claude auth status`) reaches Anthropic even with no real sign-in, and the wrapper cannot cut it off from the network. Instead the [Latest Claude Code](../../.github/workflows/claude-latest.yml) workflow probes the newest release daily with networking cut off: the sign-in and its refresh lock follow the variable, and a pooled start ignores caller settings that redirect the API. On failure it opens an issue naming the version.
 
-## What moving one Codex thread needs
+## Moving the chats of a Codex app server
 
-The first four points hold for Codex 0.180.0. `scripts/codex-handoff-probe.py` shows them on the real Codex with two stub accounts and no network, and fails when one changes. The last two come from the source of Codex and T3 Code.
+`codex::drain` runs a plain `codex app-server`, one that talks over stdin and stdout, when its CLI has more than one account. Codex signs in once per process and only one process may write a chat's file. So the drain replaces the whole process, with every chat in it, and never runs two:
 
-- **Only the order of the steps prevents two writers.** Codex locks a thread in `<CODEX_HOME>/thread-writer-locks`, and accounts share only `sessions/`. A second `app-server` on the same home is refused, one on another account's home is not. Both then write one session file, and the old one does not see the new one's turns. So the new account may resume a thread only after the old one sent `thread/closed` for it.
-- **Closing takes time.** After `thread/unsubscribe` Codex keeps the thread for `thread_unload_delay_secs`, 60 by default.
-- **Closing ends the thread's background commands**, such as a dev server that outlived its turn.
-- **The history, the developer instructions and the dynamic tools come along. The name and the goal do not**, because each home has its own database.
-- **The old `app-server` has to stay** while a turn of another thread runs there. So the host would talk to two at once, which each number their own requests and send their own account-wide notifications.
-- **The limit's reset time may change only once the thread has moved.** T3 Code sends "Continue where you left off." at that time, so an earlier one would send it to the same full account again. It sends nothing for a time that is not after the end of the turn.
+1. A chat hits its limit while another account has room. The drain holds back the last lines of that chat. All other lines pass as before.
+2. It waits until the stream shows no running turn, no question to the host and no request without an answer. Then it keeps the host's next lines and asks Codex itself: `thread/loaded/list`, and for each chat `thread/read`, `thread/backgroundTerminals/list`, `thread/goal/get` and `thread/resume`, which shows the live settings. While something still runs, the host's lines go on, and it asks again two seconds later.
+3. It ends the old process's stdin and waits until that process has ended. After five seconds it stops it like any other CLI and logs `switch-forced`.
+4. It starts a process on the next account, repeats the host's `initialize` and resumes each chat with what the host opened it with. It restores the sandbox, the name and the goal, and compares the live settings. After an error, a lost setting or 45 seconds it goes back to the old account in the same way, and tries the next one.
+5. The host gets the held lines, with a reset that is now, and the lines it sent meanwhile go to the new process in their order.
 
-`a_limited_app_server_chat_goes_on_on_another_account_while_another_chat_runs` is the test such a move has to pass. It is ignored until then.
+A chat at its limit gets it as Codex wrote it when no other account has room, when the host acts on that chat, after ten minutes, and when the chats cannot move at all. `chats::CARRIED` lists the requests that leave nothing behind in a process. After any other one, such as `process/spawn` or a sign-in, that app server keeps its chats. The log says why chats wait (`switch-waits`) or stay (`switch-skipped`).
+
+These facts hold for Codex 0.180.0. `scripts/codex-handoff-probe.py` shows them on the real Codex with two stub accounts and no network, also with harness-switch between, and fails when one changes:
+
+- **Only the order of the steps prevents two writers.** Codex locks a thread in `<CODEX_HOME>/thread-writer-locks`, and accounts share only `sessions/`. A second `app-server` on the same home is refused, one on another account's home is not. Both then write one session file, and the old one does not see the new one's turns.
+- **Other turns on the account end soon.** After the limit, a turn that calls a tool ends at its next model request. One whose answer is already coming in completes. The stub decides this, not OpenAI's service.
+- **The stream does not show everything.** A background command outlives its turn, and only `thread/backgroundTerminals/list` names it. `thread/read` can call a chat idle right after the answer to `turn/start`. A subagent's first turn shows a moment after the turn that started it.
+- **A request right before the end of stdin gets no answer.** So the host's lines wait before the last check, not after it.
+- **A resume brings back the history, the instructions, the dynamic tools and most settings.** It loses the sandbox, the name, the goal and the MCP servers that the host named in `config`.
+- **A chat without a turn and an ephemeral one cannot be opened again.** The chats wait while there is one.
+
+The next ones come from the source of Codex and T3 Code:
+
+- **The reset may change only once the chat has moved.** T3 Code sends "Continue where you left off." once, at the reset. An earlier one would send it to the full account again. It sends nothing for a time that is not after the end of the turn, so the reset lies five seconds ahead.
+- **The limit comes twice**, in `error` and in `turn/completed`. T3 Code goes by the second when they differ, so `codex::rewrite` changes both.
+- **T3 Code gives up on a request after two minutes** and ends the app server. That bounds the time a move and the way back may take.
+
+A move loses the goal's counters and what Codex keeps per home, such as the read state and queued messages. Stdio MCP servers start again. A process that a command detached from itself is not in Codex's list. It does not hold up a move, and it lives on after it, as after any end of Codex.
 
 ## Codex links the caller's config into the account home
 

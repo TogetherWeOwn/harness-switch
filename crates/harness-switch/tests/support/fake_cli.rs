@@ -40,8 +40,13 @@
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
 //! `exec --json` has named its session and does not end. Both honor `working`. `app-server` opens a thread per
-//! `thread/start` and `thread/resume`. In a thread opened so, a turn whose text is `wait` stays open until a `turn/steer`,
-//! also while `limited`, and every other request is served meanwhile. `turn/start` in a thread it has not opened fails.
+//! `thread/start` and `thread/resume` ([`CodexThread`]). In a thread opened so, also while `limited`, a turn whose text is
+//! `wait` stays open until a `turn/steer` and one whose text is `ask` until the host answers its question, `background`
+//! leaves a command that runs until `$FAKE_DIR/command-done` exists, and every other request is served meanwhile.
+//! `turn/start` in a thread it has not opened fails. While `$FAKE_DIR/<name>.slow` exists, it writes `<name>.starting` and
+//! holds back its answer to `initialize`. `broken` ends it there, and `lossy` never changes a setting. While
+//! `$FAKE_DIR/<name>.lingers` exists, it does not end with its input. A server for a host,
+//! and not for a check, holds a lock on `$FAKE_DIR/serving` while it lives, and notes in `overlap` that another one did.
 //! `<name>.routes` lists what would send that start to another address or sign it in as someone else, one name per line:
 //! from `config.toml`, the `-p` profile's file, each `-c` and the environment. When `$FAKE_DIR/saved_provider` exists, it
 //! names the provider of every saved session, and `exec resume` with a `-c model_provider` or a profile that picks another
@@ -294,6 +299,92 @@ fn codex_routes(home: &Path, args: &[String]) -> Vec<String> {
     routes
 }
 
+/// An open thread of the app server. As Codex 0.180, a thread that another process opens comes back with everything but its
+/// sandbox and its name, only a turn writes its file, and only its own process knows its command.
+struct CodexThread {
+    id: String,
+    live: serde_json::Value,
+    name: serde_json::Value,
+    goal: serde_json::Value,
+    /// The turn that stays open, and the host's question it waits for.
+    turn: Option<(String, bool)>,
+    command: bool,
+}
+
+impl CodexThread {
+    fn open(id: String, params: &serde_json::Value) -> Self {
+        let sandbox = match params["sandbox"].as_str() {
+            Some("read-only") => "readOnly",
+            _ => "dangerFullAccess",
+        };
+        Self {
+            id,
+            live: serde_json::json!({
+                "approvalPolicy": "on-request", "cwd": "/work", "model": "m", "sandbox": {"type": sandbox}}),
+            name: serde_json::Value::Null,
+            goal: serde_json::Value::Null,
+            turn: None,
+            command: false,
+        }
+    }
+
+    fn file(&self, dir: &Path) -> PathBuf {
+        dir.join(format!("{}.jsonl", self.id))
+    }
+
+    fn shown(&self, dir: &Path) -> serde_json::Value {
+        let status = if self.turn.is_some() {
+            "active"
+        } else {
+            "idle"
+        };
+        serde_json::json!({
+            "id": self.id, "name": self.name, "ephemeral": false, "path": self.file(dir), "status": {"type": status}})
+    }
+
+    /// What Codex answers to `method`, when it is about the thread's own state.
+    fn answer(
+        &mut self,
+        dir: &Path,
+        method: &str,
+        params: &serde_json::Value,
+        lossy: bool,
+    ) -> Option<serde_json::Value> {
+        Some(match method {
+            "thread/start" | "thread/resume" => {
+                let mut answer = self.live.clone();
+                answer["thread"] = self.shown(dir);
+                answer
+            }
+            "thread/read" => serde_json::json!({"thread": self.shown(dir)}),
+            "thread/backgroundTerminals/list" => {
+                let runs = self.command && !dir.join("command-done").exists();
+                let commands: Vec<_> = runs
+                    .then(|| serde_json::json!({"command": "x"}))
+                    .into_iter()
+                    .collect();
+                serde_json::json!({"data": commands, "nextCursor": null})
+            }
+            "thread/goal/get" => serde_json::json!({"goal": self.goal}),
+            "thread/goal/set" => {
+                self.goal = params.clone();
+                serde_json::json!({"goal": self.goal})
+            }
+            "thread/name/set" => {
+                self.name = params["name"].clone();
+                serde_json::json!({})
+            }
+            "thread/settings/update" => {
+                if !lossy && params.get("sandboxPolicy").is_some() {
+                    self.live["sandbox"] = params["sandboxPolicy"].clone();
+                }
+                serde_json::json!({})
+            }
+            _ => return None,
+        })
+    }
+}
+
 /// `line`, which a fixture or a constant gives for one thread, for `thread` and its turn `turn` instead.
 fn in_thread(line: &str, thread: &str, turn: &str) -> String {
     let mut line: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
@@ -323,12 +414,15 @@ fn codex_turn(name: &str, dir: &Path, thread: &str, turn: &str, limited: bool) {
         let delta = serde_json::json!({"method": "item/agentMessage/delta", "params": params});
         lines.push(delta.to_string());
     }
-    let status = if limited { "failed" } else { "completed" };
     let done = in_thread(CODEX_TURN_COMPLETED, thread, turn);
-    lines.push(done.replace(
-        r#""status":"completed""#,
-        &format!(r#""status":"{status}""#),
-    ));
+    let mut done: serde_json::Value = serde_json::from_str(&done).expect("a JSON line");
+    if limited {
+        // Codex repeats the error here.
+        let error: serde_json::Value = serde_json::from_str(&lines[2]).expect("a JSON line");
+        done["params"]["turn"]["status"] = "failed".into();
+        done["params"]["turn"]["error"] = error["params"]["error"].clone();
+    }
+    lines.push(done.to_string());
     for line in lines {
         put_line(name, dir, &line);
     }
@@ -362,7 +456,8 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
     let mut input = io::stdin().lock();
     let mut raw = Vec::new();
     let mut lists_models = false;
-    let mut opened: Vec<String> = Vec::new();
+    let mut opened: Vec<CodexThread> = Vec::new();
+    let mut _serving = None;
     let mut turns = 0;
     while matches!(input.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
         if let Ok(mut file) = OpenOptions::new()
@@ -376,13 +471,65 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
         let line = line.trim_end_matches(['\n', '\r']).to_owned();
         append(&dir.join(format!("{name}.stdin")), &line);
         let request = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
-        match request["method"].as_str() {
-            Some("initialize") => put_line(
+        let params = &request["params"];
+        let of_thread = opened
+            .iter_mut()
+            .find(|open| params["threadId"] == open.id.as_str());
+        if let (Some(thread), Some(method)) = (of_thread, request["method"].as_str())
+            && let Some(result) = thread.answer(dir, method, params, behavior == "lossy")
+        {
+            put_line(
                 name,
                 dir,
-                &serde_json::json!({"id": request["id"], "result": {"userAgent": "fake"}})
-                    .to_string(),
+                &serde_json::json!({"id": request["id"], "result": result}).to_string(),
+            );
+            continue;
+        }
+        match request["method"].as_str() {
+            None if request["id"] == "question" => {
+                let asking = opened
+                    .iter_mut()
+                    .find(|open| matches!(open.turn, Some((_, true))));
+                if let Some(thread) = asking {
+                    let (turn, _) = thread.turn.take().expect("the turn that asks");
+                    codex_turn(name, dir, &thread.id, &turn, behavior == "limited");
+                }
+            }
+            Some("initialize") if behavior == "broken" => return 1,
+            Some("initialize") => {
+                if params["clientInfo"]["name"] != "harness-switch"
+                    && let Ok(serving) = fs::File::create(dir.join("serving"))
+                {
+                    if serving.try_lock().is_err() {
+                        append(&dir.join("overlap"), name);
+                    }
+                    _serving = Some(serving);
+                }
+                let slow = dir.join(format!("{name}.slow"));
+                if slow.exists() {
+                    append(&dir.join(format!("{name}.starting")), "initialize");
+                }
+                while slow.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let answer =
+                    serde_json::json!({"id": request["id"], "result": {"userAgent": "fake"}});
+                put_line(name, dir, &answer.to_string());
+            }
+            Some("turn/interrupt") => put_line(
+                name,
+                dir,
+                &serde_json::json!({"id": request["id"], "result": {}}).to_string(),
             ),
+            Some("thread/loaded/list") => {
+                let ids: Vec<_> = opened.iter().map(|open| open.id.as_str()).collect();
+                let result = serde_json::json!({"data": ids, "nextCursor": null});
+                put_line(
+                    name,
+                    dir,
+                    &serde_json::json!({"id": request["id"], "result": result}).to_string(),
+                );
+            }
             Some("account/read") => {
                 if !lists_models {
                     append(&dir.join(format!("{name}.checks")), "account/read");
@@ -443,9 +590,13 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     Some(thread) if method == "thread/resume" => thread.to_owned(),
                     _ => format!("01a2a402-0000-7000-8000-00000000010{}", opened.len()),
                 };
-                let answer =
-                    serde_json::json!({"id": request["id"], "result": {"thread": {"id": thread}}});
-                put_line(name, dir, &answer.to_string());
+                let mut thread = CodexThread::open(thread, params);
+                let result = thread.answer(dir, method, params, false);
+                put_line(
+                    name,
+                    dir,
+                    &serde_json::json!({"id": request["id"], "result": result}).to_string(),
+                );
                 opened.push(thread);
             }
             Some(method @ ("turn/start" | "turn/steer"))
@@ -454,13 +605,14 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     .is_some_and(|thread| thread != CODEX_UNOPENED) =>
             {
                 let thread = request["params"]["threadId"].as_str().unwrap_or_default();
-                if !opened.iter().any(|open| open == thread) {
+                let Some(open) = opened.iter_mut().find(|open| open.id == thread) else {
                     let error = serde_json::json!({"code": -32600, "message": format!("thread not found: {thread}")});
                     let answer = serde_json::json!({"id": request["id"], "error": error});
                     put_line(name, dir, &answer.to_string());
                     continue;
-                }
+                };
                 if method == "turn/steer" {
+                    open.turn = None;
                     let turn = request["params"]["expectedTurnId"]
                         .as_str()
                         .unwrap_or_default();
@@ -476,8 +628,30 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                 let answer = serde_json::json!({"id": request["id"], "result": {"turn": started}});
                 put_line(name, dir, &answer.to_string());
                 put_line(name, dir, &in_thread(CODEX_TURN_STARTED, thread, &turn));
-                if request["params"]["input"][0]["text"] != "wait" {
-                    codex_turn(name, dir, thread, &turn, behavior == "limited");
+                append(&open.file(dir), &turn);
+                if let Some(policy) = params.get("sandboxPolicy") {
+                    open.live["sandbox"] = policy.clone();
+                }
+                match params["input"][0]["text"].as_str() {
+                    Some("wait") => open.turn = Some((turn, false)),
+                    Some("ask") => {
+                        let params = serde_json::json!({"threadId": thread, "turnId": turn});
+                        let question = serde_json::json!({
+                            "id": "question", "method": "item/tool/requestUserInput", "params": params});
+                        put_line(name, dir, &question.to_string());
+                        open.turn = Some((turn, true));
+                    }
+                    text => {
+                        let background = text == Some("background");
+                        open.command |= background;
+                        codex_turn(
+                            name,
+                            dir,
+                            thread,
+                            &turn,
+                            behavior == "limited" && !background,
+                        );
+                    }
                 }
             }
             Some("turn/start") if behavior == "working" => work(name, dir),
@@ -517,6 +691,9 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
             }
             _ => {}
         }
+    }
+    while dir.join(format!("{name}.lingers")).exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     0
 }
