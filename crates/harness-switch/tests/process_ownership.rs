@@ -7,12 +7,14 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::ops::{Deref, DerefMut};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{Signal, kill};
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 
 const WRAPPER: &str = env!("CARGO_BIN_EXE_harness-switch");
@@ -123,6 +125,8 @@ impl Scratch {
         cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.home)
+            // A killed `check-week` leaves its folder there.
+            .env("TMPDIR", &self.root)
             .env("FAKE_DIR", &self.fake)
             .env("HARNESS_SWITCH_CONFIG", &self.config)
             .env("HARNESS_SWITCH_STATE_DIR", &self.state)
@@ -134,6 +138,41 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A start that ends with its test, also when that panics. `strace` lets the wrapper go when it is killed itself, so a
+/// traced start needs a process group of its own, which ends as a whole.
+struct Running(Child);
+
+impl Deref for Running {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for Running {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Once it has been waited for, its number can belong to another process.
+        if !matches!(self.0.try_wait(), Ok(None)) {
+            return;
+        }
+        let group = Pid::from_raw(i32::try_from(self.0.id()).expect("pid fits i32"));
+        let _ = killpg(group, Signal::SIGKILL);
+        kill_and_reap(&mut self.0);
+        // Nobody waits for the others in the group, and the folder goes next.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while killpg(group, None).is_ok() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -225,6 +264,60 @@ fn kill_and_reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+#[test]
+fn a_test_that_panics_after_a_start_leaves_no_process_and_no_folder() {
+    let trace = [STRACE, "-f", "-qq", "-o", "/dev/null", "-e", "trace=prctl"];
+    let strace_ok = Command::new(STRACE)
+        .args(&trace[1..])
+        .arg("true")
+        .status()
+        .is_ok_and(|status| status.success());
+    for traced in [false, true] {
+        if traced && !strace_ok {
+            continue;
+        }
+        let (mut root, mut pids) = (PathBuf::new(), Vec::new());
+        let test = std::panic::AssertUnwindSafe(|| {
+            let scratch = Scratch::new("panics");
+            root.clone_from(&scratch.root);
+            let pid_file = scratch.root.join("cli.pid");
+            let hold = scratch.write_stub_cli(
+                "stub-hold.sh",
+                &format!("echo $$ > \"{}\"; exec sleep 60", pid_file.display()),
+            );
+            scratch.write_config_with_binary("claude", &hold, &["acctA"]);
+            let mut command = scratch.wrapper_cmd(if traced { &trace } else { &[] });
+            if traced {
+                command.process_group(0);
+            }
+            let child = command
+                .args(["claude", "-p", "hi", "--output-format", "stream-json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .map(Running)
+                .expect("spawn wrapper");
+            pids.push(child.id());
+            pids.extend(wait_for_pid_file(&pid_file, Duration::from_secs(5)));
+            if traced {
+                let wrapper = wait_for_child(child.id(), "harness-switch", Duration::from_secs(3));
+                pids.extend(wrapper);
+            }
+            std::panic::resume_unwind(Box::new("the test failed"));
+        });
+        assert!(std::panic::catch_unwind(test).is_err());
+        assert_eq!(pids.len(), 2 + usize::from(traced), "traced: {traced}");
+        for pid in pids {
+            let gone = wait_gone(pid, Duration::from_secs(2));
+            if !gone {
+                send_sig(pid, Signal::SIGKILL);
+            }
+            assert!(gone, "traced: {traced}: {pid} is left");
+        }
+        assert!(!root.exists(), "traced: {traced}: the folder is left");
+    }
+}
+
 /// Switched sessions (`supervise.rs`) bind their CLI to the wrapper via `PR_SET_PDEATHSIG(SIGKILL)`.
 /// A CLI busy in a turn (not reading stdin, so stdin EOF does not stop it) must die when the
 /// wrapper receives `SIGKILL`.
@@ -261,6 +354,7 @@ fn sigkill_to_switched_wrapper_leaves_no_orphaned_cli() {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn wrapper");
 
         let mut stdin = child.stdin.take().expect("stdin");
@@ -333,6 +427,7 @@ fn foreground_passthrough_survives_sigchld_ign_and_dies_with_sigkill() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn foreground passthrough");
 
         let cli_pid = wait_for_pid_file(&pid_file, Duration::from_secs(3))
@@ -373,7 +468,7 @@ fn a_waiting_wrapper_starts_the_cli_with_the_signals_of_a_bare_start() {
 /// Ctrl-C can come while the CLI's process still binds itself to the wrapper.
 #[test]
 fn a_signal_right_before_the_cli_runs_ends_a_waiting_wrapper_the_same_way() {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::ExitStatusExt;
     let scratch = Scratch::new("fg-early-signal");
     let settings = scratch.root.join("settings.json");
     fs::write(&settings, r#"{"fastMode":true}"#).expect("write settings");
@@ -390,7 +485,7 @@ fn a_signal_right_before_the_cli_runs_ends_a_waiting_wrapper_the_same_way() {
     run.args(["claude", "-p", "hi", "--settings"])
         .arg(&settings);
     run.stdin(Stdio::null()).stderr(Stdio::piped());
-    let child = run.process_group(0).spawn().expect("spawn");
+    let mut child = Running(run.process_group(0).spawn().expect("spawn"));
     let starts = |entry: fs::DirEntry| {
         let args = fs::read(entry.path().join("cmdline")).unwrap_or_default();
         let args = String::from_utf8_lossy(&args).into_owned();
@@ -405,9 +500,9 @@ fn a_signal_right_before_the_cli_runs_ends_a_waiting_wrapper_the_same_way() {
     }
     let group = Pid::from_raw(i32::try_from(child.id()).expect("pid"));
     nix::sys::signal::killpg(group, Signal::SIGINT).expect("signal");
-    let output = child.wait_with_output().expect("wait");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.signal(), Some(2), "{stderr}");
+    let stderr = std::io::read_to_string(child.stderr.take().expect("stderr")).expect("stderr");
+    let status = child.wait().expect("wait");
+    assert_eq!(status.signal(), Some(2), "{stderr}");
     assert!(!stderr.contains("cannot start"), "{stderr}");
     assert!(!ran.exists());
 }
@@ -433,6 +528,7 @@ fn sigkill_to_check_week_leaves_no_orphaned_cli() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn check-week");
 
         let cli_pid = wait_for_pid_file(&pid_file, Duration::from_secs(5))
@@ -479,6 +575,7 @@ fn linux_wrapper_signals_only_via_pidfd_and_arms_pdeathsig() {
     ];
     let mut child = scratch
         .wrapper_cmd(&prefix)
+        .process_group(0)
         .args([
             "claude",
             "-p",
@@ -492,6 +589,7 @@ fn linux_wrapper_signals_only_via_pidfd_and_arms_pdeathsig() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
+        .map(Running)
         .expect("spawn traced switched session");
 
     let mut stdin = child.stdin.take().expect("stdin");
@@ -595,6 +693,7 @@ fn linux_pidfd_enosys_fallback_switches_and_forwards_cleanly() {
     ];
     let mut child = scratch
         .wrapper_cmd(&prefix)
+        .process_group(0)
         .args([
             "claude",
             "-p",
@@ -608,6 +707,7 @@ fn linux_pidfd_enosys_fallback_switches_and_forwards_cleanly() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
+        .map(Running)
         .expect("spawn ENOSYS traced switched session");
 
     let mut stdin = child.stdin.take().expect("stdin");
@@ -749,6 +849,7 @@ fn observed_runs_under_sigchld_ign_forward_and_die_cleanly() {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn observed wrapper");
 
         let cli_pid = wait_for_pid_file(&pid_file, Duration::from_secs(3))
@@ -892,6 +993,7 @@ fn switched_sigterm_during_replacement_reaches_new_cli() {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("spawn switched wrapper");
 
         let mut stdin = child.stdin.take().expect("stdin");
