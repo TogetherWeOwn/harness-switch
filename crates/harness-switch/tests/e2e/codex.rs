@@ -820,6 +820,39 @@ fn a_question_keeps_the_chats_on_their_account_until_the_host_answers_it() {
     assert_eq!((answers("acctA"), answers("acctB")), (1, 0));
 }
 
+fn wait_for_note(sandbox: &Sandbox, file: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while sandbox.fake_note(file).is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no {file}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn what_the_host_asks_while_the_old_app_server_ends_goes_to_the_new_one() {
+    let sandbox = sandbox("app-server-request-at-the-end");
+    let lingers = sandbox.fake_dir.join("acctA.lingers");
+    fs::write(&lingers, "").expect("hold the old process");
+    let mut chats = TwoChats::start(&sandbox);
+    chats.hit_the_limit("turn");
+    chats.assert_busy_turn_is_whole();
+    wait_for_note(&sandbox, "acctA.lingering");
+    chats
+        .host
+        .send(&request(10, "model/list", serde_json::json!({})));
+    chats.host.send(&turn(11, &chats.busy, "more"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(sandbox.fake_note("acctB.args").is_empty(), "too late");
+    fs::remove_file(&lingers).expect("let the old process end");
+    for id in [10, 11] {
+        answer_of(&mut chats.host, id);
+    }
+    chats.assert_goes_on_on_the_other_account();
+    let to_new = requests_to(&sandbox, "acctB");
+    let ids = to_new.iter().filter_map(|line| line["id"].as_u64());
+    assert_eq!(ids.collect::<Vec<_>>(), [10, 11, 20]);
+}
+
 #[test]
 fn what_the_host_asks_while_the_accounts_change_waits_for_the_new_one_in_order() {
     let sandbox = sandbox("app-server-request-in-between");
@@ -828,11 +861,7 @@ fn what_the_host_asks_while_the_accounts_change_waits_for_the_new_one_in_order()
     let mut chats = TwoChats::start(&sandbox);
     chats.hit_the_limit("turn");
     chats.assert_busy_turn_is_whole();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while sandbox.fake_note("acctB.starting").is_empty() {
-        assert!(std::time::Instant::now() < deadline, "acctB never starts");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_for_note(&sandbox, "acctB.starting");
     chats
         .host
         .send(&request(10, "model/list", serde_json::json!({})));
