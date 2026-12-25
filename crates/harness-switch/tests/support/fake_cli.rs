@@ -44,7 +44,8 @@
 //! `wait` stays open until a `turn/steer` and one whose text is `ask` until the host answers its question, `background`
 //! leaves a command that runs until `$FAKE_DIR/command-done` exists, `spawn` leaves a finished multi-agent v2 subagent, named
 //! in `<thread>.parent`, and `spawn spawn` one that has a subagent too. As Codex, it takes no goal and no setting for
-//! those. It opens one only under its open parent, as that is then, and only when the account had it in `<name>.subagents`
+//! those. It opens one only under its open parent, as that is then but with the service tier of the chat at the top, and
+//! only when the account had it in `<name>.subagents`
 //! before the first chat of the family opened. An account notes one there that it starts or that `thread/read` names. Every
 //! other request is served meanwhile.
 //! `turn/start` in a thread it has not opened fails. While `$FAKE_DIR/<name>.slow` exists, it writes `<name>.starting` and
@@ -324,11 +325,17 @@ impl CodexThread {
         Self {
             id,
             live: serde_json::json!({
-                "approvalPolicy": "on-request", "cwd": "/work", "model": "m", "sandbox": {"type": sandbox}}),
+                "approvalPolicy": "on-request", "cwd": "/work", "model": "m", "sandbox": {"type": sandbox},
+                "runtimeWorkspaceRoots": ["/work", "/more"], "serviceTier": null}),
             name: serde_json::Value::Null,
             turn: None,
             command: false,
         }
+    }
+
+    /// What another process finds of the thread's settings.
+    fn settings(&self, dir: &Path) -> PathBuf {
+        dir.join(format!("{}.settings", self.id))
     }
 
     fn file(&self, dir: &Path) -> PathBuf {
@@ -378,6 +385,27 @@ impl CodexThread {
                 if !lossy && params.get("sandboxPolicy").is_some() {
                     self.live["sandbox"] = params["sandboxPolicy"].clone();
                 }
+                if let Some(tier) = params.get("serviceTier") {
+                    // Codex has no way back to the tier of a chat that never named one.
+                    self.live["serviceTier"] = tier.as_str().unwrap_or("default").into();
+                }
+                if let Some(cwd) = params.get("cwd") {
+                    let old = std::mem::replace(&mut self.live["cwd"], cwd.clone());
+                    let mut roots: Vec<serde_json::Value> = Vec::new();
+                    for root in self.live["runtimeWorkspaceRoots"]
+                        .as_array()
+                        .expect("roots")
+                    {
+                        let root = if *root == old { cwd } else { root };
+                        if !roots.contains(root) {
+                            roots.push(root.clone());
+                        }
+                    }
+                    self.live["runtimeWorkspaceRoots"] = roots.into();
+                }
+                let mut saved = self.live.clone();
+                saved.as_object_mut().expect("settings").remove("sandbox");
+                fs::write(self.settings(dir), saved.to_string()).expect("save the settings");
                 serde_json::json!({})
             }
             _ => return None,
@@ -666,8 +694,20 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                         put_line(name, dir, &answer.to_string());
                         continue;
                     };
+                    let mut top = parent;
+                    while let Some(above) = codex_parent(dir, &top.id) {
+                        let above = opened.iter().find(|open| open.id == above);
+                        top = above.expect("an open parent");
+                    }
                     thread.live = parent.live.clone();
+                    thread.live["serviceTier"] = top.live["serviceTier"].clone();
                 } else {
+                    if let Ok(saved) = fs::read_to_string(thread.settings(dir)) {
+                        let saved: serde_json::Value = serde_json::from_str(&saved).expect("json");
+                        for (name, value) in saved.as_object().expect("settings") {
+                            thread.live[name] = value.clone();
+                        }
+                    }
                     known = fs::read_to_string(&subagents).unwrap_or_default();
                 }
                 let result = thread.answer(dir, method, params, false);
