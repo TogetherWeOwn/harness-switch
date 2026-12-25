@@ -423,10 +423,14 @@ impl Chat {
             .then(|| json!({"threadId": self.id, "name": name}))
     }
 
-    /// The request that gives the account the chat's goal, for the same reason. Its counters start again. Without a goal, one
-    /// that the account still has from earlier goes away.
-    pub fn goal(&self) -> Option<(&'static str, Value)> {
+    /// The request that gives the account the chat's goal, or takes away one from earlier, when its goal `now` is another.
+    /// Codex refuses both for a multi-agent v2 subagent, so on the way back to its own account it needs none.
+    pub fn goal(&self, now: &Value) -> Option<(&'static str, Value)> {
         let goal = self.goal.as_ref()?;
+        let same = |key: &&str| goal[*key] == now[*key];
+        if ["objective", "status", "tokenBudget"].iter().all(same) {
+            return None;
+        }
         if goal.is_null() {
             return Some(("thread/goal/clear", json!({"threadId": self.id})));
         }
@@ -601,24 +605,26 @@ mod tests {
             let chat = chats.chat("a", &HashMap::new(), goal, live);
             chat.expect("a chat")
         };
-        let clear = ("thread/goal/clear", json!({"threadId": "a"}));
-        assert_eq!(chat(Some(Value::Null)).goal(), Some(clear));
-        assert_eq!(chat(None).goal(), None, "goals are off");
         let goal = json!({"objective": "o", "status": "usageLimited", "tokenBudget": null, "tokensUsed": 5});
-        let chat = chat(Some(goal));
+        let clear = ("thread/goal/clear", json!({"threadId": "a"}));
+        assert_eq!(chat(Some(Value::Null)).goal(&goal), Some(clear));
+        assert_eq!(chat(Some(Value::Null)).goal(&Value::Null), None);
+        assert_eq!(chat(None).goal(&goal), None, "goals are off");
+        let chat = chat(Some(goal.clone()));
+        assert_eq!(chat.goal(&goal), None, "it is there");
         let unnamed = json!({"thread": {"name": null}});
         assert_eq!(
             chat.name(&unnamed),
             Some(json!({"threadId": "a", "name": "n"}))
         );
         assert_eq!(chat.name(&json!({"thread": {"name": "n"}})), None);
-        assert_eq!(
-            chat.goal(),
-            Some((
-                "thread/goal/set",
-                json!({"threadId": "a", "objective": "o", "status": "usageLimited"})
-            ))
-        );
+        let set = json!({"threadId": "a", "objective": "o", "status": "usageLimited"});
+        for old in [
+            Value::Null,
+            json!({"objective": "o", "status": "paused", "tokenBudget": null}),
+        ] {
+            assert_eq!(chat.goal(&old), Some(("thread/goal/set", set.clone())));
+        }
     }
 
     #[test]

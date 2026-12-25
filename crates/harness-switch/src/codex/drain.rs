@@ -610,7 +610,7 @@ impl<'a> Drain<'a> {
     fn goal(&mut self, id: &str, until: Instant) -> Result<Option<Value>, Stay> {
         match self.ask("thread/goal/get", json!({"threadId": id}), until) {
             Ok(mut answer) => Ok(Some(answer["goal"].take())),
-            Err(Stay::Always(why)) if goals_are_off(&why) => Ok(None),
+            Err(Stay::Always(why)) if why.ends_with("goals feature is disabled") => Ok(None),
             Err(stay) => Err(stay),
         }
     }
@@ -774,12 +774,9 @@ impl<'a> Drain<'a> {
             if let Some(params) = chat.name(&now) {
                 self.ask("thread/name/set", params, until)?;
             }
-            if let Some((method, params)) = chat.goal() {
-                match self.ask(method, params, until) {
-                    Err(Stay::Always(why))
-                        if method == "thread/goal/clear" && goals_are_off(&why) => {}
-                    answer => drop(answer?),
-                }
+            let goal = self.goal(&chat.id, until)?.unwrap_or_default();
+            if let Some((method, params)) = chat.goal(&goal) {
+                self.ask(method, params, until)?;
             }
         }
         Ok(())
@@ -815,10 +812,6 @@ impl<'a> Drain<'a> {
         }
         status.map_or(1, proc::end_as)
     }
-}
-
-fn goals_are_off(why: &str) -> bool {
-    why.ends_with("goals feature is disabled")
 }
 
 /// The whole of a list that Codex may give in parts.

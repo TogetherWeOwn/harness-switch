@@ -747,11 +747,11 @@ fn a_limited_app_server_chat_goes_on_on_another_account_once_no_other_chat_works
             "initialize",
             "initialized",
             "thread/resume",
-            "thread/goal/clear",
+            "thread/goal/get",
             "thread/resume",
             "thread/settings/update",
             "thread/resume",
-            "thread/goal/clear",
+            "thread/goal/get",
             "turn/start"
         ]
     );
