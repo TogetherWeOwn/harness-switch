@@ -1638,16 +1638,18 @@ fn a_json_print_run_without_verbose_output_keeps_the_reset_time_of_its_result() 
     let result = line_of(RESULT_LIMIT).replace("Dec 11, 6am", "Jan 1, 2100, 12am");
     sandbox.set_script("acctA", std::slice::from_ref(&result));
     let gate = sandbox.root.join("version");
-    let run = print_as(&sandbox, JSON)
-        .env("FAKE_VERSION_GATE", &gate)
-        .spawn()
-        .expect("run");
+    let run = Running(
+        print_as(&sandbox, JSON)
+            .env("FAKE_VERSION_GATE", &gate)
+            .spawn()
+            .expect("run"),
+    );
     assert!(comes_true(|| gate.with_extension("asked").exists()));
     let sooner = FAR - 19_800;
     sandbox.seed("acctA", &[("seven_day", 1.0, FAR)], Some(FAR));
     sandbox.seed("acctB", &[("seven_day", 1.0, sooner)], Some(sooner));
     std::fs::write(gate.with_extension("open"), "").expect("let the CLI start");
-    let output = run.wait_with_output().expect("run");
+    let output = run.output();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         format!("{result}\n")
@@ -2214,7 +2216,7 @@ fn a_print_run_whose_stdout_is_closed_early_still_ends_as_its_cli_does() {
     let sandbox = Sandbox::new("print-closed");
     sandbox.write_config(&["acctA"]);
     sandbox.set_behavior("acctA", "exit3");
-    let mut run = print_command(&sandbox).spawn().expect("run");
+    let mut run = Running(print_command(&sandbox).spawn().expect("run"));
     drop(run.stdout.take());
     assert_eq!(run.wait().expect("wait").code(), Some(3));
 }
@@ -2761,17 +2763,16 @@ fn a_weekly_check_that_never_answers_leaves_the_block_in_place() {
     let before = sandbox.usage_of("acctA");
     sandbox.set_behavior("acctA", "wait");
     let started = std::time::Instant::now();
-    let mut child = check_week(&sandbox).spawn().expect("check");
+    let mut child = Running(check_week(&sandbox).spawn().expect("check"));
     loop {
         if let Some(status) = child.try_wait().expect("check") {
             assert!(status.success());
             break;
         }
-        if started.elapsed() > crate::sandbox::TIMEOUT {
-            std::fs::write(sandbox.fake_dir.join("release"), "").expect("release");
-            child.wait().expect("end");
-            panic!("check did not time out");
-        }
+        assert!(
+            started.elapsed() < crate::sandbox::TIMEOUT,
+            "check did not time out"
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert_eq!(sandbox.fake_note("acctA.checks").lines().count(), 1);

@@ -207,18 +207,21 @@ fn program_name_harness_switch_cli_selects_the_cli() {
 #[cfg(unix)]
 #[test]
 fn a_launcher_named_like_the_cli_that_finds_itself_refuses_to_start() {
+    use crate::sandbox::Running;
     use std::io::Read;
     let sandbox = Sandbox::new("self-launch");
     let launcher = sandbox.bin.join("claude");
     link_or_copy(&wrapper_exe(), &launcher);
     let mut command = std::process::Command::new(&launcher);
     sandbox.configure(&mut command);
-    let mut child = command
-        .args(["-p", "hi"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("run launcher");
+    let mut child = Running(
+        command
+            .args(["-p", "hi"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run launcher"),
+    );
     let mut stderr = child.stderr.take().expect("stderr");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -227,11 +230,8 @@ fn a_launcher_named_like_the_cli_that_finds_itself_refuses_to_start() {
         let _ = tx.send(text);
     });
     let stderr = rx.recv_timeout(crate::sandbox::TIMEOUT);
-    if stderr.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait().expect("wait for launcher");
     let stderr = stderr.expect("the launcher kept starting itself");
+    let status = child.wait().expect("wait for launcher");
     assert_eq!(status.code(), Some(1));
     assert!(stderr.contains("is harness-switch itself"), "{stderr}");
 }
@@ -752,23 +752,26 @@ fn a_copy_that_cannot_be_written_whole_is_removed() {
 #[cfg(unix)]
 #[test]
 fn a_leftover_copy_with_this_runs_name_is_replaced() {
+    use crate::sandbox::Running;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let (sandbox, callers) = routed_caller("settings-leftover");
     let file = sandbox.root.join("bot-settings.json");
     std::fs::write(&file, "{}").expect("file");
     let shell = ["/bin/sh", "-c", r#"read line && exec "$0" "$@""#].map(Into::into);
-    let mut child = sandbox
-        .wrapper(&shell)
-        .env("CLAUDE_CONFIG_DIR", &callers)
-        .arg("claude")
-        .arg("--settings")
-        .arg(&file)
-        .args(["-p", "hi"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("run wrapper");
+    let mut child = Running(
+        sandbox
+            .wrapper(&shell)
+            .env("CLAUDE_CONFIG_DIR", &callers)
+            .arg("claude")
+            .arg("--settings")
+            .arg(&file)
+            .args(["-p", "hi"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("run wrapper"),
+    );
     let private = sandbox.state.join("private");
     std::fs::create_dir_all(&private).expect("private");
     let leftover = private.join(format!("{}-0.json", child.id()));
@@ -777,7 +780,7 @@ fn a_leftover_copy_with_this_runs_name_is_replaced() {
     let mut stdin = child.stdin.take().expect("stdin");
     stdin.write_all(b"go\n").expect("start the wrapper");
     drop(stdin);
-    let output = child.wait_with_output().expect("wait");
+    let output = child.output();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0));
     assert!(stdout.starts_with("acct=acctA\n"), "{stdout}");
