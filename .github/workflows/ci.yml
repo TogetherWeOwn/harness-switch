@@ -143,106 +143,6 @@ jobs:
       - name: Test
         run: cargo test --locked --all-features
 
-  diagnose_macos_hang:
-    name: Diagnose macOS starts hang
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          fetch-depth: 0
-
-      - name: Setup Rust
-        uses: ./.github/actions/setup-ci-deps
-
-      - name: Repeat fixed starts test (60x) and full e2e (5x) on macOS
-        run: |
-          python3 - <<'PY'
-          import json, os, signal, subprocess, sys, time
-
-          TEST = "starts::launches_at_the_same_moment_spread_before_any_of_them_has_a_prompt"
-
-          def build_e2e(cwd):
-              cmd = [
-                  "cargo", "test", "--locked", "--all-features", "--no-run",
-                  "-p", "harness-switch", "--test", "e2e", "--message-format=json",
-              ]
-              out = subprocess.check_output(cmd, cwd=cwd, text=True)
-              for line in out.splitlines():
-                  msg = json.loads(line)
-                  if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "e2e":
-                      exe = msg.get("executable")
-                      if exe:
-                          return exe
-              raise RuntimeError("e2e executable not found")
-
-          def dump_forensics(label, root_pid):
-              print(f"\n===== HANG FORENSICS ({label}, root_pid={root_pid}) =====", flush=True)
-              ps = subprocess.run(
-                  ["ps", "-axo", "pid=,ppid=,pgid=,stat=,etime=,command="],
-                  capture_output=True, text=True,
-              ).stdout
-              pids = []
-              for line in ps.splitlines():
-                  if any(tok in line for tok in ["e2e-", "harness-switch", "hs-fake-cli", "read -r pid"]):
-                      print("PS:", line, flush=True)
-                      parts = line.split()
-                      if parts and parts[0].isdigit():
-                          pids.append(parts[0])
-              if pids:
-                  lsof = subprocess.run(
-                      ["lsof", "-n", "-P", "-p", ",".join(pids)],
-                      capture_output=True, text=True,
-                  )
-                  print("--- LSOF ---\n" + lsof.stdout[:12000], flush=True)
-              return pids
-
-          def run_loop(label, exe, args, count, timeout_s):
-              t0 = time.monotonic()
-              for i in range(1, count + 1):
-                  proc = subprocess.Popen(
-                      [exe, *args],
-                      stdout=subprocess.PIPE,
-                      stderr=subprocess.PIPE,
-                      text=True,
-                      start_new_session=True,
-                  )
-                  try:
-                      out, err = proc.communicate(timeout=timeout_s)
-                  except subprocess.TimeoutExpired:
-                      pids = dump_forensics(f"{label} run {i}/{count}", proc.pid)
-                      try:
-                          os.killpg(proc.pid, signal.SIGKILL)
-                      except ProcessLookupError:
-                          pass
-                      for pid in pids:
-                          try:
-                              os.kill(int(pid), signal.SIGKILL)
-                          except ProcessLookupError:
-                              pass
-                      out, err = proc.communicate()
-                      print(f"--- STDOUT ---\n{out[-3000:]}", flush=True)
-                      print(f"--- STDERR ---\n{err[-3000:]}", flush=True)
-                      return f"HUNG at run {i}/{count}"
-                  if proc.returncode != 0:
-                      print(f"{label} run {i}/{count} FAILED rc={proc.returncode}\n{out[-2000:]}\n{err[-2000:]}", flush=True)
-                      return f"FAILED rc={proc.returncode} at run {i}/{count}"
-              dt = time.monotonic() - t0
-              print(f"{label}: {count}/{count} passed in {dt:.1f}s", flush=True)
-              return f"PASS {count}/{count} ({dt:.1f}s)"
-
-          pr_exe = build_e2e(os.getcwd())
-          results = {}
-          results["pr_solo_60"] = run_loop("pr_solo_60", pr_exe, ["--exact", TEST, "--nocapture"], 60, 35)
-          results["pr_full_5"] = run_loop("pr_full_5", pr_exe, [], 5, 120)
-          print("\n=== SUMMARY ===", json.dumps(results, indent=2), flush=True)
-          if any(v.startswith(("HUNG", "FAILED")) for v in results.values()):
-              sys.exit(1)
-          PY
-
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.
   check:
@@ -254,7 +154,6 @@ jobs:
         lint,
         build,
         test,
-        diagnose_macos_hang,
       ]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
