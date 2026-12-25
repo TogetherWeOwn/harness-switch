@@ -541,10 +541,8 @@ fn unanswered_probe_refuses_to_start_and_says_what_to_do_next() {
     assert_eq!(sandbox.start_count(), 0);
 }
 
-const PAD_HEAD_LINE: &str =
-    "# 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
-const PAD_TAIL_LINE: &str =
-    "# fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n";
+const PAD_HEAD_LINE: &str = "# 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+const PAD_TAIL_LINE: &str = "# fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n";
 
 type LauncherSetup = fn(&ProbeSandbox, &Path) -> Box<dyn FnOnce()>;
 

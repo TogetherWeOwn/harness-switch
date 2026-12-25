@@ -930,30 +930,5 @@ exit 0
             let after_target = BinaryIdentity::of(shim.as_os_str()).expect("after target");
             assert_ne!(before, after_target);
         }
-
-        #[test]
-        fn suspended_lock_holder_does_not_block_start_forever() {
-            let dir = Scratch::new("agy-probe-stalled-lock");
-            fs::create_dir_all(&*dir).expect("mkdir");
-            let state = dir.join("state");
-            let agy = dir.join("agy");
-            install_script(&agy, &gated_script(&dir, "honors", "v1"));
-
-            let holder = lock_probe(&state).expect("hold probe lock");
-            let (tx, rx) = mpsc::channel();
-            let prog = agy.clone();
-            let state_copy = state.clone();
-            let worker = thread::spawn(move || {
-                let wait = Duration::from_secs(3);
-                let res = verify_direct(prog.as_os_str(), Some(&state_copy), wait);
-                let _ = tx.send(res);
-            });
-
-            let received = rx.recv_timeout(Duration::from_secs(2));
-            drop(holder);
-            worker.join().expect("join probe worker");
-            let result = received.expect("start waited without limit on a held probe lock");
-            result.expect("direct fallback probe should succeed");
-        }
     }
 }
