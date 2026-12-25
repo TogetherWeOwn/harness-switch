@@ -3,8 +3,8 @@
 //!
 //! `agy` has no documented way to use another home folder. Until google-antigravity/antigravity-cli#155 ships one,
 //! [`point_at_home`] uses the undocumented `--app_data_dir` flag, and verifies that `agy` still honors it before
-//! starting an added account (caching a passing verdict per exact `agy` binary in [`probe`]). When #155 ships,
-//! that function is the one place to change.
+//! starting an added account (with a 30 s wait and single-flight sharing across overlapping starts in [`probe`],
+//! never saving a pass across unrelated starts). When #155 ships, that function is the one place to change.
 //!
 //! Shapes come from `agy` 1.5.27's own output: `agy usage --json` (one JSON object, quota under
 //! `command.data.groups[].buckets[]` with `remaining_fraction` 0..1 and `reset_time` RFC 3339 UTC), and the

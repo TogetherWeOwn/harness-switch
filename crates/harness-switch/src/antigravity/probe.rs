@@ -1,13 +1,15 @@
-//! Verifies that the configured `agy` binary honors `--app_data_dir` and caches passing verdicts
-//! per exact binary identity so busy machines do not re-run the probe on every start.
+//! Verifies that `agy` honors `--app_data_dir` before starting an added account, using a longer
+//! wait and sharing one live check across overlapping starts without saving a pass across starts.
 
-use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -17,22 +19,18 @@ use crate::proc::{self, Output};
 
 const PROBE_CONVERSATION: &str = "00000000-0000-4000-8000-00000000a9e0";
 const PROBE_WAIT: Duration = Duration::from_secs(30);
-const FULL_HASH_MAX_LEN: u64 = 64 * 1024;
-const SAMPLE_BYTES: usize = 4096;
-#[cfg(unix)]
-const MAX_SHIM_TARGETS: usize = 32;
-const VERDICT_VERSION: u32 = 1;
-const VERDICT_FILE: &str = "antigravity-probe.json";
-const LOCK_FILE: &str = "antigravity-probe.lock";
+const LOCK_GRACE: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const FLIGHT_VERSION: u32 = 1;
 
-static PROBE_LOCK: Mutex<()> = Mutex::new(());
+static PROCESS_VERDICTS: ProcessVerdicts = ProcessVerdicts::new();
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HonoredProof(());
 
 /// Outcome of probing `agy conversations list`. Only [`ProbeVerdict::Honored`] permits starting
-/// an added account or writing a saved verdict.
+/// an added account or publishing a shared in-flight pass.
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProbeVerdict {
@@ -85,48 +83,127 @@ fn format_wait(waited: Duration) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct FileStamp {
-    path: String,
-    len: u64,
-    modified_sec: i64,
-    modified_nsec: u32,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    ctime_sec: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
-    sample_hash: String,
+fn stalled_lock_notice(program: &OsStr, lock_wait: Duration) -> String {
+    format!(
+        "harness-switch: another {} home check did not finish within {}; running a check directly",
+        Path::new(program).display(),
+        format_wait(lock_wait)
+    )
+}
+
+struct ProcessVerdicts {
+    slots: Mutex<BTreeMap<String, Arc<OnceLock<Result<(), String>>>>>,
+}
+
+impl ProcessVerdicts {
+    const fn new() -> Self {
+        Self {
+            slots: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn get_or_verify(
+        &self,
+        key: &str,
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let slot = {
+            let mut map = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(
+                map.entry(key.to_owned())
+                    .or_insert_with(|| Arc::new(OnceLock::new())),
+            )
+        };
+        slot.get_or_init(verify).clone()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct BinaryIdentity {
-    resolved: String,
-    binary: FileStamp,
-    shim_targets: Vec<FileStamp>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct SavedVerdict {
+struct FlightState {
     version: u32,
-    identity: BinaryIdentity,
+    running: Option<String>,
+    honored: Option<String>,
+    failed: Option<String>,
+    timed_out: Option<String>,
+    timed_out_ms: Option<u64>,
+}
+
+impl FlightState {
+    fn started(id: String, previous_honored: Option<String>) -> Self {
+        Self {
+            version: FLIGHT_VERSION,
+            running: Some(id),
+            honored: previous_honored,
+            failed: None,
+            timed_out: None,
+            timed_out_ms: None,
+        }
+    }
+
+    fn honored(id: String, _proof: HonoredProof) -> Self {
+        Self {
+            version: FLIGHT_VERSION,
+            running: None,
+            honored: Some(id),
+            failed: None,
+            timed_out: None,
+            timed_out_ms: None,
+        }
+    }
+
+    fn failed(id: String) -> Self {
+        Self {
+            version: FLIGHT_VERSION,
+            running: None,
+            honored: None,
+            failed: Some(id),
+            timed_out: None,
+            timed_out_ms: None,
+        }
+    }
+
+    fn timed_out(id: String, waited: Duration) -> Self {
+        Self {
+            version: FLIGHT_VERSION,
+            running: None,
+            honored: None,
+            failed: None,
+            timed_out: Some(id),
+            timed_out_ms: u64::try_from(waited.as_millis()).ok(),
+        }
+    }
+}
+
+struct FlightFiles {
+    lock: PathBuf,
+    state: PathBuf,
+    prefix: String,
+}
+
+impl FlightFiles {
+    fn new(state_dir: &Path, key: &str) -> Self {
+        let prefix = format!("antigravity-probe-{key}");
+        Self {
+            lock: state_dir.join(format!("{prefix}.lock")),
+            state: state_dir.join(format!("{prefix}.flight")),
+            prefix,
+        }
+    }
 }
 
 pub(crate) fn override_still_works(program: &OsStr) -> Result<(), String> {
-    let state_dir = Paths::from_env().ok().map(|paths| paths.state_dir);
-    verify_with_store(program, state_dir.as_deref(), PROBE_WAIT)
-}
-
-pub(crate) fn verify_with_store(
-    program: &OsStr,
-    state_dir: Option<&Path>,
-    wait: Duration,
-) -> Result<(), String> {
-    verify_with_runner(program, state_dir, wait, |cmd, wait| {
-        proc::ask(cmd, "", wait, |_| true)
+    let key = flight_key(program);
+    PROCESS_VERDICTS.get_or_verify(&key, || {
+        let state_dir = Paths::from_env().ok().map(|paths| paths.state_dir);
+        let lock_wait = PROBE_WAIT + LOCK_GRACE;
+        verify_with_runner(
+            program,
+            state_dir.as_deref(),
+            PROBE_WAIT,
+            lock_wait,
+            |cmd, wait| proc::ask(cmd, "", wait, |_| true),
+            |notice| eprintln!("{notice}"),
+        )
     })
 }
 
@@ -134,49 +211,145 @@ fn verify_with_runner(
     program: &OsStr,
     state_dir: Option<&Path>,
     wait: Duration,
+    lock_wait: Duration,
     mut run_probe: impl FnMut(&Command, Duration) -> Option<Output>,
+    mut on_stalled: impl FnMut(&str),
 ) -> Result<(), String> {
-    if let Some(dir) = state_dir
-        && let Some(identity) = BinaryIdentity::of(program)
-        && load_matching_verdict(dir, &identity)
-    {
-        return Ok(());
-    }
+    let Some(dir) = state_dir else {
+        return probe_once(program, wait, &mut run_probe)
+            .into_result(program)
+            .map(|_| ());
+    };
+    let key = flight_key(program);
+    let files = FlightFiles::new(dir, &key);
+    let Ok(lock) = open_lock_file(dir, &files.lock) else {
+        return probe_once(program, wait, &mut run_probe)
+            .into_result(program)
+            .map(|_| ());
+    };
 
-    let _in_proc = PROBE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let _file_lock = state_dir.and_then(|dir| lock_probe(dir).ok());
-
-    if let Some(dir) = state_dir
-        && let Some(identity) = BinaryIdentity::of(program)
-        && load_matching_verdict(dir, &identity)
-    {
-        return Ok(());
-    }
-
-    for attempt in 0..2 {
-        let before = BinaryIdentity::of(program);
-        let proof = probe_once(program, wait, &mut run_probe).into_result(program)?;
-        let after = BinaryIdentity::of(program);
-        match (before, after) {
-            (Some(before), Some(after)) if before == after => {
-                if let Some(dir) = state_dir {
-                    let _ = save_verdict(dir, &after, proof);
+    let wait_started = Instant::now();
+    let mut watched_id: Option<String> = None;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {
+                if let Some(outcome) =
+                    watched_outcome(watched_id.as_deref(), &files.state, program, wait)
+                {
+                    return outcome;
                 }
-                return Ok(());
+                return run_as_leader(dir, &files, program, wait, &mut run_probe);
             }
-            (None, None) => return Ok(()),
-            _ if attempt == 0 => continue,
-            _ => {
-                let reason = format!(
-                    "{} changed during the per-account home check",
-                    Path::new(program).display()
-                );
-                let verdict = ProbeVerdict::Unknown(reason);
-                return verdict.into_result(program).map(|_| ());
+            Err(TryLockError::WouldBlock) => {
+                if let Some(state) = read_flight(&files.state) {
+                    if let Some(outcome) =
+                        watched_outcome_from_state(watched_id.as_deref(), &state, program, wait)
+                    {
+                        return outcome;
+                    }
+                    if watched_id.is_none() || state.running != watched_id {
+                        watched_id = state.running;
+                    }
+                }
+                if wait_started.elapsed() >= lock_wait {
+                    let notice = stalled_lock_notice(program, lock_wait);
+                    on_stalled(&notice);
+                    return probe_once(program, wait, &mut run_probe)
+                        .into_result(program)
+                        .map(|_| ());
+                }
+                let remaining = lock_wait.saturating_sub(wait_started.elapsed());
+                thread::sleep(POLL_INTERVAL.min(remaining));
+            }
+            Err(TryLockError::Error(_)) => {
+                return probe_once(program, wait, &mut run_probe)
+                    .into_result(program)
+                    .map(|_| ());
             }
         }
     }
-    unreachable!("two attempts always return")
+}
+
+fn watched_outcome(
+    watched_id: Option<&str>,
+    state_path: &Path,
+    program: &OsStr,
+    wait: Duration,
+) -> Option<Result<(), String>> {
+    let state = read_flight(state_path)?;
+    watched_outcome_from_state(watched_id, &state, program, wait)
+}
+
+fn watched_outcome_from_state(
+    watched_id: Option<&str>,
+    state: &FlightState,
+    program: &OsStr,
+    wait: Duration,
+) -> Option<Result<(), String>> {
+    let watched = watched_id?;
+    if state.honored.as_deref() == Some(watched) {
+        return Some(Ok(()));
+    }
+    if state.timed_out.as_deref() == Some(watched)
+        && state
+            .timed_out_ms
+            .is_some_and(|ms| u128::from(ms) >= wait.as_millis())
+    {
+        let verdict = ProbeVerdict::Unanswered {
+            waited: wait,
+            timed_out: true,
+        };
+        return Some(verdict.into_result(program).map(|_| ()));
+    }
+    None
+}
+
+fn run_as_leader(
+    state_dir: &Path,
+    files: &FlightFiles,
+    program: &OsStr,
+    wait: Duration,
+    run_probe: &mut impl FnMut(&Command, Duration) -> Option<Output>,
+) -> Result<(), String> {
+    let id = next_flight_id();
+    let previous_honored = read_flight(&files.state).and_then(|state| state.honored);
+    let _ = write_flight(
+        state_dir,
+        files,
+        &FlightState::started(id.clone(), previous_honored),
+    );
+
+    let verdict = probe_once(program, wait, run_probe);
+    match verdict {
+        ProbeVerdict::Honored(proof) => {
+            let _ = write_flight(state_dir, files, &FlightState::honored(id, proof));
+            Ok(())
+        }
+        ProbeVerdict::Unanswered {
+            waited,
+            timed_out: true,
+        } => {
+            let _ = write_flight(state_dir, files, &FlightState::timed_out(id, waited));
+            ProbeVerdict::Unanswered {
+                waited,
+                timed_out: true,
+            }
+            .into_result(program)
+            .map(|_| ())
+        }
+        other => {
+            let _ = write_flight(state_dir, files, &FlightState::failed(id));
+            other.into_result(program).map(|_| ())
+        }
+    }
+}
+
+fn next_flight_id() -> String {
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{}-{n}-{nanos}", std::process::id())
 }
 
 struct ProbeDir(PathBuf);
@@ -249,110 +422,54 @@ fn classify_output(program: &OsStr, output: &Output) -> ProbeVerdict {
     ProbeVerdict::Ignored
 }
 
-fn lock_probe(state_dir: &Path) -> io::Result<File> {
+fn open_lock_file(state_dir: &Path, lock_path: &Path) -> io::Result<File> {
     fs::create_dir_all(state_dir)?;
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(state_dir.join(LOCK_FILE))?;
-    file.lock()?;
-    Ok(file)
+        .open(lock_path)
 }
 
-fn load_matching_verdict(state_dir: &Path, expected: &BinaryIdentity) -> bool {
-    let Ok(bytes) = fs::read(state_dir.join(VERDICT_FILE)) else {
-        return false;
-    };
-    let Ok(saved) = serde_json::from_slice::<SavedVerdict>(&bytes) else {
-        return false;
-    };
-    saved.version == VERDICT_VERSION && saved.identity == *expected
+fn read_flight(path: &Path) -> Option<FlightState> {
+    let bytes = fs::read(path).ok()?;
+    let state = serde_json::from_slice::<FlightState>(&bytes).ok()?;
+    (state.version == FLIGHT_VERSION).then_some(state)
 }
 
-fn save_verdict(
-    state_dir: &Path,
-    identity: &BinaryIdentity,
-    _proof: HonoredProof,
-) -> io::Result<()> {
+fn write_flight(state_dir: &Path, files: &FlightFiles, state: &FlightState) -> io::Result<()> {
     fs::create_dir_all(state_dir)?;
-    let target = state_dir.join(VERDICT_FILE);
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = state_dir.join(format!("{VERDICT_FILE}.{}.{n}.tmp", std::process::id()));
-    let verdict = SavedVerdict {
-        version: VERDICT_VERSION,
-        identity: identity.clone(),
-    };
-    let bytes = serde_json::to_vec(&verdict).map_err(io::Error::other)?;
+    let temp = state_dir.join(format!("{}.{}.{n}.tmp", files.prefix, std::process::id()));
+    let bytes = serde_json::to_vec(state).map_err(io::Error::other)?;
     fs::write(&temp, bytes)?;
-    fs::rename(&temp, &target).inspect_err(|_| {
+    fs::rename(&temp, &files.state).inspect_err(|_| {
         let _ = fs::remove_file(&temp);
     })
 }
 
-impl BinaryIdentity {
-    fn of(program: &OsStr) -> Option<Self> {
-        let resolved_path = resolve_program(program)?;
-        let resolved = resolved_path.to_str()?.to_owned();
-        let canonical = fs::canonicalize(&resolved_path).ok()?;
-        let (binary, small_bytes) = FileStamp::read(&canonical)?;
-        let shim_targets = match small_bytes.as_deref() {
-            Some(bytes) if bytes.starts_with(b"#!") => {
-                shim_targets(resolved_path.file_name(), &canonical, bytes)?
-            }
-            _ => Vec::new(),
-        };
-        Some(Self {
-            resolved,
-            binary,
-            shim_targets,
-        })
+fn flight_key(program: &OsStr) -> String {
+    const FNV_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    let resolved = resolve_program(program).unwrap_or_else(|| PathBuf::from(program));
+    let mut hash = FNV_OFFSET;
+    hash = fnv_field(hash, resolved.as_os_str().as_encoded_bytes());
+    if let Some(home) = std::env::var_os("HOME") {
+        hash = fnv_field(hash, home.as_encoded_bytes());
     }
-}
-
-impl FileStamp {
-    fn read(canonical: &Path) -> Option<(Self, Option<Vec<u8>>)> {
-        let meta = fs::metadata(canonical).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let path = canonical.to_str()?.to_owned();
-        let len = meta.len();
-        let (modified_sec, modified_nsec) = system_time_parts(meta.modified().ok()?)?;
-        let (sample_hash, small_bytes) = file_sample_hash(canonical, len).ok()?;
-        #[cfg(unix)]
-        let stamp = {
-            use std::os::unix::fs::MetadataExt;
-            Self {
-                path,
-                len,
-                modified_sec,
-                modified_nsec,
-                dev: meta.dev(),
-                ino: meta.ino(),
-                ctime_sec: meta.ctime(),
-                ctime_nsec: meta.ctime_nsec(),
-                sample_hash,
-            }
-        };
-        #[cfg(not(unix))]
-        let stamp = Self {
-            path,
-            len,
-            modified_sec,
-            modified_nsec,
-            sample_hash,
-        };
-        Some((stamp, small_bytes))
-    }
+    format!("{hash:032x}")
 }
 
 fn resolve_program(program: &OsStr) -> Option<PathBuf> {
     let path = Path::new(program);
     if path.components().count() > 1 {
-        return is_executable_path(path).then(|| path.to_path_buf());
+        if path.is_relative()
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            return Some(cwd.join(path));
+        }
+        return Some(path.to_path_buf());
     }
-    let mut named = program.to_owned();
+    let mut named = OsString::from(program);
     named.push(std::env::consts::EXE_SUFFIX);
     let own_dir = std::env::current_exe()
         .ok()
@@ -381,101 +498,10 @@ fn is_executable(meta: &fs::Metadata) -> bool {
     meta.is_file()
 }
 
-#[cfg(unix)]
-fn is_shell_sep(c: char) -> bool {
-    const SEPS: &[char] = &['"', '\'', ';', '&', '|', '(', ')', '=', '`', '<', '>'];
-    c.is_ascii_whitespace() || SEPS.contains(&c)
-}
-
-/// Real `agy` installs may be wrapped in a `#!` shim that execs another binary by path or `PATH`.
-/// Stamping those targets prevents a saved verdict from surviving an update to the real binary.
-#[cfg(unix)]
-fn shim_targets(
-    program_name: Option<&OsStr>,
-    primary: &Path,
-    script: &[u8],
-) -> Option<Vec<FileStamp>> {
-    let text = std::str::from_utf8(script).ok()?;
-    let mut candidates = Vec::new();
-    let mut push_file = |path: &Path| {
-        if let Ok(canonical) = fs::canonicalize(path)
-            && canonical != primary
-            && is_executable_path(&canonical)
-            && !candidates.contains(&canonical)
-        {
-            candidates.push(canonical);
-        }
-    };
-
-    if let Some(shebang) = text.lines().next().and_then(|line| line.strip_prefix("#!"))
-        && let Some(interp) = shebang.split_whitespace().next()
-    {
-        push_file(Path::new(interp));
-    }
-
-    for token in text.split(is_shell_sep) {
-        if token.starts_with('/') {
-            push_file(Path::new(token));
-        }
-    }
-
-    if let (Some(name), Some(path_env)) = (program_name, std::env::var_os("PATH")) {
-        for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join(name);
-            if is_executable_path(&candidate) {
-                push_file(&candidate);
-            }
-        }
-    }
-
-    if candidates.len() > MAX_SHIM_TARGETS {
-        return None;
-    }
-
-    let mut stamps = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        stamps.push(FileStamp::read(&candidate)?.0);
-    }
-    Some(stamps)
-}
-
-#[cfg(not(unix))]
-fn shim_targets(_: Option<&OsStr>, _: &Path, _: &[u8]) -> Option<Vec<FileStamp>> {
-    Some(Vec::new())
-}
-
-fn system_time_parts(time: SystemTime) -> Option<(i64, u32)> {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(d) => Some((i64::try_from(d.as_secs()).ok()?, d.subsec_nanos())),
-        Err(err) => {
-            let d = err.duration();
-            let secs = i64::try_from(d.as_secs()).ok()?;
-            Some((secs.checked_neg()?, d.subsec_nanos()))
-        }
-    }
-}
-
-/// Hashes small files in full and samples the first and last 4 KiB of large binaries so checking
-/// a ~360 MB `agy` executable stays sub-millisecond while still detecting in-place overwrites.
-fn file_sample_hash(path: &Path, len: u64) -> io::Result<(String, Option<Vec<u8>>)> {
-    const FNV_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    let mut file = File::open(path)?;
-    if len <= FULL_HASH_MAX_LEN {
-        let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-        file.take(FULL_HASH_MAX_LEN + 1).read_to_end(&mut buf)?;
-        if u64::try_from(buf.len()).ok() != Some(len) {
-            return Err(io::Error::other("file size changed during read"));
-        }
-        let hash = fnv1a_128(FNV_OFFSET, &buf);
-        return Ok((format!("{hash:032x}"), Some(buf)));
-    }
-    let mut head = [0u8; SAMPLE_BYTES];
-    file.read_exact(&mut head)?;
-    let mut tail = [0u8; SAMPLE_BYTES];
-    file.seek(SeekFrom::Start(len - SAMPLE_BYTES as u64))?;
-    file.read_exact(&mut tail)?;
-    let hash = fnv1a_128(fnv1a_128(FNV_OFFSET, &head), &tail);
-    Ok((format!("{hash:032x}"), None))
+fn fnv_field(mut hash: u128, bytes: &[u8]) -> u128 {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hash = fnv1a_128(hash, &len.to_le_bytes());
+    fnv1a_128(hash, bytes)
 }
 
 fn fnv1a_128(mut hash: u128, bytes: &[u8]) -> u128 {
@@ -489,11 +515,15 @@ fn fnv1a_128(mut hash: u128, bytes: &[u8]) -> u128 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
     use crate::scratch::Scratch;
 
     #[test]
     fn verdict_distinguishes_all_outcomes_and_names_next_steps() {
+        assert_eq!(PROBE_WAIT, Duration::from_secs(30));
+
         let prog = OsStr::new("/usr/local/bin/agy");
         let planted = Output {
             stdout: format!("ID\n{PROBE_CONVERSATION}  0 B\n").into_bytes(),
@@ -539,7 +569,7 @@ mod tests {
         );
 
         let timeout_err = ProbeVerdict::Unanswered {
-            waited: Duration::from_secs(30),
+            waited: PROBE_WAIT,
             timed_out: true,
         }
         .into_result(prog)
@@ -556,7 +586,7 @@ mod tests {
         );
 
         let spawn_err = ProbeVerdict::Unanswered {
-            waited: Duration::from_secs(30),
+            waited: PROBE_WAIT,
             timed_out: false,
         }
         .into_result(prog)
@@ -570,47 +600,130 @@ mod tests {
     }
 
     #[test]
-    fn saved_verdict_rejects_corrupt_truncated_or_mismatched_files() {
-        let dir = Scratch::new("agy-probe-saved");
+    fn flight_state_rejects_corrupt_files_and_replaces_atomically() {
+        let dir = Scratch::new("agy-probe-flight");
         fs::create_dir_all(&*dir).expect("mkdir");
-        let bin = dir.join("fake-agy");
-        fs::write(&bin, b"binary-v1").expect("write bin");
+        let files = FlightFiles::new(&dir, "testkey");
+        assert_eq!(read_flight(&files.state), None);
+
+        let first = FlightState::honored("flight-1".to_owned(), HonoredProof(()));
+        write_flight(&dir, &files, &first).expect("write first flight");
+        assert_eq!(read_flight(&files.state).as_ref(), Some(&first));
+
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::Permissions::from_mode(0o755);
-            fs::set_permissions(&bin, mode).expect("chmod");
+            use std::io::Read;
+            use std::os::unix::fs::MetadataExt;
+
+            let mut old_handle = File::open(&files.state).expect("open first flight");
+            let old_ino = old_handle.metadata().expect("old meta").ino();
+            let second = FlightState::failed("flight-2".to_owned());
+            write_flight(&dir, &files, &second).expect("write second flight");
+            let new_ino = fs::metadata(&files.state).expect("new meta").ino();
+            assert_ne!(
+                old_ino, new_ino,
+                "write_flight must replace via rename, not truncate in place"
+            );
+
+            let mut old_bytes = Vec::new();
+            old_handle.read_to_end(&mut old_bytes).expect("read old fd");
+            let parsed_old: FlightState =
+                serde_json::from_slice(&old_bytes).expect("old fd remains intact JSON");
+            assert_eq!(parsed_old, first);
+            assert_eq!(read_flight(&files.state).as_ref(), Some(&second));
         }
 
-        let id_v1 = BinaryIdentity::of(bin.as_os_str()).expect("identity v1");
-        assert!(!load_matching_verdict(&dir, &id_v1));
+        let leftovers: Vec<_> = fs::read_dir(&*dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension() == Some(OsStr::new("tmp")))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
 
-        save_verdict(&dir, &id_v1, HonoredProof(())).expect("save verdict");
-        assert!(load_matching_verdict(&dir, &id_v1));
+        fs::write(&files.state, br#"{"version":1,"running":"#).expect("corrupt");
+        assert_eq!(read_flight(&files.state), None);
 
-        fs::write(&bin, b"binary-v2").expect("overwrite bin");
-        let id_v2 = BinaryIdentity::of(bin.as_os_str()).expect("identity v2");
-        assert_ne!(id_v1, id_v2);
-        assert!(!load_matching_verdict(&dir, &id_v2));
+        let wrong_version = FlightState {
+            version: FLIGHT_VERSION + 1,
+            ..first
+        };
+        let bytes = serde_json::to_vec(&wrong_version).expect("serialize");
+        fs::write(&files.state, bytes).expect("write wrong version");
+        assert_eq!(read_flight(&files.state), None);
+    }
 
-        let verdict_path = dir.join(VERDICT_FILE);
-        fs::write(&verdict_path, br#"{"version":1,"identity":{"#).expect("corrupt");
-        assert!(!load_matching_verdict(&dir, &id_v1));
+    #[test]
+    fn process_verdicts_caches_ok_and_err_per_key_without_cross_key_leak() {
+        let cache = ProcessVerdicts::new();
+        let err_calls = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let err = cache
+                .get_or_verify("key-err", || {
+                    err_calls.fetch_add(1, Ordering::SeqCst);
+                    Err("timed out".to_owned())
+                })
+                .expect_err("cached err");
+            assert_eq!(err, "timed out");
+        }
+        assert_eq!(err_calls.load(Ordering::SeqCst), 1);
 
-        let wrong_version = serde_json::to_vec(&SavedVerdict {
-            version: VERDICT_VERSION + 1,
-            identity: id_v1.clone(),
-        })
-        .expect("serialize");
-        fs::write(&verdict_path, wrong_version).expect("write wrong version");
-        assert!(!load_matching_verdict(&dir, &id_v1));
+        let ok_calls = AtomicUsize::new(0);
+        for _ in 0..2 {
+            cache
+                .get_or_verify("key-ok", || {
+                    ok_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .expect("cached ok");
+        }
+        assert_eq!(ok_calls.load(Ordering::SeqCst), 1);
+
+        let other = cache.get_or_verify("key-other", || Err("other".to_owned()));
+        assert_eq!(other.expect_err("distinct key"), "other");
+    }
+
+    #[test]
+    fn watched_outcome_accepts_only_observed_flight_and_respects_budget() {
+        let prog = OsStr::new("/usr/local/bin/agy");
+        let passed = FlightState::honored("id-1".to_owned(), HonoredProof(()));
+        assert_eq!(
+            watched_outcome_from_state(None, &passed, prog, PROBE_WAIT),
+            None
+        );
+        assert_eq!(
+            watched_outcome_from_state(Some("id-1"), &passed, prog, PROBE_WAIT),
+            Some(Ok(()))
+        );
+
+        let next_running = FlightState::started("id-2".to_owned(), Some("id-1".to_owned()));
+        assert_eq!(
+            watched_outcome_from_state(Some("id-1"), &next_running, prog, PROBE_WAIT),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            watched_outcome_from_state(Some("id-2"), &next_running, prog, PROBE_WAIT),
+            None
+        );
+
+        let short = Duration::from_millis(120);
+        let long = Duration::from_secs(3);
+        let short_timeout = FlightState::timed_out("id-3".to_owned(), short);
+        assert_eq!(
+            watched_outcome_from_state(Some("id-3"), &short_timeout, prog, long),
+            None
+        );
+        let matched = watched_outcome_from_state(Some("id-3"), &short_timeout, prog, short);
+        let err = matched
+            .expect("matching timeout budget")
+            .expect_err("timeout refuses");
+        assert!(err.contains("did not answer within 120ms"), "{err}");
     }
 
     #[cfg(unix)]
     mod unix_tests {
+        use std::io::Read;
         use std::process::Stdio;
         use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-        use std::thread;
 
         use crate::proc::{OwnedChild, StdioConfig};
 
@@ -676,8 +789,18 @@ mod tests {
             program: &OsStr,
             state_dir: Option<&Path>,
             wait: Duration,
-        ) -> Result<(), String> {
-            verify_with_runner(program, state_dir, wait, ask_direct)
+            lock_wait: Duration,
+        ) -> (Result<(), String>, Vec<String>) {
+            let mut notices = Vec::new();
+            let result = verify_with_runner(
+                program,
+                state_dir,
+                wait,
+                lock_wait,
+                ask_direct,
+                |notice| notices.push(notice.to_owned()),
+            );
+            (result, notices)
         }
 
         /// Installs an executable script via a child process so the test runner never holds a
@@ -780,11 +903,11 @@ exit 0
 
             fs::write(dir.join("gate.hold"), "").expect("hold");
             let tight = Duration::from_millis(120);
-            let err = verify_direct(agy.as_os_str(), Some(&state), tight)
-                .expect_err("tight wait must refuse");
+            let lock_wait = Duration::from_secs(1);
+            let (res, _) = verify_direct(agy.as_os_str(), Some(&state), tight, lock_wait);
+            let err = res.expect_err("tight wait must refuse");
             assert!(err.contains("did not answer within 120ms"), "{err}");
             assert!(err.contains("conversations list`"), "{err}");
-            assert!(!state.join(VERDICT_FILE).exists());
 
             let _ = fs::remove_file(dir.join("gate.asked"));
             let _ = fs::remove_file(dir.join("gate.open"));
@@ -795,14 +918,13 @@ exit 0
                 fs::write(gate_dir.join("gate.open"), "").expect("open gate");
             });
             let longer = Duration::from_secs(3);
-            let result = verify_direct(agy.as_os_str(), Some(&state), longer);
-            result.expect("longer wait succeeds");
+            let (res, _) = verify_direct(agy.as_os_str(), Some(&state), longer, longer);
+            res.expect("longer wait succeeds");
             releaser.join().expect("releaser");
-            assert!(state.join(VERDICT_FILE).exists());
         }
 
         #[test]
-        fn never_answers_refuses_and_writes_no_verdict() {
+        fn never_answers_refuses_and_shares_timeout_with_overlapping_start() {
             let dir = Scratch::new("agy-probe-never");
             fs::create_dir_all(&*dir).expect("mkdir");
             let state = dir.join("state");
@@ -810,65 +932,56 @@ exit 0
             install_script(&agy, &gated_script(&dir, "honors", "v1"));
             fs::write(dir.join("gate.hold"), "").expect("hold");
 
-            let wait = Duration::from_millis(150);
-            let err = verify_direct(agy.as_os_str(), Some(&state), wait)
-                .expect_err("hanging agy must fail");
-            assert!(err.contains("did not answer within 150ms"), "{err}");
-            assert!(err.contains("wait for the machine to settle"), "{err}");
-            assert!(!state.join(VERDICT_FILE).exists());
+            let wait = Duration::from_millis(250);
+            let lock_wait = Duration::from_secs(2);
+            let results = thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    verify_direct(agy.as_os_str(), Some(&state), wait, lock_wait).0
+                });
+                wait_for_file(&dir.join("gate.asked"));
+                let second = scope.spawn(|| {
+                    verify_direct(agy.as_os_str(), Some(&state), wait, lock_wait).0
+                });
+                [first.join().expect("first"), second.join().expect("second")]
+            });
+            for res in results {
+                let err = res.expect_err("hanging agy must fail");
+                assert!(err.contains("did not answer within 250ms"), "{err}");
+                assert!(err.contains("wait for the machine to settle"), "{err}");
+            }
+            assert_eq!(
+                probe_count(&dir),
+                1,
+                "overlapping timeout should not trigger a second full hang"
+            );
         }
 
         #[test]
-        fn stderr_failure_and_corrupt_verdict_are_never_treated_as_pass() {
+        fn stderr_failure_and_corrupt_flight_are_never_treated_as_pass() {
             let dir = Scratch::new("agy-probe-corrupt");
             fs::create_dir_all(&*dir).expect("mkdir");
             let state = dir.join("state");
             fs::create_dir_all(&state).expect("mkdir state");
-            fs::write(state.join(VERDICT_FILE), b"{truncated").expect("corrupt");
-
             let agy = dir.join("agy");
+            let key = flight_key(agy.as_os_str());
+            let files = FlightFiles::new(&state, &key);
+            fs::write(&files.state, b"{truncated").expect("corrupt");
+
             let wait = Duration::from_secs(3);
             install_script(&agy, &gated_script(&dir, "stderr_fail", "v1"));
-            let err = verify_direct(agy.as_os_str(), Some(&state), wait)
-                .expect_err("stderr failure refused");
+            let (res, _) = verify_direct(agy.as_os_str(), Some(&state), wait, wait);
+            let err = res.expect_err("stderr failure refused");
             assert!(err.contains("boom: database locked"), "{err}");
             assert!(!err.contains("ignores --app_data_dir"), "{err}");
 
             install_script(&agy, &gated_script(&dir, "ignore", "v2"));
-            let err = verify_direct(agy.as_os_str(), Some(&state), wait)
-                .expect_err("wrong folder refused");
+            let (res, _) = verify_direct(agy.as_os_str(), Some(&state), wait, wait);
+            let err = res.expect_err("wrong folder refused");
             assert!(err.contains("ignores --app_data_dir"), "{err}");
         }
 
         #[test]
-        fn binary_replaced_while_probe_runs_is_reprobed_and_never_saved_for_old_binary() {
-            let dir = Scratch::new("agy-probe-mid-swap");
-            fs::create_dir_all(&*dir).expect("mkdir");
-            let state = dir.join("state");
-            let agy = dir.join("agy");
-            install_script(&agy, &gated_script(&dir, "honors", "v1"));
-            fs::write(dir.join("gate.hold"), "").expect("hold");
-
-            let swap_dir = dir.to_path_buf();
-            let swap_agy = agy.clone();
-            let swapper = thread::spawn(move || {
-                wait_for_file(&swap_dir.join("gate.asked"));
-                install_script(&swap_agy, &gated_script(&swap_dir, "ignore", "v2"));
-                let _ = fs::remove_file(swap_dir.join("gate.hold"));
-                fs::write(swap_dir.join("gate.open"), "").expect("open gate");
-            });
-
-            let wait = Duration::from_secs(3);
-            let err = verify_direct(agy.as_os_str(), Some(&state), wait)
-                .expect_err("swapped broken binary must be refused");
-            swapper.join().expect("swapper");
-            assert!(err.contains("ignores --app_data_dir"), "{err}");
-            assert_eq!(probe_count(&dir), 2);
-            assert!(!state.join(VERDICT_FILE).exists());
-        }
-
-        #[test]
-        fn concurrent_threads_probe_once_and_unwritable_state_dir_still_enforces_probe() {
+        fn overlapping_starts_probe_once_and_later_start_reprobes() {
             let dir = Scratch::new("agy-probe-threads");
             fs::create_dir_all(&*dir).expect("mkdir");
             let state = dir.join("state");
@@ -889,46 +1002,119 @@ exit 0
                     let agy = agy.as_os_str();
                     let state = state.as_path();
                     scope.spawn(move || {
-                        let result = verify_direct(agy, Some(state), wait);
-                        result.expect("concurrent start");
+                        let (res, notices) = verify_direct(agy, Some(state), wait, wait);
+                        res.expect("concurrent start");
+                        assert!(notices.is_empty(), "unexpected notices: {notices:?}");
                     });
                 }
             });
             releaser.join().expect("releaser");
             assert_eq!(probe_count(&dir), 1);
 
+            let _ = fs::remove_file(dir.join("gate.hold"));
+            let (res, _) = verify_direct(agy.as_os_str(), Some(&state), wait, wait);
+            res.expect("sequential start");
+            assert_eq!(
+                probe_count(&dir),
+                2,
+                "non-overlapping start must run a fresh check"
+            );
+
             let blocked_state = dir.join("not-a-dir");
             fs::write(&blocked_state, b"file").expect("file");
             install_script(&agy, &gated_script(&dir, "ignore", "v2"));
-            let _ = fs::remove_file(dir.join("gate.hold"));
-            let err = verify_direct(agy.as_os_str(), Some(&blocked_state), wait)
-                .expect_err("unwritable state dir must still refuse broken agy");
+            let (res, _) = verify_direct(agy.as_os_str(), Some(&blocked_state), wait, wait);
+            let err = res.expect_err("unwritable state dir must still refuse broken agy");
             assert!(err.contains("ignores --app_data_dir"), "{err}");
         }
 
         #[test]
-        fn shim_identity_tracks_executable_targets_and_ignores_non_executable_files() {
-            let dir = Scratch::new("agy-probe-shim-id");
+        fn different_programs_do_not_block_or_share_each_other() {
+            let dir = Scratch::new("agy-probe-two-progs");
             fs::create_dir_all(&*dir).expect("mkdir");
-            let target = dir.join("real-agy");
-            let log = dir.join("probe.log");
-            let shim = dir.join("agy");
-            install_script(&target, "#!/bin/sh\necho v1\n");
-            let body = format!(
-                "#!/bin/sh\necho hi >> '{}'\nexec '{}' \"$@\"\n",
-                log.display(),
-                target.display()
+            let state = dir.join("state");
+            let dir_a = dir.join("a");
+            let dir_b = dir.join("b");
+            fs::create_dir_all(&dir_a).expect("mkdir a");
+            fs::create_dir_all(&dir_b).expect("mkdir b");
+            let agy_a = dir_a.join("agy");
+            let agy_b = dir_b.join("agy");
+            install_script(&agy_a, &gated_script(&dir_a, "honors", "v1"));
+            install_script(&agy_b, &gated_script(&dir_b, "ignore", "v1"));
+            fs::write(dir_a.join("gate.hold"), "").expect("hold a");
+
+            let wait = Duration::from_secs(3);
+            let state_a = state.clone();
+            let prog_a = agy_a.clone();
+            let worker = thread::spawn(move || {
+                verify_direct(prog_a.as_os_str(), Some(&state_a), wait, wait).0
+            });
+
+            wait_for_file(&dir_a.join("gate.asked"));
+            let (res_b, _) = verify_direct(agy_b.as_os_str(), Some(&state), wait, wait);
+            let err_b = res_b.expect_err("broken program B refused while A runs");
+            assert!(err_b.contains("ignores --app_data_dir"), "{err_b}");
+
+            fs::write(dir_a.join("gate.open"), "").expect("open a");
+            worker.join().expect("join a").expect("program A passes");
+        }
+
+        #[test]
+        fn dead_leader_leftover_flight_does_not_block_or_pass_next_start() {
+            let dir = Scratch::new("agy-probe-dead-leader");
+            fs::create_dir_all(&*dir).expect("mkdir");
+            let state = dir.join("state");
+            let agy = dir.join("agy");
+            install_script(&agy, &gated_script(&dir, "ignore", "v1"));
+
+            let key = flight_key(agy.as_os_str());
+            let files = FlightFiles::new(&state, &key);
+            let dead = FlightState::started("dead-leader".to_owned(), None);
+            write_flight(&state, &files, &dead).expect("write dead flight");
+
+            let wait = Duration::from_secs(3);
+            let (res, _) = verify_direct(agy.as_os_str(), Some(&state), wait, wait);
+            let err = res.expect_err("dead leader state must not pass broken agy");
+            assert!(err.contains("ignores --app_data_dir"), "{err}");
+            assert_eq!(probe_count(&dir), 1);
+
+            install_script(&agy, &gated_script(&dir, "honors", "v2"));
+            let (res, _) = verify_direct(agy.as_os_str(), Some(&state), wait, wait);
+            res.expect("healthy agy passes after dead leader");
+            assert_eq!(probe_count(&dir), 2);
+        }
+
+        #[test]
+        fn suspended_lock_holder_falls_back_after_bounded_wait_with_notice() {
+            let dir = Scratch::new("agy-probe-stalled-lock");
+            fs::create_dir_all(&*dir).expect("mkdir");
+            let state = dir.join("state");
+            let agy = dir.join("agy");
+            install_script(&agy, &gated_script(&dir, "honors", "v1"));
+
+            let key = flight_key(agy.as_os_str());
+            let files = FlightFiles::new(&state, &key);
+            let holder = open_lock_file(&state, &files.lock).expect("open lock");
+            holder.lock().expect("hold probe lock");
+
+            let wait = Duration::from_secs(3);
+            let lock_wait = Duration::from_millis(150);
+            let (res, notices) = verify_direct(agy.as_os_str(), Some(&state), wait, lock_wait);
+            res.expect("direct fallback probe should succeed");
+            assert_eq!(probe_count(&dir), 1);
+            assert_eq!(notices.len(), 1, "notices: {notices:?}");
+            assert!(
+                notices[0].contains("did not finish within 150ms; running a check directly"),
+                "{}",
+                notices[0]
             );
-            install_script(&shim, &body);
 
-            let before = BinaryIdentity::of(shim.as_os_str()).expect("before");
-            fs::write(&log, b"entry 1\n").expect("write log");
-            let after_log = BinaryIdentity::of(shim.as_os_str()).expect("after log");
-            assert_eq!(before, after_log);
-
-            install_script(&target, "#!/bin/sh\necho v2\n");
-            let after_target = BinaryIdentity::of(shim.as_os_str()).expect("after target");
-            assert_ne!(before, after_target);
+            install_script(&agy, &gated_script(&dir, "ignore", "v2"));
+            let (res, notices) = verify_direct(agy.as_os_str(), Some(&state), wait, lock_wait);
+            let err = res.expect_err("direct fallback must still refuse broken agy");
+            assert!(err.contains("ignores --app_data_dir"), "{err}");
+            assert_eq!(notices.len(), 1);
+            drop(holder);
         }
     }
 }

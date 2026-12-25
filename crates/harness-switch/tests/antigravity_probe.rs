@@ -362,13 +362,25 @@ fn text(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn slow_but_correct_after_saved_pass_succeeds_without_reprobing() {
-    let sandbox = ProbeSandbox::new("saved-pass");
+fn slow_but_correct_probe_succeeds_and_later_start_checks_again() {
+    let sandbox = ProbeSandbox::new("slow-and-fresh");
     let agy = sandbox.agy_path();
     install_script(&agy, &fake_agy_script(true, "v1"));
     sandbox.write_config(&agy);
 
-    let first = sandbox.run_print();
+    sandbox.arm_gate();
+    let child = Running(
+        sandbox
+            .wrapper()
+            .args(["antigravity", "-p", "hi"])
+            .spawn()
+            .expect("spawn slow wrapper"),
+    );
+    wait_until("slow probe to reach gate", || sandbox.gate_asked());
+    thread::sleep(Duration::from_millis(150));
+    sandbox.open_gate();
+    let first = child.output();
+    sandbox.disarm_gate();
     assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
     assert_eq!(text(&first.stdout).trim(), "acct=ok");
     assert_eq!(sandbox.probe_count(), 1);
@@ -377,10 +389,10 @@ fn slow_but_correct_after_saved_pass_succeeds_without_reprobing() {
     assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr));
     assert_eq!(text(&second.stdout).trim(), "acct=ok");
     assert!(
-        !reprobed,
-        "second start re-ran conversations list instead of reusing saved verdict"
+        reprobed,
+        "non-overlapping start must run a fresh check instead of reusing a saved pass"
     );
-    assert_eq!(sandbox.probe_count(), 1);
+    assert_eq!(sandbox.probe_count(), 2);
     assert_eq!(sandbox.start_count(), 2);
 }
 
@@ -424,6 +436,12 @@ fn several_starts_at_once_run_the_probe_only_once() {
         "parallel starts ran the probe more than once"
     );
     assert_eq!(sandbox.start_count(), 4);
+
+    sandbox.disarm_gate();
+    let later = sandbox.run_print();
+    assert_eq!(later.status.code(), Some(0), "{}", text(&later.stderr));
+    assert_eq!(sandbox.probe_count(), 2);
+    assert_eq!(sandbox.start_count(), 5);
 }
 
 #[test]
@@ -447,7 +465,7 @@ fn wrong_folder_listed_refuses_to_start() {
 }
 
 #[test]
-fn agy_replaced_after_saved_pass_is_rechecked() {
+fn agy_replaced_after_pass_is_rechecked() {
     let sandbox = ProbeSandbox::new("replaced");
     let agy = sandbox.agy_path();
     install_script(&agy, &fake_agy_script(true, "v1"));
@@ -475,25 +493,20 @@ fn agy_replaced_after_saved_pass_is_rechecked() {
     assert_eq!(sandbox.probe_count(), 3);
     assert_eq!(sandbox.start_count(), 2);
 
-    let (fourth, reprobed) = sandbox.run_print_with_armed_gate();
-    assert_eq!(fourth.status.code(), Some(0), "{}", text(&fourth.stderr));
-    assert!(
-        !reprobed,
-        "unchanged replacement v3 should reuse its saved verdict"
-    );
-    assert_eq!(sandbox.probe_count(), 3);
-
     overwrite_script_in_place(&agy, &fake_agy_script(false, "v4"));
-    let fifth = sandbox.run_print();
-    assert_ne!(fifth.status.code(), Some(0));
-    let fifth_err = text(&fifth.stderr);
-    assert!(fifth_err.contains("ignores --app_data_dir"), "{fifth_err}");
+    let fourth = sandbox.run_print();
+    assert_ne!(fourth.status.code(), Some(0));
+    let fourth_err = text(&fourth.stderr);
+    assert!(
+        fourth_err.contains("ignores --app_data_dir"),
+        "{fourth_err}"
+    );
     assert_eq!(sandbox.probe_count(), 4);
-    assert_eq!(sandbox.start_count(), 3);
+    assert_eq!(sandbox.start_count(), 2);
 }
 
 #[test]
-fn shim_target_replaced_after_saved_pass_is_rechecked() {
+fn shim_target_replaced_after_pass_is_rechecked() {
     let sandbox = ProbeSandbox::new("shim-replaced");
     let real_agy = sandbox.root.join("real-agy");
     let shim = sandbox.agy_path();
@@ -506,17 +519,16 @@ fn shim_target_replaced_after_saved_pass_is_rechecked() {
     assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
     assert_eq!(sandbox.probe_count(), 1);
 
-    let (second, reprobed) = sandbox.run_print_with_armed_gate();
-    assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr));
-    assert!(!reprobed, "unchanged shim should reuse its saved verdict");
-
     install_script(&real_agy, &fake_agy_script(false, "v2"));
-    let third = sandbox.run_print();
-    assert_ne!(third.status.code(), Some(0));
-    let third_err = text(&third.stderr);
-    assert!(third_err.contains("ignores --app_data_dir"), "{third_err}");
+    let second = sandbox.run_print();
+    assert_ne!(second.status.code(), Some(0));
+    let second_err = text(&second.stderr);
+    assert!(
+        second_err.contains("ignores --app_data_dir"),
+        "{second_err}"
+    );
     assert_eq!(sandbox.probe_count(), 2);
-    assert_eq!(sandbox.start_count(), 2);
+    assert_eq!(sandbox.start_count(), 1);
 }
 
 #[test]
