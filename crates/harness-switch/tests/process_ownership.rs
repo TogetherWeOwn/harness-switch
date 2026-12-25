@@ -468,7 +468,7 @@ fn a_waiting_wrapper_starts_the_cli_with_the_signals_of_a_bare_start() {
 /// Ctrl-C can come while the CLI's process still binds itself to the wrapper.
 #[test]
 fn a_signal_right_before_the_cli_runs_ends_a_waiting_wrapper_the_same_way() {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::ExitStatusExt;
     let scratch = Scratch::new("fg-early-signal");
     let settings = scratch.root.join("settings.json");
     fs::write(&settings, r#"{"fastMode":true}"#).expect("write settings");
@@ -485,7 +485,7 @@ fn a_signal_right_before_the_cli_runs_ends_a_waiting_wrapper_the_same_way() {
     run.args(["claude", "-p", "hi", "--settings"])
         .arg(&settings);
     run.stdin(Stdio::null()).stderr(Stdio::piped());
-    let child = run.process_group(0).spawn().expect("spawn");
+    let mut child = Running(run.process_group(0).spawn().expect("spawn"));
     let starts = |entry: fs::DirEntry| {
         let args = fs::read(entry.path().join("cmdline")).unwrap_or_default();
         let args = String::from_utf8_lossy(&args).into_owned();
@@ -500,9 +500,9 @@ fn a_signal_right_before_the_cli_runs_ends_a_waiting_wrapper_the_same_way() {
     }
     let group = Pid::from_raw(i32::try_from(child.id()).expect("pid"));
     nix::sys::signal::killpg(group, Signal::SIGINT).expect("signal");
-    let output = child.wait_with_output().expect("wait");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.signal(), Some(2), "{stderr}");
+    let stderr = std::io::read_to_string(child.stderr.take().expect("stderr")).expect("stderr");
+    let status = child.wait().expect("wait");
+    assert_eq!(status.signal(), Some(2), "{stderr}");
     assert!(!stderr.contains("cannot start"), "{stderr}");
     assert!(!ran.exists());
 }
