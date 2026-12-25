@@ -656,10 +656,7 @@ impl<'a> TwoChats<'a> {
             let answers = seen.iter().filter(|line| line["id"] == *id).count();
             assert_eq!((times, answers), (1, 1), "{request}");
         }
-        let own = seen
-            .iter()
-            .find(|line| line.to_string().contains("harness-switch/"));
-        assert_eq!(own, None);
+        assert_eq!(seen.iter().find(|line| is_the_wrappers(line)), None);
         let overlap = self.sandbox.fake_note("overlap");
         assert_eq!(overlap, "", "only one process may have the chats");
     }
@@ -673,6 +670,12 @@ impl<'a> TwoChats<'a> {
 fn requests_to(sandbox: &Sandbox, account: &str) -> Vec<serde_json::Value> {
     let lines = sandbox.fake_note(&format!("{account}.stdin"));
     json(&lines.lines().map(str::to_owned).collect::<Vec<_>>())
+}
+
+/// Whether this is a request of the wrapper's own, or its answer. Other lines can hold the same text, such as in a path.
+fn is_the_wrappers(line: &serde_json::Value) -> bool {
+    let id = line["id"].as_str();
+    id.is_some_and(|id| id.starts_with("harness-switch/"))
 }
 
 fn json(lines: &[String]) -> Vec<serde_json::Value> {
@@ -800,7 +803,7 @@ fn a_question_keeps_the_chats_on_their_account_until_the_host_answers_it() {
         .send(&request(6, "model/list", serde_json::json!({})));
     answer_of(&mut chats.host, 6);
     chats.is_all_on_the_first_account();
-    assert!(!sandbox.fake_note("acctA.stdin").contains("harness-switch/"));
+    assert!(!requests_to(&sandbox, "acctA").iter().any(is_the_wrappers));
     chats
         .host
         .send(r#"{"id":"question","result":{"answers":{}}}"#);
@@ -922,7 +925,7 @@ fn an_app_server_with_something_that_would_not_come_along_keeps_its_chats() {
         "{limits:?}"
     );
     chats.is_all_on_the_first_account();
-    assert!(!sandbox.fake_note("acctA.stdin").contains("harness-switch/"));
+    assert!(!requests_to(&sandbox, "acctA").iter().any(is_the_wrappers));
 }
 
 #[test]
