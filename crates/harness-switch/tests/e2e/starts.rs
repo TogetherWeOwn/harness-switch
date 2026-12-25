@@ -127,10 +127,10 @@ fn configure(sandbox: &Sandbox, options: &str) {
 
 /// The recent starts on acctA and acctB.
 pub(crate) fn starts(sandbox: &Sandbox) -> [u32; 2] {
-    let census = Sessions::new(&sandbox.state, sandbox.cli).census(clock::now(), 3_600);
+    let starts = Sessions::new(&sandbox.state, sandbox.cli).recent_starts(clock::now());
     ["acctA", "acctB"].map(|name| {
         let id = harness_switch::usage::AccountId::new(name);
-        census.get(&id).map_or(0, |count| count.recent_starts)
+        starts.get(&id).copied().unwrap_or(0)
     })
 }
 

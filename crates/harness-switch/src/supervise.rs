@@ -20,7 +20,8 @@ use crate::observe;
 use crate::private::LaunchFile;
 use crate::proc::{self, Input, OwnedChild, SignalForwarder, StdioConfig};
 use crate::rank;
-use crate::sessions::{self, Binding, Sessions, Start};
+use crate::session_models::SessionModels;
+use crate::sessions::{self, Home, Sessions, Start};
 use crate::setup_log::{SetupLog, SetupRequest};
 use crate::store::Store;
 use crate::usage::{AccountId, Quota, Usage, UsageUpdate};
@@ -52,6 +53,10 @@ struct ReplayLog {
     /// The ids of all requests that the current CLI has in full and has yet to answer, also of those whose answer the host
     /// has already.
     owed: HashSet<String>,
+    /// The models that the current CLI's prompts run on.
+    models: SessionModels,
+    /// Whether `owed` and `models` have the line on its way to the current CLI.
+    has_next: bool,
     /// What the current CLI has shown of the open prompt of a session.
     turns: HashMap<String, Turn>,
 }
@@ -62,6 +67,13 @@ struct Turn {
     worked: bool,
     /// What the CLI showed last.
     last: Option<Shown>,
+}
+
+impl Turn {
+    /// The CLI showed nothing but an error, so the turn is no answer, however it ends.
+    fn failed(&self) -> bool {
+        !self.worked && self.last.is_some()
+    }
 }
 
 impl ReplayLog {
@@ -86,6 +98,25 @@ impl ReplayLog {
             Replay::Cancel(_) | Replay::Turn | Replay::Answer { .. } | Replay::No => return false,
         }
         true
+    }
+
+    /// The current CLI gets `line`, and with a request it owes an answer. A write that is not done yet says so again, and
+    /// on Windows the CLI can have answered by then.
+    fn owes(&mut self, switching: &Switching, line: &HostLine) {
+        if std::mem::replace(&mut self.has_next, true) {
+            return;
+        }
+        let Some(id) = line.replay.request_id() else {
+            return;
+        };
+        self.owed.insert(id.to_owned());
+        if let Replay::Prompt { session, .. } = &line.replay {
+            if let Some(session) = session {
+                self.models.prompt(id, session);
+            }
+        } else if let Some(choice) = (switching.chosen_model)(&line.bytes) {
+            self.models.choose(id, choice);
+        }
     }
 
     /// The current CLI did not get the noted request `id` after all.
@@ -294,13 +325,13 @@ fn spawn(command: &Command, forwarder: &SignalForwarder) -> io::Result<Spawned> 
 
 /// Gives each CLI its replay and then the host's lines. A CLI whose output nobody reads stops reading its input, so the
 /// thread that reads the output must never wait for room in this pipe, nor for a lock held meanwhile.
-fn feed(shared: &Shared) {
+fn feed(switching: &Switching, shared: &Shared) {
     loop {
         let mut link = shared.wait_while(|link| link.input.is_none() || link.idle());
         let Some(input) = link.input.clone() else {
             continue;
         };
-        match link.write(&input) {
+        match link.write(switching, &input) {
             Ok(()) => shared.changed.notify_all(),
             Err(error) if matches!(error.kind(), WouldBlock | Interrupted) => {
                 drop(link);
@@ -454,7 +485,7 @@ impl Link {
     }
 
     /// Writes as much as the current CLI has room for, or closes its stdin when the host is done.
-    fn write(&mut self, input: &Input) -> io::Result<()> {
+    fn write(&mut self, switching: &Switching, input: &Input) -> io::Result<()> {
         if self.next.is_none() {
             self.next = self.pop();
         }
@@ -473,8 +504,7 @@ impl Link {
         if !next.recorded {
             next.recorded = self.replay.note(next);
         }
-        let id = next.replay.request_id();
-        self.replay.owed.extend(id.map(str::to_owned));
+        self.replay.owes(switching, next);
         input.write(&next.bytes[last..])?;
         if let Some(start) = &mut self.start
             && start.pending()
@@ -484,6 +514,7 @@ impl Link {
         }
         self.next = None;
         self.sent = 0;
+        self.replay.has_next = false;
         Ok(())
     }
 
@@ -637,6 +668,7 @@ impl Link {
         self.at_once.clear();
         self.replaying.clear();
         self.sent = 0;
+        self.replay.has_next = false;
         next.filter(|_| landed.is_none())
     }
 }
@@ -727,17 +759,6 @@ struct Moving {
     uncertain: bool,
 }
 
-/// What a session's binding goes back to when a prompt fails before the account has answered one.
-#[derive(Default)]
-struct Home {
-    /// The latest one that this run did not make.
-    before: Option<Binding>,
-    /// The latest one that this run made.
-    made: Option<Binding>,
-    /// A prompt failed, and no account has answered one since. Until then nothing else binds the session.
-    failed: bool,
-}
-
 /// Why the wrapper stopped a new CLI.
 struct GivenUp {
     why: String,
@@ -761,12 +782,16 @@ struct Supervisor<'a> {
     /// Accounts this turn already ran on. A new turn starts over, so an account whose limit lifted can take it.
     tried: Vec<AccountId>,
     session: Option<String>,
+    /// Where the sessions of this run live.
+    homes: HashMap<String, Home>,
     /// The sessions the current CLI showed that it has.
     opened: HashSet<String>,
-    /// Of the sessions this run bound, those whose account has yet to answer a prompt since.
-    homes: HashMap<String, Home>,
+    /// Those the current account has served.
+    served: HashSet<String>,
     /// The model the account was picked for, at the start or by the last switch, or that the host chose there since.
     picked_for: Option<String>,
+    /// The account refused that model before, and this start has yet to show whether it still does.
+    was_refused: bool,
     machine: Machine,
     /// The account is out, but its CLI may be at work. The session moves once that is over.
     leaving: bool,
@@ -788,6 +813,8 @@ pub fn run(
     let Picked {
         account: first,
         start,
+        home,
+        ..
     } = first;
     let launch_files = (switching.launch_files)(&args);
     let command = adapter
@@ -802,7 +829,7 @@ pub fn run(
                 "harness-switch: cannot start {}: {error}",
                 setup.binary.display()
             );
-            return 127;
+            return proc::NOT_STARTED;
         }
     };
     let mut link = Link::new(Some(spawned.stdin));
@@ -816,7 +843,7 @@ pub fn run(
     let driven = (switching.driven)(&args);
     thread::spawn(move || pump_stdin(switching, driven, &pump_shared));
     let feed_shared = Arc::clone(&shared);
-    thread::spawn(move || feed(&feed_shared));
+    thread::spawn(move || feed(switching, &feed_shared));
 
     let mut supervisor = Supervisor {
         adapter,
@@ -825,20 +852,25 @@ pub fn run(
         store,
         sessions,
         session: (adapter.session_id_arg)(&args).filter(|_| !(switching.forks)(&args)),
+        was_refused: observe::has_refused(store, &first.id, (adapter.model_arg)(&args).as_deref()),
         picked_for: (adapter.model_arg)(&args),
         args,
         launch_files,
+        homes: HashMap::new(),
         shared,
         forwarder,
         child: spawned.child,
         account: first.id.clone(),
         tried: vec![first.id.clone()],
         opened: HashSet::new(),
-        homes: HashMap::new(),
+        served: HashSet::new(),
         machine: Machine::new(),
         leaving: false,
         signalled,
     };
+    if let Some((session, home)) = supervisor.session.clone().zip(home) {
+        supervisor.homes.insert(session, home);
+    }
     let code = supervisor.pump_stdout(BufReader::new(spawned.stdout));
     // The threads keep the link, so the start of a CLI that is gone has to end here.
     let start = lock(&supervisor.shared.link).start.take();
@@ -925,6 +957,9 @@ impl<'a> Supervisor<'a> {
             {
                 continue;
             }
+            let accepted = matches!(signal, Signal::Response { refused: false, .. });
+            let id = signal.answers();
+            let ran_on = id.and_then(|id| link.replay.models.answer(id, accepted));
             if let Some((session, shown)) = shown {
                 link.replay.show(session, shown);
             }
@@ -933,6 +968,8 @@ impl<'a> Supervisor<'a> {
                 .as_ref()
                 .and_then(|it| link.replay.turns.remove(it));
             let turn = turn.unwrap_or_default();
+            // Also when the quota ended it, after a part of the answer.
+            let ended_well = signal.ends_turn_well();
             if let (Signal::Response { id, .. }, Some(Shown::Failure { limit: true })) =
                 (&signal, turn.last)
             {
@@ -949,13 +986,28 @@ impl<'a> Supervisor<'a> {
             drop(guard);
             // The setup can wait for this answer.
             self.shared.changed.notify_all();
+            let serves = !setting_up
+                && (self.was_refused || self.needs_proof())
+                && (self.adapter.served)(&line);
             self.record(&signal, started);
+            if serves && self.was_refused {
+                self.was_refused = false;
+                observe::serve_model(self.store, &self.account, self.picked_for.as_deref());
+            }
+            if let Some(session) = self.session.clone().filter(|_| serves) {
+                self.served.insert(session);
+                self.bind();
+            }
             let answered = answered.filter(|session| !setting_up && self.opened.contains(session));
             if let Some(session) = answered {
-                match turn {
-                    Turn { worked: true, .. } => self.settle(&session),
-                    Turn { last: Some(_), .. } => self.keep_home(&session),
-                    Turn { last: None, .. } => self.bind_to(&session),
+                if turn.failed() {
+                    self.home(&session).failed();
+                } else {
+                    if ended_well {
+                        self.served.insert(session.clone());
+                        observe::serve_model(self.store, &self.account, ran_on.as_deref());
+                    }
+                    self.bind_to(&session);
                 }
             }
             // What the host gets now.
@@ -1210,7 +1262,7 @@ impl<'a> Supervisor<'a> {
             .replay
             .entries
             .open(id)
-            .and_then(|request| (self.switching.chosen_model)(&request.line, None));
+            .and_then(|request| (self.switching.chosen_model)(&request.line)?.model);
         if refused.is_none() || refused != self.model(&link.replay) || link.at_work() {
             return false;
         }
@@ -1255,12 +1307,13 @@ impl<'a> Supervisor<'a> {
     /// The model the session runs after the start and everything a later CLI gets again, in that order. A request still
     /// open counts too: a later CLI gets it as well.
     fn model(&self, replay: &ReplayLog) -> Option<String> {
-        replay
-            .entries
-            .iter()
-            .fold((self.adapter.model_arg)(&self.args), |model, entry| {
-                (self.switching.chosen_model)(&entry.line, model)
-            })
+        replay.entries.iter().fold(
+            (self.adapter.model_arg)(&self.args),
+            |model, entry| match (self.switching.chosen_model)(&entry.line) {
+                Some(choice) => choice.model,
+                None => model,
+            },
+        )
     }
 
     fn start_over(&mut self) {
@@ -1407,6 +1460,12 @@ impl<'a> Supervisor<'a> {
                 }
                 return;
             }
+            Signal::ModelRefused { model } => {
+                if let Some(current) = self.current() {
+                    observe::refuse_model(self.store, current, model, clock::now());
+                }
+                return;
+            }
             Signal::Response { .. } => None,
             _ => return,
         };
@@ -1432,39 +1491,24 @@ impl<'a> Supervisor<'a> {
         }
     }
 
+    /// A session that lives on another account moves once this one has served it. That its CLI opened it proves nothing yet.
     fn bind_to(&mut self, session: &str) {
-        let mut home = self.home(session);
-        if !home.failed {
-            self.sessions.bind_or_warn(session, &self.account);
-            home.made = self.sessions.get(session);
-        }
-        self.homes.insert(session.to_owned(), home);
+        let (account, served) = (self.account.clone(), self.served.contains(session));
+        self.home(session).ran_on(&account, served);
     }
 
-    /// Takes out the home of `session`. Another process can have bound the session since the last look.
-    fn home(&mut self, session: &str) -> Home {
-        let mut home = self.homes.remove(session).unwrap_or_default();
-        let now = self.sessions.get(session);
-        if now != home.made {
-            home.before = now;
-        }
-        home
+    fn home(&mut self, session: &str) -> &mut Home {
+        let home = self.homes.entry(session.to_owned());
+        home.or_insert_with(|| self.sessions.home(session))
     }
 
-    /// The account answered a prompt of the session, so the session lives there now.
-    fn settle(&mut self, session: &str) {
-        self.sessions.bind_or_warn(session, &self.account);
-        self.homes.remove(session);
-    }
-
-    /// A prompt of the session failed. The account it had keeps it until one answers.
-    fn keep_home(&mut self, session: &str) {
-        let mut home = self.home(session);
-        home.failed = true;
-        if let Err(error) = self.sessions.restore(session, home.before.as_ref()) {
-            eprintln!("harness-switch: cannot record the session: {error}");
-        }
-        self.homes.insert(session.to_owned(), home);
+    /// Whether it is still open if the account serves the latest session, and that decides where the session lives.
+    fn needs_proof(&self) -> bool {
+        let Some(session) = &self.session else {
+            return true;
+        };
+        let home = self.homes.get(session);
+        !self.served.contains(session) && home.is_none_or(|home| home.is_not(&self.account))
     }
 
     fn update_usage(&self, account: &AccountId, update: UsageUpdate) {
@@ -1643,6 +1687,7 @@ impl<'a> Supervisor<'a> {
         let others = others.iter().filter_map(Replay::request_id);
         lost.extend(others.map(|id| link.lose(self.switching, id)));
         link.replay.owed.clear();
+        link.replay.models = SessionModels::default();
         link.replay.turns.clear();
         let mut replayed = VecDeque::new();
         let mut setup = VecDeque::new();
@@ -1675,6 +1720,7 @@ impl<'a> Supervisor<'a> {
         self.account = next_id;
         self.session = Some(session.clone());
         self.opened.clear();
+        self.served.clear();
         self.picked_for = model;
         Some(Switched {
             reader: BufReader::new(spawned.stdout),
@@ -1709,7 +1755,7 @@ impl<'a> Supervisor<'a> {
     /// The best account this turn has not tried, with its start recorded under the pick lock, so switches and launches
     /// that pick at once see each other.
     fn reserve(&self, now: i64, model: Option<&str>) -> Option<Picked<'a>> {
-        let picking = self.sessions.pick(now, self.setup.sticky_seconds);
+        let picking = self.sessions.pick(now);
         let account =
             launch::next_account(self.setup, self.store, &picking, model, &self.tried, now)?;
         Some(Picked::new(&picking, self.store, account, false, now))
@@ -1733,6 +1779,30 @@ mod tests {
         link.end_input();
         let kept: Vec<_> = link.waiting.iter().map(|line| &line.replay).collect();
         assert_eq!(kept, [&Replay::No]);
+    }
+
+    #[test]
+    fn a_line_whose_write_is_reported_after_its_answer_counts_once() {
+        let switching = crate::antigravity::ADAPTER.switching.as_ref();
+        let switching = switching.expect("agy acp can switch");
+        let mut log = ReplayLog::default();
+        for (id, method, rest) in [
+            ("1", "session/set_model", r#","modelId":"m""#),
+            ("2", "session/prompt", ""),
+        ] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"sessionId":"s"{rest}}}}}"#
+            );
+            let replay = (switching.replay)(line.as_bytes());
+            let line = HostLine::again(line.into_bytes(), replay);
+            log.owes(switching, &line);
+            assert!(log.owed.remove(id));
+            let model = log.models.answer(id, true);
+            assert_eq!(model.as_deref(), (id == "2").then_some("m"));
+            log.owes(switching, &line);
+            assert!(log.owed.is_empty(), "{id}");
+            log.has_next = false;
+        }
     }
 
     #[test]
@@ -1766,7 +1836,8 @@ mod tests {
                 replay: Replay::Turn,
                 recorded: false,
             });
-            let _ = link.write(&input);
+            let switching = crate::claude::ADAPTER.switching.as_ref();
+            let _ = link.write(switching.expect("claude can switch"), &input);
             input.landed(Duration::from_secs(60));
             assert!(link.end_input().is_none());
             assert_eq!(link.waiting.len(), usize::from(gone));

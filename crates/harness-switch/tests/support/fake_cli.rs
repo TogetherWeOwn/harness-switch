@@ -37,6 +37,13 @@
 //! Claude Code, it exits 1 when it cannot read a file that names them.
 //! `$FAKE_DIR/<name>.script`, when present, holds the stdout lines of a turn instead (Claude, `codex app-server` and
 //! `agy acp`).
+//! A start that runs a session obeys these before it says a thing: `failing` complains on stderr and exits 3, as a CLI that
+//! is signed out; `silent` exits 0; `busy` writes `<name>.pid` and waits for another behavior; `suspended` stops itself, as
+//! on Ctrl-Z, and goes on as `ok`; `typing` writes `<name>.pid` and says which lines it reads, as an interactive CLI,
+//! until `quit <code>`. Of these `stop-self`, `stop-group` and `stop-group-hard` stop it as CLIs do that read Ctrl-Z as a
+//! key, and after `hold` the Ctrl-Z of the terminal does not stop it. `counting` writes `<name>.pid` and, until it has
+//! another behavior, to `<name>.counts` how often its handlers of SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1 and SIGUSR2 ran.
+//! Its arguments are in `<name>.ran` then, which no later check of the sign-in replaces.
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
 //! `exec --json` has named its session and does not end. Both honor `working`. `app-server` opens a thread per
@@ -60,6 +67,12 @@
 //! `$FAKE_DIR/<name>.models`, when present, holds the models of the account's plan as `agy models` prints them, an id, a tab
 //! and a name per line. Both CLIs list and take only these then, and note in `<name>.lists` that they listed them. Codex uses
 //! the ids alone. `agy models` leaves `<name>.args` alone. `offline` Codex lists them too, as it does with what it has cached or ships with.
+//! `$FAKE_DIR/<name>.refuses`, when present, holds ids, one per line, that the account's CLI refuses, whether it lists them or
+//! not. With `<name>.api-key` Codex has an API key and lists the models it ships with. `<name>.fails` holds the message that
+//! every turn of Codex fails with. `listless` is `agy` while its own model list fails: it refuses every model then.
+//! What both print for a refused model was captured from codex 0.180.0 and agy 1.6.3 with a server of our own. As Codex
+//! does, the stand-in keeps each session's last turn, in `$FAKE_DIR/<session>.turn`, and resumes a session on the model of
+//! that turn unless its arguments name another. Each time it is asked for that turn it notes so in `<name>.asked`.
 //! `FAKE_VERSION_GATE` makes a Claude Code `--version` write `<gate>.asked` and wait for `<gate>.open`.
 //! `FAKE_LOGIN_OPEN` keeps `auth login` and `login` open until `$FAKE_DIR/login-done` exists. While `$FAKE_DIR/<name>.hold`
 //! exists, `auth status` and `account/read` hold back the answer they have. They keep a lock on `<name>.working`, write
@@ -119,6 +132,13 @@ fn end_with(dir: &Path) {
     if gone() {
         std::process::exit(1);
     }
+    // `hold` keeps it off the main thread, so no other thread may take it either. The thread gets that from here,
+    // because on a busy machine it can still be about to start when `hold` has been answered.
+    #[cfg(unix)]
+    let before = {
+        use nix::sys::signal::{SigSet, SigmaskHow, Signal};
+        SigSet::from(Signal::SIGTSTP).thread_swap_mask(SigmaskHow::SIG_BLOCK)
+    };
     std::thread::spawn(move || {
         let _held = held;
         while !gone() {
@@ -126,6 +146,8 @@ fn end_with(dir: &Path) {
         }
         std::process::exit(1);
     });
+    #[cfg(unix)]
+    let _ = before.and_then(|mask| mask.thread_set_mask());
 }
 
 /// Writes the line, or several, at once. So what stands behind a quota error is there when the wrapper reads the error.
@@ -155,16 +177,23 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 fn finish_ok(name: &str, session: &str, servers: &[String]) {
+    emit(&answer(name, session, servers));
+}
+
+fn answer(name: &str, session: &str, servers: &[String]) -> String {
     let name = match servers {
         [] => name.to_owned(),
         servers => format!("{name} with {}", servers.join(", ")),
     };
-    emit(&format!(
-        r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"ok from {name}"}}]}},"session_id":"{session}"}}"#
-    ));
-    emit(&format!(
-        r#"{{"type":"result","subtype":"success","is_error":false,"result":"ok from {name}","session_id":"{session}"}}"#
-    ));
+    [
+        format!(
+            r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"ok from {name}"}}]}},"session_id":"{session}"}}"#
+        ),
+        format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"result":"ok from {name}","session_id":"{session}","usage":{{"output_tokens":3}}}}"#
+        ),
+    ]
+    .join("\n")
 }
 
 fn script_of(name: &str, dir: &Path) -> Option<String> {
@@ -177,6 +206,10 @@ fn models_of(name: &str, dir: &Path) -> Option<String> {
 
 /// Whether the account's plan has the model of this id, name or, as `agy` takes it, id without its effort.
 fn has_model(name: &str, dir: &Path, model: &str) -> bool {
+    let refuses = fs::read_to_string(dir.join(format!("{name}.refuses"))).unwrap_or_default();
+    if refuses.lines().any(|refused| refused == model) {
+        return false;
+    }
     models_of(name, dir).is_none_or(|models| {
         models.lines().any(|line| {
             let (id, shown) = line.split_once('\t').expect("an id and a name");
@@ -574,6 +607,9 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     _ => None,
                 };
                 let account = (behavior != "signed-out").then(|| {
+                    if has_api_key(name, dir) {
+                        return serde_json::json!({"type": "apiKey"});
+                    }
                     serde_json::json!({"type": "chatgpt", "email": "nobody@example.com", "planType": "plus"})
                 });
                 let answer = match error {
@@ -593,6 +629,21 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     .map(|(id, shown)| serde_json::json!({"id": id, "model": id, "displayName": shown}))
                     .collect();
                 let answer = serde_json::json!({"id": request["id"], "result": {"data": data}});
+                put_line(name, dir, &answer.to_string());
+            }
+            Some("thread/turns/list") => {
+                append(&dir.join(format!("{name}.asked")), "thread/turns/list");
+                let thread = request["params"]["threadId"].as_str().unwrap_or_default();
+                let turn = last_turn(dir, thread);
+                let answer = match turn {
+                    Some(turn) => {
+                        serde_json::json!({"id": request["id"], "result": {"data": [turn], "nextCursor": null}})
+                    }
+                    None => {
+                        let message = format!("thread not loaded: {thread}");
+                        serde_json::json!({"id": request["id"], "error": {"code": -32600, "message": message}})
+                    }
+                };
                 put_line(name, dir, &answer.to_string());
             }
             Some("account/rateLimits/read") => put_line(
@@ -703,7 +754,10 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     "offline" => Some((CODEX_OFFLINE, "other".into())),
                     _ => None,
                 };
-                if let Some((message, info)) = failure {
+                let model = request["params"]["model"].as_str();
+                let refusal = model.and_then(|model| codex_model_refusal(name, dir, model));
+                let refused = refusal.as_deref().map(|it| (it, "modelNotFound".into()));
+                if let Some((message, info)) = failure.or(refused) {
                     let error = serde_json::json!({"method": "error", "params": {
                         "error": {"message": message, "codexErrorInfo": info},
                         "willRetry": false, "threadId": "t", "turnId": "u"}});
@@ -739,6 +793,80 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
     0
 }
 
+fn has_api_key(name: &str, dir: &Path) -> bool {
+    dir.join(format!("{name}.api-key")).exists()
+}
+
+/// What Codex's service says of a model the account does not have.
+fn codex_model_refusal(name: &str, dir: &Path, model: &str) -> Option<String> {
+    let refusal = if has_api_key(name, dir) {
+        format!("The model `{model}` does not exist or you do not have access to it.")
+    } else {
+        format!("The '{model}' model is not supported when using Codex with a ChatGPT account.")
+    };
+    (!has_model(name, dir, model)).then_some(refusal)
+}
+
+/// The turn that a start of Codex with a prompt runs.
+struct CodexTurn {
+    thread: String,
+    model: Option<String>,
+    failure: Option<String>,
+}
+
+fn last_turn(dir: &Path, thread: &str) -> Option<serde_json::Value> {
+    let kept = fs::read(dir.join(format!("{thread}.turn"))).ok()?;
+    serde_json::from_slice(&kept).ok()
+}
+
+impl CodexTurn {
+    fn of(name: &str, dir: &Path, args: &[String]) -> Self {
+        let resumed = args.iter().rposition(|arg| arg == "resume");
+        let resumed = resumed.and_then(|at| args[at + 1..].iter().find(|it| it.len() == 36));
+        let thread = resumed.cloned().unwrap_or_else(|| CODEX_THREAD.to_owned());
+        let named = flag_value(args, "-m").or_else(|| {
+            let settings = args.windows(2).filter(|pair| pair[0] == "-c");
+            let mut models = settings.filter_map(|pair| pair[1].strip_prefix("model="));
+            Some(models.next_back()?.trim_matches('"').to_owned())
+        });
+        let last = resumed.and_then(|thread| last_turn(dir, thread));
+        let model = named.or_else(|| Some(last?["model"].as_str()?.to_owned()));
+        let fails = fs::read_to_string(dir.join(format!("{name}.fails"))).ok();
+        let refusal = || codex_model_refusal(name, dir, model.as_deref()?);
+        Self {
+            failure: fails.or_else(refusal),
+            thread,
+            model,
+        }
+    }
+
+    fn keep(&self, dir: &Path, failure: Option<&str>) {
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis());
+        let now = millis / 1000;
+        let id = format!("{millis:012x}");
+        let turn = serde_json::json!({
+            "id": format!("{}-{}-7000-8000-000000000001", &id[..8], &id[8..]),
+            "status": if failure.is_some() { "failed" } else { "completed" },
+            "error": failure.map(|message| serde_json::json!({"message": message, "codexErrorInfo": "other"})),
+            "startedAt": now, "completedAt": now, "model": self.model,
+        });
+        let _ = fs::write(dir.join(format!("{}.turn", self.thread)), turn.to_string());
+    }
+}
+
+/// `codex exec` without `--json`, and the interactive Codex, which shows the error and ends well once the user leaves.
+fn codex_text(name: &str, dir: &Path, args: &[String]) -> i32 {
+    let turn = CodexTurn::of(name, dir, args);
+    turn.keep(dir, turn.failure.as_deref());
+    let Some(failure) = turn.failure else {
+        return plain(name);
+    };
+    eprintln!("ERROR: {failure}\nERROR: {failure}");
+    i32::from(args.iter().any(|arg| arg == "exec"))
+}
+
 fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
     let failure = match behavior_of(name, dir).as_str() {
         "signed-out" => {
@@ -750,22 +878,15 @@ fn codex_exec_json(name: &str, dir: &Path, args: &[String]) -> i32 {
         "keyless" => Some(CODEX_NO_CREDENTIAL),
         _ => None,
     };
-    let model = flag_value(args, "-m").or_else(|| {
-        let settings = args.windows(2).filter(|pair| pair[0] == "-c");
-        let mut models = settings.filter_map(|pair| pair[1].strip_prefix("model="));
-        Some(models.next_back()?.trim_matches('"').to_owned())
-    });
-    let refused = model.filter(|model| !has_model(name, dir, model));
-    let refused = refused.map(|model| {
-        format!("The '{model}' model is not supported when using Codex with a ChatGPT account.")
-    });
-    let failure = failure.map(str::to_owned).or(refused);
-    let thread = flag_value(args, "resume").unwrap_or_else(|| CODEX_THREAD.to_owned());
+    let turn = CodexTurn::of(name, dir, args);
+    let failure = failure.map(str::to_owned).or_else(|| turn.failure.clone());
+    let thread = &turn.thread;
     put_line(
         name,
         dir,
         &format!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#),
     );
+    turn.keep(dir, failure.as_deref());
     if let Some(message) = failure {
         for line in [
             serde_json::json!({"type": "error", "message": message}),
@@ -1096,8 +1217,16 @@ fn ends_in_error(script: &str) -> bool {
 }
 
 fn json(name: &str, dir: &Path, args: &[String]) -> i32 {
-    let session = flag_value(args, "--session-id").unwrap_or_default();
-    let script = script_of(name, dir).expect("a script");
+    let session = flag_value(args, "--session-id")
+        .or_else(|| flag_value(args, "--resume"))
+        .unwrap_or_default();
+    let script = script_of(name, dir).unwrap_or_else(|| match behavior_of(name, dir).as_str() {
+        "signed-out" => NO_CREDENTIAL.to_owned(),
+        "revoked" => LOGIN_EXPIRED.to_owned(),
+        "unauthorized" => UNAUTHORIZED.to_owned(),
+        "limited" => [REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT].concat(),
+        _ => answer(name, &session, &[]),
+    });
     let events: Vec<_> = script.lines().collect();
     if is_verbose(args) {
         emit(&format!(
@@ -1240,24 +1369,110 @@ fn wait_for_sigterm() {
     }
 }
 
+/// Counts the calls of its signal handlers. A flag that it looks at from time to time would show two of them as one.
 #[cfg(unix)]
-fn count_sigint() -> Option<i32> {
+fn counting(name: &str, dir: &Path) {
+    use nix::sys::signal::Signal;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    env::var_os("FAKE_COUNT_SIGINT")?;
-    let got = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&got)).ok()?;
-    emit("ready");
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    emit(&format!("sigint={}", u8::from(got.load(Ordering::SeqCst))));
-    Some(0)
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let signals = [
+        Signal::SIGHUP,
+        Signal::SIGINT,
+        Signal::SIGQUIT,
+        Signal::SIGTERM,
+        Signal::SIGUSR1,
+        Signal::SIGUSR2,
+    ];
+    let counts = signals.map(|signal| {
+        let count = Arc::new(AtomicUsize::new(0));
+        let (calls, call) = io::pipe().expect("pipe");
+        signal_hook::low_level::pipe::register(signal as i32, call).expect("handler");
+        let counted = Arc::clone(&count);
+        std::thread::spawn(move || {
+            for _ in io::BufReader::new(calls).bytes() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        count
+    });
+    let _ = fs::write(
+        dir.join(format!("{name}.pid")),
+        std::process::id().to_string(),
+    );
+    let started = std::time::Instant::now();
+    while behavior_of(name, dir) == "counting" && started.elapsed().as_secs() < 60 {
+        let now = counts
+            .each_ref()
+            .map(|count| count.load(Ordering::SeqCst).to_string());
+        let whole = dir.join(format!("{name}.counting"));
+        let _ = fs::write(&whole, now.join(" "));
+        let _ = fs::rename(&whole, dir.join(format!("{name}.counts")));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The exit code of a start that ends before it says a thing.
+#[cfg(unix)]
+fn typing(name: &str, dir: &Path) -> i32 {
+    use nix::sys::signal::{SigSet, Signal, kill, raise};
+    let group = nix::unistd::Pid::from_raw(0);
+    let _ = fs::write(
+        dir.join(format!("{name}.pid")),
+        std::process::id().to_string(),
+    );
+    emit(&format!("{name} reads"));
+    for line in io::stdin().lines().map_while(Result::ok) {
+        let _ = match line.trim() {
+            "stop-self" => raise(Signal::SIGSTOP),
+            "stop-group" => kill(group, Signal::SIGTSTP),
+            "stop-group-hard" => kill(group, Signal::SIGSTOP),
+            "hold" => SigSet::from(Signal::SIGTSTP).thread_block(),
+            _ => Ok(()),
+        };
+        if let Some(code) = line.trim().strip_prefix("quit ") {
+            return code.parse().unwrap_or(1);
+        }
+        emit(&format!("{name} got {}", line.trim()));
+    }
+    1
+}
+
+fn before_it_speaks(name: &str, dir: &Path, args: &[String]) -> Option<i32> {
+    if !dir.as_os_str().is_empty() {
+        let _ = fs::write(dir.join(format!("{name}.ran")), args.join("\n"));
+    }
+    match behavior_of(name, dir).as_str() {
+        "failing" => {
+            eprintln!("not signed in");
+            return Some(3);
+        }
+        "silent" => return Some(0),
+        #[cfg(unix)]
+        "typing" => return Some(typing(name, dir)),
+        #[cfg(unix)]
+        "suspended" => {
+            let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP);
+        }
+        "busy" => {
+            let pid = std::process::id().to_string();
+            let _ = fs::write(dir.join(format!("{name}.pid")), pid);
+            let started = std::time::Instant::now();
+            while behavior_of(name, dir) == "busy" {
+                if started.elapsed().as_secs() >= 30 {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            return before_it_speaks(name, dir, args);
+        }
+        #[cfg(unix)]
+        "counting" => counting(name, dir),
+        _ => {}
+    }
+    None
 }
 
 fn plain(name: &str) -> i32 {
-    #[cfg(unix)]
-    if let Some(code) = count_sigint() {
-        return code;
-    }
     let mut out = io::stdout().lock();
     let _ = out.write_all(format!("acct={name}\n").as_bytes());
     if routed() {
@@ -1324,6 +1539,12 @@ fn folded(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// agy reads its log flag before the subcommand only.
+fn logs(args: &[String]) -> bool {
+    let first = args.first();
+    first.is_some_and(|arg| arg == "--log-file=/dev/stderr")
 }
 
 fn agy_home(raw: &[String]) -> (PathBuf, Vec<String>) {
@@ -1465,6 +1686,7 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                 let (key, end) = match how {
                     "ok" => ("result", serde_json::json!({})),
                     "ended" | "fails" => ("result", serde_json::json!({"stopReason": "end_turn"})),
+                    "cancelled" => ("result", serde_json::json!({"stopReason": "cancelled"})),
                     "opened" => ("result", serde_json::json!({"sessionId": AGY_LATER})),
                     _ => (
                         "error",
@@ -1670,21 +1892,37 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
         format!("DBUS_SESSION_BUS_ADDRESS={bus}{route}"),
     );
     let behavior = behavior_of(name, dir);
-    // agy reads its log flag before the subcommand only.
-    let logs = args
-        .first()
-        .is_some_and(|arg| arg == "--log-file=/dev/stderr");
+    let logs = logs(args);
     let args = &args[usize::from(logs)..];
     if args.first().is_some_and(|arg| arg == "usage") {
         append(&dir.join(format!("{name}.checks")), "usage");
     }
     let signed_in = !["signed-out", "revoked", "offline"].contains(&behavior.as_str());
     if let Some(model) = flag_value(args, "--model")
-        && !has_model(name, dir, &model)
+        && (behavior == "listless" || !has_model(name, dir, &model))
     {
-        eprintln!(
-            "error: invalid model selection (--model \"{model}\" --effort \"\"): model {model} is not recognized as a known model or custom model in settings"
+        let mut error = format!(
+            "invalid model selection (--model \"{model}\" --effort \"\"): model {model} is not recognized as a known model or custom model in settings"
         );
+        if behavior != "listless" {
+            let listed = models_of(name, dir);
+            let listed = listed
+                .as_deref()
+                .unwrap_or("gemini-helium-low\tGemini Helium (Low)");
+            let names = listed.lines().filter_map(|line| line.split_once('\t'));
+            error.push_str("\nAvailable models:");
+            names.for_each(|(_, shown)| error.push_str(&format!("\n  {shown}")));
+        }
+        let result = serde_json::json!({
+            "conversation_id": "", "status": "ERROR", "response": "", "error": error, "num_turns": 0});
+        match flag_value(args, "--output-format").as_deref() {
+            Some("json") => emit(&result.to_string()),
+            Some("stream-json") => {
+                emit(&serde_json::json!({"event": "result", "result": result}).to_string());
+            }
+            _ => {}
+        }
+        eprintln!("error: {error}");
         return 1;
     }
     match args.first().map(String::as_str) {
@@ -1693,7 +1931,7 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
         Some("acp") => agy_acp(name, dir),
         Some("models") => {
             append(&dir.join(format!("{name}.lists")), "models");
-            match models_of(name, dir).filter(|_| signed_in) {
+            match models_of(name, dir).filter(|_| signed_in && behavior != "listless") {
                 Some(models) => emit(&models),
                 None => {
                     eprintln!("{AGY_NO_MODELS}");
@@ -1712,6 +1950,10 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
                 lines.iter().for_each(|line| eprintln!("{line}"));
             }
             eprintln!("{AGY_NO_LOGIN}");
+            1
+        }
+        Some("usage") if dir.join(format!("{name}.no-quota")).exists() => {
+            eprintln!("Error: no quota summary is available for this account");
             1
         }
         Some("usage") if behavior == "spent" => {
@@ -1797,7 +2039,12 @@ fn main() {
         if !dir.as_os_str().is_empty() && rest.first().is_none_or(|arg| arg != "models") {
             let _ = fs::write(dir.join(format!("{name}.args")), args.join("\n"));
         }
-        std::process::exit(agy(&name, &dir, &home, &rest));
+        let command = &rest[usize::from(logs(&rest))..];
+        let other = [None, Some("conversations"), Some("usage")];
+        let ended = (!other.contains(&command.first().map(String::as_str)))
+            .then(|| before_it_speaks(&name, &dir, &args));
+        let ended = ended.flatten();
+        std::process::exit(ended.unwrap_or_else(|| agy(&name, &dir, &home, &rest)));
     }
     let codex_home = env::var_os("CODEX_HOME");
     let is_codex = codex_home.is_some();
@@ -1861,8 +2108,15 @@ fn main() {
     } else if let (true, Some(refusal)) = (is_codex, codex_resume_refusal(&home, &dir, &args)) {
         eprintln!("Error: thread/resume: {refusal}");
         1
+    } else if let Some(code) = (!is_codex || args.iter().any(|arg| arg == "resume"))
+        .then(|| before_it_speaks(&name, &dir, &args))
+        .flatten()
+    {
+        code
     } else if is_codex && args.iter().any(|arg| arg == "--json") {
         codex_exec_json(&name, &dir, &args)
+    } else if is_codex && args.iter().any(|arg| arg == "exec" || arg == "resume") {
+        codex_text(&name, &dir, &args)
     } else if args.iter().any(|arg| arg.contains("stream-json")) {
         stream(&name, &dir, &args)
     } else if flag_value(&args, "--output-format").as_deref() == Some("json") {

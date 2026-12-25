@@ -24,11 +24,12 @@ CONSTANTS
     WaitFailReapsBeforeClear,\* BOOLEAN: TRUE models main's wait_unreaped fallback reaping early
     FollowCanGiveUpEarly,    \* BOOLEAN: TRUE models macOS follow thread 3s kevent timeout
     SingleOwnerTerminate,    \* BOOLEAN: TRUE = single-owner terminate; FALSE = try_wait then kill
-    AllowSwitch              \* BOOLEAN: allow one account switch in "switched" mode
+    AllowSwitch,             \* BOOLEAN: allow one account switch in "switched" mode
+    StopNewsCanReap          \* BOOLEAN: TRUE = the wait that takes a stop also takes, and reaps, an exit
 
 VARIABLES
     wrapper,                 \* "init" | "opening_pidfd" | "running" | "stopping_trywait"
-                             \* | "wait_unreaped" | "releasing" | "clearing"
+                             \* | "wait_unreaped" | "taking_stop" | "releasing" | "clearing"
                              \* | "reaping" | "post_reap" | "exited" | "dead"
     cli,                     \* "none" | "pre_exec" | "alive" | "zombie" | "reaped"
     pidOwner,                \* "free" | "cli" | "foreign"
@@ -48,9 +49,13 @@ VARIABLES
     switchesLeft,            \* 0..1: remaining account switches in "switched" mode
     stoppingForSwitch,       \* BOOLEAN: current terminate is for an account switch
     foreignSignalled,        \* BOOLEAN: any actor signalled a foreign process
-    foreignSignalBy          \* "none" | "wrapper_terminate" | "forwarder" | "watcher"
+    foreignSignalBy,         \* "none" | "wrapper_terminate" | "forwarder" | "watcher" | "witness"
+    witness,                 \* "none" | "met" | "idle" | "looking" | "done"
+    witnessTarget            \* "none" | "cli" | "foreign" | "disarmed"
 
-vars == <<
+witnessVars == <<witness, witnessTarget>>
+
+lifecycleVars == <<
     wrapper, cli, pidOwner, cliPdeathsig, sigchldIgnored,
     grandchildHoldsStdout, watcher, wrapperPipeOpen, cliPipeOpen,
     watcherPipeMsg, followPc, targetSet, pidfdTarget, fwdPc,
@@ -58,8 +63,17 @@ vars == <<
     foreignSignalled, foreignSignalBy
 >>
 
+vars == <<lifecycleVars, witnessVars>>
+
 HasForwarder ==
     Mode \in {"observed", "switched", "foreground"} /\ SignalKind /= "win_handle"
+
+\* `proc::run_in_foreground` on Linux: a second process of this program signals the CLI too.
+HasWitness ==
+    Mode = "foreground" /\ DeathBinding = "pdeathsig" /\ SignalKind = "pidfd"
+
+WitnessLetGo ==
+    witness \in {"none", "done"}
 
 AutoReapOnExit ==
     sigchldIgnored \/ wrapper = "dead"
@@ -135,6 +149,8 @@ Init ==
     /\ stoppingForSwitch = FALSE
     /\ foreignSignalled = FALSE
     /\ foreignSignalBy = "none"
+    /\ witness = "none"
+    /\ witnessTarget = "none"
 
 (***************************************************************************)
 (* 1. Wrapper startup, CLI spawn, and Linux pidfd_open                     *)
@@ -502,6 +518,7 @@ WrapperReleaseWatcher ==
 
 WrapperWaitUnreapedOk ==
     /\ wrapper = "wait_unreaped"
+    /\ WitnessLetGo
     /\ cli \in {"zombie", "reaped"}
     /\ wrapper' = "clearing"
     /\ UNCHANGED <<cli, pidOwner, cliPdeathsig, sigchldIgnored, grandchildHoldsStdout,
@@ -512,6 +529,7 @@ WrapperWaitUnreapedOk ==
 WrapperWaitUnreapedFail ==
     /\ AllowWaitFail
     /\ wrapper = "wait_unreaped"
+    /\ WitnessLetGo
     /\ cli \in {"zombie", "reaped"}
     /\ IF WaitFailReapsBeforeClear THEN
            /\ cli' = "reaped"
@@ -523,6 +541,36 @@ WrapperWaitUnreapedFail ==
            /\ pidOwner' = IF pidOwner = "cli" THEN "free" ELSE pidOwner
            /\ targetSet' = FALSE
            /\ wrapper' = "reaping"
+    /\ UNCHANGED <<cliPdeathsig, sigchldIgnored, grandchildHoldsStdout, watcher,
+                   wrapperPipeOpen, cliPipeOpen, watcherPipeMsg, followPc,
+                   pidfdTarget, fwdPc, fwdLoadedKind, pendingTermSig, switchesLeft,
+                   stoppingForSwitch, foreignSignalled, foreignSignalBy>>
+
+\* `look_ahead` in a foreground run: waitid(WNOWAIT) says that the CLI has stopped or gone on. The
+\* model has no stopped CLI, because one can end like any other.
+WrapperSeeStop ==
+    /\ HasWitness
+    /\ wrapper = "wait_unreaped"
+    /\ cli = "alive"
+    /\ wrapper' = "taking_stop"
+    /\ UNCHANGED <<cli, pidOwner, cliPdeathsig, sigchldIgnored, grandchildHoldsStdout,
+                   watcher, wrapperPipeOpen, cliPipeOpen, watcherPipeMsg, followPc,
+                   targetSet, pidfdTarget, fwdPc, fwdLoadedKind, pendingTermSig,
+                   switchesLeft, stoppingForSwitch, foreignSignalled, foreignSignalBy>>
+
+\* `OwnedChild::take` of that news, a step of its own, so the CLI can have ended since. The witness
+\* still runs. waitpid(WUNTRACED) would reap the CLI here. waitid without WEXITED leaves it to the
+\* next look.
+WrapperTakeStop ==
+    /\ wrapper = "taking_stop"
+    /\ IF StopNewsCanReap /\ cli \in {"zombie", "reaped"} THEN
+           /\ cli' = "reaped"
+           /\ pidOwner' = IF pidOwner = "cli" THEN "free" ELSE pidOwner
+           /\ targetSet' = FALSE
+           /\ wrapper' = "reaping"
+       ELSE
+           /\ wrapper' = "wait_unreaped"
+           /\ UNCHANGED <<cli, pidOwner, targetSet>>
     /\ UNCHANGED <<cliPdeathsig, sigchldIgnored, grandchildHoldsStdout, watcher,
                    wrapperPipeOpen, cliPipeOpen, watcherPipeMsg, followPc,
                    pidfdTarget, fwdPc, fwdLoadedKind, pendingTermSig, switchesLeft,
@@ -676,14 +724,81 @@ WrapperExit ==
                    pidfdTarget, pendingTermSig, switchesLeft, stoppingForSwitch,
                    foreignSignalled, foreignSignalBy>>
 
+(***************************************************************************)
+(* 8. Signal witness of a foreground run (Linux)                           *)
+(*                                                                         *)
+(* It only stops and continues the CLI, so `cli` keeps its state. It opens *)
+(* a pidfd from the numeric PID that the wrapper wrote to it, and signals  *)
+(* nothing without one. A look starts only when poll() timed out, so the   *)
+(* wrapper still held the pipe after the pidfd was open.                   *)
+(***************************************************************************)
+
+WrapperMeetWitness ==
+    /\ HasWitness
+    /\ wrapper = "running"
+    /\ witness = "none"
+    /\ witness' = "met"
+    /\ UNCHANGED <<lifecycleVars, witnessTarget>>
+
+WitnessOpenPidfdOk ==
+    /\ witness = "met"
+    /\ witness' = "idle"
+    /\ witnessTarget' = IF pidOwner = "free" THEN "disarmed" ELSE pidOwner
+    /\ UNCHANGED lifecycleVars
+
+WitnessOpenPidfdFail ==
+    /\ AllowPidfdFail
+    /\ witness = "met"
+    /\ witness' = "idle"
+    /\ witnessTarget' = "disarmed"
+    /\ UNCHANGED lifecycleVars
+
+WitnessBeginLook ==
+    /\ witness = "idle"
+    /\ witnessTarget \in {"cli", "foreign"}
+    /\ wrapper \notin {"exited", "dead"}
+    /\ witness' = "looking"
+    /\ UNCHANGED <<lifecycleVars, witnessTarget>>
+
+WitnessSignal ==
+    /\ witness = "looking"
+    /\ witness' = "idle"
+    /\ IF witnessTarget = "foreign" THEN
+           /\ foreignSignalled' = TRUE
+           /\ foreignSignalBy' = "witness"
+       ELSE
+           UNCHANGED <<foreignSignalled, foreignSignalBy>>
+    /\ UNCHANGED <<wrapper, cli, pidOwner, cliPdeathsig, sigchldIgnored,
+                   grandchildHoldsStdout, watcher, wrapperPipeOpen, cliPipeOpen,
+                   watcherPipeMsg, followPc, targetSet, pidfdTarget, fwdPc,
+                   fwdLoadedKind, pendingTermSig, switchesLeft, stoppingForSwitch,
+                   witnessTarget>>
+
+\* `OwnedChild::news`: waitid(WNOWAIT) says that the CLI has ended, or fails. The witness is
+\* killed and reaped then, before the waitpid that can reap the CLI.
+WrapperEndWitness ==
+    /\ wrapper = "wait_unreaped"
+    /\ ~WitnessLetGo
+    /\ (cli \in {"zombie", "reaped"} \/ AllowWaitFail)
+    /\ witness' = "done"
+    /\ UNCHANGED <<lifecycleVars, witnessTarget>>
+
+\* Its stdin closes with the wrapper.
+WitnessEof ==
+    /\ witness \in {"met", "idle"}
+    /\ wrapper \in {"exited", "dead"}
+    /\ witness' = "done"
+    /\ UNCHANGED <<lifecycleVars, witnessTarget>>
+
 Done ==
     /\ wrapper \in {"exited", "dead"}
+    /\ WitnessLetGo
     /\ cli \in {"none", "reaped"}
     /\ watcher \in {"none", "done"}
     /\ ~grandchildHoldsStdout
     /\ UNCHANGED vars
 
-Next ==
+LifecycleStep ==
     \/ WrapperSpawn
     \/ WrapperOpenPidfdOk
     \/ WrapperOpenPidfdFail
@@ -709,6 +824,8 @@ Next ==
     \/ FwdSendLocked
     \/ WrapperBeginExit
     \/ WrapperReleaseWatcher
+    \/ WrapperSeeStop
+    \/ WrapperTakeStop
     \/ WrapperWaitUnreapedOk
     \/ WrapperWaitUnreapedFail
     \/ WrapperClearTarget
@@ -719,6 +836,19 @@ Next ==
     \/ WrapperTryWaitForSwitch
     \/ WrapperSwitchRespawn
     \/ WrapperExit
+
+WitnessStep ==
+    \/ WrapperMeetWitness
+    \/ WitnessOpenPidfdOk
+    \/ WitnessOpenPidfdFail
+    \/ WitnessBeginLook
+    \/ WitnessSignal
+    \/ WrapperEndWitness
+    \/ WitnessEof
+
+Next ==
+    \/ (LifecycleStep /\ UNCHANGED witnessVars)
+    \/ WitnessStep
     \/ Done
 
 Spec == Init /\ [][Next]_vars
@@ -728,12 +858,12 @@ Spec == Init /\ [][Next]_vars
 \* assumed to exit.
 LiveSpec ==
     /\ Spec
-    /\ WF_vars(FollowDisarmOnCliExit)
-    /\ WF_vars(WrapperBeginExit)
-    /\ WF_vars(WrapperReleaseWatcher)
-    /\ WF_vars(WatcherReadPid)
-    /\ WF_vars(WatcherReadEnded)
-    /\ WF_vars(WatcherPipeEofBeforePid)
+    /\ WF_lifecycleVars(FollowDisarmOnCliExit)
+    /\ WF_lifecycleVars(WrapperBeginExit)
+    /\ WF_lifecycleVars(WrapperReleaseWatcher)
+    /\ WF_lifecycleVars(WatcherReadPid)
+    /\ WF_lifecycleVars(WatcherReadEnded)
+    /\ WF_lifecycleVars(WatcherPipeEofBeforePid)
 
 (***************************************************************************)
 (* Safety invariants and #106 progress property                            *)
@@ -751,6 +881,9 @@ NoForeignSignal == ~foreignSignalled
 
 \* Invariant 1b: No in-process wrapper actor (terminate or forwarder) ever signals a foreign process.
 NoWrapperForeignSignal == foreignSignalBy \notin {"wrapper_terminate", "forwarder"}
+
+\* Invariant 1c: The signal witness never signals a foreign process, whatever the others do.
+NoWitnessForeignSignal == foreignSignalBy /= "witness"
 
 \* Invariant 2: Once the wrapper is dead, no CLI is left running without a kernel death-signal
 \* or an armed watcher that will kill it.

@@ -303,6 +303,30 @@ impl Store {
         })
     }
 
+    /// Makes the next start list the account's models.
+    pub fn list_again(&self, id: &AccountId) -> io::Result<()> {
+        self.change(id, |mut usage| {
+            usage.models.ask_again_at = 0;
+            usage
+        })
+    }
+
+    /// Records that the account refused `model`.
+    pub fn refuse_model(&self, id: &AccountId, model: &str, at: i64) -> io::Result<()> {
+        self.change(id, |usage| Usage {
+            models: usage.models.refused(model, at),
+            ..usage
+        })
+    }
+
+    /// Records that the account served `model`.
+    pub fn serve_model(&self, id: &AccountId, model: &str) -> io::Result<()> {
+        self.change(id, |usage| Usage {
+            models: usage.models.served(model),
+            ..usage
+        })
+    }
+
     /// Keeps starts off an account that is not paid for, and returns until when.
     pub fn unpaid(&self, id: &AccountId, now: i64) -> io::Result<i64> {
         let mut until = now;
@@ -350,6 +374,7 @@ impl Store {
             was_disabled = usage.disabled_at.is_some();
             Usage {
                 disabled_at: None,
+                models: usage.models.expired(),
                 ..usage
             }
         })?;
@@ -364,6 +389,7 @@ impl Store {
             was = usage.disabled_by_user;
             Usage {
                 disabled_by_user: disabled,
+                models: usage.models.expired(),
                 ..usage
             }
         })?;

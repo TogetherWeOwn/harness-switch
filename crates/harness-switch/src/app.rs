@@ -9,7 +9,7 @@ use crate::sessions::Sessions;
 use crate::status::{AccountReport, Report};
 use crate::store::{Preference, Store};
 use crate::usage::{AccountId, Quota};
-use crate::{accounts, clock, help, launch, refresh, status};
+use crate::{accounts, clock, help, launch, proc, refresh, status};
 
 fn fail(message: impl std::fmt::Display, code: i32) -> i32 {
     eprintln!("harness-switch: {message}");
@@ -210,10 +210,13 @@ fn restore(cli: &str, name: &str) -> Result<i32, i32> {
 }
 
 pub fn run(argv: &[OsString]) -> i32 {
+    if argv == [proc::WITNESS] {
+        return proc::witness();
+    }
     #[cfg(unix)]
     if let [_, first, with, cli @ ..] = argv
-        && first == crate::proc::BECOME
-        && let Some(code) = crate::proc::try_become_cli(with, cli)
+        && first == proc::BECOME
+        && let Some(code) = proc::try_become_cli(with, cli)
     {
         return code;
     }
@@ -270,7 +273,7 @@ fn dispatch(command: Command) -> Result<i32, i32> {
                 match setup_for(adapter, &paths, &config) {
                     Ok(setup) => {
                         let store = Store::new(&paths.state_dir, adapter.name);
-                        refresh::stale(adapter, &setup, &store);
+                        refresh::stale(adapter, &setup, &store, None);
                         let sessions = Sessions::new(&paths.state_dir, adapter.name);
                         reports.push(status::report(
                             adapter,

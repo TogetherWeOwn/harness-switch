@@ -14,7 +14,8 @@
 //! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports a usage window or a limit's
 //! reset time. The windows that limit only Antigravity's Claude and GPT models end in `_3p`, and `"blocked_until_3p"` is
 //! their `blocked_until`. `"models":{"known":{"<id>":"<name>"},"ask_again_at":<unix seconds>}` is what the account's CLI last
-//! listed as its models.
+//! listed as its models. `"unlisted":true` says that it could list none when it was asked after that, and
+//! `"refused":{"<id>":<unix seconds>}` when the account last refused a start on a model.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -148,6 +149,13 @@ pub struct Models {
     pub known: Option<BTreeMap<String, String>>,
     /// 0 makes the next start ask, as after a sign-in.
     pub ask_again_at: i64,
+    /// The CLI could list none when it was last asked, so the known ones can be from before a change of plan.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
+    /// When the account last refused each of these models, in lower case. It shows what a missing list cannot, and counts for
+    /// more than an older one.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub refused: BTreeMap<String, i64>,
 }
 
 /// How long a list counts. A new plan or a new model shows up once it is over.
@@ -163,28 +171,56 @@ impl Models {
         self == &Self::default()
     }
 
-    /// Asks again at the next start. The known ones count until then.
+    /// Asks again at the next start. The known ones count until then, but no refusal does.
     #[must_use]
     pub fn expired(self) -> Self {
         Self {
             ask_again_at: 0,
+            refused: BTreeMap::new(),
             ..self
         }
     }
 
-    /// Puts the `listed` ones in place of the known ones, unless the CLI listed none because it could not tell.
+    /// Notes that the account refused `model`.
+    #[must_use]
+    pub fn refused(mut self, model: &str, at: i64) -> Self {
+        let last = self.refused.entry(model.to_ascii_lowercase()).or_insert(at);
+        *last = at.max(*last);
+        self
+    }
+
+    /// Notes that the account served `model`.
+    #[must_use]
+    pub fn served(mut self, model: &str) -> Self {
+        self.refused.remove(&model.to_ascii_lowercase());
+        self
+    }
+
+    pub fn refused_at(&self, model: &str) -> Option<i64> {
+        self.refused.get(&model.to_ascii_lowercase()).copied()
+    }
+
+    /// Puts the `listed` ones in place of the known ones, unless the CLI listed none because it could not tell. A list says
+    /// more than an earlier refusal, except of a model that was on the last list too and refused all the same.
     #[must_use]
     pub fn replaced(self, listed: BTreeMap<String, String>, now: i64) -> Self {
         if listed.is_empty() {
             return Self {
                 ask_again_at: now + LIST_AGAIN_AFTER,
+                unlisted: true,
                 ..self
             };
         }
-        Self {
+        let mut new = Self {
             known: Some(listed),
             ask_again_at: now + LISTED_FOR,
-        }
+            ..Self::default()
+        };
+        let on_both = |model: &str| [&self, &new].map(|it| it.include(model)) == [Some(true); 2];
+        let mut refused = self.refused.clone();
+        refused.retain(|model, _| on_both(model));
+        new.refused = refused;
+        new
     }
 
     /// Whether `model` is one of them, by its id, its name or its id without the effort. `None` while none are known.
@@ -1102,6 +1138,41 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Usage>("{}").expect("parse"),
             Usage::default()
+        );
+    }
+
+    #[test]
+    fn a_refusal_ends_with_a_new_list_or_a_served_run_but_not_with_a_list_that_said_so_before() {
+        let list = |ids: &[&str]| {
+            let named = ids.iter().map(|id| ((*id).to_owned(), (*id).to_owned()));
+            named.collect::<BTreeMap<_, _>>()
+        };
+        let refused = Models::default().refused("GPT-6.3-Astra", NOW);
+        assert_eq!(refused.refused_at("gpt-6.3-astra"), Some(NOW));
+        assert_eq!(refused.refused_at("gpt-6-luna"), None);
+        let after = |models: &Models, listed: &[&str]| {
+            let models = models.clone().replaced(list(listed), NOW + 9);
+            models.refused_at("gpt-6.3-astra")
+        };
+        assert_eq!(after(&refused, &[]), Some(NOW));
+        assert_eq!(after(&refused, &["gpt-6.3-astra"]), None);
+        assert_eq!(after(&refused, &["gpt-6-luna"]), None);
+        let listed_before = Models::default().replaced(list(&["gpt-6.3-astra"]), NOW);
+        let refused_anyway = listed_before.refused("gpt-6.3-astra", NOW);
+        assert_eq!(after(&refused_anyway, &["gpt-6.3-astra"]), Some(NOW));
+        assert_eq!(after(&refused_anyway, &["gpt-6-luna"]), None);
+        for ended in [
+            refused.clone().served("gpt-6.3-astra"),
+            refused.clone().expired(),
+        ] {
+            assert_eq!(ended.refused_at("gpt-6.3-astra"), None);
+        }
+        let old_file: Models =
+            serde_json::from_str(r#"{"known":null,"ask_again_at":5}"#).expect("an older file");
+        assert_eq!(old_file.ask_again_at, 5);
+        assert_eq!(
+            serde_json::to_string(&old_file).expect("json"),
+            r#"{"known":null,"ask_again_at":5}"#
         );
     }
 }

@@ -88,17 +88,15 @@ fn a_session_stays_on_its_account_and_new_ones_drain_the_soonest_reset() {
 }
 
 #[test]
-fn most_headroom_and_sticky_off_are_config_options() {
+fn most_headroom_is_a_config_option_for_new_sessions() {
     let sandbox = Sandbox::new("pick-start");
     sandbox.write_config(&["acctA", "acctB"]);
     let config = std::fs::read_to_string(&sandbox.config).expect("config");
-    sandbox.write_raw_config(&format!(
-        "{config}strategy = 'most-headroom'\nsticky_seconds = 0\n"
-    ));
+    sandbox.write_raw_config(&format!("{config}strategy = 'most-headroom'\n"));
     seed(&sandbox, "acctA", &[("seven_day", 0.9, 2 * DAY)], None);
     assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctB");
     seed(&sandbox, "acctB", &[("seven_day", 0.95, 6 * DAY)], None);
-    assert_eq!(account_for(&sandbox, &["--resume", S1]), "acctA");
+    assert_eq!(account_for(&sandbox, &["--resume", S2]), "acctA");
     assert!(
         sandbox
             .decision_log()
@@ -607,36 +605,51 @@ fn a_settings_value_that_is_not_utf8_is_refused_on_an_added_account() {
     }
 }
 
-/// The terminal sends Ctrl-C to the whole foreground group, so a waiting wrapper must not pass on a second one.
-#[cfg(unix)]
+/// The terminal sends Ctrl-C to the whole foreground group, so a waiting wrapper must not pass on a second one. A script
+/// that stops the wrapper alone means the CLI.
+#[cfg(target_os = "linux")]
 #[test]
-fn a_waiting_wrapper_does_not_pass_ctrl_c_on_to_the_cli() {
+fn a_waiting_wrapper_passes_on_no_ctrl_c_but_what_only_it_got() {
     use crate::sandbox::Running;
-    use std::io::{BufRead, BufReader};
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::{Pid, getpgid};
+    use std::io::Write;
+    use std::time::{Duration, Instant};
     let (sandbox, callers) = routed_caller("settings-ctrl-c");
+    sandbox.set_behavior("acctA", "counting");
     let file = sandbox.root.join("bot-settings.json");
     std::fs::write(&file, "{}").expect("file");
+    let file = file.to_str().expect("path");
     let mut child = Running(
         sandbox
-            .wrapper(&[])
+            .wrapper_at_a_terminal(&["claude", "--settings", file, "-p", "hi"])
             .env("CLAUDE_CONFIG_DIR", &callers)
-            .env("FAKE_COUNT_SIGINT", "1")
-            .arg("claude")
-            .arg("--settings")
-            .arg(&file)
-            .args(["-p", "hi"])
-            .stdout(std::process::Stdio::piped())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .spawn()
             .expect("run wrapper"),
     );
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
-    assert_eq!(lines.next().and_then(Result::ok).as_deref(), Some("ready"));
-    let wrapper = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("pid"));
-    nix::sys::signal::kill(wrapper, nix::sys::signal::Signal::SIGINT).expect("ctrl-c");
-    assert_eq!(
-        lines.next().and_then(Result::ok).as_deref(),
-        Some("sigint=0")
-    );
+    let interrupts = |expected: usize| {
+        let started = Instant::now();
+        while sandbox.signals_of("acctA").get(1) != Some(&expected) {
+            assert!(started.elapsed() < Duration::from_secs(20), "{expected}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    interrupts(0);
+    let mut keys = child.stdin.take().expect("keys");
+    keys.write_all(b"\x03").expect("ctrl-c");
+    interrupts(1);
+    std::thread::sleep(Duration::from_millis(150));
+    interrupts(1);
+    // The wrapper leads the terminal's foreground group.
+    let cli: i32 = sandbox.fake_note("acctA.pid").parse().expect("pid");
+    let wrapper = getpgid(Some(Pid::from_raw(cli))).expect("group");
+    kill(wrapper, Signal::SIGINT).expect("signal the wrapper");
+    interrupts(2);
+    std::thread::sleep(Duration::from_millis(150));
+    interrupts(2);
+    sandbox.set_behavior("acctA", "ok");
     assert_eq!(child.wait().expect("wait").code(), Some(0));
     let left = std::fs::read_dir(sandbox.state.join("private")).map_or(0, |dir| dir.count());
     assert_eq!(left, 0);
@@ -647,6 +660,7 @@ fn a_waiting_wrapper_does_not_pass_ctrl_c_on_to_the_cli() {
 #[test]
 fn a_waiting_wrapper_keeps_its_ended_cli_when_the_caller_ignores_sigchld() {
     use crate::sandbox::Host;
+    use std::os::unix::process::ExitStatusExt;
     let sandbox = Sandbox::new("waiting-sigchld");
     sandbox.write_config(&["acctA"]);
     let file = sandbox.root.join("bot-settings.json");
@@ -662,13 +676,13 @@ fn a_waiting_wrapper_keeps_its_ended_cli_when_the_caller_ignores_sigchld() {
     let ended = command().env("FAKE_EXIT", "3").output().expect("run");
     assert_eq!(ended.status.code(), Some(3));
 
-    let mut working = command();
-    working.env("FAKE_COUNT_SIGINT", "1");
-    let mut host = Host::start(working);
-    host.read_until("the CLI at work", |line| line == "ready");
+    sandbox.set_behavior("acctA", "busy");
+    let host = Host::start(command());
+    let pid = sandbox.fake_dir.join("acctA.pid");
+    crate::home_account::wait_until("the CLI at work", || pid.exists());
     host.terminate_wrapper();
     let (_, status) = host.wait();
-    assert_eq!(status.code(), Some(128 + 15));
+    assert_eq!(status.signal(), Some(15));
 }
 
 #[test]
@@ -817,7 +831,7 @@ fn starts_at_the_same_moment_spread_at_the_storm_threshold() {
 }
 
 #[test]
-fn preference_moves_only_a_cold_resume_and_expiry_restores_the_configured_pick() {
+fn a_preference_moves_no_resume_however_old_and_expiry_restores_the_configured_pick() {
     let sandbox = Sandbox::new("prefer-resume");
     sandbox.write_config(&["acctA", "acctB"]);
     let config = std::fs::read_to_string(&sandbox.config).expect("config");
@@ -827,16 +841,16 @@ fn preference_moves_only_a_cold_resume_and_expiry_restores_the_configured_pick()
     let resume = || account_for(&sandbox, &["--resume", S1]);
     assert_eq!(resume(), "acctA");
     sandbox.prefer("acctB");
-    assert_eq!(resume(), "acctA");
     let now = harness_switch::clock::now();
     harness_switch::sessions::Sessions::new(&sandbox.state, "claude")
         .bind(
             S1,
             &harness_switch::usage::AccountId::new("acctA"),
-            now - 60,
+            now - 86_400,
         )
-        .expect("cold");
-    assert_eq!(resume(), "acctB");
+        .expect("old");
+    assert_eq!(resume(), "acctA");
+    assert_eq!(account_for(&sandbox, &[]), "acctB");
     std::fs::write(
         sandbox.state.join("claude-preference.json"),
         serde_json::json!({"account":"acctB","expires_at":now}).to_string(),
@@ -853,5 +867,5 @@ fn preference_moves_only_a_cold_resume_and_expiry_restores_the_configured_pick()
     assert_eq!(report["preference"]["effective"], false);
     assert_eq!(report["next"]["account"], "acctA");
     assert_eq!(account_for(&sandbox, &[]), "acctA");
-    assert_eq!(resume(), "acctB");
+    assert_eq!(resume(), "acctA");
 }

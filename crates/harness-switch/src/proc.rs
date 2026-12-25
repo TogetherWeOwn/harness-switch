@@ -21,6 +21,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+/// The exit code for a CLI that cannot be started, as in a shell.
+pub const NOT_STARTED: i32 = 127;
+
 /// Standard I/O streams applied to a child command after platform death-binding setup.
 pub struct StdioConfig {
     pub stdin: Stdio,
@@ -269,10 +272,21 @@ pub fn run_status(command: &Command) -> io::Result<ExitStatus> {
     child.wait()
 }
 
-/// Runs a child that shares our terminal and returns its exit code. Ctrl-C already reaches the
-/// whole foreground group, so it only keeps this process alive; a termination signal is passed on.
-pub fn run_in_foreground(command: &Command) -> io::Result<i32> {
-    imp::run_in_foreground(command)
+/// Runs a child that has our stdio, as if it had taken our place: it gets each signal that comes to
+/// us once, and we stop when it does and only while it is stopped. What goes to our whole process
+/// group, as Ctrl-C does, the child has already. Calls `started` once the child runs. No program can
+/// catch a SIGKILL or SIGSTOP. On Linux the child ends with us after such a SIGKILL and stops after
+/// such a SIGSTOP. Elsewhere one for us alone stays with us.
+pub fn run_in_foreground(command: &Command, started: impl FnOnce()) -> io::Result<ExitStatus> {
+    imp::run_in_foreground(command, started)
+}
+
+/// The only argument, name included, of a process that [`run_in_foreground`] starts of this program.
+pub const WITNESS: &str = "signal-witness";
+
+/// What this program does as that process.
+pub fn witness() -> i32 {
+    imp::witness()
 }
 
 /// Ends this process by the signal that ended the CLI, or returns the exit code to use.
@@ -315,24 +329,16 @@ fn apply_stdio(command: &mut Command, stdio: StdioConfig) {
 #[cfg(unix)]
 mod imp {
     use std::ffi::{OsStr, OsString};
-    #[cfg(target_os = "linux")]
-    use std::fs::File;
-    use std::fs::OpenOptions;
-    #[cfg(target_os = "linux")]
-    use std::io::Read;
-    use std::io::{self, Write};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, PipeReader, Read, Write};
     use std::os::fd::{AsFd, AsRawFd, RawFd};
     #[cfg(target_os = "linux")]
     use std::os::fd::{BorrowedFd, OwnedFd};
     #[cfg(target_os = "linux")]
     use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
-    use std::path::Path;
-    #[cfg(not(target_os = "linux"))]
-    use std::path::PathBuf;
-    #[cfg(not(target_os = "linux"))]
-    use std::process::Stdio;
-    use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
+    use std::os::unix::process::{CommandExt, ExitStatusExt, parent_id};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     #[cfg(not(target_os = "linux"))]
@@ -342,23 +348,32 @@ mod imp {
     use nix::errno::Errno;
     use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    use nix::sys::signal::{Signal, kill};
+    use nix::sys::pthread::{pthread_kill, pthread_self};
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal, kill};
+    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
     #[cfg(target_os = "linux")]
     use nix::unistd::pipe2;
     use nix::unistd::{Pid, close};
 
     #[cfg(any(test, not(target_os = "linux")))]
     use super::copy_command;
-    use super::{BECOME, StdioConfig, apply_stdio};
+    use super::{BECOME, NOT_STARTED, StdioConfig, apply_stdio};
 
     const GRACE: Duration = Duration::from_secs(3);
     const POLL: Duration = Duration::from_millis(20);
+    /// In milliseconds. A witness that takes longer is stuck.
+    const ANSWER: u16 = 1_000;
     const FORWARDED: [Signal; 4] = [
         Signal::SIGINT,
         Signal::SIGTERM,
         Signal::SIGHUP,
         Signal::SIGQUIT,
     ];
+    /// What a CLI in our place would get besides.
+    const OTHERS: [Signal; 2] = [Signal::SIGUSR1, Signal::SIGUSR2];
+    /// What a terminal stops a group with: on Ctrl-Z, and when a background group reads or writes
+    /// there.
+    const STOPS: [Signal; 3] = [Signal::SIGTSTP, Signal::SIGTTIN, Signal::SIGTTOU];
 
     static SIGCHLD_KEPT: Mutex<bool> = Mutex::new(false);
     /// Serializes `Command::spawn` while a helper descriptor has `FD_CLOEXEC` temporarily cleared
@@ -384,16 +399,19 @@ mod imp {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    fn rustix_signal(signal: Signal) -> rustix::process::Signal {
-        match signal {
-            Signal::SIGINT => rustix::process::Signal::INT,
-            Signal::SIGTERM => rustix::process::Signal::TERM,
-            Signal::SIGHUP => rustix::process::Signal::HUP,
-            Signal::SIGQUIT => rustix::process::Signal::QUIT,
-            Signal::SIGKILL => rustix::process::Signal::KILL,
-            _ => rustix::process::Signal::TERM,
-        }
+    /// Whether each of these signals has come.
+    type Came = Vec<(Signal, Arc<AtomicBool>)>;
+
+    /// From here on these signals only set their flags.
+    fn watch(signals: impl IntoIterator<Item = Signal>) -> Came {
+        signals
+            .into_iter()
+            .filter_map(|signal| {
+                let flag = Arc::new(AtomicBool::new(false));
+                signal_hook::flag::register(signal as i32, Arc::clone(&flag)).ok()?;
+                Some((signal, flag))
+            })
+            .collect()
     }
 
     #[allow(clippy::disallowed_methods)]
@@ -413,7 +431,12 @@ mod imp {
     impl SignalHandle {
         #[allow(clippy::disallowed_methods)]
         fn open(child: &Child) -> Self {
-            let raw = i32::try_from(child.id()).ok();
+            Self::of(child.id())
+        }
+
+        /// Of a process that keeps its pid until this returns.
+        fn of(pid: u32) -> Self {
+            let raw = i32::try_from(pid).ok();
             #[cfg(target_os = "linux")]
             {
                 let Some(raw) = raw else {
@@ -443,7 +466,10 @@ mod imp {
             match self {
                 #[cfg(target_os = "linux")]
                 Self::PidFd(fd) => {
-                    rustix::process::pidfd_send_signal(fd.as_fd(), rustix_signal(signal)).is_ok()
+                    let signal = rustix::process::Signal::from_named_raw(signal as i32);
+                    signal.is_some_and(|signal| {
+                        rustix::process::pidfd_send_signal(fd.as_fd(), signal).is_ok()
+                    })
                 }
                 Self::LockedPid(locked) => {
                     let guard = locked.lock().unwrap_or_else(PoisonError::into_inner);
@@ -496,37 +522,12 @@ mod imp {
             for signal in FORWARDED {
                 let _ = signal_hook::flag::register(signal as i32, Arc::clone(&came));
             }
-            Self::spawn_loop(came, &FORWARDED)
-        }
-
-        fn start_foreground() -> Self {
-            let _ = keep_ended_children();
-            let swallowed = Arc::new(AtomicBool::new(false));
-            for signal in [Signal::SIGINT, Signal::SIGQUIT] {
-                let _ = signal_hook::flag::register(signal as i32, Arc::clone(&swallowed));
-            }
-            let came = Arc::new(AtomicBool::new(false));
-            for signal in [Signal::SIGTERM, Signal::SIGHUP] {
-                let _ = signal_hook::flag::register(signal as i32, Arc::clone(&came));
-            }
-            Self::spawn_loop(came, &[Signal::SIGTERM, Signal::SIGHUP])
-        }
-
-        fn spawn_loop(came: Arc<AtomicBool>, signals: &[Signal]) -> Self {
-            let pending: Vec<(Signal, Arc<AtomicBool>)> = signals
-                .iter()
-                .filter_map(|&signal| {
-                    let flag = Arc::new(AtomicBool::new(false));
-                    signal_hook::flag::register(signal as i32, Arc::clone(&flag)).ok()?;
-                    Some((signal, flag))
-                })
-                .collect();
-            Self::spawn_with_pending(came, pending, None)
+            Self::spawn_with_pending(came, watch(FORWARDED), None)
         }
 
         fn spawn_with_pending(
             came: Arc<AtomicBool>,
-            pending: Vec<(Signal, Arc<AtomicBool>)>,
+            pending: Came,
             #[cfg_attr(not(test), allow(unused_variables))] test_pending: Option<(
                 Signal,
                 Arc<AtomicBool>,
@@ -653,20 +654,24 @@ mod imp {
             }
         }
 
+        /// Starts the CLI as our own `exec` would, for a caller that takes this process for the CLI.
         #[cfg(target_os = "linux")]
-        pub(super) fn spawn_observed(
+        fn spawn_as_us(
             command: &Command,
             stdio: StdioConfig,
-            forwarder: &SignalForwarder,
+            forwarder: Option<&SignalForwarder>,
         ) -> io::Result<Self> {
             keep_ended_children()?;
-            Self::spawn_via_become(
-                command,
-                stdio,
-                false,
-                Some(forwarder),
-                ExecMode::ShellFallback,
-            )
+            Self::spawn_via_become(command, stdio, false, forwarder, ExecMode::ShellFallback)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn spawn_as_us(
+            command: &Command,
+            stdio: StdioConfig,
+            forwarder: Option<&SignalForwarder>,
+        ) -> io::Result<Self> {
+            Self::spawn(command, stdio, false, forwarder)
         }
 
         #[cfg(target_os = "linux")]
@@ -691,8 +696,11 @@ mod imp {
             }?;
             let mut owned = Self::wrap(child, None);
             if let Some(error) = read_exec_error(err_read)? {
-                let _ = owned.reap_now();
-                return Err(error);
+                let ended = owned.reap_now();
+                // A signal that comes before the CLI runs ends it as it would a moment later.
+                if !ended.is_ok_and(|status| status.signal().is_some()) {
+                    return Err(error);
+                }
             }
             if let Some(forwarder) = forwarder {
                 owned.attach_forwarder(forwarder);
@@ -712,7 +720,6 @@ mod imp {
             Self::from_command(cmd, forwarder)
         }
 
-        #[cfg(any(test, not(target_os = "linux")))]
         #[allow(clippy::disallowed_methods)]
         fn from_command(mut cmd: Command, forwarder: Option<&SignalForwarder>) -> io::Result<Self> {
             let child = {
@@ -1081,6 +1088,80 @@ mod imp {
             None
         }
 
+        /// Its pid is its own until the child is reaped.
+        #[allow(clippy::disallowed_methods)]
+        fn pid(&self) -> u32 {
+            self.child.id()
+        }
+
+        /// For a child that has nothing to put in order.
+        fn kill(&mut self) {
+            if !self.reaped {
+                self.handle.send(Signal::SIGKILL);
+                let _ = self.reap_now();
+            }
+        }
+
+        /// The child's next news. Without any this waits, or if it does not `wait`, returns
+        /// `StillAlive`.
+        fn news(&mut self, wait: bool, witness: &mut Witness) -> nix::Result<WaitStatus> {
+            let pid = i32::try_from(self.pid()).map_err(|_| Errno::EINVAL)?;
+            let pid = Pid::from_raw(pid);
+            loop {
+                let ahead = look_ahead(pid, wait);
+                let news = self.take(pid, ahead, witness);
+                if !wait || news != Ok(WaitStatus::StillAlive) {
+                    return news;
+                }
+                // Else the news was over by now, as a stop is once the CLI goes on, or the system
+                // cannot tell ahead.
+                if ahead.is_err() {
+                    std::thread::sleep(POLL);
+                }
+            }
+        }
+
+        /// Takes the news that a look saw `ahead`. To take the news of the child's end reaps it, and the
+        /// child can end right after that look. The witness signals it too, so where it does, it ends
+        /// before any wait that can reap, and the news of a stop is taken by one that cannot.
+        fn take(
+            &mut self,
+            pid: Pid,
+            ahead: nix::Result<WaitStatus>,
+            witness: &mut Witness,
+        ) -> nix::Result<WaitStatus> {
+            match ahead {
+                Ok(WaitStatus::StillAlive) => return ahead,
+                Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) => witness.end(),
+                Ok(_) => {
+                    let stops = WaitPidFlag::WSTOPPED | WaitPidFlag::WCONTINUED;
+                    return match without_reaping(pid, stops | WaitPidFlag::WNOHANG) {
+                        // It has ended since, which the next look tells.
+                        Err(Errno::ECHILD) => Ok(WaitStatus::StillAlive),
+                        news => news,
+                    };
+                }
+                Err(_) if cfg!(target_os = "linux") => witness.end(),
+                Err(_) => {}
+            }
+            let any = WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED | WaitPidFlag::WNOHANG;
+            let locked = self.handle.locked_pid().cloned();
+            let mut owner = locked
+                .as_ref()
+                .map(|locked| locked.lock().unwrap_or_else(PoisonError::into_inner));
+            let news = waitpid(pid, Some(any));
+            self.status = match news {
+                Ok(WaitStatus::Exited(_, code)) => Some(ExitStatus::from_raw(code << 8)),
+                Ok(WaitStatus::Signaled(_, signal, _)) => Some(ExitStatus::from_raw(signal as i32)),
+                _ => None,
+            };
+            self.reaped = self.status.is_some() || news == Err(Errno::ECHILD);
+            if let Some(pid) = owner.as_deref_mut().filter(|_| self.reaped) {
+                *pid = None;
+            }
+            news
+        }
+
         #[cfg(all(test, target_os = "linux"))]
         pub fn uses_pidfd(&self) -> bool {
             matches!(self.handle, SignalHandle::PidFd(_))
@@ -1208,13 +1289,18 @@ mod imp {
         }
     }
 
+    /// The flag belongs to this end of the pipe only, so the other one still waits as before.
+    fn never_waits(pipe: impl AsFd) -> io::Result<()> {
+        let flags = OFlag::from_bits_retain(fcntl(&pipe, FcntlArg::F_GETFL)?);
+        fcntl(&pipe, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+        Ok(())
+    }
+
     pub struct Input(ChildStdin);
 
     impl Input {
         pub fn new(stdin: ChildStdin) -> io::Result<Self> {
-            // The flag belongs to this end of the pipe only, so the child still reads as before.
-            let flags = OFlag::from_bits_retain(fcntl(&stdin, FcntlArg::F_GETFL)?);
-            fcntl(&stdin, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+            never_waits(&stdin)?;
             Ok(Self(stdin))
         }
 
@@ -1241,11 +1327,536 @@ mod imp {
         }
     }
 
-    pub fn run_in_foreground(command: &Command) -> io::Result<i32> {
-        let forwarder = SignalForwarder::start_foreground();
-        let mut child =
-            OwnedChild::spawn(command, StdioConfig::inherit(), false, Some(&forwarder))?;
-        Ok(child.wait().map_or(1, exit_code))
+    /// What the last news of the CLI said of it.
+    enum Cli {
+        Runs,
+        Stopped(Signal),
+        /// It was, we stopped too, and somebody let us go on.
+        WeGoOn,
+    }
+
+    /// Keeps the terminal's stops off this thread and those it starts from here on. They go to the whole group, so the CLI
+    /// stops by itself, or it does not and we may not either.
+    fn hold_stops() {
+        let _ = SigSet::from_iter(STOPS).thread_block();
+    }
+
+    /// Notes the stops that we hold, as a handler does for other signals.
+    fn watch_stops() -> Came {
+        let stops = Came::from(STOPS.map(|signal| (signal, Arc::default())));
+        let noted = stops.clone();
+        std::thread::spawn(move || {
+            loop {
+                match SigSet::from_iter(STOPS).wait() {
+                    Ok(stop) => note(&noted, stop),
+                    Err(_) => std::thread::sleep(POLL),
+                }
+            }
+        });
+        stops
+    }
+
+    fn note(signals: &Came, came: Signal) {
+        for (_, flag) in signals.iter().filter(|(signal, _)| *signal == came) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Stops us by the signal that stopped the CLI, so the shell says the same as without us. It is for this thread, or the one
+    /// of `watch_stops` could take it.
+    fn stop_by(signal: Signal) {
+        let _ = pthread_kill(pthread_self(), signal);
+        if STOPS.contains(&signal) {
+            let _ = SigSet::from(signal).thread_unblock();
+            hold_stops();
+        }
+    }
+
+    pub fn run_in_foreground(command: &Command, started: impl FnOnce()) -> io::Result<ExitStatus> {
+        keep_ended_children()?;
+        // First, so it notes whatever we get to pass on.
+        let mut witness = Witness::start();
+        let watched = [&FORWARDED[..], &OTHERS].concat();
+        // A handler ends in the CLI as the default action, which would end what `nohup` keeps alive. So a signal that our
+        // caller ignores gets its handler only once the CLI has the same from us.
+        let ignored = ignored(&watched);
+        let (late, early): (Vec<_>, Vec<_>) = watched
+            .into_iter()
+            .partition(|signal| ignored.contains(signal));
+        // The others get it before the CLI runs, or a Ctrl-C right after its start would end us and leave it at the terminal.
+        let mut signals = watch(early);
+        let mut child = OwnedChild::spawn_as_us(command, StdioConfig::inherit(), None)?;
+        if child.reaped {
+            return child.wait();
+        }
+        witness.meet(&child);
+        // One that came before that is for the CLI too, whoever got it.
+        let missed = missed(&child, &signals);
+        for signal in &missed {
+            child.handle.send(*signal);
+        }
+        witness.forget(&missed, &signals);
+        signals.extend(watch(late));
+        // After that, because a child starts with the signals held that its parent holds.
+        hold_stops();
+        signals.extend(watch_stops());
+        started();
+        let signals = Arc::new(signals);
+        pass_on_ours(
+            child.handle.clone(),
+            Arc::clone(&signals),
+            Arc::clone(&witness.notes),
+        );
+        Ok(wait(&mut child, &mut witness, &signals))
+    }
+
+    /// A process of this program in our process group that only counts signals. One for the whole group, as a key at the
+    /// terminal or `kill 0` sends it, comes to the witness and to the CLI. One for us alone comes to neither, and the system
+    /// does not tell us which of the two it was. It also acts while we cannot, see [`Pair`]. It ends with us.
+    struct Witness {
+        process: Option<OwnedChild>,
+        notes: Arc<Mutex<Option<Notes>>>,
+    }
+
+    impl Witness {
+        fn start() -> Self {
+            let mut process = Self::spawn().ok();
+            let notes = process.as_mut().and_then(|process| {
+                Some(Notes {
+                    questions: process.take_stdin()?,
+                    answers: process.take_stdout()?,
+                })
+            });
+            Self {
+                process,
+                notes: Arc::new(Mutex::new(notes)),
+            }
+        }
+
+        fn spawn() -> io::Result<OwnedChild> {
+            let mut program = PathBuf::from("/proc/self/exe");
+            if !program.exists() {
+                program = std::env::current_exe()?;
+            }
+            let mut command = Command::new(program);
+            command.arg0(super::WITNESS).stderr(Stdio::null());
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            // It starts with all signals held, so they wait until it can count them.
+            let ours = SigSet::all().thread_swap_mask(SigmaskHow::SIG_SETMASK)?;
+            let process = OwnedChild::from_command(command, None);
+            ours.thread_set_mask()?;
+            process
+        }
+
+        /// It answers nothing before it knows the CLI.
+        fn meet(&self, cli: &OwnedChild) {
+            let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(notes) = notes.as_mut() {
+                let _ = notes.questions.write_all(&cli.pid().to_ne_bytes());
+            }
+        }
+
+        /// A SIGSTOP for the group stops the witness too, and somebody can have let only us go on. Returns whether that was so,
+        /// where the system tells.
+        fn wake(&self) -> bool {
+            let Some(process) = &self.process else {
+                return false;
+            };
+            let state = state(process.pid());
+            if state.is_none_or(|state| state == 'T') {
+                process.handle.send(Signal::SIGCONT);
+            }
+            state == Some('T')
+        }
+
+        /// Whether the CLI stopped only because we did. Whoever let us go on means the CLI too then.
+        fn stopped_it_with_us(&self) -> bool {
+            if self.wake() {
+                return true;
+            }
+            let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+            notes
+                .as_mut()
+                .and_then(|notes| notes.count(Signal::SIGSTOP))
+                > Some(0)
+        }
+
+        /// It sends the CLI no signal from here on.
+        fn end(&mut self) {
+            if let Some(mut process) = self.process.take() {
+                process.kill();
+            }
+        }
+
+        /// Takes each of these signals that has come so far as done with.
+        fn forget(&self, done: &[Signal], signals: &Came) {
+            let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+            for (signal, came) in signals.iter().filter(|(signal, _)| done.contains(signal)) {
+                let mut taken = || {
+                    let count = notes.as_mut().and_then(|notes| notes.count(*signal));
+                    (came.swap(false, Ordering::SeqCst), count > Some(0))
+                };
+                let (ours, groups) = taken();
+                if ours != groups {
+                    // It has yet to come to one of us two.
+                    std::thread::sleep(POLL);
+                    taken();
+                }
+            }
+        }
+    }
+
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
+    /// Reads the process id of the CLI from stdin, and then signal numbers. Answers each of those with how often that signal
+    /// came since it was last asked for, and SIGSTOP with whether it has sent the CLI one.
+    pub fn witness() -> i32 {
+        let signals = FORWARDED.into_iter().chain(OTHERS).chain(STOPS);
+        let counted: Vec<_> = signals
+            .filter_map(|signal| Some((signal, calls(signal).ok()?)))
+            .collect();
+        let continued = calls(Signal::SIGCONT);
+        let _ = SigSet::empty().thread_set_mask();
+        let Ok(mut pair) = continued.and_then(Pair::on_stdin) else {
+            return 1;
+        };
+        while let Some(question) = pair.question() {
+            let mut signals = counted.iter();
+            let asked = signals.find(|(signal, _)| *signal as i32 == i32::from(question));
+            let held = || u8::from(std::mem::take(&mut pair.held));
+            let answer = [asked.map_or_else(held, |(_, calls)| came(calls))];
+            let mut answers = io::stdout();
+            if answers.write_all(&answer).is_err() || answers.flush().is_err() {
+                break;
+            }
+        }
+        0
+    }
+
+    /// From here on each of these signals writes a byte.
+    fn calls(signal: Signal) -> io::Result<PipeReader> {
+        let (calls, call) = io::pipe()?;
+        never_waits(&calls)?;
+        signal_hook::low_level::pipe::register(signal as i32, call)?;
+        Ok(calls)
+    }
+
+    /// How many since the last time.
+    fn came(mut calls: &PipeReader) -> u8 {
+        let read = calls.read(&mut [0; 255]).unwrap_or(0);
+        u8::try_from(read).unwrap_or(u8::MAX)
+    }
+
+    /// The wrapper and the CLI, for the witness to keep in step. Nobody can hold a SIGSTOP, so one can stop the wrapper alone, and
+    /// so can a second SIGTSTP right after it went on. The shell has its prompt back then, and on Linux a CLI that still waits
+    /// in `read` would take the next command typed there. macOS looks again who has the terminal before it hands out a line.
+    struct Pair {
+        questions: File,
+        wrapper: Other,
+        cli: Other,
+        /// The witness's own SIGCONT, which a shell sends to the whole group.
+        continued: PipeReader,
+        /// Both were stopped, and the group has not gone on since.
+        both_stopped: bool,
+        /// The witness stopped the CLI. The wrapper has not asked for that since, nor has the group gone on.
+        held: bool,
+        /// Only the wrapper was stopped at the last look.
+        apart: bool,
+    }
+
+    /// A process that is not the witness's own child. It keeps its pid while the witness can ask for it: the wrapper reaps
+    /// the CLI only after the witness.
+    struct Other {
+        pid: u32,
+        handle: SignalHandle,
+    }
+
+    impl Other {
+        fn new(pid: u32) -> Self {
+            let handle = SignalHandle::of(pid);
+            Self { pid, handle }
+        }
+    }
+
+    impl Pair {
+        fn on_stdin(continued: PipeReader) -> io::Result<Self> {
+            // Without a buffer, so `poll` knows of everything that is still unread.
+            let mut questions = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+            let mut cli = [0; 4];
+            questions.read_exact(&mut cli)?;
+            Ok(Self {
+                questions,
+                wrapper: Other::new(parent_id()),
+                cli: Other::new(u32::from_ne_bytes(cli)),
+                continued,
+                both_stopped: false,
+                held: false,
+                apart: false,
+            })
+        }
+
+        /// Waits for the wrapper's next question. There is none once it is gone.
+        fn question(&mut self) -> Option<u8> {
+            // A pid alone can be another process's by the time a signal is out. A `pidfd` never is.
+            let both = [&self.wrapper, &self.cli];
+            let acts = both.iter().all(|one| one.handle.locked_pid().is_none());
+            let pause = PollTimeout::try_from(POLL).ok().filter(|_| acts);
+            loop {
+                let mut unread = [PollFd::new(self.questions.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut unread, pause) {
+                    Ok(0) => self.look(),
+                    Err(Errno::EINTR) => {}
+                    _ => break,
+                }
+            }
+            let mut question = [0];
+            self.questions.read_exact(&mut question).ok()?;
+            Some(question[0])
+        }
+
+        fn look(&mut self) {
+            self.group_went_on();
+            let was_apart = std::mem::take(&mut self.apart);
+            if state(self.wrapper.pid) != Some('T') {
+                self.both_stopped = false;
+            } else if state(self.cli.pid).is_none_or(|state| "TtZX".contains(state)) {
+                self.both_stopped = true;
+            } else if !was_apart {
+                // One of the two can be a moment ahead of the other.
+                self.apart = true;
+            } else if self.both_stopped {
+                // Somebody let only the CLI go on.
+                self.wrapper.handle.send(Signal::SIGCONT);
+            } else {
+                self.cli.handle.send(Signal::SIGSTOP);
+                self.held = true;
+                if self.group_went_on() {
+                    // Maybe before that stop.
+                    self.cli.handle.send(Signal::SIGCONT);
+                }
+            }
+        }
+
+        fn group_went_on(&mut self) -> bool {
+            let went_on = came(&self.continued) > 0;
+            if went_on {
+                (self.both_stopped, self.held) = (false, false);
+            }
+            went_on
+        }
+    }
+
+    struct Notes {
+        questions: ChildStdin,
+        answers: ChildStdout,
+    }
+
+    impl Notes {
+        /// How often the witness got this signal since the last question about it. `None` when it does not say.
+        fn count(&mut self, signal: Signal) -> Option<u32> {
+            self.questions.write_all(&[signal as u8]).ok()?;
+            let mut answer = [PollFd::new(self.answers.as_fd(), PollFlags::POLLIN)];
+            loop {
+                match poll(&mut answer, PollTimeout::from(ANSWER)) {
+                    Ok(1..) => break,
+                    Err(Errno::EINTR) => {}
+                    _ => return None,
+                }
+            }
+            let mut count = [0];
+            self.answers.read_exact(&mut count).ok()?;
+            Some(count[0].into())
+        }
+    }
+
+    /// Sends the CLI each signal that came to us and not to it.
+    fn pass_on_ours(cli: SignalHandle, signals: Arc<Came>, notes: Arc<Mutex<Option<Notes>>>) {
+        std::thread::spawn(move || {
+            loop {
+                for (signal, came) in signals.iter() {
+                    if came.load(Ordering::SeqCst) && was_for_us(*signal, came, &notes) {
+                        cli.send(*signal);
+                    }
+                }
+                std::thread::sleep(POLL);
+            }
+        });
+    }
+
+    /// Whether this signal came to us more often than to the whole group.
+    fn was_for_us(signal: Signal, came: &AtomicBool, notes: &Mutex<Option<Notes>>) -> bool {
+        let mut notes = notes.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut ours, mut groups) = (0, 0);
+        while came.swap(false, Ordering::SeqCst) {
+            ours += 1;
+            // The system signals the processes of a group one by one, so the witness may have yet to get it.
+            std::thread::sleep(POLL);
+            let Some(count) = notes.as_mut().and_then(|notes| notes.count(signal)) else {
+                *notes = None;
+                return !from_keys(signal);
+            };
+            groups += count;
+            if ours > groups {
+                return true;
+            }
+            if ours < groups {
+                // And we may have yet to get the next one.
+                std::thread::sleep(POLL);
+            }
+        }
+        false
+    }
+
+    /// Most of these come from a terminal, so for the whole group, and a CLI can take a second one for another request.
+    fn from_keys(signal: Signal) -> bool {
+        [Signal::SIGINT, Signal::SIGQUIT].contains(&signal) || STOPS.contains(&signal)
+    }
+
+    /// Which signals came to us before the CLI ran. It never got those, also when they were for the whole group. A CLI that has
+    /// no handler for a signal would have ended on it. Only Linux tells whether it has one.
+    fn missed(child: &OwnedChild, signals: &Came) -> Vec<Signal> {
+        let came = signals
+            .iter()
+            .filter(|(_, came)| came.load(Ordering::SeqCst));
+        let came: Vec<_> = came.map(|(signal, _)| *signal).collect();
+        let handled = in_proc(&child.pid().to_string(), "SigCgt:", &came);
+        let missed = |signal: &Signal| {
+            let handled = handled.as_ref().map(|handled| handled.contains(signal));
+            !handled.unwrap_or(from_keys(*signal))
+        };
+        came.iter().copied().filter(missed).collect()
+    }
+
+    /// What Linux tells of a process in `/proc`, on the line that begins with `name`.
+    fn status(process: &str, name: &str) -> Option<String> {
+        let status = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;
+        let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+        Some(line.trim().to_owned())
+    }
+
+    /// `T` for one that is stopped.
+    fn state(process: u32) -> Option<char> {
+        status(&process.to_string(), "State:")?.chars().next()
+    }
+
+    /// Which of these signals are in that set of a process.
+    fn in_proc(process: &str, set: &str, signals: &[Signal]) -> Option<Vec<Signal>> {
+        let mask = u64::from_str_radix(&status(process, set)?, 16).ok()?;
+        let is_in = |signal: &Signal| mask >> (*signal as i32 - 1) & 1 == 1;
+        Some(signals.iter().copied().filter(is_in).collect())
+    }
+
+    /// Which of these signals our caller had ignored when it started us. Without `/proc` only a call that is unsafe tells.
+    fn ignored(signals: &[Signal]) -> Vec<Signal> {
+        in_proc("self", "SigIgn:", signals).unwrap_or_else(|| ignored_by_a_shell(signals))
+    }
+
+    /// What it prints on stdout, if it ends well.
+    fn output_of(mut command: Command) -> Option<String> {
+        command.stdin(Stdio::null()).stderr(Stdio::null());
+        command.stdout(Stdio::piped());
+        let mut child = OwnedChild::from_command(command, None).ok()?;
+        let mut printed = String::new();
+        child.take_stdout()?.read_to_string(&mut printed).ok()?;
+        child.wait().ok()?.success().then_some(printed)
+    }
+
+    /// A shell starts with the same signals ignored as we did, and cannot trap those.
+    fn ignored_by_a_shell(signals: &[Signal]) -> Vec<Signal> {
+        let numbers = signals.iter().map(|signal| *signal as i32);
+        let script: String = numbers
+            .map(|number| format!("trap 'echo {number}' {number}; kill -{number} $$\n"))
+            .collect();
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", &script]);
+        let Some(trapped) = output_of(shell) else {
+            return Vec::new();
+        };
+        let trapped: Vec<&str> = trapped.lines().collect();
+        let is_ignored =
+            |signal: &Signal| !trapped.contains(&(*signal as i32).to_string().as_str());
+        signals.iter().copied().filter(is_ignored).collect()
+    }
+
+    /// The next news, left for [`OwnedChild::take`].
+    fn look_ahead(pid: Pid, wait: bool) -> nix::Result<WaitStatus> {
+        let mut flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
+        flags |= WaitPidFlag::WSTOPPED | WaitPidFlag::WCONTINUED;
+        flags.set(WaitPidFlag::WNOHANG, !wait);
+        without_reaping(pid, flags)
+    }
+
+    /// Unlike `waitpid`, this tells of an end only if `flags` ask for it, and can leave it there.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn without_reaping(pid: Pid, flags: WaitPidFlag) -> nix::Result<WaitStatus> {
+        use nix::sys::wait::{Id, waitid};
+        loop {
+            match waitid(Id::Pid(pid), flags) {
+                Err(Errno::EINTR) => {}
+                news => return news,
+            }
+        }
+    }
+
+    /// nix has no `waitid` for macOS.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn without_reaping(_pid: Pid, _flags: WaitPidFlag) -> nix::Result<WaitStatus> {
+        Err(Errno::ENOSYS)
+    }
+
+    fn wait(child: &mut OwnedChild, witness: &mut Witness, signals: &Came) -> ExitStatus {
+        let mut cli = Cli::Runs;
+        loop {
+            // By the time we act on a stop it can be over: a signal to the group also stops and continues us, between any two
+            // steps. To stop for an old one would leave the shell and a running CLI both reading the terminal. So each step
+            // first asks for later news.
+            let wait = matches!(cli, Cli::Runs);
+            let news = child.news(wait, witness);
+            if let Some(status) = child.status {
+                return status;
+            }
+            match (news, &cli) {
+                (Ok(WaitStatus::Stopped(_, signal)), _) => {
+                    cli = Cli::Stopped(signal);
+                    if !STOPS.contains(&signal) {
+                        // Nobody can hold a SIGSTOP. One for the group is about to stop us too, and if it did so between the
+                        // next look and our own stop, we would stop once more after the shell let us go on.
+                        std::thread::sleep(POLL);
+                        if witness.stopped_it_with_us() {
+                            cli = Cli::WeGoOn;
+                        }
+                    }
+                    // Now, because after our own stop this could take so long that it swallows a new one.
+                    witness.forget(&STOPS, signals);
+                }
+                // Our parent sees only us, so a CLI that stopped alone would leave the terminal without a shell.
+                (Ok(WaitStatus::StillAlive), Cli::Stopped(signal)) if still_stopped(child) => {
+                    stop_by(*signal);
+                    // Whoever let us go on undid what came until then.
+                    witness.wake();
+                    witness.forget(&STOPS, signals);
+                    cli = Cli::WeGoOn;
+                }
+                // A shell continues the group. Whoever continued only us means the CLI.
+                (Ok(WaitStatus::StillAlive), Cli::WeGoOn) => {
+                    child.handle.send(Signal::SIGCONT);
+                    cli = Cli::Runs;
+                }
+                (Ok(_), _) => cli = Cli::Runs,
+                (Err(Errno::EINTR), _) => {}
+                (Err(_), _) => return ExitStatus::from_raw(1 << 8),
+            }
+        }
+    }
+
+    /// Whether no later news of a stopped CLI means that it still is. On Linux there is none either from the moment a CLI that
+    /// went on begins to end, and then nobody would let us go on.
+    fn still_stopped(child: &OwnedChild) -> bool {
+        state(child.pid()).is_none_or(|state| "Tt".contains(state))
     }
 
     /// Reads the CLI's pid, then a line that says the CLI has ended. Its input ends without that
@@ -1294,7 +1905,7 @@ mod imp {
             stdio: StdioConfig,
             forwarder: &SignalForwarder,
         ) -> io::Result<OwnedChild> {
-            OwnedChild::spawn_observed(cli, stdio, forwarder)
+            OwnedChild::spawn_as_us(cli, stdio, Some(forwarder))
         }
     }
 
@@ -1441,7 +2052,7 @@ mod imp {
             "harness-switch: cannot start {}: {error}",
             program.display()
         );
-        127
+        NOT_STARTED
     }
 
     #[cfg(target_os = "linux")]
@@ -1517,7 +2128,7 @@ mod imp {
     fn become_cli(parent: u32, err_fd: RawFd, mode: ExecMode, cli: &[OsString]) -> i32 {
         let bound = nix::sys::prctl::set_pdeathsig(Signal::SIGKILL);
         // The signal does not come for a parent that was gone before.
-        if std::os::unix::process::parent_id() != parent {
+        if parent_id() != parent {
             let _ = close(err_fd);
             return 1;
         }
@@ -1532,10 +2143,10 @@ mod imp {
         let _ = close(err_fd);
         let Ok(mut report) = opened else {
             // Leaving the pipe closed with zero bytes tells the parent that setup failed before exec.
-            return 127;
+            return NOT_STARTED;
         };
         if report.write_all(&[EXEC_READY]).is_err() {
-            return 127;
+            return NOT_STARTED;
         }
         let error = match (bound.map_err(io::Error::from), cli, mode) {
             (Ok(()), [program, args @ ..], ExecMode::Direct) => exec_direct(program, args),
@@ -1547,7 +2158,7 @@ mod imp {
         };
         let errno = error.raw_os_error().unwrap_or(Errno::EINVAL as i32);
         let _ = report.write_all(&errno.to_be_bytes());
-        127
+        NOT_STARTED
     }
 
     /// Becomes `program` as `Command::spawn` would start it: with the default `SIGPIPE`, and without
@@ -1636,6 +2247,112 @@ mod imp {
         let locked = Arc::new(Mutex::new(Some(Pid::from_raw(1))));
         (SignalHandle::LockedPid(Arc::clone(&locked)), locked)
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn nobody_has_the_pid_of_a_cli_whose_end_was_taken() {
+            let mut sleep = Command::new("/bin/sleep");
+            sleep.arg("60");
+            for locked in [true, false] {
+                let start = if locked {
+                    OwnedChild::spawn_locked_for_test
+                } else {
+                    OwnedChild::spawn_direct
+                };
+                let spawn = || start(&sleep, StdioConfig::inherit(), None).expect("a CLI");
+                let mut witness = Witness {
+                    process: Some(spawn()),
+                    notes: Arc::default(),
+                };
+                let mut cli = spawn();
+                // As the thread has it that passes signals on.
+                let handle = cli.handle.clone();
+                let pid = Pid::from_raw(i32::try_from(cli.pid()).expect("a pid"));
+                assert_eq!(cli.news(false, &mut witness), Ok(WaitStatus::StillAlive));
+                assert!(handle.send(Signal::SIGSTOP));
+                let stopped = WaitStatus::Stopped(pid, Signal::SIGSTOP);
+                assert_eq!(cli.news(true, &mut witness), Ok(stopped));
+                assert!(handle.send(Signal::SIGKILL) && witness.process.is_some());
+                let killed = WaitStatus::Signaled(pid, Signal::SIGKILL, false);
+                assert_eq!(cli.news(true, &mut witness), Ok(killed));
+                assert!(cli.reaped && witness.process.is_none());
+                assert!(!handle.send(Signal::SIGTERM));
+                let status = cli.wait().expect("its status is kept");
+                assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+            }
+        }
+
+        /// Between the look that sees a stop and the step that takes it, the CLI can end.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_cli_that_ends_after_its_stop_was_seen_keeps_its_pid_until_the_witness_is_gone() {
+            let mut sleep = Command::new("/bin/sleep");
+            sleep.arg("60");
+            for (locked, went_on) in [(true, false), (true, true), (false, false), (false, true)] {
+                let start = if locked {
+                    OwnedChild::spawn_locked_for_test
+                } else {
+                    OwnedChild::spawn_direct
+                };
+                let spawn = || start(&sleep, StdioConfig::inherit(), None).expect("a CLI");
+                let mut witness = Witness {
+                    process: Some(spawn()),
+                    notes: Arc::default(),
+                };
+                let mut cli = spawn();
+                let handle = cli.handle.clone();
+                let pid = Pid::from_raw(i32::try_from(cli.pid()).expect("a pid"));
+                assert!(handle.send(Signal::SIGSTOP));
+                let mut seen = look_ahead(pid, true);
+                assert_eq!(seen, Ok(WaitStatus::Stopped(pid, Signal::SIGSTOP)));
+                if went_on {
+                    assert_eq!(cli.take(pid, seen, &mut witness), seen);
+                    assert!(handle.send(Signal::SIGCONT));
+                    seen = look_ahead(pid, true);
+                    assert_eq!(seen, Ok(WaitStatus::Continued(pid)));
+                }
+                assert!(handle.send(Signal::SIGKILL));
+                wait_ended(pid).expect("it ended");
+
+                let taken = cli.take(pid, seen, &mut witness);
+                assert!(!cli.reaped, "locked: {locked}, {seen:?}, took {taken:?}");
+                assert_eq!(taken, Ok(WaitStatus::StillAlive));
+                assert!(witness.process.is_some());
+                let killed = WaitStatus::Signaled(pid, Signal::SIGKILL, false);
+                assert_eq!(cli.news(true, &mut witness), Ok(killed));
+                assert!(cli.reaped && witness.process.is_none());
+            }
+        }
+
+        #[test]
+        #[allow(clippy::disallowed_methods)]
+        fn a_shell_finds_the_signals_that_our_caller_ignores() {
+            const IGNORING: &str = "HARNESS_SWITCH_TEST_IGNORING";
+            let signals = [&FORWARDED[..], &OTHERS].concat();
+            if std::env::var_os(IGNORING).is_some() {
+                let found = ignored_by_a_shell(&signals);
+                assert_eq!(found, ignored(&signals));
+                assert!(found.contains(&Signal::SIGHUP) && found.contains(&Signal::SIGUSR2));
+                assert!(!found.contains(&Signal::SIGTERM));
+                return;
+            }
+            // Only another program can start us with signals ignored.
+            let test = std::thread::current().name().expect("name").to_owned();
+            let output = Command::new("/bin/sh")
+                .args(["-c", "trap '' HUP USR2; exec \"$0\" --exact \"$1\""])
+                .arg(std::env::current_exe().expect("test program"))
+                .arg(test)
+                .env(IGNORING, "1")
+                .output()
+                .expect("run this test again");
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(said.contains("1 passed"), "{said}");
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -1643,6 +2360,7 @@ mod imp {
     use std::fs::File;
     use std::io::{self, Write};
     use std::os::windows::io::AsHandle;
+    use std::os::windows::process::ExitStatusExt;
     use std::path::PathBuf;
     use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
     use std::sync::atomic::AtomicBool;
@@ -1914,10 +2632,16 @@ mod imp {
     }
 
     /// Ctrl-C and Ctrl-Break reach every process on the console; the handler keeps this one alive for the child.
-    pub fn run_in_foreground(command: &Command) -> io::Result<i32> {
+    pub fn run_in_foreground(command: &Command, started: impl FnOnce()) -> io::Result<ExitStatus> {
         let _ = ctrlc::set_handler(|| {});
         let mut child = OwnedChild::spawn(command, StdioConfig::inherit(), false, None)?;
-        Ok(child.wait().map_or(1, exit_code))
+        started();
+        Ok(child.wait().unwrap_or_else(|_| ExitStatus::from_raw(1)))
+    }
+
+    /// Windows has no signals to note.
+    pub fn witness() -> i32 {
+        0
     }
 }
 

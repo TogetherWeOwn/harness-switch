@@ -1,8 +1,13 @@
-//! Which account each session runs on, so the next launch of the same session lands where its prompt cache is.
+//! Which account each session last ran on, so its next launch goes back there: the account has the session's prompt cache,
+//! and it is the only one where some models can read the reasoning of its earlier turns.
 //!
 //! One small JSON file per session in `<state>/<cli>-sessions/<session-id>.json`:
-//! `{"account":"a","bound_at":1796700000,"seen_at":1796700300}`. Only session ids that are UUIDs are stored, so a
-//! file name never holds anything else. Files are replaced by rename, like the usage files.
+//! `{"account":"a","bound_at":1796700000,"seen_at":1796700300,"moves":0}`. Only session ids that are UUIDs are stored, so
+//! a file name never holds anything else. Files are replaced by rename, like the usage files. A launch reads only the file of
+//! its own session, so it takes no longer with thousands of them. A run on another account than the one on file changes
+//! that only once the account has served the session ([`Home`]). `"last_run"` holds what the next start has to know of a run
+//! whose output nobody read, or whose model an account refused ([`LastRun`]). `"last_run_by"` says which run
+//! that is from ([`RunId`]), and `"runs"` counts those that had the session.
 //!
 //! A launch or switch drops a start marker in `<state>/<cli>-sessions/starts/`, holding just the account id, once its CLI
 //! gets a prompt. A priming pick then claims its minute in `<state>/<cli>-sessions/primes/<minute>.prime`, holding the
@@ -13,12 +18,13 @@
 //! wrapper keeps the marker share-locked and removes it when the CLI ends. The lock tells the marker of a killed wrapper.
 //!
 //! Every pick holds `<state>/<cli>-sessions/.pick.lock` from reading the starts to writing its own, so wrappers that
-//! start at once each see the others' picks.
+//! start at once each see the others' picks. A [`Home`] holds it from reading a session's file to writing it.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +38,13 @@ pub const PRIME_SPACING: i64 = 60;
 
 pub const PRIME_COOLDOWN: i64 = 3600;
 
+/// How long a session's account is remembered after its last activity. By default Claude Code deletes a conversation after
+/// 30 days too, and then nothing is left to resume.
+const REMEMBERED: i64 = 30 * 86_400;
+
+/// How often a launch looks through all bindings for old ones.
+const SWEEP_SPACING: i64 = 86_400;
+
 /// How long a start without a prompt counts. Of 3,501 Claude Code starts that got one, 3,496 had it within this time.
 pub const PENDING_WINDOW: i64 = 15;
 
@@ -42,6 +55,80 @@ pub struct Binding {
     pub bound_at: i64,
     /// The session's latest activity there, such as a usage reading or the end of a turn.
     pub seen_at: i64,
+    /// How often the session changed its account. A session can leave and come back within one second, and then `bound_at`
+    /// is the same. Files of older versions have no count.
+    #[serde(default)]
+    pub moves: u64,
+    #[serde(default, skip_serializing_if = "LastRun::is_plain")]
+    pub last_run: LastRun,
+    /// The run that `last_run` is from.
+    #[serde(default)]
+    pub last_run_by: RunId,
+    /// How many runs have had the session here, without those that could not start. The last one of them that cannot start
+    /// takes the record along. Files of older versions have no count, but a run made each.
+    #[serde(default = "one")]
+    pub runs: u32,
+}
+
+const fn one() -> u32 {
+    1
+}
+
+/// One run of harness-switch with a session. Of two, the one that began later is greater, and the one that files of older
+/// versions leave out is the least.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RunId {
+    /// In microseconds. No two runs of one process have the same.
+    began: i64,
+    process: u32,
+}
+
+/// What the next start of a session has to know of its last run. Most runs leave nothing here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastRun {
+    /// The model that an account refused it, or may have.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<Unread>,
+}
+
+/// A run whose output nobody read, so its account may have refused the model without a word to us.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unread {
+    pub account: AccountId,
+    /// In milliseconds. The turn before it can be from the same second.
+    pub since: i64,
+}
+
+impl RunId {
+    fn new() -> Self {
+        static LAST: AtomicI64 = AtomicI64::new(0);
+        let now = clock::now_us();
+        let after = |last: i64| now.max(last + 1);
+        let next = |last| Some(after(last));
+        let last = LAST.fetch_update(Ordering::SeqCst, Ordering::SeqCst, next);
+        Self {
+            began: last.map_or(now, after),
+            process: std::process::id(),
+        }
+    }
+}
+
+impl LastRun {
+    fn is_plain(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+impl Binding {
+    /// Whether the session has stayed on its account from `earlier` to this binding.
+    fn continues(&self, earlier: &Self) -> bool {
+        self.account == earlier.account
+            && self.bound_at == earlier.bound_at
+            && self.moves == earlier.moves
+    }
 }
 
 #[derive(Clone)]
@@ -49,10 +136,13 @@ pub struct Sessions {
     dir: PathBuf,
 }
 
-/// One account pick, holding the CLI's pick lock from before the census was read until it drops. Only a pick can
+/// One account pick, holding the CLI's pick lock from before the starts were read until it drops. Only a pick can
 /// record a start, so no pick leaves the lock out.
 pub struct Picking<'a> {
-    pub census: BTreeMap<AccountId, Census>,
+    /// Per account: sessions started in the last [`STORM_WINDOW`].
+    pub recent_starts: BTreeMap<AccountId, u32>,
+    /// Per account: until when a start there without a prompt counts.
+    pub pending_until: BTreeMap<AccountId, i64>,
     sessions: &'a Sessions,
     /// `None` when the lock could not be taken: the pick still happens.
     _lock: Option<fs::File>,
@@ -77,6 +167,25 @@ struct Pending {
     account: AccountId,
     at: i64,
     primes: bool,
+}
+
+/// What one run may record of where its session lives. The account the session last ran on is its home, and a start on
+/// another one can fail: that must not take the session away from an account that can serve it later.
+#[derive(Clone)]
+pub struct Home {
+    sessions: Sessions,
+    session: String,
+    run: RunId,
+    /// What the file said when the run began, or what the run has written since.
+    pub known: Option<Binding>,
+    /// What this run leaves for the next start. [`Home::ran_on`] writes it, unless a run that began later has left something.
+    pub last_run: LastRun,
+    /// What the file said there before this run. `Some` once the file counts the run.
+    replaced: Option<(RunId, LastRun)>,
+    /// An account has served the session in this run.
+    served: bool,
+    /// A prompt failed, and no account has served the session in this run. Until one does, the run records nothing.
+    failed: bool,
 }
 
 /// Claude and Codex session ids are UUIDs. Anything else is never used as a file name.
@@ -111,12 +220,33 @@ impl Sessions {
 
     /// Records that `session` now runs on `account`. Re-binding to the same account keeps its start time.
     pub fn bind(&self, session: &str, account: &AccountId, now: i64) -> io::Result<()> {
+        let (old, run) = (self.get(session), RunId::new());
+        self.bind_after(old, session, account, now, (run, LastRun::default()), true)
+    }
+
+    /// Records that a run, which can be `new` to the file, has `session` on `account`, after the `old` record.
+    fn bind_after(
+        &self,
+        old: Option<Binding>,
+        session: &str,
+        account: &AccountId,
+        now: i64,
+        (run, last_run): (RunId, LastRun),
+        new: bool,
+    ) -> io::Result<()> {
         let Some(target) = self.file(session) else {
             return Ok(());
         };
-        let bound_at = match self.get(session) {
-            Some(old) if &old.account == account => old.bound_at,
-            _ => now,
+        let (bound_at, moves) = match &old {
+            Some(old) if &old.account == account => (old.bound_at, old.moves),
+            Some(old) => (now, old.moves.wrapping_add(1)),
+            None => (now, 0),
+        };
+        let runs = old.as_ref().map_or(0, |old| old.runs);
+        let runs = runs.saturating_add(u32::from(new));
+        let (last_run_by, last_run) = match old {
+            Some(old) if old.last_run_by > run => (old.last_run_by, old.last_run),
+            _ => (run, last_run),
         };
         self.save(
             session,
@@ -125,39 +255,37 @@ impl Sessions {
                 account: account.clone(),
                 bound_at,
                 seen_at: now,
+                moves,
+                last_run,
+                last_run_by,
+                runs,
             },
         )
     }
 
-    /// Binds `session` now. A binding that cannot be written costs at most a prompt cache, so the CLI goes on.
-    pub fn bind_or_warn(&self, session: &str, account: &AccountId) {
-        if let Err(error) = self.bind(session, account, clock::now()) {
-            eprintln!("harness-switch: cannot record the session: {error}");
+    /// The home of `session`, for a run that starts now.
+    pub fn home(&self, session: &str) -> Home {
+        Home {
+            sessions: self.clone(),
+            session: session.to_owned(),
+            run: RunId::new(),
+            known: self.get(session),
+            last_run: LastRun::default(),
+            replaced: None,
+            served: false,
+            failed: false,
         }
     }
 
-    /// Puts back an earlier `binding` of `session`, as it was, or none.
-    pub fn restore(&self, session: &str, binding: Option<&Binding>) -> io::Result<()> {
-        let Some(target) = self.file(session) else {
-            return Ok(());
-        };
-        if self.get(session).as_ref() == binding {
-            return Ok(());
-        }
-        match binding {
-            Some(binding) => self.save(session, &target, binding),
-            None => fs::remove_file(target),
-        }
-    }
-
-    /// Waits for this CLI's other picks, then starts one. `ttl` is the census's.
-    pub fn pick(&self, now: i64, ttl: i64) -> Picking<'_> {
+    /// Waits for this CLI's other picks, then starts one.
+    pub fn pick(&self, now: i64) -> Picking<'_> {
         let lock = self
             .lock_picks()
             .inspect_err(|error| eprintln!("harness-switch: cannot lock the account pick: {error}"))
             .ok();
         Picking {
-            census: self.census(now, ttl),
+            recent_starts: self.recent_starts(now),
+            pending_until: self.pending_until(now),
             sessions: self,
             _lock: lock,
         }
@@ -175,9 +303,28 @@ impl Sessions {
         Ok(file)
     }
 
+    /// Per account: sessions started in the last [`STORM_WINDOW`], with those that have yet to get a prompt.
+    pub fn recent_starts(&self, now: i64) -> BTreeMap<AccountId, u32> {
+        let mut counts = BTreeMap::new();
+        for account in self.counting_starts(now).into_values() {
+            *counts.entry(account).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// Per account: until when a start there without a prompt counts.
+    pub fn pending_until(&self, now: i64) -> BTreeMap<AccountId, i64> {
+        let mut latest = BTreeMap::new();
+        for start in self.pending(now) {
+            let until = latest.entry(start.account).or_insert(0);
+            *until = start.at.saturating_add(PENDING_WINDOW).max(*until);
+        }
+        latest
+    }
+
     /// The account of each start that counts now, by the start's id. A start that gets its prompt meanwhile has a marker of
     /// each kind for a moment, and the new one can still be empty. So the pending ones are read first and win.
-    fn recent_starts(&self, now: i64) -> BTreeMap<String, AccountId> {
+    fn counting_starts(&self, now: i64) -> BTreeMap<String, AccountId> {
         let pending = self.pending(now).into_iter();
         let mut starts: BTreeMap<_, _> = pending.map(|it| (it.id, it.account)).collect();
         let Ok(entries) = fs::read_dir(self.dir.join("starts")) else {
@@ -342,35 +489,156 @@ impl Sessions {
             .collect()
     }
 
-    /// Per account: sessions started in the last [`STORM_WINDOW`], with those that have yet to get a prompt, and sessions
-    /// still bound (seen within `ttl`).
-    /// Also deletes bindings idle for longer than both `ttl` and the storm window, so the folder stays small; a
-    /// binding another process refreshed meanwhile is kept.
-    pub fn census(&self, now: i64, ttl: i64) -> BTreeMap<AccountId, Census> {
-        let mut counts: BTreeMap<AccountId, Census> = BTreeMap::new();
-        for account in self.recent_starts(now).into_values() {
-            counts.entry(account).or_default().recent_starts += 1;
-        }
-        for start in self.pending(now) {
-            let count = counts.entry(start.account).or_default();
-            count.pending_until = count.pending_until.max(Some(start.at + PENDING_WINDOW));
-        }
-        let stale = |binding: &Binding| now - binding.seen_at > ttl.max(STORM_WINDOW);
-        for (path, binding) in self.all() {
-            if stale(&binding) {
-                let again = fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Binding>(&bytes).ok());
-                if again.as_ref().is_none_or(stale) {
-                    let _ = fs::remove_file(path);
-                }
-                continue;
-            }
-            if now - binding.seen_at < ttl {
-                counts.entry(binding.account).or_default().bound += 1;
+    /// Per account: sessions seen within the last `period` seconds.
+    pub fn active(&self, now: i64, period: i64) -> BTreeMap<AccountId, u32> {
+        let mut counts = BTreeMap::new();
+        for (_, binding) in self.all() {
+            if now - binding.seen_at < period {
+                *counts.entry(binding.account).or_insert(0) += 1;
             }
         }
         counts
+    }
+
+    /// Deletes bindings older than [`REMEMBERED`], at most once in [`SWEEP_SPACING`], so the folder stays bounded and few
+    /// launches read all of it. A binding another process refreshed meanwhile is kept.
+    pub fn sweep(&self, now: i64) {
+        let marker = self.dir.join(".swept");
+        let last = fs::read_to_string(&marker)
+            .ok()
+            .and_then(|at| at.parse::<i64>().ok());
+        if last.is_some_and(|at| (0..SWEEP_SPACING).contains(&(now - at))) {
+            return;
+        }
+        // Without the marker every launch would sweep. This fails too when there is no folder yet, so nothing to sweep.
+        if fs::write(&marker, now.to_string()).is_err() {
+            return;
+        }
+        let old = |binding: &Binding| now - binding.seen_at > REMEMBERED;
+        for (path, _) in self.all().iter().filter(|(_, binding)| old(binding)) {
+            let again = fs::read(path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            if again.as_ref().is_none_or(old) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+impl Home {
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    /// Whether a run on `account` is away from the session's home.
+    pub fn is_not(&self, account: &AccountId) -> bool {
+        let known = self.known.as_ref();
+        known.is_some_and(|known| &known.account != account)
+    }
+
+    /// The session runs on `account`, which has `served` it or not. That refreshes the home, makes `account` the home of a
+    /// session without one, and moves the session there once `account` has served it. A session that another run has moved
+    /// since stays where it is now, also when it is back on the home known here. A file that cannot be written costs at most
+    /// a move to another account, so the CLI goes on.
+    pub fn ran_on(&mut self, account: &AccountId, served: bool) {
+        self.served |= served;
+        self.failed &= !served;
+        if self.failed {
+            return;
+        }
+        if self.is_not(account) && !served {
+            return self.leave_word();
+        }
+        let _lock = self.sessions.lock_picks();
+        let now = self.sessions.get(&self.session);
+        if let Some(now) = &now
+            && &now.account != account
+            && !self
+                .known
+                .as_ref()
+                .is_some_and(|known| now.continues(known))
+        {
+            return;
+        }
+        let before = now
+            .as_ref()
+            .map(|now| (now.last_run_by, now.last_run.clone()));
+        let new = self.replaced.is_none();
+        let word = (self.run, self.last_run.clone());
+        let bound = self
+            .sessions
+            .bind_after(now, &self.session, account, clock::now(), word, new);
+        if new && bound.is_ok() {
+            self.replaced = Some(before.unwrap_or_default());
+        }
+        self.wrote(bound);
+    }
+
+    /// Writes only `last_run`, for a run that leaves the session where it lives. A run that began later may have left
+    /// something too, and that stays.
+    pub fn leave_word(&mut self) {
+        let news = |known: &Binding| known.last_run != self.last_run;
+        if !self.known.as_ref().is_some_and(news) {
+            return;
+        }
+        let _lock = self.sessions.lock_picks();
+        let now = self.sessions.get(&self.session);
+        let known = self.known.as_ref();
+        if let Some((now, known)) = now.zip(known)
+            && now.continues(known)
+            && now.last_run_by <= self.run
+            && let Some(target) = self.sessions.file(&self.session)
+        {
+            let binding = Binding {
+                last_run: self.last_run.clone(),
+                last_run_by: self.run,
+                ..now
+            };
+            let saved = self.sessions.save(&self.session, &target, &binding);
+            self.wrote(saved);
+        }
+    }
+
+    fn wrote(&mut self, written: io::Result<()>) {
+        match written {
+            Ok(()) => self.known = self.sessions.get(&self.session),
+            Err(error) => eprintln!("harness-switch: cannot record the session: {error}"),
+        }
+    }
+
+    /// The account that has the session failed a prompt and showed no work of the model. If no account has served the session in
+    /// this run, what the run wrote goes, as if it never ran. So a new session has no home until an account serves it.
+    pub fn failed(&mut self) {
+        if !self.served {
+            self.never_ran();
+            self.failed = true;
+        }
+    }
+
+    /// The run could not be started after all, so what it wrote goes. Without another run the session has no home yet.
+    pub fn never_ran(&mut self) {
+        let _lock = self.sessions.lock_picks();
+        let Some(before) = self.replaced.take() else {
+            return;
+        };
+        let now = self.sessions.get(&self.session);
+        let Some((mut now, target)) = now.zip(self.sessions.file(&self.session)) else {
+            return;
+        };
+        now.runs = now.runs.saturating_sub(1);
+        if now.runs == 0 {
+            self.known = None;
+            let _ = fs::remove_file(target);
+            return;
+        }
+        if now.last_run_by == self.run {
+            (now.last_run_by, now.last_run) = before;
+        }
+        // `known` stays, so a session that another run has moved since is still told apart.
+        if let Err(error) = self.sessions.save(&self.session, &target, &now) {
+            eprintln!("harness-switch: cannot record the session: {error}");
+        }
     }
 }
 
@@ -455,14 +723,6 @@ pub struct Primes {
     pub slot_free: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Census {
-    pub recent_starts: u32,
-    /// Until when a start there without a prompt counts.
-    pub pending_until: Option<i64>,
-    pub bound: u32,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,33 +744,306 @@ mod tests {
         sessions.bind(S1, &a, 10).expect("bind");
         sessions.bind(S1, &a, 20).expect("rebind");
         sessions.bind(S1, &a, 30).expect("activity");
-        assert_eq!(
-            sessions.get(S1),
-            Some(Binding {
-                account: a,
-                bound_at: 10,
-                seen_at: 30
-            })
-        );
+        let bound = sessions.get(S1).expect("a home");
+        assert_eq!((bound.account, bound.last_run), (a, LastRun::default()));
+        assert_eq!((bound.bound_at, bound.seen_at, bound.moves), (10, 30, 0));
         sessions.bind(S1, &b, 40).expect("move");
-        assert_eq!(sessions.get(S1).map(|binding| binding.bound_at), Some(40));
+        let moved = sessions.get(S1).expect("a home");
+        assert_eq!((moved.bound_at, moved.moves), (40, 1));
     }
 
     #[test]
-    fn a_restored_session_has_its_earlier_binding_or_none() {
-        let (_dir, sessions) = scratch("restore");
-        sessions.bind(S1, &AccountId::new("a"), 10).expect("bind");
-        let before = sessions.get(S1);
-        sessions.bind(S1, &AccountId::new("b"), 20).expect("move");
-        sessions.restore(S1, before.as_ref()).expect("restore");
-        assert_eq!(sessions.get(S1), before);
+    fn a_run_away_from_home_moves_the_session_only_once_it_was_served() {
+        let (_dir, sessions) = scratch("away");
+        let (a, b) = (AccountId::new("a"), AccountId::new("b"));
+        let on_file = || sessions.get(S1).map(|binding| binding.account);
+        sessions.bind(S1, &a, 10).expect("bind");
+        let mut run = sessions.home(S1);
+        run.ran_on(&b, false);
+        assert_eq!((on_file().as_ref(), run.is_not(&b)), (Some(&a), true));
+        run.ran_on(&b, true);
+        assert_eq!((on_file().as_ref(), run.is_not(&b)), (Some(&b), false));
+    }
 
-        sessions.restore(S1, None).expect("no binding");
+    #[test]
+    fn a_run_leaves_the_session_where_another_run_took_it_meanwhile() {
+        let (_dir, sessions) = scratch("meanwhile");
+        let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
+        let on_file = || sessions.get(S1).map(|binding| binding.account);
+        sessions.bind(S1, &a, 10).expect("bind");
+        let (mut at_home, mut away) = (sessions.home(S1), sessions.home(S1));
+        sessions.home(S1).ran_on(&c, true);
+        away.ran_on(&b, true);
+        assert_eq!(on_file().as_ref(), Some(&c));
+        at_home.ran_on(&a, true);
+        assert_eq!(on_file().as_ref(), Some(&c));
+    }
+
+    #[test]
+    fn a_late_answer_leaves_a_session_that_went_away_and_came_back() {
+        let (_dir, sessions) = scratch("back");
+        let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
+        let on_file = || sessions.get(S1).expect("a home").account;
+        sessions.bind(S1, &a, 10).expect("bind");
+        let (mut failed, mut answered) = (sessions.home(S1), sessions.home(S1));
+        // Within one second, so no time tells the two stays on `a` apart.
+        sessions.bind(S1, &c, 10).expect("move");
+        sessions.bind(S1, &a, 10).expect("move back");
+        failed.ran_on(&b, false);
+        assert_eq!(on_file(), a);
+        answered.ran_on(&b, true);
+        assert_eq!(on_file(), a);
+        answered.ran_on(&b, true);
+        assert_eq!(on_file(), a);
+        sessions.home(S1).ran_on(&b, true);
+        assert_eq!(on_file(), b);
+    }
+
+    #[test]
+    fn activity_on_the_home_does_not_stop_a_move() {
+        let (_dir, sessions) = scratch("activity");
+        let (a, b) = (AccountId::new("a"), AccountId::new("b"));
+        sessions.bind(S1, &a, 10).expect("bind");
+        let mut away = sessions.home(S1);
+        sessions.bind(S1, &a, 20).expect("activity");
+        away.ran_on(&b, true);
+        assert_eq!(sessions.get(S1).expect("a home").account, b);
+    }
+
+    #[test]
+    fn a_file_of_an_older_version_follows_the_same_rules() {
+        const OLD: &str = r#"{"account":"a","bound_at":10,"seen_at":20}"#;
+        let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
+        for (between, home) in [(vec![], &b), (vec![&a], &b), (vec![&c, &a], &a)] {
+            let (_dir, sessions) = scratch("older");
+            fs::create_dir_all(&sessions.dir).expect("folder");
+            fs::write(sessions.file(S1).expect("file"), OLD).expect("old file");
+            let mut away = sessions.home(S1);
+            assert_eq!(away.known.as_ref().map(|known| &known.account), Some(&a));
+            for account in &between {
+                sessions.bind(S1, account, 10).expect("bind");
+            }
+            away.ran_on(&b, true);
+            assert_eq!(
+                &sessions.get(S1).expect("a home").account,
+                home,
+                "{between:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_first_run_that_never_ran_takes_back_only_its_own_record() {
+        let (_dir, sessions) = scratch("never");
+        let (a, b) = (AccountId::new("a"), AccountId::new("b"));
+        let mut run = sessions.home(S1);
+        run.ran_on(&a, false);
+        assert!(sessions.get(S1).is_some());
+        run.never_ran();
         assert_eq!(sessions.get(S1), None);
-        sessions.restore(S1, None).expect("nothing to do");
-        sessions
-            .restore("../../escape", before.as_ref())
-            .expect("ignored");
+        run.ran_on(&a, false);
+        sessions.bind(S1, &b, 50).expect("another run");
+        run.never_ran();
+        assert_eq!(sessions.get(S1).map(|binding| binding.account), Some(b));
+    }
+
+    #[test]
+    fn a_new_session_whose_prompt_failed_has_no_home_until_an_account_serves_it() {
+        let (_dir, sessions) = scratch("failed-new");
+        let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
+        let on_file = || sessions.get(S1).map(|binding| binding.account);
+        let mut run = sessions.home(S1);
+        run.ran_on(&a, false);
+        assert_eq!(on_file().as_ref(), Some(&a));
+        for (failures, account) in [(1, &a), (2, &b)] {
+            run.failed();
+            run.ran_on(account, false);
+            assert_eq!(on_file(), None, "after {failures} failed");
+        }
+        run.ran_on(&b, true);
+        assert_eq!(on_file().as_ref(), Some(&b));
+        // An account has served it by now, so no later failure takes the record back.
+        for (failures, account) in [(1, &b), (2, &c)] {
+            run.ran_on(account, false);
+            run.failed();
+            assert_eq!(on_file().as_ref(), Some(&b), "after {failures} failed");
+        }
+    }
+
+    #[test]
+    fn a_failed_prompt_leaves_the_home_that_the_session_had() {
+        let (_dir, sessions) = scratch("failed-home");
+        let [a, b, c] = ["a", "b", "c"].map(AccountId::new);
+        let on_file = || sessions.get(S1).expect("a home");
+        sessions.bind(S1, &a, 10).expect("bind");
+        let before = on_file();
+        for (account, moved) in [(&a, false), (&b, false), (&a, true)] {
+            let mut run = sessions.home(S1);
+            run.ran_on(account, false);
+            if moved {
+                sessions.bind(S1, &c, 20).expect("another run moves it");
+            }
+            run.failed();
+            run.ran_on(account, false);
+            let home = on_file();
+            assert_eq!(&home.account, if moved { &c } else { &a });
+            assert_eq!(home.runs, before.runs + u32::from(moved), "moved: {moved}");
+            // Its late answer does not take the session back.
+            if moved {
+                run.ran_on(account, true);
+                assert_eq!(on_file().account, c);
+            }
+        }
+        let mut run = sessions.home(S1);
+        run.ran_on(&b, false);
+        run.failed();
+        run.ran_on(&b, true);
+        assert_eq!(on_file().account, b);
+    }
+
+    /// What a run on `a` leaves whose output nobody read.
+    fn word(model: &str) -> LastRun {
+        let unread = Unread {
+            account: AccountId::new("a"),
+            since: 7,
+        };
+        LastRun {
+            model: Some(model.to_owned()),
+            unread: Some(unread),
+        }
+    }
+
+    #[test]
+    fn a_run_that_ends_late_leaves_the_word_of_one_that_began_after_it() {
+        let a = AccountId::new("a");
+        for late in [LastRun::default(), word("old")] {
+            let (_dir, sessions) = scratch("late-word");
+            let on_file = || sessions.get(S1).expect("a home").last_run;
+            sessions.bind(S1, &a, 10).expect("bind");
+            let (mut older, mut newer) = (sessions.home(S1), sessions.home(S1));
+            older.last_run = late;
+            older.ran_on(&a, false);
+            newer.last_run = word("new");
+            newer.ran_on(&a, false);
+            assert_eq!(on_file(), word("new"));
+
+            older.ran_on(&a, true);
+            assert_eq!(
+                on_file(),
+                word("new"),
+                "activity after {:?}",
+                older.last_run
+            );
+            older.last_run.model = Some("older".to_owned());
+            older.leave_word();
+            assert_eq!(on_file(), word("new"), "only a word");
+
+            newer.last_run = LastRun::default();
+            newer.ran_on(&a, true);
+            assert_eq!(on_file(), LastRun::default(), "its own to take back");
+            older.ran_on(&a, true);
+            assert_eq!(on_file(), LastRun::default(), "and nothing left is news");
+
+            let mut next = sessions.home(S1);
+            next.last_run = word("next");
+            next.leave_word();
+            assert_eq!(on_file(), word("next"));
+        }
+    }
+
+    #[test]
+    fn a_move_leaves_the_word_of_a_run_that_began_after_it() {
+        let (a, b) = (AccountId::new("a"), AccountId::new("b"));
+        for moves_last in [false, true] {
+            let (_dir, sessions) = scratch("moved-word");
+            sessions.bind(S1, &a, 10).expect("bind");
+            let mut runs = [sessions.home(S1), sessions.home(S1)];
+            let (away, at_home) = (usize::from(moves_last), usize::from(!moves_last));
+            runs[at_home].last_run = word("home");
+            runs[at_home].ran_on(&a, false);
+            runs[away].last_run = word("away");
+            runs[away].ran_on(&b, true);
+            let moved = sessions.get(S1).expect("a home");
+            let said = word(if moves_last { "away" } else { "home" });
+            assert_eq!((moved.account, moved.moves), (b.clone(), 1));
+            assert_eq!(moved.last_run, said, "moves last: {moves_last}");
+        }
+    }
+
+    /// Two first runs of one session on one account, within one second. Whichever began first or wrote first, the one that
+    /// cannot start leaves what the other one wrote.
+    #[test]
+    fn a_first_run_that_never_ran_leaves_the_record_of_another_first_run() {
+        let a = AccountId::new("a");
+        for (failed, writes) in [
+            (0, &[0, 1][..]),
+            (0, &[1, 0]),
+            (0, &[0, 1, 0]),
+            (1, &[0, 1]),
+            (1, &[1, 0]),
+        ] {
+            let (_dir, sessions) = scratch("never-other");
+            let mut runs = [sessions.home(S1), sessions.home(S1)];
+            for &run in writes {
+                runs[run].ran_on(&a, false);
+            }
+            runs[failed].never_ran();
+            let case = format!("run {failed} failed after the writes of {writes:?}");
+            assert!(sessions.get(S1).is_some(), "{case}");
+            runs[1 - failed].last_run = word("ran");
+            runs[1 - failed].ran_on(&a, true);
+            let left = sessions.get(S1).expect("a home").last_run;
+            assert_eq!(left, word("ran"), "{case}");
+        }
+    }
+
+    /// The second run can begin before the first one writes, or find what that one wrote.
+    #[test]
+    fn a_session_has_no_home_once_no_run_of_it_could_start() {
+        let a = AccountId::new("a");
+        for (finds, first_to_fail) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            let (_dir, sessions) = scratch("none-started");
+            let mut runs = [sessions.home(S1), sessions.home(S1)];
+            runs[0].last_run = word("0");
+            runs[0].ran_on(&a, false);
+            runs[0].ran_on(&a, false);
+            if finds {
+                runs[1] = sessions.home(S1);
+            }
+            runs[1].last_run = word("1");
+            runs[1].ran_on(&a, false);
+            runs[first_to_fail].never_ran();
+            let left = sessions.get(S1).expect("the other one may run");
+            assert_eq!(left.last_run, word(["1", "0"][first_to_fail]));
+            runs[1 - first_to_fail].never_ran();
+            assert_eq!(sessions.get(S1), None, "{finds} {first_to_fail}");
+        }
+    }
+
+    /// Files of older versions say neither how many runs there were nor which one left the word.
+    #[test]
+    fn a_run_that_never_ran_leaves_a_home_as_it_was() {
+        let a = AccountId::new("a");
+        let (_dir, sessions) = scratch("never-known");
+        sessions.bind(S1, &a, 10).expect("bind");
+        let file = sessions.file(S1).expect("a file");
+        fs::write(
+            &file,
+            r#"{"account":"a","bound_at":10,"seen_at":20,"last_run":{"model":"m"}}"#,
+        )
+        .expect("an old file");
+        let old = sessions.get(S1).expect("a home");
+        assert_eq!((old.runs, old.last_run.model.as_deref()), (1, Some("m")));
+        for _ in 0..2 {
+            let mut run = sessions.home(S1);
+            run.last_run = word("new");
+            run.ran_on(&a, false);
+            assert_eq!(sessions.get(S1).expect("a home").last_run, word("new"));
+            run.never_ran();
+            let left = sessions.get(S1).expect("a home");
+            let seen_at = old.seen_at;
+            assert_eq!(Binding { seen_at, ..left }, old);
+        }
     }
 
     #[test]
@@ -528,39 +1061,39 @@ mod tests {
     }
 
     #[test]
-    fn census_counts_recent_starts_and_live_bindings_and_drops_stale_ones() {
-        let (_dir, sessions) = scratch("census");
+    fn starts_count_for_a_minute_and_sessions_for_the_period_asked() {
+        let (_dir, sessions) = scratch("counts");
         let a = AccountId::new("a");
         sessions.bind(S1, &a, 1_000).expect("bind");
         let start = |now| {
-            let mut start = sessions
-                .pick(now, 3_600)
-                .start(&store(&sessions), &a, false, now);
+            let mut start = sessions.pick(now).start(&store(&sessions), &a, false, now);
             start.prompted(now);
         };
         start(1_000);
         sessions.bind(S2, &a, 1_050).expect("bind");
         start(1_050);
-        let census = sessions.census(1_070, 3_600);
-        assert_eq!(
-            census[&a],
-            Census {
-                recent_starts: 1,
-                pending_until: None,
-                bound: 2
-            }
-        );
-        let later = sessions.census(1_000 + 3_601, 3_600);
-        assert_eq!(
-            later[&a],
-            Census {
-                recent_starts: 0,
-                pending_until: None,
-                bound: 1
-            }
-        );
-        assert_eq!(sessions.get(S1), None, "an expired binding is deleted");
-        assert!(sessions.get(S2).is_some());
+        assert_eq!(sessions.recent_starts(1_070)[&a], 1);
+        assert_eq!(sessions.active(1_070, 3_600)[&a], 2);
+        assert_eq!(sessions.active(1_000 + 3_601, 3_600)[&a], 1);
+        assert_eq!(sessions.active(1_070, 0), BTreeMap::new());
+        assert!(sessions.get(S1).is_some(), "counting deletes nothing");
+    }
+
+    #[test]
+    fn a_sweep_deletes_only_what_is_past_a_month_and_runs_once_a_day() {
+        let (_dir, sessions) = scratch("sweep");
+        let a = AccountId::new("a");
+        sessions.sweep(0);
+        assert!(!sessions.dir.exists(), "nothing to sweep");
+        sessions.bind(S1, &a, 0).expect("bind");
+        sessions.bind(S2, &a, 1).expect("bind");
+        sessions.sweep(REMEMBERED + 1);
+        assert_eq!(sessions.get(S1), None);
+        assert!(sessions.get(S2).is_some(), "a month old, not older");
+        sessions.sweep(REMEMBERED + SWEEP_SPACING);
+        assert!(sessions.get(S2).is_some(), "swept within the day");
+        sessions.sweep(REMEMBERED + 1 + SWEEP_SPACING);
+        assert_eq!(sessions.get(S2), None);
     }
 
     #[test]
@@ -586,11 +1119,11 @@ mod tests {
         let (_dir, sessions) = scratch("pending");
         let a = AccountId::new("a");
         let counted = |now| {
-            let census = sessions.census(now, 3_600);
-            census.get(&a).map_or(0, |count| count.recent_starts)
+            let starts = sessions.recent_starts(now);
+            starts.get(&a).copied().unwrap_or(0)
         };
         let mut start = sessions
-            .pick(6_000, 3_600)
+            .pick(6_000)
             .start(&store(&sessions), &a, true, 6_000);
         assert_eq!(counted(6_014), 1);
         assert_eq!(sessions.primes(6_014).accounts, [(a.clone(), 6_000)].into());
@@ -610,9 +1143,9 @@ mod tests {
         let (_dir, sessions) = scratch("recording");
         let a = AccountId::new("a");
         let start = sessions
-            .pick(6_000, 3_600)
+            .pick(6_000)
             .start(&store(&sessions), &a, false, 6_000);
-        let counted = || sessions.census(6_001, 3_600)[&a].recent_starts;
+        let counted = || sessions.recent_starts(6_001)[&a];
         for written in ["", "a"] {
             sessions
                 .started(&start.id, &AccountId::new(written), 6_001)
@@ -626,14 +1159,14 @@ mod tests {
         let (_dir, sessions) = scratch("left-behind");
         let a = AccountId::new("a");
         let mut start = sessions
-            .pick(6_000, 3_600)
+            .pick(6_000)
             .start(&store(&sessions), &a, true, 6_000);
         let (path, file) = start.marker.take().expect("a marker");
         drop(file);
-        assert_eq!(sessions.census(6_001, 3_600).get(&a), None);
+        assert_eq!(sessions.recent_starts(6_001).get(&a), None);
         assert_eq!(sessions.primes(6_001).accounts, [].into());
         assert!(path.exists(), "its wrapper may be about to lock it");
-        sessions.census(6_015, 3_600);
+        sessions.recent_starts(6_015);
         assert!(!path.exists());
     }
 }

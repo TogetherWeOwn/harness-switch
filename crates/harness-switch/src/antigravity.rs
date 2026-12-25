@@ -25,8 +25,8 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::adapter::{
-    Adapter, Cancels, Check, HomeVia, IsPrompt, ModelList, Opens, Replay, Shown, SignIn, Signal,
-    Switching, model_arg,
+    Adapter, Cancels, Check, Choice, HomeVia, IsPrompt, ModelList, Opens, Replay, Shown, SignIn,
+    Signal, Switching, model_arg,
 };
 use crate::proc::Output;
 use crate::rewrite::{LazyView, Line, entries, field, items, string, string_field};
@@ -55,6 +55,11 @@ pub static ADAPTER: Adapter = Adapter {
     quota,
     shows_usage,
     classify,
+    served,
+    one_shot: |args| {
+        let mut flags = args.iter().filter_map(|arg| flag_name(arg.to_str()?));
+        flags.any(|(name, _)| ["p", "print", "prompt"].contains(&name))
+    },
     rewrite,
     switching: Some(Switching {
         moves,
@@ -90,6 +95,7 @@ pub static ADAPTER: Adapter = Adapter {
         stdin: "",
         listed,
     }),
+    last_turn: None,
 };
 
 /// One `id<TAB>name` per line. Without a sign-in or a network `agy` prints only an error, and that to stderr.
@@ -370,6 +376,9 @@ const DISABLED_MESSAGE: &str =
 /// `agy acp` and print mode say this with a sign-in too, while there is no network.
 const UNAUTHENTICATED: &str = "Authentication required";
 const UNAUTHENTICATED_PRINT: &str = "authentication failed or timed out";
+/// How `agy` refuses a `--model`. While it cannot list the account's models it says the same of every one, but then without the
+/// list (seen in 1.6.3).
+const MODEL_REFUSED: &str = "invalid model selection (--model \"";
 const PARSE_MARKERS: [&[u8]; 4] = [
     b"remaining_fraction",
     UNAUTHENTICATED_PRINT.as_bytes(),
@@ -381,6 +390,13 @@ const SESSION_PREFIXES: [&[u8]; 3] = [
     br#"{"event":"result""#,
     br#"{"conversation_id""#,
 ];
+
+fn refused_model(error: &str) -> Option<&str> {
+    let (model, why) = error.strip_prefix(MODEL_REFUSED)?.split_once('"')?;
+    let lacks = why.contains(" is not recognized as a known model")
+        && why.contains("\nAvailable models:\n");
+    lacks.then_some(model)
+}
 
 fn session_of(id: &Value) -> Option<String> {
     id.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
@@ -442,12 +458,14 @@ fn classify_acp(line: &[u8]) -> Signal {
         };
     }
     let result = message.get("result");
+    let stopped = result.and_then(|result| string_field(result, "stopReason"));
     Signal::Response {
         id,
         session: session_in(result),
         refused: error.is_some(),
         unauthenticated: error.is_some_and(|error| error.contains(UNAUTHENTICATED)),
-        ends_turn: result.is_some_and(|result| string_field(result, "stopReason").is_some()),
+        ends_turn: stopped.is_some(),
+        cancelled: stopped.as_deref() == Some("cancelled"),
         left_out: Vec::new(),
     }
 }
@@ -528,9 +546,33 @@ fn classify(line: &[u8]) -> Signal {
     if failed_with(UNAUTHENTICATED_PRINT) {
         return Signal::Unauthenticated;
     }
+    if failed_with(MODEL_REFUSED)
+        && let Some(model) = result["error"].as_str().and_then(refused_model)
+    {
+        return Signal::ModelRefused {
+            model: model.to_owned(),
+        };
+    }
     conversation(result)
         .or_else(|| conversation(&value))
         .map_or(Signal::Pass, Signal::SessionId)
+}
+
+/// Only the result of a print run says so. In `agy acp` the answer to a prompt does, which the supervisor matches to its
+/// session.
+fn served(line: &[u8]) -> bool {
+    if !contains(line, br#""SUCCESS""#) {
+        return false;
+    }
+    let value = serde_json::from_slice::<Value>(line).unwrap_or_default();
+    let result = if value["event"] == "result" {
+        &value["result"]
+    } else {
+        &value
+    };
+    // A command that `agy` runs itself succeeds too, in no turn of the model.
+    let no_turn = result["num_turns"] == 0;
+    result["status"] == "SUCCESS" && !no_turn && conversation(result).is_some()
 }
 
 /// agy reads flags Go-style: one or two dashes, and a value after `=` or as the next argument.
@@ -719,20 +761,21 @@ fn reopen(line: &[u8], session: &str) -> Vec<u8> {
 }
 
 /// A session starts on the CLI's own default model, also when it is resumed.
-fn chosen_model(line: &[u8], model: Option<String>) -> Option<String> {
-    let Some(line) = Line::new(line) else {
-        return model;
-    };
+fn chosen_model(line: &[u8]) -> Option<Choice> {
+    let line = Line::new(line)?;
     let message = entries(line.root);
-    let named = |key| string_field(message.get("params")?, key);
-    match message.get("method").and_then(|it| string(it)).as_deref() {
-        Some("session/set_model") => named("modelId"),
-        Some("session/set_config_option") if named("configId").as_deref() == Some("model") => {
+    let params = message.get("params");
+    let named = |key| string_field(params?, key);
+    let model = match message.get("method").and_then(|it| string(it))?.as_str() {
+        "session/set_model" => named("modelId"),
+        "session/set_config_option" if named("configId").as_deref() == Some("model") => {
             named("value")
         }
-        Some("session/new" | "session/load" | "session/resume") => None,
-        _ => model,
-    }
+        "session/new" | "session/load" | "session/resume" => None,
+        _ => return None,
+    };
+    let session = session_in(params);
+    Some(Choice { session, model })
 }
 
 fn unanswered(id: &str, error: &str) -> Vec<u8> {
@@ -921,22 +964,26 @@ mod tests {
             let params = format!(r#""configId":"{id}","value":"{value}""#);
             line("session/set_config_option", &params)
         };
-        let before = || Some("before".to_owned());
+        let to = |model: Option<&str>| {
+            Some(Choice {
+                session: Some("s".to_owned()),
+                model: model.map(str::to_owned),
+            })
+        };
         for (line, expected) in [
-            (option("model", "claude-opus-5-5"), Some("claude-opus-5-5")),
-            (option("mode", "plan"), Some("before")),
+            (
+                option("model", "claude-opus-5-5"),
+                to(Some("claude-opus-5-5")),
+            ),
+            (option("mode", "plan"), None),
             (
                 line("session/set_model", r#""modelId":"gemini-4-neon""#),
-                Some("gemini-4-neon"),
+                to(Some("gemini-4-neon")),
             ),
-            (line("session/load", r#""cwd":"/w""#), None),
-            (
-                line("session/set_mode", r#""modeId":"plan""#),
-                Some("before"),
-            ),
+            (line("session/load", r#""cwd":"/w""#), to(None)),
+            (line("session/set_mode", r#""modeId":"plan""#), None),
         ] {
-            let model = chosen_model(line.as_bytes(), before());
-            assert_eq!(model.as_deref(), expected, "{line}");
+            assert_eq!(chosen_model(line.as_bytes()), expected, "{line}");
         }
     }
 
@@ -999,6 +1046,7 @@ mod tests {
                 refused: true,
                 unauthenticated: false,
                 ends_turn: false,
+                cancelled: false,
                 left_out: Vec::new(),
             }
         );
@@ -1014,6 +1062,30 @@ mod tests {
             r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"content":{{"text":"{DISABLED_MESSAGE}"}}}}}}}}"#
         );
         assert_eq!(classify(streamed.as_bytes()), Signal::Pass);
+    }
+
+    #[test]
+    fn only_a_successful_result_shows_that_the_account_serves_the_conversation() {
+        let bare = format!(r#"{{"conversation_id":"{CONVERSATION}","status":"SUCCESS"}}"#);
+        for line in [RESULT_PROSE, &bare] {
+            assert!(served(line.as_bytes()), "{line}");
+        }
+        let init = format!(r#"{{"event":"init","conversation_id":"{CONVERSATION}"}}"#);
+        let named = format!(r#""conversation_id":"{CONVERSATION}""#);
+        let command = USAGE.replace(r#""conversation_id":"""#, &named);
+        assert_ne!(command, USAGE);
+        for line in [RESULT_LIMIT, RESULT_DISABLED, USAGE, &command, &init, ""] {
+            assert!(!served(line.as_bytes()), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_a_print_run_is_one_shot() {
+        for flag in ["-p", "--print=hi", "-prompt"] {
+            assert!((ADAPTER.one_shot)(&args(&[flag])), "{flag}");
+        }
+        let interactive = args(&["--conversation", CONVERSATION]);
+        assert!(!(ADAPTER.one_shot)(&interactive));
     }
 
     #[test]
@@ -1255,6 +1327,7 @@ mod tests {
             refused,
             unauthenticated: false,
             ends_turn,
+            cancelled: false,
             left_out: Vec::new(),
         };
         assert_eq!(
@@ -1270,6 +1343,16 @@ mod tests {
             classify(br#"{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":3}"#),
             response("3", None, false, true)
         );
+        let stopped = |reason: &str| {
+            let line =
+                format!(r#"{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"{reason}"}}}}"#);
+            let signal = classify(line.as_bytes());
+            (signal.can_answer_prompt(), signal.ends_turn_well())
+        };
+        for answered in ["end_turn", "max_tokens", "max_turn_requests", "refusal"] {
+            assert_eq!(stopped(answered), (true, true), "{answered}");
+        }
+        assert_eq!(stopped("cancelled"), (true, false));
         assert_eq!(
             classify(
                 br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Internal error","data":"You have exhausted your quota on this model."}}"#
@@ -1450,5 +1533,19 @@ mod tests {
             };
             assert_eq!(sign_in(&output), Some(expected), "{stderr}");
         }
+    }
+
+    /// `agy` 1.6.3 printed both. The second is for a model that the account has, while the list of its models failed.
+    #[test]
+    fn a_model_is_refused_only_by_a_list_of_the_accounts_own() {
+        let refusal = r#"{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection (--model \"gemini-4-neon-low\" --effort \"\"): model gemini-4-neon-low is not recognized as a known model or custom model in settings\nAvailable models:\n  Gemini Helium (Low)","num_turns":0}"#;
+        let refused = Signal::ModelRefused {
+            model: "gemini-4-neon-low".to_owned(),
+        };
+        assert_eq!(classify(refusal.as_bytes()), refused);
+        let stream = format!(r#"{{"event":"result","result":{refusal}}}"#);
+        assert_eq!(classify(stream.as_bytes()), refused);
+        let listless = refusal.replace(r"\nAvailable models:\n  Gemini Helium (Low)", "");
+        assert_eq!(classify(listless.as_bytes()), Signal::Pass);
     }
 }

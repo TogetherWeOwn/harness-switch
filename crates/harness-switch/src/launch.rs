@@ -1,31 +1,38 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use crate::adapter::{Adapter, Switching};
 use crate::clock;
 use crate::config::{Account, CliSetup};
 use crate::proc::StandIn;
 use crate::rank::{self, Candidate, Closed, NextReason};
-use crate::sessions::{Census, Picking, Sessions, Start};
+use crate::sessions::{Home, LastRun, Picking, Sessions, Start, Unread};
 use crate::store::Store;
 use crate::usage::{AccountId, Quota, Usage};
-use crate::{accounts, codex, observe, refresh, supervise};
+use crate::{accounts, codex, observe, private, proc, refresh, supervise};
+
+/// How long an interactive run lasts before it counts as one that works, whatever its exit code says then. One that cannot
+/// go on, such as for a missing conversation, has ended by now, and closing the terminal ends a good one with an error.
+const SETTLED: Duration = Duration::from_secs(60);
 
 /// The usage a pick for `model` goes by. A start that has yet to get a prompt may still test an unpaid account, so that one
 /// stays blocked for the others until then.
 pub fn usages(
     setup: &CliSetup,
     store: &Store,
-    census: &BTreeMap<AccountId, Census>,
+    pending_until: &BTreeMap<AccountId, i64>,
     model: Option<&str>,
 ) -> Vec<(AccountId, Usage)> {
     let mut usages = store.load_all(&setup.accounts, store.quota(model));
     for (id, usage) in &mut usages {
         if usage.unpaid.is_some() {
-            let pending = census.get(id).and_then(|count| count.pending_until);
+            let pending = pending_until.get(id).copied();
             usage.blocked_until = usage.blocked_until.max(pending);
         }
     }
@@ -36,7 +43,7 @@ pub fn usages(
 pub fn candidates<'a>(
     setup: &'a CliSetup,
     usages: &'a [(AccountId, Usage)],
-    census: &BTreeMap<AccountId, Census>,
+    recent_starts: &BTreeMap<AccountId, u32>,
 ) -> Vec<Candidate<'a>> {
     setup
         .accounts
@@ -48,7 +55,7 @@ pub fn candidates<'a>(
             priority: account.priority,
             ends_at: account.ends_at,
             cordon: account.cordon,
-            recent_starts: census.get(id).map_or(0, |count| count.recent_starts),
+            recent_starts: recent_starts.get(id).copied().unwrap_or(0),
         })
         .collect()
 }
@@ -62,8 +69,8 @@ pub fn next_account<'a>(
     out: &[AccountId],
     now: i64,
 ) -> Option<&'a Account> {
-    let usages = usages(setup, store, &picking.census, model);
-    let cands = candidates(setup, &usages, &picking.census);
+    let usages = usages(setup, store, &picking.pending_until, model);
+    let cands = candidates(setup, &usages, &picking.recent_starts);
     let next = rank::pick(&cands, &setup.rules, model, now, out)?;
     setup.accounts.iter().find(|account| &account.id == next)
 }
@@ -72,6 +79,10 @@ pub fn next_account<'a>(
 pub struct Picked<'a> {
     pub account: &'a Account,
     pub start: Start,
+    /// The home of the session the start names.
+    pub home: Option<Home>,
+    /// The model it runs on, as far as anything says.
+    pub model: Option<String>,
 }
 
 impl<'a> Picked<'a> {
@@ -84,7 +95,12 @@ impl<'a> Picked<'a> {
         now: i64,
     ) -> Self {
         let start = picking.start(store, &account.id, primes, now);
-        Self { account, start }
+        Self {
+            account,
+            start,
+            home: None,
+            model: None,
+        }
     }
 }
 
@@ -112,10 +128,10 @@ fn facts(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Priming {
     Off,
-    ColdOnly,
     On,
 }
 
+/// An earlier conversation never primes: it has an account already, even when its start does not name the session.
 fn priming(adapter: &Adapter, args: &[OsString]) -> Priming {
     let supervised = adapter.switching.is_some()
         && (adapter.supervise)(args)
@@ -124,10 +140,10 @@ fn priming(adapter: &Adapter, args: &[OsString]) -> Priming {
         .switching
         .as_ref()
         .is_some_and(|switching| (switching.continues)(args));
-    match (supervised, continues) {
-        (false, _) => Priming::Off,
-        (true, true) => Priming::ColdOnly,
-        (true, false) => Priming::On,
+    if supervised && !continues {
+        Priming::On
+    } else {
+        Priming::Off
     }
 }
 
@@ -140,24 +156,34 @@ fn choose<'a>(
     priming: Priming,
     now: i64,
 ) -> Option<Picked<'a>> {
-    let picking = sessions.pick(now, setup.sticky_seconds);
-    let usages = usages(setup, store, &picking.census, model);
-    let cands = candidates(setup, &usages, &picking.census);
+    let picking = sessions.pick(now);
+    let usages = usages(setup, store, &picking.pending_until, model);
+    let cands = candidates(setup, &usages, &picking.recent_starts);
     let label = session.unwrap_or("-");
 
-    let unfit = |index| {
-        let ranked = rank::order(&cands, &setup.rules, model, now);
-        rank::unfit(&rank::access(&cands, model, now), index, &ranked, model)
+    // An account that has not listed its models may well have this one, so that is no reason to leave it. One that refused it
+    // is left as long as an account that may have it has room.
+    let access = rank::access(&cands, model, now);
+    let best = || {
+        rank::order(&cands, &setup.rules, model, now)
+            .first()
+            .copied()
     };
-    let binding = session.and_then(|session| sessions.get(session));
-    let reason = match &binding {
+    let lacks_model = |index: usize| match access[index] {
+        rank::Access::Lacks => true,
+        rank::Access::Refused => best().is_some_and(|best| access[best] < access[index]),
+        _ => false,
+    };
+    let home = session.map(|session| sessions.home(session));
+    let binding = home.as_ref().and_then(|home| home.known.as_ref());
+    let reason = match binding {
         None => "new",
-        Some(binding) if now - binding.seen_at >= setup.sticky_seconds => "cache-cold",
         Some(binding) => match setup.accounts.iter().position(|a| a.id == binding.account) {
             None => "account-gone",
             Some(index) if usages[index].1.disabled() => "account-disabled",
+            Some(index) if rank::ended(setup.accounts[index].ends_at, now) => "account-ended",
             Some(index) if usages[index].1.signed_out_at.is_some() => "account-signed-out",
-            Some(index) if unfit(index) => "account-lacks-model",
+            Some(index) if lacks_model(index) => "account-lacks-model",
             Some(index) if !rank::can_continue(&usages[index].1, model, now) => "account-spent",
             Some(index) => {
                 let account = &setup.accounts[index];
@@ -178,23 +204,18 @@ fn choose<'a>(
                         facts(setup, &usages, &account.id, model, now),
                     ),
                 );
-                return Some(Picked::new(&picking, store, account, false, now));
+                return Some(Picked {
+                    home,
+                    ..Picked::new(&picking, store, account, false, now)
+                });
             }
         },
     };
 
-    let new_or_cold = matches!(reason, "new" | "cache-cold");
-    let may_prime = match priming {
-        Priming::On => new_or_cold,
-        Priming::ColdOnly => reason == "cache-cold",
-        Priming::Off => false,
-    };
-    let primes = may_prime.then(|| sessions.primes(now));
-    let preference = if new_or_cold {
-        store.preference()
-    } else {
-        None
-    };
+    // Priming and a preference are for new sessions. An existing one gets here only when its home cannot serve it.
+    let is_new = reason == "new";
+    let primes = (is_new && priming == Priming::On).then(|| sessions.primes(now));
+    let preference = is_new.then(|| store.preference()).flatten();
     let selection = rank::select(
         &cands,
         &setup.rules,
@@ -203,10 +224,18 @@ fn choose<'a>(
         preference.as_ref(),
         primes.as_ref(),
     );
+    let mut next = selection.next;
+    // With no account free, a start only makes the CLI show its own limit or sign-in message. That is no reason to move a
+    // session, so it starts at home. A new one starts on the account that frees up first.
     if selection.order.is_empty() {
         store.log(now, "no-account-left");
+        let at_home = binding
+            .filter(|_| ["account-spent", "account-signed-out"].contains(&reason))
+            .and_then(|home| cands.iter().position(|cand| cand.id == &home.account))
+            .map(|index| (index, NextReason::Fallback));
+        next = at_home.or(next);
     }
-    let (index, selected_by) = selection.next?;
+    let (index, selected_by) = next?;
     let account = &setup.accounts[index];
     let id = &account.id;
     if selected_by == NextReason::Prime {
@@ -218,7 +247,10 @@ fn choose<'a>(
                 facts(setup, &usages, id, model, now),
             ),
         );
-        return Some(Picked::new(&picking, store, account, true, now));
+        return Some(Picked {
+            home,
+            ..Picked::new(&picking, store, account, true, now)
+        });
     }
     let why = match selected_by {
         NextReason::Preference => " preferred".to_owned(),
@@ -240,7 +272,10 @@ fn choose<'a>(
             facts(setup, &usages, id, model, now),
         ),
     );
-    Some(Picked::new(&picking, store, account, false, now))
+    Some(Picked {
+        home,
+        ..Picked::new(&picking, store, account, false, now)
+    })
 }
 
 /// The account a start that only prints usage runs on: the one with the most limits, because the pool can show only in those
@@ -251,9 +286,9 @@ fn choose_for_usage<'a>(
     sessions: &Sessions,
     now: i64,
 ) -> Option<Picked<'a>> {
-    let picking = sessions.pick(now, setup.sticky_seconds);
-    let usages = usages(setup, store, &picking.census, None);
-    let cands = candidates(setup, &usages, &picking.census);
+    let picking = sessions.pick(now);
+    let usages = usages(setup, store, &picking.pending_until, None);
+    let cands = candidates(setup, &usages, &picking.recent_starts);
     let ranked = rank::order(&cands, &setup.rules, None, now);
     let place = |index| ranked.iter().position(|&ranked| ranked == index);
     let limits = |index: usize| store.load(cands[index].id).windows.len();
@@ -313,14 +348,19 @@ pub fn launch(
         return 1;
     }
     let session = (adapter.session_id_arg)(&args);
+    let home = || Some(sessions.home(session.as_deref()?));
     if (adapter.account_free)(&args) {
-        return run_in_place(Command::new(&setup.binary).args(&args), setup);
+        let ran = run_in_place(Command::new(&setup.binary).args(&args));
+        return ran.unwrap_or_else(|error| cannot_start(setup, &error));
     }
-    refresh::stale(adapter, setup, store);
+    refresh::stale(adapter, setup, store, home().as_ref());
     let mut setup = setup.clone();
     setup.rules.needs_week_room = adapter.needs_week_room(&args);
     let setup = &setup;
-    let model = (adapter.model_arg)(&args);
+    // A session whose last run was refused goes on with that model.
+    let last = || home()?.known?.last_run.model;
+    let named = (adapter.model_arg)(&args);
+    let model = named.or_else(|| last().filter(|_| adapter.last_turn.is_some()));
     let for_usage = (adapter.shows_usage)(&args)
         .then(|| choose_for_usage(setup, store, sessions, clock::now()))
         .flatten();
@@ -354,7 +394,12 @@ pub fn launch(
         );
         return 1;
     };
+    sessions.sweep(clock::now());
     let account = picked.account;
+    if let Some(home) = picked.home.as_mut().filter(|home| home.is_not(&account.id)) {
+        home.last_run.model = model.clone().filter(|_| adapter.last_turn.is_some());
+    }
+    picked.model = model;
     accounts::prepare(adapter, account);
     let supervised = (adapter.supervise)(&args);
     if !supervised || (adapter.prompts)(&args).is_none() {
@@ -363,10 +408,6 @@ pub fn launch(
     let moves = |switching: &&Switching| supervised && (switching.moves)(&args);
     if let Some(switching) = adapter.switching.as_ref().filter(moves) {
         return supervise::run(adapter, switching, setup, store, sessions, args, picked);
-    }
-    // Nothing here reads whether the CLI has the session, so the start itself binds it.
-    if let Some(session) = &session {
-        sessions.bind_or_warn(session, &account.id);
     }
     // Without a stand-in, a killed run would leave the CLI at work. Then its output goes unread instead.
     if supervised && let Ok(stand_in) = StandIn::start() {
@@ -377,55 +418,129 @@ pub fn launch(
     }
     // Then nobody sees its prompts either.
     picked.start.prompted(clock::now());
-    passthrough(adapter, setup, account, &args)
+    passthrough(adapter, setup, store, &args, picked)
 }
 
-fn passthrough(adapter: &Adapter, setup: &CliSetup, account: &Account, args: &[OsString]) -> i32 {
-    match adapter.command(&setup.binary, account, args) {
-        Ok(command) if crate::private::held() => run_and_wait(&command, setup),
-        Ok(mut command) => run_in_place(&mut command, setup),
+/// Nothing here reads what the CLI prints. At home the start itself records the session. Away from home its end has to say
+/// whether the account served it, so the wrapper stays for that one start. It stays for one with a private file too. Whether the
+/// account refused the model is left for the session's next start to ask.
+fn passthrough(
+    adapter: &Adapter,
+    setup: &CliSetup,
+    store: &Store,
+    args: &[OsString],
+    picked: Picked<'_>,
+) -> i32 {
+    let Picked {
+        account,
+        mut home,
+        model,
+        ..
+    } = picked;
+    let mut command = match adapter.command(&setup.binary, account, args) {
+        Ok(command) => command,
         Err(error) => {
             eprintln!("harness-switch: {error}");
-            1
+            return 1;
         }
+    };
+    if let Some(home) = &mut home {
+        if adapter.models.is_some() {
+            let unread = Unread {
+                account: account.id.clone(),
+                since: clock::now_ms(),
+            };
+            home.last_run = LastRun {
+                model: model.clone(),
+                unread: Some(unread),
+            };
+        }
+        home.ran_on(&account.id, false);
     }
+    let away = home.clone().filter(|home| home.is_not(&account.id));
+    let one_shot = (adapter.one_shot)(args);
+    let ran = if away.is_some() || private::held() {
+        let settles = !one_shot && io::stdout().is_terminal();
+        let served = |home: &mut Option<Home>| {
+            if one_shot {
+                observe::serve_model(store, &account.id, model.as_deref());
+                if let Some(home) = home {
+                    home.last_run.unread = None;
+                }
+            }
+        };
+        run_and_wait(&command, account, away, settles, served)
+    } else {
+        run_in_place(&mut command)
+    };
+    ran.unwrap_or_else(|error| {
+        if let Some(home) = &mut home {
+            home.never_ran();
+        }
+        cannot_start(setup, &error)
+    })
 }
 
-fn run_and_wait(command: &Command, setup: &CliSetup) -> i32 {
-    crate::proc::run_in_foreground(command).unwrap_or_else(|error| {
-        eprintln!(
-            "harness-switch: cannot start {}: {error}",
-            setup.binary.display()
-        );
-        127
-    })
+fn cannot_start(setup: &CliSetup, error: &io::Error) -> i32 {
+    let binary = setup.binary.display();
+    eprintln!("harness-switch: cannot start {binary}: {error}");
+    proc::NOT_STARTED
+}
+
+/// Runs the CLI as a child and ends as it did, for a start `away` from the session's home or one with a private file to
+/// remove. A session `away` from home moves to `account` when the CLI ends well, after `served`, or, if it `settles`, once it
+/// has lasted.
+fn run_and_wait(
+    command: &Command,
+    account: &Account,
+    mut away: Option<Home>,
+    settles: bool,
+    served: impl FnOnce(&mut Option<Home>),
+) -> io::Result<i32> {
+    let lasts = away.clone().filter(|_| settles);
+    let into = account.id.clone();
+    let status = proc::run_in_foreground(command, || {
+        let Some(mut home) = lasts else {
+            return;
+        };
+        thread::spawn(move || {
+            // In steps, because a sleep goes on while Ctrl-Z has us stopped. Of that time one step counts at most.
+            for _ in 0..60 {
+                thread::sleep(settled() / 60);
+            }
+            home.ran_on(&into, true);
+        });
+    })?;
+    if status.success() {
+        served(&mut away);
+        if let Some(home) = &mut away {
+            home.ran_on(&account.id, true);
+        }
+    }
+    // The next line may not return.
+    private::remove_all();
+    Ok(proc::end_as(status))
+}
+
+/// [`SETTLED`], or what a test of a debug build says.
+fn settled() -> Duration {
+    let named = std::env::var("HARNESS_SWITCH_TEST_SETTLED_MS").ok();
+    let named = named.filter(|_| cfg!(debug_assertions));
+    let millis = named.and_then(|millis| millis.parse().ok());
+    millis.map_or(SETTLED, Duration::from_millis)
 }
 
 /// Unix replaces this process, so bytes, signals and exit code are the CLI's own.
 #[cfg(unix)]
-fn run_in_place(command: &mut Command, setup: &CliSetup) -> i32 {
+fn run_in_place(command: &mut Command) -> io::Result<i32> {
     use std::os::unix::process::CommandExt;
-    let error = command.exec();
-    eprintln!(
-        "harness-switch: cannot start {}: {error}",
-        setup.binary.display()
-    );
-    127
+    Err(command.exec())
 }
 
 /// Windows cannot replace a process, so the CLI runs as a child that shares our stdio and console.
 #[cfg(not(unix))]
-fn run_in_place(command: &mut Command, setup: &CliSetup) -> i32 {
-    match crate::proc::run_status(command) {
-        Ok(status) => crate::proc::exit_code(status),
-        Err(error) => {
-            eprintln!(
-                "harness-switch: cannot start {}: {error}",
-                setup.binary.display()
-            );
-            127
-        }
-    }
+fn run_in_place(command: &mut Command) -> io::Result<i32> {
+    proc::run_status(command).map(proc::exit_code)
 }
 
 #[cfg(test)]
@@ -529,11 +644,11 @@ mod tests {
     }
 
     #[test]
-    fn preference_applies_at_the_cold_boundary_and_stops_at_expiry() {
+    fn a_preference_is_for_new_sessions_and_stops_at_expiry() {
         let world = world("preference", true);
         world
             .sessions
-            .bind(S1, &AccountId::new("busy"), NOW - 3600)
+            .bind(S1, &AccountId::new("busy"), NOW - DAY)
             .expect("bind");
         world
             .store
@@ -542,9 +657,12 @@ mod tests {
                 expires_at: Some(NOW + 1),
             })
             .expect("prefer");
-        assert_eq!(world.start(Some(S1), Priming::On, NOW - 1), "busy");
-        assert_eq!(world.start(Some(S1), Priming::On, NOW), "spare");
+        assert_eq!(world.start(Some(S1), Priming::On, NOW), "busy");
+        assert_eq!(world.start(Some(S2), Priming::On, NOW), "spare");
         assert_eq!(world.start(None, Priming::On, NOW + 1), "idle");
+        let spent = [("five_hour", 1.0, NOW + 3600)];
+        seen(&world.store, "busy", &spent, NOW);
+        assert_eq!(world.start(Some(S1), Priming::On, NOW), "idle");
     }
 
     fn args(items: &[&str]) -> Vec<OsString> {
@@ -552,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn only_stream_json_claude_starts_prime_and_a_continued_one_only_when_cold() {
+    fn only_stream_json_claude_starts_of_a_new_conversation_prime() {
         let stream = [
             "--input-format",
             "stream-json",
@@ -570,12 +688,12 @@ mod tests {
         ] {
             let mut with = args(&stream);
             with.push(flag.into());
-            assert_eq!(priming(claude, &with), Priming::ColdOnly, "{flag}");
+            assert_eq!(priming(claude, &with), Priming::Off, "{flag}");
         }
         for (print, expected) in [
             ("-p", Priming::On),
-            ("-cp", Priming::ColdOnly),
-            ("-pc", Priming::ColdOnly),
+            ("-cp", Priming::Off),
+            ("-pc", Priming::Off),
         ] {
             let run = args(&[print, "hi", "--output-format", "stream-json"]);
             assert_eq!(priming(claude, &run), expected, "{print}");
@@ -597,15 +715,10 @@ mod tests {
         assert_eq!(start("prime-on", true, Priming::On), "idle");
         assert_eq!(start("prime-off", false, Priming::On), "busy");
         assert_eq!(start("prime-plain", true, Priming::Off), "busy");
-        assert_eq!(
-            start("prime-continued", true, Priming::ColdOnly),
-            "busy",
-            "a continued conversation with no known binding may still have a warm cache"
-        );
     }
 
     #[test]
-    fn a_session_with_a_warm_cache_or_a_lost_account_never_primes() {
+    fn a_session_that_ran_before_never_primes_even_when_its_account_is_gone() {
         let world = world("prime-bound", true);
         let bind = |session, account| {
             world
@@ -617,16 +730,6 @@ mod tests {
         assert_eq!(world.start(Some(S1), Priming::On, NOW), "busy");
         bind(S2, "gone");
         assert_eq!(world.start(Some(S2), Priming::On, NOW), "busy");
-    }
-
-    #[test]
-    fn a_session_idle_past_the_sticky_period_counts_as_new() {
-        let world = world("prime-cold", true);
-        world
-            .sessions
-            .bind(S1, &AccountId::new("busy"), NOW - 3600)
-            .expect("bind");
-        assert_eq!(world.start(Some(S1), Priming::ColdOnly, NOW), "idle");
     }
 
     #[test]

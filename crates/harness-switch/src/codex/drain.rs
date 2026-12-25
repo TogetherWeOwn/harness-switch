@@ -218,7 +218,7 @@ pub fn run(
     picked: Picked<'_>,
     stand_in: StandIn,
 ) -> i32 {
-    let Picked { account, start } = picked;
+    let Picked { account, start, .. } = picked;
     let command = match adapter.command(&setup.binary, account, args) {
         Ok(command) => command,
         Err(error) => {
@@ -235,7 +235,7 @@ pub fn run(
                 "harness-switch: cannot start {}: {error}",
                 setup.binary.display()
             );
-            return 127;
+            return proc::NOT_STARTED;
         }
     };
     let from_host = to_events.clone();
@@ -432,7 +432,7 @@ impl<'a> Drain<'a> {
             return false;
         }
         let now = clock::now();
-        let picking = self.sessions.pick(now, self.setup.sticky_seconds);
+        let picking = self.sessions.pick(now);
         self.next_account(&picking, now).is_some()
     }
 
@@ -620,7 +620,7 @@ impl<'a> Drain<'a> {
     fn prepare(&mut self) -> Option<(Picked<'a>, Command)> {
         loop {
             let now = clock::now();
-            let picking = self.sessions.pick(now, self.setup.sticky_seconds);
+            let picking = self.sessions.pick(now);
             let account = self.next_account(&picking, now)?;
             accounts::prepare(self.adapter, account);
             match self.adapter.command(&self.setup.binary, account, self.args) {
@@ -701,7 +701,7 @@ impl<'a> Drain<'a> {
             .adapter
             .command(&self.setup.binary, account, self.args)?;
         let now = clock::now();
-        let picking = self.sessions.pick(now, self.setup.sticky_seconds);
+        let picking = self.sessions.pick(now);
         let picked = Picked::new(&picking, self.store, account, false, now);
         drop(picking);
         self.open(picked, &command, chats)

@@ -262,9 +262,10 @@ fn account_of(sandbox: &Sandbox, args: &[&str]) -> String {
         .output()
         .expect("run wrapper");
     let printed = String::from_utf8_lossy(&output.stdout);
+    // Before it, the wrapper can have asked that CLI how the last run ended.
     let named = |account: &&str| {
         printed.starts_with(&format!("acct={account}\n"))
-            || output.stdout == written_by(sandbox, account)
+            || !printed.is_empty() && written_by(sandbox, account).ends_with(&output.stdout)
     };
     let account = ["acctA", "acctB"].into_iter().find(named);
     for account in ["acctA", "acctB"] {

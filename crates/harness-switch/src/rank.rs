@@ -190,6 +190,11 @@ pub fn can_continue(usage: &Usage, model: Option<&str>, now: i64) -> bool {
             .all(|(_, window)| window.used < 1.0)
 }
 
+/// Whether the account's plan is over, by the end date in the config.
+pub fn ended(ends_at: Option<i64>, now: i64) -> bool {
+    ends_at.is_some_and(|end| end <= now)
+}
+
 /// Why new sessions may not start on an account, whatever its usage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Closed {
@@ -217,7 +222,7 @@ pub fn closed(cand: &Candidate<'_>, now: i64) -> Option<Closed> {
         Some(Closed::DisabledByProvider)
     } else if cand.cordon {
         Some(Closed::Cordoned)
-    } else if cand.ends_at.is_some_and(|end| end <= now) {
+    } else if ended(cand.ends_at, now) {
         Some(Closed::Ended)
     } else {
         None
@@ -272,27 +277,44 @@ pub enum Access {
     Unknown,
     /// Another account has more models. The start names none, so it can still run here.
     Fewer,
+    /// It refused the model the start names over [`REFUSED_FOR`] ago. It may have it by now, so it is asked again when no other
+    /// account has room.
+    Refused,
     /// It lacks the model the start names, and another account has it or may have it.
     Lacks,
 }
+
+/// How long an account that refused a model counts as one that lacks it. Nothing says when it gets the model.
+const REFUSED_FOR: i64 = 3600;
 
 fn in_pool(cand: &Candidate<'_>, now: i64) -> bool {
     takes_new_sessions(cand, now) && cand.usage.signed_out_at.is_none()
 }
 
+fn access_to(model: &str, cand: &Candidate<'_>, now: i64) -> Access {
+    let models = &cand.usage.models;
+    match (models.refused_at(model), models.include(model)) {
+        (Some(at), _) if now - at >= REFUSED_FOR => Access::Refused,
+        (None, Some(true)) => Access::Has,
+        (None, None) if !cand.usage.lacks_model => Access::Unknown,
+        _ => Access::Lacks,
+    }
+}
+
+/// Whether a start that names `model` may run on this account, now or once it has room.
+pub fn may_have(cand: &Candidate<'_>, model: Option<&str>, now: i64) -> bool {
+    let lacks = |model| access_to(model, cand, now) == Access::Lacks;
+    in_pool(cand, now) && !model.is_some_and(lacks)
+}
+
 /// The [`Access`] of each account. When no account in the pool can have the model a start names, the lists may be older than
 /// that model, so the start goes as one that names none, and the CLI itself says what it makes of the name.
 pub fn access(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Vec<Access> {
-    if let Some(model) = model {
-        let has = |cand: &Candidate<'_>| match cand.usage.models.include(model) {
-            Some(true) => Access::Has,
-            None if !cand.usage.lacks_model => Access::Unknown,
-            _ => Access::Lacks,
-        };
-        let of_plan = |cand| in_pool(cand, now) && has(cand) != Access::Lacks;
-        if cands.iter().any(of_plan) {
-            return cands.iter().map(has).collect();
-        }
+    if let Some(model) = model
+        && cands.iter().any(|cand| may_have(cand, Some(model), now))
+    {
+        let access = cands.iter().map(|cand| access_to(model, cand, now));
+        return access.collect();
     }
     let missing = missing_models(cands, now);
     let missing = missing.into_iter().map(|missing| match missing {
@@ -319,12 +341,14 @@ pub fn missing_models<'a>(cands: &[Candidate<'a>], now: i64) -> Vec<Option<BTree
     cands.iter().map(missing).collect()
 }
 
-/// Whether a start that names `model` may not stay on or be given to this account: its plan lacks the model, or is not known to
-/// have it while an account that does is among the `ranked` ones.
-pub fn unfit(access: &[Access], index: usize, ranked: &[usize], model: Option<&str>) -> bool {
+/// Whether a start that names `model` may not be given to this account: its plan lacks the model, or is not known to
+/// have it while an account that is more likely to is among the `ranked` ones.
+fn unfit(access: &[Access], index: usize, ranked: &[usize], model: Option<&str>) -> bool {
     match access[index] {
         Access::Lacks => true,
-        Access::Unknown => model.is_some() && ranked.iter().any(|&it| access[it] == Access::Has),
+        own @ (Access::Unknown | Access::Refused) => {
+            model.is_some() && ranked.iter().any(|&it| access[it] < own)
+        }
         Access::Has | Access::Fewer => false,
     }
 }

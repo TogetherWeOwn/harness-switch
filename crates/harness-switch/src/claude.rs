@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::adapter::{
-    Adapter, Cancels, Check, HomeVia, IsPrompt, Opens, Replay, SignIn, Signal, Switching,
+    Adapter, Cancels, Check, Choice, HomeVia, IsPrompt, Opens, Replay, SignIn, Signal, Switching,
     model_arg, named_model,
 };
 use crate::clock::{self, MONTHS};
@@ -54,6 +54,8 @@ pub static ADAPTER: Adapter = Adapter {
     quota: |_| Quota::Main,
     shows_usage: |_| false,
     classify,
+    served,
+    one_shot: |args| prints(args, true),
     rewrite,
     switching: Some(Switching {
         moves,
@@ -86,6 +88,7 @@ pub static ADAPTER: Adapter = Adapter {
     },
     // `initialize` lists every model for an account whose plan has ended too.
     models: None,
+    last_turn: None,
 };
 
 /// `claude auth status` finds no sign-in either once a refresh was refused for good, because Claude Code then clears it.
@@ -510,19 +513,17 @@ fn replay(line: &[u8]) -> Replay {
 
 /// Both requests can name a model. Without a name, or with `null` or `default`, Claude Code goes back to its own default
 /// model, not to the one it was started with. Settings that say nothing about the model leave it as it is.
-fn chosen_model(line: &[u8], before: Option<String>) -> Option<String> {
-    match control_request(line) {
-        Some((_, body)) if body.subtype == "set_model" => {
-            body.model.as_deref().and_then(named_model)
-        }
-        Some((_, body)) if body.subtype == "apply_flag_settings" => {
-            match body.settings.get("model") {
-                Some(model) => model.as_str().and_then(named_model),
-                None => before,
-            }
-        }
-        _ => before,
-    }
+fn chosen_model(line: &[u8]) -> Option<Choice> {
+    let (_, body) = control_request(line)?;
+    let model = match body.subtype.as_str() {
+        "set_model" => body.model.as_deref(),
+        "apply_flag_settings" => body.settings.get("model")?.as_str(),
+        _ => return None,
+    };
+    Some(Choice {
+        session: None,
+        model: model.and_then(named_model),
+    })
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -796,6 +797,7 @@ fn classify(line: &[u8]) -> Signal {
                     refused: response.subtype.as_deref() == Some("error"),
                     unauthenticated: false,
                     ends_turn: false,
+                    cancelled: false,
                     left_out: servers.map(McpServers::left_out).unwrap_or_default(),
                 })
             })
@@ -807,6 +809,30 @@ fn classify(line: &[u8]) -> Signal {
             .request_id
             .map_or(Signal::Pass, |id| Signal::Withdraws { id, over: true }),
         _ => Signal::Pass,
+    }
+}
+
+/// Claude Code shows its own errors and what a local command such as `/cost` prints as assistant lines too, with no real
+/// model. A result ends such a turn without an error as well, so it counts only with output of the model. The order of the
+/// fields differs between versions.
+fn served(line: &[u8]) -> bool {
+    if !contains(line, br#""assistant""#) && !contains(line, br#""result""#) {
+        return false;
+    }
+    let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return false;
+    };
+    match event["type"].as_str() {
+        Some("assistant") => {
+            event["error"].is_null()
+                && event["is_api_error_message"] != true
+                && event["message"]["model"] != "<synthetic>"
+        }
+        Some("result") => {
+            let output = event["usage"]["output_tokens"].as_u64();
+            event["is_error"] == false && output.is_some_and(|tokens| tokens > 0)
+        }
+        _ => false,
     }
 }
 
@@ -985,6 +1011,7 @@ mod tests {
     const INITIALIZE_REQUEST: &str = include_str!("../tests/fixtures/initialize_request.json");
     const INITIALIZE_RESPONSE: &str = include_str!("../tests/fixtures/initialize_response.json");
     const SYSTEM_INIT: &str = include_str!("../tests/fixtures/system_init.json");
+    const LOCAL_COMMAND: &str = include_str!("../tests/fixtures/claude_local_command.jsonl");
     const ASSISTANT_TEXT: &str = include_str!("../tests/fixtures/assistant_text.json");
 
     const SESSION: &str = "0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30";
@@ -1104,6 +1131,39 @@ mod tests {
     }
 
     #[test]
+    fn only_an_answer_of_the_model_shows_that_the_account_serves_the_session() {
+        let done = r#"{"type":"result","subtype":"success","is_error":false,"result":"hi","usage":{"output_tokens":4}}"#;
+        let type_last =
+            r#"{"is_error":false,"usage":{"output_tokens":4},"subtype":"success","type":"result"}"#;
+        for line in [ASSISTANT_TEXT, done, type_last] {
+            assert!(served(line.as_bytes()), "{line}");
+        }
+        // What `/cost` prints, with the fields of its result in the order of either version.
+        for line in LOCAL_COMMAND.lines() {
+            let kind = &serde_json::from_str::<serde_json::Value>(line).expect("json")["type"];
+            let rest = line.replacen(&format!(r#""type":{kind},"#), "", 1);
+            let type_first = rest.replacen('{', &format!(r#"{{"type":{kind},"#), 1);
+            for line in [line, &type_first] {
+                assert!(!served(line.as_bytes()), "{line}");
+            }
+        }
+        let signed_out = r#"{"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Not logged in"}]},"error":"authentication_failed"}"#;
+        let limits = [WARNING, REJECTED, ASSISTANT_LIMIT, RESULT_LIMIT];
+        let others = [SYSTEM_INIT, INITIALIZE_RESPONSE, signed_out, ""];
+        for line in limits.into_iter().chain(others) {
+            assert!(!served(line.as_bytes()), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_a_print_run_is_one_shot() {
+        assert!((ADAPTER.one_shot)(&args(&["--resume", SESSION, "-p"])));
+        assert!((ADAPTER.one_shot)(&args(&["--print", "hi"])));
+        assert!((ADAPTER.one_shot)(&args(&["-cp", "hi"])));
+        assert!(!(ADAPTER.one_shot)(&args(&["--resume", SESSION, "hi"])));
+    }
+
+    #[test]
     fn init_line_yields_the_session_id() {
         assert_eq!(
             classify(SYSTEM_INIT.as_bytes()),
@@ -1119,6 +1179,7 @@ mod tests {
             refused,
             unauthenticated: false,
             ends_turn: false,
+            cancelled: false,
             left_out: Vec::new(),
         };
         assert_eq!(
@@ -1182,7 +1243,10 @@ mod tests {
         ] {
             let line =
                 format!(r#"{{"type":"control_request","request_id":"r","request":{request}}}"#);
-            let model = chosen_model(line.as_bytes(), Some("before".to_owned()));
+            let model = match chosen_model(line.as_bytes()) {
+                Some(choice) => choice.model,
+                None => Some("before".to_owned()),
+            };
             assert_eq!(model.as_deref(), expected, "{request}");
         }
     }

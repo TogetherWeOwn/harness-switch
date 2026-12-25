@@ -154,6 +154,31 @@ fn a_chat_stays_on_its_account_when_its_prompt_failed_on_another_one() {
     }
 }
 
+/// The account refused the model before. A failed prompt on it shows nothing that says otherwise, and an answer does.
+#[test]
+fn a_prompt_that_shows_only_an_error_leaves_the_refusal_of_its_model() {
+    for (case, error) in [("quota", QUOTA), ("sign-in", SIGN_IN), ("model", MODEL)] {
+        let sandbox = sandbox("agy-failed-refusal", &["acctA"]);
+        let now = harness_switch::clock::now();
+        let refused = (sandbox.store()).refuse_model(&AccountId::new("acctA"), "m", now);
+        refused.expect("a refusal");
+        let refused = || {
+            let models = sandbox.usage_of("acctA").models;
+            models.refused_at("m").is_some()
+        };
+        turns(&sandbox, "acctA", &ended(&[error]));
+        let mut host = acp(&sandbox, "session/load");
+        ask(&mut host, 2, "session/set_model");
+        ask(&mut host, 3, "session/prompt");
+        ask(&mut host, 4, "session/set_mode");
+        assert!(refused(), "{case}");
+        turns(&sandbox, "acctA", &ended(&["ok"]));
+        ask(&mut host, 5, "session/prompt");
+        host.finish();
+        assert!(!refused(), "{case}");
+    }
+}
+
 /// `acctB` answers the chat with `turn`, so the chat lives there from then on. `limit` says whether that used up its quota.
 fn check_answered(case: &str, turn: &[String], limit: bool) {
     let sandbox = full_at_home("agy-answered", &["acctA", "acctB"]);
@@ -345,7 +370,7 @@ fn a_failed_prompt_takes_nothing_from_an_account_that_answered_the_chat_in_anoth
         let sandbox = full_at_home("agy-failed-elsewhere", &accounts);
         turns(&sandbox, "acctB", &ended(&[MODEL]));
         let mut host = acp(&sandbox, "session/load");
-        assert_eq!(home(&sandbox).as_deref(), Some("acctB"));
+        assert_eq!(home(&sandbox).as_deref(), Some("acctA"));
         // Bindings have whole seconds, so this one is later.
         let later = harness_switch::clock::now() + 2;
         Sessions::new(&sandbox.state, "antigravity")
