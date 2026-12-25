@@ -1,6 +1,8 @@
 mod accounts;
 mod antigravity;
 #[cfg(target_os = "linux")]
+mod antigravity_failed_turns;
+#[cfg(target_os = "linux")]
 mod antigravity_limits;
 mod codex;
 #[cfg(target_os = "linux")]

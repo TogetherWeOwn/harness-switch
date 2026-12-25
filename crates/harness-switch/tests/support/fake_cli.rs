@@ -1092,6 +1092,7 @@ fn agy_acp_at_once(name: &str) {
 /// `4 withdraws 43` takes back. `4 exits` ends the CLI.
 /// `deaf` leaves each prompt and `session/list` open until the host cancels or closes something. Then the last one fails with
 /// the quota error, which proves that the cancellation is there, and so does every later prompt.
+/// `turns` shows its script for every prompt, with the prompt's id for `$ID`. For the line `wait` it reads the host's next line.
 /// `at-once` works on every request as soon as it has it, as agy 1.6.4 does, and takes a moment to open a session.
 /// Only `session/new` answers with a session id, as in the ACP schema.
 fn agy_acp(name: &str, dir: &Path) -> i32 {
@@ -1161,6 +1162,18 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
             }
             if exits {
                 return 0;
+            }
+            continue;
+        }
+        if request["method"] == "session/prompt" && behavior_of(name, dir) == "turns" {
+            for shown in script_of(name, dir).unwrap_or_default().lines() {
+                if shown == "wait" {
+                    let mut next = String::new();
+                    let _ = input.read_line(&mut next);
+                    append(&dir.join(format!("{name}.stdin")), next.trim_end());
+                } else {
+                    emit(&shown.replace("$ID", &id.to_string()));
+                }
             }
             continue;
         }
