@@ -35,3 +35,5 @@ pub(crate) mod status;
 pub mod store;
 pub(crate) mod supervise;
 pub mod usage;
+
+fn  misformatted_on_purpose( ){ }
