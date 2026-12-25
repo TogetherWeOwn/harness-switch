@@ -1,5 +1,6 @@
 //! The Codex adapter. Codex only picks its account at launch: its stream is observed for usage, for the limit error and
-//! for the session `codex exec --json` runs, never switched.
+//! for the session `codex exec --json` runs. The chats of a plain `codex app-server` go on on another account in another process
+//! ([`drain`]).
 //!
 //! Wire shapes come from the public `openai/codex` source at commit
 //! 97c6e6c4d22fb45d7a84fb2a2a5610c244c639f7:
@@ -31,6 +32,9 @@
 //! config folder in `hooks/src/engine/discovery.rs`, `core/src/exec_policy.rs`, `ext/skills/src/host_roots.rs` and
 //! `agent-roles/src/loader.rs` (`hooks.json`, `rules`, `skills`, `agents`), `core-plugin-common/src/installed.rs`
 //! (`plugins/cache`), `exec-server/src/environment_toml.rs` (`environments.toml`) and `arg0/src/lib.rs` (`.env`).
+
+mod chats;
+pub mod drain;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -781,6 +785,11 @@ fn exec_error(message: Option<&str>) -> Signal {
     }
 }
 
+/// The end of a turn repeats the text of the `error` before it, and a host can go by either.
+fn ends_at_limit(bytes: &[u8]) -> bool {
+    contains(bytes, b"turn/completed") && contains(bytes, b"usageLimitExceeded")
+}
+
 fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
     if !matches!(
         classify(bytes),
@@ -788,7 +797,8 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
             | Signal::Rejected(_)
             | Signal::FullUsage { .. }
             | Signal::LimitReached { .. }
-    ) {
+    ) && !ends_at_limit(bytes)
+    {
         return None;
     }
     let mut line = Line::new(bytes)?;
@@ -805,6 +815,10 @@ fn rewrite(bytes: &[u8], view: &LazyView) -> Option<Vec<u8>> {
         }
         (Some("error"), _) => field(root, "params")
             .and_then(|p| field(p, "error"))
+            .and_then(|e| field(e, "message")),
+        (Some("turn/completed"), _) => field(root, "params")
+            .and_then(|p| field(p, "turn"))
+            .and_then(|t| field(t, "error"))
             .and_then(|e| field(e, "message")),
         (None, None) => {
             let result = field(root, "result")?;

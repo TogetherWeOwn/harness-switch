@@ -1,0 +1,829 @@
+//! Runs a plain `codex app-server` when another account can take over its chats.
+//!
+//! Codex signs in once, when it starts, and only one process may write a chat's file. So a chat at its limit goes on on another
+//! account only with every other chat of its process. Once a chat hits the limit, the host's lines pass as before until nothing runs
+//! in the old process: no turn, no question, no background command. Then the wrapper stops it, waits for its end, starts one on
+//! the other account and opens the same chats there. The host gets the limit only after that, with a reset that is now, so it goes on
+//! by itself. A chat that cannot move in time gets the limit as Codex wrote it.
+//!
+//! Only one process lives at a time, and the host's lines go to the one that is there. While Codex says what it still does and while
+//! the processes change, they wait here, in order.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, StdoutLock, Write};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::chats::{Chat, Chats, Head, OWN_ID, Stay};
+use crate::adapter::{Adapter, Signal};
+use crate::clock;
+use crate::config::{Account, CliSetup};
+use crate::launch::{self, Picked};
+use crate::proc::{self, OwnedChild, SignalForwarder, StandIn, StdioConfig};
+use crate::sessions::{Picking, Sessions, Start};
+use crate::store::Store;
+use crate::usage::{AccountId, Quota, Usage};
+use crate::{accounts, observe, rank, refresh};
+
+/// How long the host may see nothing of a limit. The other turns on that account end at their next model request, so most
+/// moves need less.
+const HOLD: Duration = Duration::from_secs(600);
+/// How long after Codex said that something still runs it is asked again.
+const CHECK_EVERY: Duration = Duration::from_secs(2);
+/// How long after a turn began or ended Codex is first asked. A subagent's first turn shows a moment after the turn that
+/// started it.
+const SETTLE: Duration = Duration::from_millis(250);
+/// How long Codex has to say what it does.
+const CHECK_WAIT: Duration = Duration::from_secs(10);
+/// How long Codex has to end once its input has.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long a new process has to open every chat. A host such as T3 Code gives up on a request after two minutes, and a failed move
+/// takes two of these and two stops.
+const OPEN_WAIT: Duration = Duration::from_secs(45);
+/// How far ahead the reset of a chat that moved lies, so that it is not over before the host reads it.
+const SOON: i64 = 5;
+/// How many of Codex's lines may wait for the host.
+const LINES_AHEAD: usize = 256;
+
+enum Event {
+    /// A line from the host, `None` at the end of them.
+    Host(Option<Vec<u8>>),
+    /// A line from the app server of this number, `None` at the end of them.
+    Codex(u32, Option<Vec<u8>>),
+}
+
+/// A running app server.
+struct Codex {
+    child: OwnedChild,
+    /// To the thread that writes them, so that a full pipe never keeps this process from reading. Without it, the input ends.
+    lines: Option<Sender<Vec<u8>>>,
+    /// One for each line that the reader is ahead.
+    ahead: Receiver<()>,
+}
+
+impl Codex {
+    fn start(
+        command: &Command,
+        stand_in: StandIn,
+        forwarder: &SignalForwarder,
+        number: u32,
+        events: Sender<Event>,
+    ) -> io::Result<Self> {
+        let mut child = stand_in.spawn(command, StdioConfig::piped_inout(), forwarder)?;
+        let pipes = child.take_stdin().zip(child.take_stdout());
+        let (mut stdin, stdout) = pipes.ok_or(io::ErrorKind::BrokenPipe)?;
+        let (lines, waiting) = mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            for line in waiting {
+                if stdin.write_all(&line).is_err() {
+                    return;
+                }
+            }
+        });
+        let (counted, ahead) = mpsc::sync_channel(LINES_AHEAD);
+        thread::spawn(move || {
+            let mut stdout = BufReader::new(stdout);
+            while let Some(line) = next_line(&mut stdout) {
+                let line = Event::Codex(number, Some(line));
+                if counted.send(()).is_err() || events.send(line).is_err() {
+                    return;
+                }
+            }
+            let _ = events.send(Event::Codex(number, None));
+        });
+        Ok(Self {
+            child,
+            lines: Some(lines),
+            ahead,
+        })
+    }
+
+    fn send(&self, line: Vec<u8>) {
+        if let Some(lines) = &self.lines {
+            // A process that is gone reads nothing. Its end comes as an event.
+            let _ = lines.send(line);
+        }
+    }
+}
+
+fn next_line(input: &mut impl BufRead) -> Option<Vec<u8>> {
+    let mut line = Vec::new();
+    let read = input.read_until(b'\n', &mut line);
+    matches!(read, Ok(count) if count > 0).then_some(line)
+}
+
+/// A chat at its limit whose last lines the host has yet to get.
+struct Held {
+    chat: String,
+    since: Instant,
+    lines: Vec<Vec<u8>>,
+    /// The account of the limit and its usage then. A turn that began earlier can still report less than a full window.
+    account: AccountId,
+    usage: Usage,
+}
+
+/// Takes the chats out of `held` that the host has waited for long enough at `now`.
+fn overdue(held: &mut Vec<Held>, now: Instant) -> Vec<Held> {
+    let late = |held: &Held| now.saturating_duration_since(held.since) >= HOLD;
+    let (late, rest) = std::mem::take(held).into_iter().partition(late);
+    *held = rest;
+    late
+}
+
+struct Drain<'a> {
+    adapter: &'static Adapter,
+    setup: &'a CliSetup,
+    store: &'a Store,
+    sessions: &'a Sessions,
+    args: &'a [OsString],
+    model: Option<String>,
+    quota: Quota,
+    forwarder: SignalForwarder,
+    signalled: Arc<AtomicBool>,
+    out: StdoutLock<'static>,
+    events: Receiver<Event>,
+    /// For the reader of the next process.
+    to_events: Sender<Event>,
+
+    account: &'a Account,
+    start: Start,
+    codex: Codex,
+    number: u32,
+    chats: Chats,
+    held: Vec<Held>,
+    /// The host's lines that wait for the answers to the wrapper's own questions or for the next process.
+    waiting: VecDeque<Option<Vec<u8>>>,
+    /// The account is out, another one has room, and the chats go there once they can.
+    leaving: bool,
+    next_check: Instant,
+    /// What has kept the chats here since the limit, so that the log has each reason once.
+    waited_for: Vec<&'static str>,
+    /// The accounts that did not take the chats.
+    tried: Vec<AccountId>,
+    /// The processes change. The host gets nothing of that, except the questions of the new one, once it has the chats.
+    changing: bool,
+    questions: Vec<Vec<u8>>,
+    last_id: u64,
+
+    host_ended: bool,
+    host_gone: bool,
+    codex_ended: bool,
+    silent: bool,
+    /// No process has the chats any more.
+    lost: bool,
+}
+
+/// Whether [`run`] is for this start: there is another account to go to, and the host's lines come on stdin.
+pub fn serves(adapter: &Adapter, setup: &CliSetup, args: &[OsString]) -> bool {
+    adapter.name == super::ADAPTER.name
+        && setup.accounts.len() > 1
+        && (adapter.prompts)(args).is_some()
+}
+
+/// Starts the app server on the picked account and returns the exit code to use. The caller can take this process for Codex
+/// itself, as with [`observe::run`].
+pub fn run(
+    adapter: &'static Adapter,
+    setup: &CliSetup,
+    store: &Store,
+    sessions: &Sessions,
+    args: &[OsString],
+    picked: Picked<'_>,
+    stand_in: StandIn,
+) -> i32 {
+    let Picked { account, start } = picked;
+    let command = match adapter.command(&setup.binary, account, args) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("harness-switch: {error}");
+            return 1;
+        }
+    };
+    let forwarder = SignalForwarder::start();
+    let (to_events, events) = mpsc::channel();
+    let codex = match Codex::start(&command, stand_in, &forwarder, 0, to_events.clone()) {
+        Ok(codex) => codex,
+        Err(error) => {
+            eprintln!(
+                "harness-switch: cannot start {}: {error}",
+                setup.binary.display()
+            );
+            return 127;
+        }
+    };
+    let from_host = to_events.clone();
+    thread::spawn(move || {
+        let mut host = io::stdin().lock();
+        loop {
+            let line = next_line(&mut host);
+            let ended = line.is_none();
+            if from_host.send(Event::Host(line)).is_err() || ended {
+                return;
+            }
+        }
+    });
+    let model = (adapter.model_arg)(args);
+    let mut drain = Drain {
+        adapter,
+        setup,
+        store,
+        sessions,
+        args,
+        quota: store.quota(model.as_deref()),
+        model,
+        signalled: forwarder.signalled(),
+        forwarder,
+        out: io::stdout().lock(),
+        events,
+        to_events,
+        account,
+        start,
+        codex,
+        number: 0,
+        chats: Chats::default(),
+        held: Vec::new(),
+        waiting: VecDeque::new(),
+        leaving: false,
+        next_check: Instant::now(),
+        waited_for: Vec::new(),
+        tried: Vec::new(),
+        changing: false,
+        questions: Vec::new(),
+        last_id: 0,
+        host_ended: false,
+        host_gone: false,
+        codex_ended: false,
+        silent: true,
+        lost: false,
+    };
+    drain.pump();
+    drain.end()
+}
+
+impl<'a> Drain<'a> {
+    fn pump(&mut self) {
+        while !self.codex_ended && !self.host_gone {
+            match self.next(self.due()) {
+                Some(Event::Host(line)) => self.host_said(line),
+                Some(Event::Codex(_, Some(line))) => self.codex_said(line),
+                Some(Event::Codex(_, None)) => self.codex_ended = true,
+                None => {}
+            }
+            let late = overdue(&mut self.held, Instant::now());
+            self.show_limit(late, false);
+            if self.leaving && !self.host_ended && !self.codex_ended {
+                match self.chats.at_work() {
+                    Some(why) => self.waits(why),
+                    None if Instant::now() >= self.next_check => self.try_to_leave(),
+                    None => {}
+                }
+            }
+        }
+        self.show_held(None);
+    }
+
+    /// The next event of the host or of the process that is there now, or `None` at `until`.
+    fn next(&mut self, until: Option<Instant>) -> Option<Event> {
+        loop {
+            let event = match until {
+                None => self.events.recv().ok()?,
+                Some(until) => {
+                    let wait = until.saturating_duration_since(Instant::now());
+                    self.events.recv_timeout(wait).ok()?
+                }
+            };
+            if let Event::Codex(number, line) = &event {
+                if *number != self.number {
+                    continue;
+                }
+                if line.is_some() {
+                    let _ = self.codex.ahead.try_recv();
+                }
+            }
+            return Some(event);
+        }
+    }
+
+    /// When something has to be done without an event.
+    fn due(&self) -> Option<Instant> {
+        let checks = self.leaving && !self.host_ended && self.chats.at_work().is_none();
+        let held = self.held.iter().map(|held| held.since + HOLD);
+        held.chain(checks.then_some(self.next_check)).min()
+    }
+
+    /// Notes what keeps the chats here for now.
+    fn waits(&mut self, why: &'static str) {
+        if !self.waited_for.contains(&why) {
+            self.waited_for.push(why);
+            let entry = format!("switch-waits account={} reason={why}", self.account.id);
+            self.store.log(clock::now(), &entry);
+        }
+    }
+
+    fn host_said(&mut self, line: Option<Vec<u8>>) {
+        let Some(line) = line else {
+            self.host_ended = true;
+            self.show_held(None);
+            self.codex.lines = None;
+            return;
+        };
+        self.chats.host_said(&line);
+        if let Some(why) = self.chats.kept_by().map(str::to_owned) {
+            self.stay(&why);
+        }
+        // Whatever the host wants of a chat, it wants to know first that its turn is over.
+        if !self.held.is_empty()
+            && let Some(chat) = Head::of(&line).and_then(|head| head.chat())
+        {
+            self.show_held(Some(&chat));
+        }
+        if super::starts_turn(&line) {
+            // It counts before Codex has it, because Codex can answer and end at once.
+            self.start.prompted(clock::now());
+        }
+        self.codex.send(line);
+    }
+
+    fn codex_said(&mut self, line: Vec<u8>) {
+        self.silent = false;
+        let head = Head::of(&line);
+        if head.as_ref().and_then(Head::own_answer).is_some() {
+            // It came too late for `ask`.
+            return;
+        }
+        let signal = (self.adapter.classify)(&line);
+        if signal == Signal::TurnStart {
+            self.start.prompted(clock::now());
+        }
+        let limited = matches!(signal, Signal::LimitReached { .. });
+        observe::record(self.store, self.account, signal, self.quota);
+        let Some(head) = head else {
+            self.show(&line);
+            return;
+        };
+        if self.changing {
+            if head.asks() {
+                self.questions.push(line);
+            }
+            return;
+        }
+        self.chats.codex_said(&head);
+        if matches!(
+            head.method.as_deref(),
+            Some("turn/started" | "turn/completed")
+        ) {
+            self.next_check = self.next_check.max(Instant::now() + SETTLE);
+        }
+        let goes_on = head.asks() || head.method.as_deref() == Some("turn/started");
+        if (limited || !self.held.is_empty())
+            && let Some(chat) = head.chat()
+        {
+            if goes_on {
+                self.show_held(Some(&chat));
+            } else if let Some(held) = self.held.iter_mut().find(|held| held.chat == chat) {
+                held.lines.push(line);
+                return;
+            } else if limited && self.can_leave(&chat) {
+                self.leaving = true;
+                self.held.push(Held {
+                    chat,
+                    since: Instant::now(),
+                    lines: vec![line],
+                    account: self.account.id.clone(),
+                    usage: self.store.load(&self.account.id),
+                });
+                return;
+            }
+        }
+        self.show(&line);
+    }
+
+    /// Whether `chat`, at its limit, can go on on another account.
+    fn can_leave(&self, chat: &str) -> bool {
+        if self.host_ended || self.chats.kept_by().is_some() || !self.chats.opened(chat) {
+            return false;
+        }
+        let now = clock::now();
+        let picking = self.sessions.pick(now, self.setup.sticky_seconds);
+        self.next_account(&picking, now).is_some()
+    }
+
+    fn next_account(&self, picking: &Picking<'_>, now: i64) -> Option<&'a Account> {
+        let mut out = self.tried.clone();
+        out.push(self.account.id.clone());
+        let model = self.model.as_deref();
+        launch::next_account(self.setup, self.store, picking, model, &out, now)
+    }
+
+    fn show(&mut self, line: &[u8]) {
+        let model = self.model.as_deref();
+        let view = || self.store.view(self.setup, &self.account.id, model);
+        let shown = (self.adapter.rewrite)(line, &view);
+        self.write(shown.as_deref().unwrap_or(line));
+    }
+
+    fn write(&mut self, line: &[u8]) {
+        let written = self.out.write_all(line).and_then(|()| self.out.flush());
+        self.host_gone |= written.is_err();
+    }
+
+    /// Gives the host what it has yet to get of `chat`, or of all of them, with the reset that holds for the account.
+    fn show_held(&mut self, chat: Option<&str>) {
+        let ours = |held: &Held| chat.is_none_or(|chat| chat == held.chat);
+        let (shown, held) = std::mem::take(&mut self.held).into_iter().partition(ours);
+        self.held = held;
+        self.show_limit(shown, false);
+    }
+
+    /// Gives the host the last lines of these chats. The reset is about now when they can go on.
+    fn show_limit(&mut self, held: Vec<Held>, can_go_on: bool) {
+        for held in held {
+            let view = || {
+                let mut view = self
+                    .store
+                    .view(self.setup, &held.account, self.model.as_deref());
+                if held.usage.windows.values().any(|window| window.used >= 1.0) {
+                    view.own = held.usage.clone();
+                }
+                if can_go_on {
+                    view.pool.all_out_until = Some(view.now + SOON);
+                }
+                view
+            };
+            let rewrite = |line| (self.adapter.rewrite)(line, &view);
+            let shown: Vec<_> = held.lines.iter().map(|line| rewrite(line)).collect();
+            for (line, shown) in held.lines.iter().zip(shown) {
+                self.write(shown.as_deref().unwrap_or(line));
+            }
+        }
+    }
+
+    /// Goes on as without another account.
+    fn stay(&mut self, why: &str) {
+        if std::mem::take(&mut self.leaving) {
+            let entry = format!("switch-skipped account={} reason={why}", self.account.id);
+            self.store.log(clock::now(), &entry);
+        }
+        self.waited_for.clear();
+        self.tried.clear();
+        self.show_held(None);
+    }
+
+    fn try_to_leave(&mut self) {
+        let usage = self.store.load(&self.account.id).of(self.quota);
+        if rank::can_continue(&usage, self.model.as_deref(), clock::now()) {
+            self.leaving = false;
+            let held = std::mem::take(&mut self.held);
+            self.show_limit(held, true);
+            return;
+        }
+        // From here on the host's lines wait, so nothing new starts behind an answer.
+        match self.idle_chats() {
+            Ok(chats) => self.leave(&chats),
+            Err(Stay::Now(why)) => {
+                self.next_check = Instant::now() + CHECK_EVERY;
+                self.waits(why);
+            }
+            Err(Stay::Always(why)) => {
+                self.chats.keep(&why);
+                self.stay(&why);
+            }
+        }
+        while let Some(line) = self.waiting.pop_front() {
+            self.host_said(line);
+        }
+    }
+
+    /// Asks Codex, while everything else but the host's lines goes on.
+    fn ask(&mut self, method: &str, params: Value, until: Instant) -> Result<Value, Stay> {
+        self.last_id += 1;
+        let id = format!("{OWN_ID}{}", self.last_id);
+        self.tell(&json!({"id": id, "method": method, "params": params}));
+        loop {
+            match self.next(Some(until)) {
+                None => return Err(Stay::Always(format!("no answer to {method}"))),
+                Some(Event::Host(line)) => self.waiting.push_back(line),
+                Some(Event::Codex(_, None)) => {
+                    self.codex_ended = true;
+                    return Err(Stay::Now("codex-ended"));
+                }
+                Some(Event::Codex(_, Some(line))) => {
+                    if Head::of(&line).and_then(|head| head.own_answer()).as_ref() != Some(&id) {
+                        self.codex_said(line);
+                        continue;
+                    }
+                    let mut answer: Value = serde_json::from_slice(&line).unwrap_or_default();
+                    if answer.get("result").is_some() {
+                        return Ok(answer["result"].take());
+                    }
+                    let why = answer["error"]["message"].as_str().unwrap_or("no result");
+                    return Err(Stay::Always(format!("{method}: {why}")));
+                }
+            }
+        }
+    }
+
+    fn tell(&self, line: &Value) {
+        self.codex.send(format!("{line}\n").into_bytes());
+    }
+
+    /// Every chat of the process, once Codex says that nothing runs in any and that each can be opened again.
+    fn idle_chats(&mut self) -> Result<Vec<Chat>, Stay> {
+        let until = Instant::now() + CHECK_WAIT;
+        let loaded = self.ask("thread/loaded/list", json!({}), until)?;
+        let ids = whole_list("thread/loaded/list", &loaded)?;
+        let ids: Vec<String> = ids
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let mut parents = HashMap::new();
+        for id in &ids {
+            if self.chats.left(id) {
+                return Err(Stay::Now("closing-chat"));
+            }
+            let params = json!({"threadId": id, "includeTurns": false});
+            let read = self.ask("thread/read", params, until)?;
+            let chat = &read["thread"];
+            match chat["status"]["type"].as_str() {
+                Some("idle" | "systemError") => {}
+                Some("active" | "notLoaded") => return Err(Stay::Now("turn")),
+                _ => return Err(Stay::Always("thread/read shows no status".into())),
+            }
+            // Codex writes a chat's file with its first turn, and never one for an ephemeral chat.
+            let saved = |path: &str| Path::new(path).exists();
+            if chat["ephemeral"] == true || !chat["path"].as_str().is_some_and(saved) {
+                return Err(Stay::Now("unsaved-chat"));
+            }
+            if let Some(parent) = chat["parentThreadId"].as_str() {
+                parents.insert(id.clone(), parent.to_owned());
+            }
+        }
+        let mut goals = Vec::new();
+        for id in &ids {
+            let params = json!({"threadId": id});
+            let commands = self.ask("thread/backgroundTerminals/list", params, until)?;
+            if !whole_list("thread/backgroundTerminals/list", &commands)?.is_empty() {
+                return Err(Stay::Now("background-command"));
+            }
+            let goal = self.goal(id, until)?;
+            if goal.as_ref().is_some_and(|goal| goal["status"] == "active") {
+                return Err(Stay::Now("goal"));
+            }
+            goals.push(goal);
+        }
+        let mut chats = Vec::new();
+        for (id, goal) in ids.iter().zip(goals) {
+            // Codex only shows a loaded chat's live settings when it is resumed. For the host, nothing changes.
+            let params = json!({"threadId": id, "excludeTurns": true});
+            let live = self.ask("thread/resume", params, until)?;
+            chats.push(self.chats.chat(id, &parents, goal, live)?);
+        }
+        match self.chats.at_work() {
+            Some(why) => Err(Stay::Now(why)),
+            None => Ok(chats),
+        }
+    }
+
+    fn goal(&mut self, id: &str, until: Instant) -> Result<Option<Value>, Stay> {
+        match self.ask("thread/goal/get", json!({"threadId": id}), until) {
+            Ok(mut answer) => Ok(Some(answer["goal"].take()).filter(Value::is_object)),
+            Err(Stay::Always(why)) if why.ends_with("goals feature is disabled") => Ok(None),
+            Err(stay) => Err(stay),
+        }
+    }
+
+    /// The next account that can take the chats, with its start recorded and the command for it. It comes before the old process
+    /// stops, so an account Codex cannot start on costs nothing.
+    fn prepare(&mut self) -> Option<(Picked<'a>, Command)> {
+        loop {
+            let now = clock::now();
+            let picking = self.sessions.pick(now, self.setup.sticky_seconds);
+            let account = self.next_account(&picking, now)?;
+            accounts::prepare(self.adapter, account);
+            match self.adapter.command(&self.setup.binary, account, self.args) {
+                Ok(command) => {
+                    let picked = Picked::new(&picking, self.store, account, false, now);
+                    return Some((picked, command));
+                }
+                Err(error) => self.cannot_take(account, &error),
+            }
+        }
+    }
+
+    fn cannot_take(&mut self, account: &Account, why: &str) {
+        let entry = format!("switch-skipped account={} reason=cannot-start", account.id);
+        self.store.log(clock::now(), &entry);
+        // The host can keep this text, so only the log names the account.
+        eprintln!("harness-switch: cannot move to another account: {why}");
+        self.tried.push(account.id.clone());
+    }
+
+    /// Puts a process on the next account in place of this one, which has nothing left to do.
+    fn leave(&mut self, chats: &[Chat]) {
+        let Some((next, command)) = self.prepare() else {
+            self.stay("no-account-left");
+            return;
+        };
+        let (from, to) = (self.account, next.account);
+        self.changing = true;
+        self.stop();
+        if self.told_to_end() {
+            return;
+        }
+        let entry = format!(
+            "switch from={} to={} chats={} strategy={}",
+            from.id,
+            to.id,
+            chats.len(),
+            self.setup.rules.strategy.name()
+        );
+        self.store.log(clock::now(), &entry);
+        let moved = self.open(next, &command, chats);
+        if let Err(why) = &moved {
+            self.cannot_take(to, why);
+            self.stop();
+            if self.told_to_end() {
+                return;
+            }
+            if let Err(why) = self.go_back(from, chats) {
+                eprintln!(
+                    "harness-switch: Codex cannot open its chats on their own account again: {why}"
+                );
+                (self.lost, self.codex_ended) = (true, true);
+                return;
+            }
+        }
+        self.changing = false;
+        if moved.is_ok() {
+            self.leaving = false;
+            self.waited_for.clear();
+            self.tried.clear();
+            let held = std::mem::take(&mut self.held);
+            self.show_limit(held, true);
+        }
+        for question in std::mem::take(&mut self.questions) {
+            self.codex_said(question);
+        }
+    }
+
+    /// Whether this process was told to end, so that no other one starts.
+    fn told_to_end(&mut self) -> bool {
+        let told = self.signalled.load(Ordering::SeqCst);
+        self.codex_ended |= told;
+        told
+    }
+
+    fn go_back(&mut self, account: &'a Account, chats: &[Chat]) -> Result<(), String> {
+        let command = self
+            .adapter
+            .command(&self.setup.binary, account, self.args)?;
+        let now = clock::now();
+        let picking = self.sessions.pick(now, self.setup.sticky_seconds);
+        let picked = Picked::new(&picking, self.store, account, false, now);
+        drop(picking);
+        self.open(picked, &command, chats)
+    }
+
+    /// Ends the process's input and waits until it has ended, as Codex does by itself with nothing left to do.
+    fn stop(&mut self) {
+        self.codex.lines = None;
+        let until = Instant::now() + STOP_WAIT;
+        while !self.codex_ended {
+            match self.next(Some(until)) {
+                Some(Event::Host(line)) => self.waiting.push_back(line),
+                Some(Event::Codex(_, Some(line))) => self.codex_said(line),
+                Some(Event::Codex(_, None)) => self.codex_ended = true,
+                None => break,
+            }
+        }
+        while matches!(self.codex.child.try_wait(), Ok(None)) {
+            if Instant::now() >= until {
+                let entry = format!("switch-forced account={}", self.account.id);
+                self.store.log(clock::now(), &entry);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.codex.child.terminate();
+    }
+
+    /// Starts a process on the picked account and opens `chats` there as they were.
+    fn open(
+        &mut self,
+        picked: Picked<'a>,
+        command: &Command,
+        chats: &[Chat],
+    ) -> Result<(), String> {
+        let until = Instant::now() + OPEN_WAIT;
+        let stand_in = StandIn::start().map_err(|error| error.to_string())?;
+        let number = self.number + 1;
+        let events = self.to_events.clone();
+        let codex = Codex::start(command, stand_in, &self.forwarder, number, events)
+            .map_err(|error| error.to_string())?;
+        (self.codex, self.number, self.codex_ended) = (codex, number, false);
+        (self.account, self.start) = (picked.account, picked.start);
+        self.questions.clear();
+        let opened = self.open_chats(chats, until);
+        opened.map_err(|stay| match stay {
+            Stay::Now(why) => why.to_owned(),
+            Stay::Always(why) => why,
+        })
+    }
+
+    fn open_chats(&mut self, chats: &[Chat], until: Instant) -> Result<(), Stay> {
+        if let Some(params) = self.chats.initialize.clone() {
+            self.ask("initialize", params, until)?;
+        }
+        if self.chats.initialized {
+            self.tell(&json!({"method": "initialized"}));
+        }
+        for chat in chats {
+            let mut now = self.ask("thread/resume", chat.resume(), until)?;
+            if let Some(params) = chat.restore(&now) {
+                self.ask("thread/settings/update", params, until)?;
+                let params = json!({"threadId": chat.id, "excludeTurns": true});
+                now = self.ask("thread/resume", params, until)?;
+            }
+            // A chat never goes on with other permissions than it had.
+            if let Some(setting) = chat.lost(&now) {
+                return Err(Stay::Always(format!("a chat would lose its {setting}")));
+            }
+            if let Some(params) = chat.name(&now) {
+                self.ask("thread/name/set", params, until)?;
+            }
+            if let Some(params) = chat.goal() {
+                self.ask("thread/goal/set", params, until)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn end(self) -> i32 {
+        let Self {
+            adapter,
+            setup,
+            store,
+            account,
+            start,
+            events,
+            codex,
+            silent,
+            lost,
+            ..
+        } = self;
+        // A CLI that still writes finds its stdout closed, as it would without this process between.
+        let mut child = codex.child;
+        drop((events, codex.lines, codex.ahead));
+        let status = child.wait();
+        let code = status.as_ref().map_or(1, |&status| proc::exit_code(status));
+        let signed_out = || store.load(&account.id).signed_out_at.is_some();
+        if silent && code == 1 && !signed_out() {
+            refresh::account_now(adapter, setup, store, account);
+        }
+        // `end_as` may not return, so what this process leaves behind goes first.
+        drop(start);
+        crate::private::remove_all();
+        if lost {
+            return 1;
+        }
+        status.map_or(1, proc::end_as)
+    }
+}
+
+/// The whole of a list that Codex may give in parts.
+fn whole_list<'v>(method: &str, answer: &'v Value) -> Result<&'v Vec<Value>, Stay> {
+    let list = answer["data"].as_array();
+    list.filter(|_| answer["nextCursor"].is_null())
+        .ok_or_else(|| Stay::Always(format!("{method} gives no whole list")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_waits_ten_minutes_for_the_end_of_a_limited_turn_and_no_longer() {
+        let start = Instant::now();
+        let held = |chat: &str, after: u64| Held {
+            chat: chat.into(),
+            since: start + Duration::from_secs(after),
+            lines: Vec::new(),
+            account: AccountId::new("A"),
+            usage: Usage::default(),
+        };
+        let mut all = vec![held("first", 0), held("second", 1)];
+        assert!(overdue(&mut all, start + Duration::from_secs(599)).is_empty());
+        let late = overdue(&mut all, start + Duration::from_secs(600));
+        assert_eq!(late.len(), 1);
+        assert_eq!((&*late[0].chat, &*all[0].chat), ("first", "second"));
+    }
+}

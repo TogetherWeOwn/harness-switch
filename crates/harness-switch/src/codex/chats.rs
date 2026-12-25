@@ -1,0 +1,636 @@
+//! What a running `codex app-server` holds for its host, read off the lines between the two, so that [`super::drain`] can put
+//! another process in its place. Wire shapes come from `codex-rs/app-server-protocol/src/protocol/v2` at `rust-v0.180.0`.
+//! `scripts/codex-handoff-probe.py` shows on the real Codex what of a chat comes along by itself.
+
+use std::collections::{HashMap, HashSet};
+
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use serde_json::{Map, Value, json};
+
+use crate::rewrite::string_field;
+
+/// The start of every request id that is the wrapper's own.
+pub const OWN_ID: &str = "harness-switch/";
+
+/// The requests that leave nothing in the app server but what goes along with its chats. After any other one, such as a
+/// sign-in, a process of the host's or a watched folder, the chats stay where they are.
+const CARRIED: [&str; 38] = [
+    "account/rateLimitResetCredit/consume",
+    "account/rateLimits/read",
+    "account/read",
+    "config/mcpServer/reload",
+    "config/read",
+    "configRequirements/read",
+    "feedback/upload",
+    "initialize",
+    "mcpServer/resource/read",
+    "mcpServer/tool/call",
+    "mcpServerStatus/list",
+    "model/list",
+    "plugin/installed",
+    "skills/list",
+    "thread/archive",
+    "thread/backgroundTerminals/list",
+    "thread/backgroundTerminals/terminate",
+    "thread/compact/start",
+    "thread/fork",
+    "thread/goal/clear",
+    "thread/goal/get",
+    "thread/goal/set",
+    "thread/inject_items",
+    "thread/list",
+    "thread/loaded/list",
+    "thread/name/set",
+    "thread/read",
+    "thread/resume",
+    "thread/revert",
+    "thread/sample",
+    "thread/settings/update",
+    "thread/start",
+    "thread/turns/list",
+    "thread/unarchive",
+    "thread/unsubscribe",
+    "turn/interrupt",
+    "turn/start",
+    "turn/steer",
+];
+
+/// What a host opens a chat with and only the app server's memory keeps, such as the host's own MCP servers.
+const REPEATED: [&str; 4] = [
+    "baseInstructions",
+    "config",
+    "developerInstructions",
+    "personality",
+];
+
+/// What a host opens a chat with and Codex saves with the chat or shows among its live settings.
+const SAVED: [&str; 18] = [
+    "approvalPolicy",
+    "approvalsReviewer",
+    "beforeTurnId",
+    "cwd",
+    "dynamicTools",
+    "ephemeral",
+    "excludeTurns",
+    "historyMode",
+    "initialTurnsPage",
+    "lastTurnId",
+    "model",
+    "modelProvider",
+    "permissions",
+    "runtimeWorkspaceRoots",
+    "sandbox",
+    "serviceTier",
+    "threadId",
+    "threadSource",
+];
+
+/// The live settings that have to be the same after a move, as `thread/resume` answers them, and the name under which
+/// `thread/settings/update` takes each. What a chat may do on the machine is among them, and a resume alone loses it.
+const SETTINGS: [(&str, Option<&str>); 13] = [
+    ("activePermissionProfile", None),
+    ("approvalPolicy", Some("approvalPolicy")),
+    ("approvalsReviewer", Some("approvalsReviewer")),
+    ("collaborationMode", Some("collaborationMode")),
+    ("cwd", Some("cwd")),
+    ("disabledPluginIds", Some("disabledPluginIds")),
+    ("model", Some("model")),
+    ("modelProvider", None),
+    ("multiAgentMode", None),
+    ("reasoningEffort", Some("effort")),
+    ("runtimeWorkspaceRoots", None),
+    ("sandbox", None),
+    ("serviceTier", Some("serviceTier")),
+];
+
+/// The parts of a line that say what it is.
+#[derive(Deserialize)]
+pub struct Head<'a> {
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    pub method: Option<String>,
+    #[serde(borrow)]
+    params: Option<&'a RawValue>,
+    #[serde(borrow)]
+    result: Option<&'a RawValue>,
+}
+
+impl<'a> Head<'a> {
+    pub fn of(line: &'a [u8]) -> Option<Self> {
+        serde_json::from_slice(line).ok()
+    }
+
+    /// The id as one text, however its line spells it.
+    fn id(&self) -> Option<String> {
+        let id: Value = serde_json::from_str(self.id?.get()).ok()?;
+        Some(id.to_string())
+    }
+
+    /// Whether it wants an answer.
+    pub fn asks(&self) -> bool {
+        self.id.is_some() && self.method.is_some()
+    }
+
+    /// The wrapper's own request that this line answers.
+    pub fn own_answer(&self) -> Option<String> {
+        if self.method.is_some() {
+            return None;
+        }
+        let id: String = serde_json::from_str(self.id?.get()).ok()?;
+        id.starts_with(OWN_ID).then_some(id)
+    }
+
+    pub fn chat(&self) -> Option<String> {
+        string_field(self.params?, "threadId")
+    }
+}
+
+/// A request of the host's that Codex has yet to answer.
+struct Asked {
+    method: String,
+    chat: Option<String>,
+    repeated: Map<String, Value>,
+}
+
+/// Why the chats cannot move.
+#[derive(Debug, PartialEq)]
+pub enum Stay {
+    /// Something still runs, or a chat could not be opened again. That can end.
+    Now(&'static str),
+    /// This process holds something that would not come along, or Codex does not say what it holds.
+    Always(String),
+}
+
+#[derive(Default)]
+pub struct Chats {
+    /// The parameters of the host's `initialize`.
+    pub initialize: Option<Value>,
+    pub initialized: bool,
+    asked: HashMap<String, Asked>,
+    /// Codex's own requests that the host has yet to answer.
+    asking: HashSet<String>,
+    /// The chats the host opened, with what it opened each with that Codex does not save.
+    opened: HashMap<String, Map<String, Value>>,
+    /// The chats the host has left. Codex closes each a while later, which some hosts wait for.
+    left: HashSet<String>,
+    /// The chats in a turn. Codex can answer the request for a turn before it says that the chat is active.
+    running: HashSet<String>,
+    /// The first thing from the host that would not come along.
+    kept_by: Option<String>,
+}
+
+impl Chats {
+    pub fn host_said(&mut self, line: &[u8]) {
+        if line.trim_ascii().is_empty() {
+            return;
+        }
+        let Some(head) = Head::of(line) else {
+            self.keep("a line that is no request");
+            return;
+        };
+        let Some(method) = &head.method else {
+            if let Some(id) = head.id() {
+                self.asking.remove(&id);
+            }
+            return;
+        };
+        let Some(id) = head.id() else {
+            match method.as_str() {
+                "initialized" => self.initialized = true,
+                other => self.keep(other),
+            }
+            return;
+        };
+        if !CARRIED.contains(&method.as_str()) {
+            self.keep(method);
+        }
+        let mut repeated = Map::new();
+        match method.as_str() {
+            "initialize" => {
+                let params = head.params.map(|raw| serde_json::from_str(raw.get()));
+                self.initialize = params.and_then(Result::ok);
+            }
+            "thread/start" | "thread/resume" | "thread/fork" => {
+                let params = head.params.map(|raw| serde_json::from_str(raw.get()));
+                let params: Map<String, Value> = params.and_then(Result::ok).unwrap_or_default();
+                for (name, value) in params {
+                    if value.is_null() || value == false {
+                        continue;
+                    } else if REPEATED.contains(&name.as_str()) {
+                        repeated.insert(name, value);
+                    } else if !SAVED.contains(&name.as_str()) {
+                        self.keep(&format!("{method}.{name}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        let asked = Asked {
+            method: method.clone(),
+            chat: head.chat(),
+            repeated,
+        };
+        self.asked.insert(id, asked);
+    }
+
+    pub fn codex_said(&mut self, head: &Head) {
+        let Some(method) = head.method.as_deref() else {
+            let asked = head.id().and_then(|id| self.asked.remove(&id));
+            if let (Some(asked), Some(result)) = (asked, head.result) {
+                self.answered(asked, result);
+            }
+            return;
+        };
+        if let Some(id) = head.id() {
+            self.asking.insert(id);
+            return;
+        }
+        match (method, head.chat()) {
+            ("turn/started", Some(chat)) => {
+                self.running.insert(chat);
+            }
+            ("turn/completed", Some(chat)) => {
+                self.running.remove(&chat);
+            }
+            ("thread/closed", Some(chat)) => {
+                self.running.remove(&chat);
+                self.left.remove(&chat);
+                self.opened.remove(&chat);
+            }
+            ("serverRequest/resolved", _) => {
+                let params: Value = head
+                    .params
+                    .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                    .unwrap_or_default();
+                self.asking.remove(&params["requestId"].to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn answered(&mut self, asked: Asked, result: &RawValue) {
+        match (asked.method.as_str(), asked.chat) {
+            ("thread/start" | "thread/resume" | "thread/fork", _) => {
+                let result: Value = serde_json::from_str(result.get()).unwrap_or_default();
+                if let Some(chat) = result["thread"]["id"].as_str() {
+                    self.left.remove(chat);
+                    // Codex ignores what a loaded chat is opened with again.
+                    self.opened.entry(chat.to_owned()).or_insert(asked.repeated);
+                }
+            }
+            ("thread/unsubscribe", Some(chat)) => {
+                self.left.insert(chat);
+            }
+            ("turn/start" | "thread/compact/start", Some(chat)) => {
+                self.running.insert(chat);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn keep(&mut self, what: &str) {
+        self.kept_by.get_or_insert_with(|| what.to_owned());
+    }
+
+    /// What from the host would not come along.
+    pub fn kept_by(&self) -> Option<&str> {
+        self.kept_by.as_deref()
+    }
+
+    /// Whether the host opened this chat, and not Codex for a subagent.
+    pub fn opened(&self, chat: &str) -> bool {
+        self.opened.contains_key(chat)
+    }
+
+    pub fn left(&self, chat: &str) -> bool {
+        self.left.contains(chat)
+    }
+
+    /// Why the lines so far say that something is open. Codex has to be asked about the rest.
+    pub fn at_work(&self) -> Option<&'static str> {
+        if !self.running.is_empty() {
+            Some("turn")
+        } else if !self.asking.is_empty() {
+            Some("question")
+        } else if !self.asked.is_empty() {
+            Some("request")
+        } else {
+            None
+        }
+    }
+
+    /// What to open `chat` with again. A subagent's chat works with the MCP servers of the chat it came from.
+    fn repeated(
+        &self,
+        chat: &str,
+        parents: &HashMap<String, String>,
+    ) -> Option<Map<String, Value>> {
+        if let Some(own) = self.opened.get(chat) {
+            return Some(own.clone());
+        }
+        let mut from = parents.get(chat)?;
+        for _ in 0..parents.len() {
+            if let Some(own) = self.opened.get(from) {
+                let config = own.get_key_value("config");
+                return Some(
+                    config
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            from = parents.get(from)?;
+        }
+        None
+    }
+
+    /// One loaded chat from Codex's own answers, once all of them say that it can move.
+    pub fn chat(
+        &self,
+        id: &str,
+        parents: &HashMap<String, String>,
+        goal: Option<Value>,
+        live: Value,
+    ) -> Result<Chat, Stay> {
+        let Some(repeated) = self.repeated(id, parents) else {
+            return Err(Stay::Now("chat-not-from-host"));
+        };
+        // Without these nobody could tell whether the chat may do more than before.
+        if !live["sandbox"].is_object() || live["approvalPolicy"].is_null() {
+            return Err(Stay::Always("thread/resume shows no permissions".into()));
+        }
+        Ok(Chat {
+            id: id.to_owned(),
+            repeated,
+            goal,
+            live,
+        })
+    }
+}
+
+/// A chat as the old app server had it.
+#[derive(Debug, PartialEq)]
+pub struct Chat {
+    pub id: String,
+    repeated: Map<String, Value>,
+    goal: Option<Value>,
+    live: Value,
+}
+
+impl Chat {
+    /// The parameters of the `thread/resume` that opens it.
+    pub fn resume(&self) -> Value {
+        let mut params = self.repeated.clone();
+        params.insert("threadId".into(), json!(self.id));
+        params.insert("excludeTurns".into(), json!(true));
+        params.into()
+    }
+
+    /// The parameters of the `thread/settings/update` that gives it back what `now` lacks.
+    pub fn restore(&self, now: &Value) -> Option<Value> {
+        let differs = |name: &&str| self.live[*name] != now[*name];
+        let mut params: Map<String, Value> = SETTINGS
+            .iter()
+            .filter(|(shown, _)| differs(shown))
+            .filter_map(|(shown, taken)| Some(((*taken)?.to_owned(), self.live[*shown].clone())))
+            .collect();
+        if ["sandbox", "activePermissionProfile"].iter().any(differs) {
+            // Codex takes one of the two, and the profile decides the sandbox.
+            match self.live["activePermissionProfile"]["id"].as_str() {
+                Some(profile) => params.insert("permissions".into(), json!(profile)),
+                None => params.insert("sandboxPolicy".into(), self.live["sandbox"].clone()),
+            };
+        }
+        if params.is_empty() {
+            return None;
+        }
+        params.insert("threadId".into(), json!(self.id));
+        Some(params.into())
+    }
+
+    /// The first setting that is not as it was.
+    pub fn lost(&self, now: &Value) -> Option<&'static str> {
+        let mut settings = SETTINGS.iter().map(|(shown, _)| *shown);
+        settings.find(|shown| self.live[*shown] != now[*shown])
+    }
+
+    /// The parameters of the `thread/name/set` that a name needs, which each account keeps for itself.
+    pub fn name(&self, now: &Value) -> Option<Value> {
+        let name = &self.live["thread"]["name"];
+        (name.is_string() && *name != now["thread"]["name"])
+            .then(|| json!({"threadId": self.id, "name": name}))
+    }
+
+    /// The parameters of the `thread/goal/set` that a goal needs, for the same reason. Its counters start again.
+    pub fn goal(&self) -> Option<Value> {
+        let goal = self.goal.as_ref()?;
+        let mut params = json!({
+            "threadId": self.id,
+            "objective": goal["objective"],
+            "status": goal["status"],
+        });
+        if !goal["tokenBudget"].is_null() {
+            params["tokenBudget"] = goal["tokenBudget"].clone();
+        }
+        Some(params)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(chats: &mut Chats, id: u32, method: &str, params: Value) {
+        let line = json!({"id": id, "method": method, "params": params});
+        chats.host_said(line.to_string().as_bytes());
+    }
+
+    fn say(chats: &mut Chats, line: Value) {
+        chats.codex_said(&Head::of(line.to_string().as_bytes()).expect("a line"));
+    }
+
+    fn open(chats: &mut Chats, id: u32, chat: &str, params: Value) {
+        ask(chats, id, "thread/start", params);
+        say(chats, json!({"id": id, "result": {"thread": {"id": chat}}}));
+    }
+
+    fn live(sandbox: Value) -> Value {
+        json!({"sandbox": sandbox, "approvalPolicy": "never", "model": "m", "thread": {"id": "a", "name": "n"}})
+    }
+
+    #[test]
+    fn something_is_open_from_the_hosts_request_until_codex_is_done_with_it() {
+        let mut chats = Chats::default();
+        open(&mut chats, 1, "a", json!({}));
+        assert_eq!(chats.at_work(), None);
+        ask(&mut chats, 2, "turn/start", json!({"threadId": "a"}));
+        assert_eq!(chats.at_work(), Some("request"));
+        say(&mut chats, json!({"id": 2, "result": {"turn": {}}}));
+        assert_eq!(chats.at_work(), Some("turn"), "before Codex starts it");
+        let turn = |method| json!({"method": method, "params": {"threadId": "a"}});
+        say(&mut chats, turn("turn/started"));
+        let question = json!({"id": 0, "method": "item/tool/call", "params": {"threadId": "a"}});
+        say(&mut chats, question.clone());
+        say(&mut chats, turn("turn/completed"));
+        assert_eq!(chats.at_work(), Some("question"));
+        chats.host_said(br#"{"id":0,"result":{}}"#);
+        assert_eq!(chats.at_work(), None);
+        say(&mut chats, question);
+        say(
+            &mut chats,
+            json!({"method": "serverRequest/resolved", "params": {"threadId": "a", "requestId": 0}}),
+        );
+        assert_eq!(chats.at_work(), None);
+        ask(&mut chats, 3, "turn/start", json!({"threadId": "a"}));
+        say(
+            &mut chats,
+            json!({"id": 3, "error": {"code": 1, "message": "no"}}),
+        );
+        assert_eq!(chats.at_work(), None, "a refused turn never starts");
+    }
+
+    #[test]
+    fn an_id_is_the_same_however_a_line_spells_it() {
+        let mut chats = Chats::default();
+        chats.host_said(br#"{"id":"\u0061","method":"model/list"}"#);
+        say(&mut chats, json!({"id": "a", "result": {}}));
+        assert_eq!(chats.at_work(), None);
+    }
+
+    #[test]
+    fn what_would_not_come_along_keeps_the_chats() {
+        for (line, by) in [
+            (
+                json!({"id": 1, "method": "process/spawn"}),
+                Some("process/spawn"),
+            ),
+            (json!({"method": "exit"}), Some("exit")),
+            (
+                json!({"id": 1, "method": "thread/start", "params": {"experimentalRawEvents": true}}),
+                Some("thread/start.experimentalRawEvents"),
+            ),
+            (
+                json!({"id": 1, "method": "thread/resume", "params": {"threadId": "a", "path": "/p"}}),
+                Some("thread/resume.path"),
+            ),
+            (
+                json!({"id": 1, "method": "thread/start", "params": {"experimentalRawEvents": false, "environments": null}}),
+                None,
+            ),
+            (json!({"method": "initialized"}), None),
+            (json!([1]), Some("a line that is no request")),
+        ] {
+            let mut chats = Chats::default();
+            chats.host_said(line.to_string().as_bytes());
+            assert_eq!(chats.kept_by(), by, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_chat_opens_again_with_what_the_host_first_opened_it_with() {
+        let mut chats = Chats::default();
+        let first = json!({"config": {"mcp_servers.x": {"url": "u"}}, "cwd": "/w", "developerInstructions": "d"});
+        open(&mut chats, 1, "a", first);
+        ask(
+            &mut chats,
+            2,
+            "thread/resume",
+            json!({"threadId": "a", "config": {}}),
+        );
+        say(
+            &mut chats,
+            json!({"id": 2, "result": {"thread": {"id": "a"}}}),
+        );
+        let parents = HashMap::from([("kid".into(), "a".into()), ("lost".into(), "gone".into())]);
+        let resume = |id| {
+            let chat = chats.chat(id, &parents, None, live(json!({"type": "readOnly"})));
+            chat.map(|chat| chat.resume())
+        };
+        let config = json!({"mcp_servers.x": {"url": "u"}});
+        assert_eq!(
+            resume("a"),
+            Ok(
+                json!({"threadId": "a", "excludeTurns": true, "config": config, "developerInstructions": "d"})
+            )
+        );
+        assert_eq!(
+            resume("kid"),
+            Ok(json!({"threadId": "kid", "excludeTurns": true, "config": config}))
+        );
+        assert_eq!(resume("lost"), Err(Stay::Now("chat-not-from-host")));
+    }
+
+    #[test]
+    fn a_chat_gets_its_sandbox_back_or_counts_as_not_moved() {
+        let mut chats = Chats::default();
+        open(&mut chats, 1, "a", json!({}));
+        let chat = |live| chats.chat("a", &HashMap::new(), None, live);
+        let own = json!({"type": "workspaceWrite", "networkAccess": false});
+        let mut opened = live(json!({"type": "dangerFullAccess"}));
+        let moved = chat(live(own.clone())).expect("a chat");
+        assert_eq!(moved.lost(&opened), Some("sandbox"));
+        assert_eq!(
+            moved.restore(&opened),
+            Some(json!({"threadId": "a", "sandboxPolicy": own}))
+        );
+        opened["sandbox"] = own.clone();
+        assert_eq!((moved.lost(&opened), moved.restore(&opened)), (None, None));
+
+        let mut profiled = live(own);
+        profiled["activePermissionProfile"] = json!({"id": ":workspace"});
+        let moved = chat(profiled).expect("a chat");
+        assert_eq!(
+            moved.restore(&opened),
+            Some(json!({"threadId": "a", "permissions": ":workspace"}))
+        );
+        assert!(matches!(chat(json!({"model": "m"})), Err(Stay::Always(_))));
+    }
+
+    #[test]
+    fn a_name_and_a_goal_go_along_and_only_when_there_is_one() {
+        let mut chats = Chats::default();
+        open(&mut chats, 1, "a", json!({}));
+        let goal = json!({"objective": "o", "status": "usageLimited", "tokenBudget": null, "tokensUsed": 5});
+        let chat = chats
+            .chat(
+                "a",
+                &HashMap::new(),
+                Some(goal),
+                live(json!({"type": "readOnly"})),
+            )
+            .expect("a chat");
+        let unnamed = json!({"thread": {"name": null}});
+        assert_eq!(
+            chat.name(&unnamed),
+            Some(json!({"threadId": "a", "name": "n"}))
+        );
+        assert_eq!(chat.name(&json!({"thread": {"name": "n"}})), None);
+        assert_eq!(
+            chat.goal(),
+            Some(json!({"threadId": "a", "objective": "o", "status": "usageLimited"}))
+        );
+    }
+
+    #[test]
+    fn a_chat_the_host_left_counts_as_left_until_codex_closes_it() {
+        let mut chats = Chats::default();
+        open(&mut chats, 1, "a", json!({}));
+        ask(
+            &mut chats,
+            2,
+            "thread/unsubscribe",
+            json!({"threadId": "a"}),
+        );
+        say(
+            &mut chats,
+            json!({"id": 2, "result": {"status": "unsubscribed"}}),
+        );
+        assert!(chats.left("a"));
+        say(
+            &mut chats,
+            json!({"method": "thread/closed", "params": {"threadId": "a"}}),
+        );
+        assert!(!chats.left("a") && !chats.opened("a"));
+    }
+}

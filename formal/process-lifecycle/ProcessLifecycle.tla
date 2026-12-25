@@ -5,7 +5,7 @@
 (* kernel PID reuse.                                                       *)
 (*                                                                         *)
 (* Maps 1:1 to crates/harness-switch/src/{proc,observe,supervise,          *)
-(* launch,refresh,claude/check_week,app}.rs.                               *)
+(* codex/drain,launch,refresh,claude/check_week,app}.rs.                   *)
 (***************************************************************************)
 EXTENDS TLC, Naturals
 
@@ -613,6 +613,36 @@ WrapperTerminateSendRaw ==
                    targetSet, pidfdTarget, fwdPc, fwdLoadedKind, pendingTermSig,
                    switchesLeft, stoppingForSwitch>>
 
+\* codex::drain stops a CLI that ends by itself once its stdin has ended. A grandchild may still hold
+\* its stdout then. OwnedChild::try_wait releases the watcher first and then reaps:
+\* - A locked PID is reaped and cleared under one lock.
+\* - With a pidfd, the target is cleared after the reap. It names the ended process, never its PID.
+\* A CLI that does not end in time goes through WrapperStartTerminate.
+WrapperTryWaitForSwitch ==
+    /\ wrapper = "running"
+    /\ Mode = "switched"
+    /\ SingleOwnerTerminate
+    /\ switchesLeft > 0
+    /\ cli \in {"zombie", "reaped"}
+    /\ stoppingForSwitch' = TRUE
+    /\ IF DeathBinding = "watcher" THEN
+           /\ wrapper' = "releasing"
+           /\ UNCHANGED <<cli, pidOwner, targetSet>>
+       ELSE
+           /\ cli' = "reaped"
+           /\ pidOwner' = IF pidOwner = "cli" THEN "free" ELSE pidOwner
+           /\ IF SignalKind = "pidfd" /\ pidfdTarget \in {"cli", "foreign"} THEN
+                  /\ wrapper' = "clearing"
+                  /\ UNCHANGED targetSet
+              ELSE
+                  /\ wrapper' = "reaping"
+                  /\ targetSet' = FALSE
+    /\ UNCHANGED <<cliPdeathsig, sigchldIgnored, grandchildHoldsStdout, watcher,
+                   wrapperPipeOpen, cliPipeOpen, watcherPipeMsg, followPc,
+                   pidfdTarget, fwdPc, fwdLoadedKind, pendingTermSig, switchesLeft,
+                   foreignSignalled, foreignSignalBy>>
+
+\* Each CLI gets a watcher of its own.
 WrapperSwitchRespawn ==
     /\ wrapper = "post_reap"
     /\ stoppingForSwitch
@@ -620,13 +650,17 @@ WrapperSwitchRespawn ==
     /\ wrapper' = IF SignalKind = "pidfd" THEN "opening_pidfd" ELSE "running"
     /\ switchesLeft' = switchesLeft - 1
     /\ stoppingForSwitch' = FALSE
-    /\ cli' = IF DeathBinding = "pdeathsig" THEN "pre_exec" ELSE "alive"
+    /\ cli' = IF DeathBinding \in {"pdeathsig", "watcher"} THEN "pre_exec" ELSE "alive"
     /\ pidOwner' = "cli"
     /\ cliPdeathsig' = FALSE
     /\ targetSet' = (HasForwarder /\ SignalKind /= "pidfd")
     /\ pidfdTarget' = "none"
-    /\ UNCHANGED <<sigchldIgnored, grandchildHoldsStdout, watcher, wrapperPipeOpen,
-                   cliPipeOpen, watcherPipeMsg, followPc, fwdPc, fwdLoadedKind,
+    /\ watcher' = IF DeathBinding = "watcher" THEN "wait_pid" ELSE "none"
+    /\ wrapperPipeOpen' = (DeathBinding = "watcher")
+    /\ cliPipeOpen' = (DeathBinding = "watcher")
+    /\ watcherPipeMsg' = "empty"
+    /\ followPc' = IF DeathBinding = "watcher" /\ FollowBeforeStdoutEof THEN "watching" ELSE "none"
+    /\ UNCHANGED <<sigchldIgnored, grandchildHoldsStdout, fwdPc, fwdLoadedKind,
                    pendingTermSig, foreignSignalled, foreignSignalBy>>
 
 WrapperExit ==
@@ -682,6 +716,7 @@ Next ==
     \/ WrapperPostReapRelease
     \/ WrapperStartTerminate
     \/ WrapperTerminateSendRaw
+    \/ WrapperTryWaitForSwitch
     \/ WrapperSwitchRespawn
     \/ WrapperExit
     \/ Done
