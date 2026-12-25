@@ -76,13 +76,18 @@ impl Store {
         }
     }
 
-    /// A missing or corrupt file reads as empty usage.
+    /// A missing or corrupt file reads as empty usage. A reading from later than now was written while the clock was ahead. It
+    /// counts as an old one, or no check would replace it until the clock gets there.
     pub fn load(&self, id: &AccountId) -> Usage {
-        fs::read(self.file(id))
+        let mut usage = fs::read(self.file(id))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Usage>(&bytes).ok())
             .unwrap_or_default()
-            .with_codex_lengths()
+            .with_codex_lengths();
+        if usage.updated_at > clock::now() {
+            usage.updated_at = 0;
+        }
+        usage
     }
 
     /// The limits `model` counts against, or the main ones while no model is known.
