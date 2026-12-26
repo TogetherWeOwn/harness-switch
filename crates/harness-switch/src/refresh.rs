@@ -54,7 +54,8 @@ pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store, home: Option<&H
                 due_models(adapter, setup, store, account);
             };
             let unsure = unsure(adapter, account, &usage);
-            let due = now - usage.updated_at >= STALE_AFTER;
+            // One from later than now is from a clock that was ahead, so nobody knows how old it is.
+            let due = !(0..STALE_AFTER).contains(&(now - usage.updated_at));
             let checks = due && (adapter.check.reports_usage || unsure);
             if checks && unsure {
                 scope.spawn(move || {

@@ -62,6 +62,11 @@ EXPECTED = {
     "host_mcp_server_after_a_resume_with_its_config": True,
     "a_subagent_opens_again": True,
     "a_chat_without_a_turn_opens_again": False,
+    "a_v2_subagent_opens_under_its_open_parent": False,
+    "a_v2_subagent_opens_once_its_file_was_read": True,
+    "a_v2_subagent_opens_before_its_parent": False,
+    "a_v2_subagent_opens_with_the_sandbox_its_parent_has_then": True,
+    "a_v2_subagent_takes_a_setting": False,
 }
 EXPECTED_OF_US = {
     "us_nothing_of_the_limit_while_another_chat_works": True,
@@ -517,6 +522,34 @@ def reopen(world, facts):
     facts["host_mcp_server_after_a_resume"] = has_tool("A")
 
 
+def v2_subagent(world, facts):
+    """What opens a multi-agent v2 subagent on an account that ran before, but never had it."""
+    world.server("B").stop()
+    old = world.server("A")
+    chat = old.must("thread/start", cwd=str(world.root), model="gpt-6.3-astra")["thread"]["id"]
+    old.turn(chat, "one")
+    old.turn(chat, "call collaboration/spawn_agent " + json.dumps({"message": "child", "task_name": "child"}))
+    time.sleep(1)
+    child = next(loaded for loaded in old.must("thread/loaded/list")["data"] if loaded != chat)
+    old.stop()
+
+    opens = lambda server, thread: "error" not in server.ask("thread/resume", threadId=thread, excludeTurns=True)
+    new = world.server("B")
+    new.live(chat)
+    facts["a_v2_subagent_opens_under_its_open_parent"] = opens(new, child)
+    new.stop()
+    new = world.server("B")
+    new.must("thread/read", threadId=child, includeTurns=False)
+    facts["a_v2_subagent_opens_before_its_parent"] = opens(new, child)
+    new.live(chat)
+    policy = {"type": "readOnly", "networkAccess": False}
+    new.must("thread/settings/update", threadId=chat, sandboxPolicy=policy)
+    facts["a_v2_subagent_opens_once_its_file_was_read"] = opens(new, child)
+    facts["a_v2_subagent_opens_with_the_sandbox_its_parent_has_then"] = new.live(child)["sandbox"] == policy
+    update = new.ask("thread/settings/update", threadId=child, sandboxPolicy={"type": "dangerFullAccess"})
+    facts["a_v2_subagent_takes_a_setting"] = "error" not in update
+
+
 def moved_by_us(world, facts, binary):
     """The whole move by harness-switch: a chat at the limit, a running turn, a background command and a subagent."""
     (world.root / "w").mkdir()
@@ -584,7 +617,7 @@ def main():
     version = subprocess.run(["codex", "--version"], capture_output=True, text=True, check=True).stdout.strip()
     print(json.dumps({"codex": version}))
     facts, expected = {}, dict(EXPECTED)
-    scenes = [two_chats, clean_move, paginated_move, background_command, drain, reopen]
+    scenes = [two_chats, clean_move, paginated_move, background_command, drain, reopen, v2_subagent]
     if sys.argv[1:]:
         expected |= EXPECTED_OF_US
         scenes.append(lambda world, facts: moved_by_us(world, facts, sys.argv[1]))

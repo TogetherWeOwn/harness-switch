@@ -97,6 +97,26 @@ fn launch_refreshes_usage_through_agy_and_starts_on_the_account_with_room() {
     assert!(sandbox.decision_log().contains("pick account=acctB"));
 }
 
+/// The clock was five hours ahead at the last reading, and acctA has run out since.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reading_from_before_the_clock_was_set_back_is_asked_again() {
+    let sandbox = sandbox("agy-clock-set-back");
+    let ahead = harness_switch::clock::now() + 5 * 3600;
+    for (account, resets_at) in [("acctA", FAR_WEEK), ("acctB", FAR_WEEK + 1)] {
+        let update = UsageUpdate {
+            windows: [("seven_day".to_owned(), Window::new(0.1, resets_at))].into(),
+            blocked_until: None,
+        };
+        let id = AccountId::new(account);
+        sandbox.store().update(&id, update, ahead).expect("reading");
+    }
+    sandbox.set_behavior("acctA", "spent");
+    let output = run(&sandbox, &["agy", "-p", "hi"]);
+    let log = sandbox.decision_log();
+    assert!(text(&output.stdout).starts_with("acct=acctB\n"), "{log}");
+}
+
 /// `agy` sends the account's sign-in to the address in this variable.
 #[cfg(target_os = "linux")]
 #[test]

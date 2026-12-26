@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::chats::{Chat, Chats, Head, OWN_ID, Stay};
+use super::chats::{Chat, Chats, Head, OWN_ID, Stay, in_order};
 use crate::adapter::{Adapter, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
@@ -427,7 +427,7 @@ impl<'a> Drain<'a> {
     }
 
     /// Whether `chat`, at its limit, can go on on another account.
-    fn can_leave(&self, chat: &str) -> bool {
+    fn can_leave(&mut self, chat: &str) -> bool {
         if self.host_ended || self.chats.kept_by().is_some() || !self.chats.opened(chat) {
             return false;
         }
@@ -436,11 +436,19 @@ impl<'a> Drain<'a> {
         self.next_account(&picking, now).is_some()
     }
 
-    fn next_account(&self, picking: &Picking<'_>, now: i64) -> Option<&'a Account> {
+    fn next_account(&mut self, picking: &Picking<'_>, now: i64) -> Option<&'a Account> {
         let mut out = self.tried.clone();
         out.push(self.account.id.clone());
         let model = self.model.as_deref();
-        launch::next_account(self.setup, self.store, picking, model, &out, now)
+        launch::next_account(
+            self.adapter,
+            &mut self.setup,
+            self.store,
+            picking,
+            model,
+            &out,
+            now,
+        )
     }
 
     fn show(&mut self, line: &[u8]) {
@@ -602,7 +610,7 @@ impl<'a> Drain<'a> {
         }
         match self.chats.at_work() {
             Some(why) => Err(Stay::Now(why)),
-            None => Ok(chats),
+            None => in_order(chats),
         }
     }
 
@@ -661,7 +669,7 @@ impl<'a> Drain<'a> {
             self.setup.rules.strategy.name()
         );
         self.store.log(clock::now(), &entry);
-        let moved = self.open(next, &command, chats);
+        let moved = self.open(next, &command, chats, true);
         if let Err(why) = &moved {
             self.cannot_take(to, why);
             self.stop();
@@ -704,7 +712,7 @@ impl<'a> Drain<'a> {
         let picking = self.sessions.pick(now);
         let picked = Picked::new(&picking, self.store, account, false, now);
         drop(picking);
-        self.open(picked, &command, chats)
+        self.open(picked, &command, chats, false)
     }
 
     /// Ends the process's input and waits until it has ended, as Codex does by itself with nothing left to do.
@@ -736,6 +744,7 @@ impl<'a> Drain<'a> {
         picked: Picked<'a>,
         command: &Command,
         chats: &[Chat],
+        sync_goals: bool,
     ) -> Result<(), String> {
         let until = Instant::now() + OPEN_WAIT;
         let stand_in = StandIn::start().map_err(|error| error.to_string())?;
@@ -746,40 +755,69 @@ impl<'a> Drain<'a> {
         (self.codex, self.number, self.codex_ended) = (codex, number, false);
         (self.account, self.start) = (picked.account, picked.start);
         self.questions.clear();
-        let opened = self.open_chats(chats, until);
+        let opened = self.open_chats(chats, until, sync_goals);
         opened.map_err(|stay| match stay {
             Stay::Now(why) => why.to_owned(),
             Stay::Always(why) => why,
         })
     }
 
-    fn open_chats(&mut self, chats: &[Chat], until: Instant) -> Result<(), Stay> {
+    fn open_chats(&mut self, chats: &[Chat], until: Instant, sync_goals: bool) -> Result<(), Stay> {
         if let Some(params) = self.chats.initialize.clone() {
             self.ask("initialize", params, until)?;
         }
         if self.chats.initialized {
             self.tell(&json!({"method": "initialized"}));
         }
+        // Only the account that a v2 subagent started on knows of it. Another one learns that from its file, and an opened chat
+        // knows only the subagents that its account knew by then.
+        for chat in chats.iter().filter(|chat| chat.owner.is_some()) {
+            let params = json!({"threadId": chat.id, "includeTurns": false});
+            self.ask("thread/read", params, until)?;
+        }
         for chat in chats {
-            let mut now = self.ask("thread/resume", chat.resume(), until)?;
-            if let Some(params) = chat.restore(&now) {
-                self.ask("thread/settings/update", params, until)?;
-                let params = json!({"threadId": chat.id, "excludeTurns": true});
-                now = self.ask("thread/resume", params, until)?;
+            let owner = chat.owner_in(chats);
+            let lent = owner.and_then(|owner| Some((owner, chat.lend(owner)?)));
+            if let Some((_, params)) = &lent {
+                self.ask("thread/settings/update", params.clone(), until)?;
             }
-            // A chat never goes on with other permissions than it had.
-            if let Some(setting) = chat.lost(&now) {
-                return Err(Stay::Always(format!("a chat would lose its {setting}")));
+            let now = self.ask("thread/resume", chat.resume(), until)?;
+            let now = self.as_it_was(chat, now, until)?;
+            if let Some((owner, _)) = lent {
+                let now = self.live(owner, until)?;
+                self.as_it_was(owner, now, until)?;
             }
             if let Some(params) = chat.name(&now) {
                 self.ask("thread/name/set", params, until)?;
             }
-            let goal = self.goal(&chat.id, until)?.unwrap_or_default();
-            if let Some((method, params)) = chat.goal(&goal) {
-                self.ask(method, params, until)?;
+            // A failed move never changes goals on the original account. Reading them again
+            // could fail or time out and needlessly lose every chat during recovery.
+            if sync_goals {
+                let goal = self.goal(&chat.id, until)?.unwrap_or_default();
+                if let Some((method, params)) = chat.goal(&goal) {
+                    self.ask(method, params, until)?;
+                }
             }
         }
         Ok(())
+    }
+
+    fn live(&mut self, chat: &Chat, until: Instant) -> Result<Value, Stay> {
+        let params = json!({"threadId": chat.id, "excludeTurns": true});
+        self.ask("thread/resume", params, until)
+    }
+
+    /// Gives an opened chat back the settings that `now` lacks, and returns what it has then.
+    fn as_it_was(&mut self, chat: &Chat, mut now: Value, until: Instant) -> Result<Value, Stay> {
+        if let Some(params) = chat.restore(&now) {
+            self.ask("thread/settings/update", params, until)?;
+            now = self.live(chat, until)?;
+        }
+        // A chat never goes on with other permissions than it had.
+        match chat.lost(&now) {
+            Some(setting) => Err(Stay::Always(format!("a chat would lose its {setting}"))),
+            None => Ok(now),
+        }
     }
 
     fn end(self) -> i32 {
