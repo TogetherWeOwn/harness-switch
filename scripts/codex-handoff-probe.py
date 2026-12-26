@@ -80,6 +80,8 @@ EXPECTED_OF_US = {
     "us_name": True,
     "us_every_request_answered_once": True,
     "us_requests_on_the_limited_account_after_the_move": 0,
+    "us_after_a_restart_a_chat_runs_on_its_own_account": ["A", "B", "A"],
+    "us_after_a_restart_both_chats_run_on_the_first_ones": {"A first": ["A", "A"], "B first": ["B", "B"]},
 }
 WAIT = 30
 NO_DELAY = ("-c", "thread_unload_delay_secs=0")
@@ -239,6 +241,8 @@ class AppServer:
         return self.until(closed, wait) is not None
 
     def stop(self):
+        if self.log.closed:
+            return
         self.child.stdin.close()
         try:
             self.child.wait(10)
@@ -293,12 +297,12 @@ http_headers = {{ x-stub-account = "{name}" }}
         self.servers.append(AppServer(self.root / account, *args))
         return self.servers[-1]
 
-    def switched(self, binary):
-        """harness-switch with both accounts. It takes every other provider from an account, so its Codex gets ours last."""
+    def switched(self, binary, first="A"):
+        """harness-switch with both accounts, of which `first` ranks first. It takes every other provider from an account, so its Codex gets ours last."""
         codex = self.root / "codex"
         codex.write_text('#!/bin/sh\nexec codex "$@" -c model_provider=stub\n')
         codex.chmod(0o755)
-        homes = json.dumps([str(self.root / name) for name in "AB"])
+        homes = json.dumps([str(self.root / name) for name in sorted("AB", key=lambda name: name != first)])
         config = self.root / "harness-switch.toml"
         config.write_text(f'[codex]\nbinary = "{codex}"\nhomes = {homes}\nstrategy = "fill-first"\n')
         folders = {f"HARNESS_SWITCH_{name}_DIR": str(self.root / name.lower()) for name in ("DATA", "STATE")}
@@ -613,6 +617,36 @@ def moved_by_us(world, facts, binary):
     print(json.dumps({"note": "harness-switch's log", "log": log.splitlines()}))
 
 
+def homes_by_us(world, facts, binary):
+    """Chats of both accounts after a restart of the app server, which each time starts on the other account than the chat's."""
+    def chat_on(account):
+        host = world.switched(binary, account)
+        chat = host.must("thread/start", cwd=str(world.root))["thread"]["id"]
+        host.turn(chat, "one")
+        host.stop()
+        return chat
+
+    def run_on(first, chats):
+        """The accounts that serve `chats`, opened in this order by an app server that starts on `first`."""
+        host = world.switched(binary, first)
+        for chat in chats:
+            began = time.monotonic()
+            host.must("thread/resume", threadId=chat, excludeTurns=True)
+            print(json.dumps({"note": "seconds for the resume", "seconds": round(time.monotonic() - began, 2)}))
+        for chat in chats:
+            host.turn(chat, "two")
+        host.stop()
+        return [account for account, _ in world.model.requests[-len(chats):]]
+
+    a, b = chat_on("A"), chat_on("B")
+    facts["us_after_a_restart_a_chat_runs_on_its_own_account"] = [
+        *run_on("B", [a]), *run_on("A", [b]), *run_on("B", [a])]
+    a2, b2 = chat_on("A"), chat_on("B")
+    facts["us_after_a_restart_both_chats_run_on_the_first_ones"] = {
+        "A first": run_on("B", [a, b]), "B first": run_on("A", [b2, a2])}
+    print(json.dumps({"note": "harness-switch's log", "log": (world.root / "state" / "codex.log").read_text().splitlines()}))
+
+
 def main():
     version = subprocess.run(["codex", "--version"], capture_output=True, text=True, check=True).stdout.strip()
     print(json.dumps({"codex": version}))
@@ -621,6 +655,7 @@ def main():
     if sys.argv[1:]:
         expected |= EXPECTED_OF_US
         scenes.append(lambda world, facts: moved_by_us(world, facts, sys.argv[1]))
+        scenes.append(lambda world, facts: homes_by_us(world, facts, sys.argv[1]))
 
     def play(scene):
         root = pathlib.Path(tempfile.mkdtemp(prefix="codex-handoff-"))

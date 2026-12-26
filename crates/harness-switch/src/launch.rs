@@ -109,6 +109,23 @@ pub fn next_account<'a>(
     setup.accounts.iter().find(|account| &account.id == next)
 }
 
+/// The account for `session`, which a running CLI is about to open: the one that a start with its id would get, with a start
+/// there recorded. Brings `setup` up to date first.
+pub fn for_session<'a>(
+    adapter: &Adapter,
+    setup: &mut &'a CliSetup,
+    store: &Store,
+    sessions: &Sessions,
+    session: &str,
+    model: Option<&str>,
+) -> Option<Picked<'a>> {
+    *setup = current(adapter, setup, store)
+        .inspect_err(|error| eprintln!("harness-switch: {error}"))
+        .ok()?;
+    let (session, now) = (Some(session), clock::now());
+    choose(setup, store, sessions, session, model, Priming::Off, now)
+}
+
 /// The account a CLI starts on, with that start recorded.
 pub struct Picked<'a> {
     pub account: &'a Account,

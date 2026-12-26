@@ -7,17 +7,17 @@ use harness_switch::usage::AccountId;
 
 use crate::sandbox::{Host, Running, Sandbox};
 
-const FAR_RESET: i64 = 4_102_444_800;
+pub const FAR_RESET: i64 = 4_102_444_800;
 const FAR_WEEK: i64 = 4_103_049_600;
 const UPDATED: &str = include_str!("../fixtures/codex_rate_limits_updated.json");
 const REACHED: &str = include_str!("../fixtures/codex_rate_limits_reached.json");
-const INITIALIZE: &str =
+pub const INITIALIZE: &str =
     r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"t","version":"0"}}}"#;
 /// The session the stub names in `exec --json`.
 const THREAD: &str = "01a2a402-0000-7000-8000-000000000001";
 const TURN_START: &str = r#"{"id":2,"method":"turn/start","params":{"threadId":"t","input":[]}}"#;
 
-fn sandbox(name: &str) -> Sandbox {
+pub fn sandbox(name: &str) -> Sandbox {
     let sandbox = Sandbox::for_cli(name, "codex");
     sandbox.write_config(&["acctA", "acctB"]);
     sandbox
@@ -504,11 +504,11 @@ struct TwoChats<'a> {
     busy_turn: String,
 }
 
-fn request(id: u32, method: &str, params: serde_json::Value) -> String {
+pub fn request(id: u32, method: &str, params: serde_json::Value) -> String {
     serde_json::json!({"id": id, "method": method, "params": params}).to_string()
 }
 
-fn turn(id: u32, thread: &str, text: &str) -> String {
+pub fn turn(id: u32, thread: &str, text: &str) -> String {
     let input = serde_json::json!([{"type": "text", "text": text}]);
     request(
         id,
@@ -671,23 +671,23 @@ impl<'a> TwoChats<'a> {
     }
 }
 
-fn requests_to(sandbox: &Sandbox, account: &str) -> Vec<serde_json::Value> {
+pub fn requests_to(sandbox: &Sandbox, account: &str) -> Vec<serde_json::Value> {
     let lines = sandbox.fake_note(&format!("{account}.stdin"));
     json(&lines.lines().map(str::to_owned).collect::<Vec<_>>())
 }
 
 /// Whether this is a request of the wrapper's own, or its answer. Other lines can hold the same text, such as in a path.
-fn is_the_wrappers(line: &serde_json::Value) -> bool {
+pub fn is_the_wrappers(line: &serde_json::Value) -> bool {
     let id = line["id"].as_str();
     id.is_some_and(|id| id.starts_with("harness-switch/"))
 }
 
-fn json(lines: &[String]) -> Vec<serde_json::Value> {
+pub fn json(lines: &[String]) -> Vec<serde_json::Value> {
     let parse = |line: &String| serde_json::from_str(line).expect("json");
     lines.iter().map(parse).collect()
 }
 
-fn answer_of(host: &mut Host, id: u32) -> serde_json::Value {
+pub fn answer_of(host: &mut Host, id: u32) -> serde_json::Value {
     let is_answer = |line: &str| {
         serde_json::from_str::<serde_json::Value>(line)
             .is_ok_and(|line| line["id"] == id && line["method"].is_null())
@@ -821,7 +821,7 @@ fn a_question_keeps_the_chats_on_their_account_until_the_host_answers_it() {
     assert_eq!((answers("acctA"), answers("acctB")), (1, 0));
 }
 
-fn wait_for_note(sandbox: &Sandbox, file: &str) {
+pub fn wait_for_note(sandbox: &Sandbox, file: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while sandbox.fake_note(file).is_empty() {
         assert!(std::time::Instant::now() < deadline, "no {file}");

@@ -47,8 +47,9 @@
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
 //! `exec --json` has named its session and does not end. Both honor `working`. `app-server` opens a thread per
-//! `thread/start` and `thread/resume` ([`CodexThread`]). In a thread opened so, also while `limited`, a turn whose text is
-//! `wait` stays open until a `turn/steer` and one whose text is `ask` until the host answers its question, `background`
+//! `thread/start`, `thread/fork` and `thread/resume` ([`CodexThread`]), and none for a thread that
+//! `$FAKE_DIR/<thread>.missing` names. In a thread opened so, also while `limited`, a turn whose text is
+//! `wait` stays open until a `turn/steer` and one whose text is `ask` until the host answers its question, `fail` fails, `background`
 //! leaves a command that runs until `$FAKE_DIR/command-done` exists, `spawn` leaves a finished multi-agent v2 subagent, named
 //! in `<thread>.parent`, and `spawn spawn` one that has a subagent too. As Codex, it takes no goal and no setting for
 //! those. It opens one only under its open parent, as that is then but with the service tier of the chat at the top, and
@@ -56,7 +57,7 @@
 //! before the first chat of the family opened. An account notes one there that it starts or that `thread/read` names. Every
 //! other request is served meanwhile.
 //! `turn/start` in a thread it has not opened fails. While `$FAKE_DIR/<name>.slow` exists, it writes `<name>.starting` and
-//! holds back its answer to `initialize`. `broken` ends it there, and `lossy` never changes a setting. Each account keeps
+//! holds back its answer to `initialize`, and while `<name>.slow-list` exists the one to `model/list`. `broken` ends it there, and `lossy` never changes a setting. Each account keeps
 //! the goals of its threads in `<name>.goals`, and while `$FAKE_DIR/<name>.goalless` exists, goals are turned off there. While
 //! `$FAKE_DIR/<name>.lingers` exists, it writes `<name>.lingering` and does not end with its input. A server for a host,
 //! and not for a check, holds a lock on `$FAKE_DIR/serving` while it lives, and notes in `overlap` that another one did.
@@ -512,6 +513,10 @@ fn codex_turn(name: &str, dir: &Path, thread: &str, turn: &str, limited: bool) {
             "threadId": thread, "turnId": turn, "itemId": "i", "delta": format!("ok from {name}")});
         let delta = serde_json::json!({"method": "item/agentMessage/delta", "params": params});
         lines.push(delta.to_string());
+        let item = serde_json::json!({"type": "agentMessage", "id": "i", "text": format!("ok from {name}")});
+        let params = serde_json::json!({"threadId": thread, "turnId": turn, "item": item});
+        let done = serde_json::json!({"method": "item/completed", "params": params});
+        lines.push(done.to_string());
     }
     let done = in_thread(CODEX_TURN_COMPLETED, thread, turn);
     let mut done: serde_json::Value = serde_json::from_str(&done).expect("a JSON line");
@@ -525,6 +530,20 @@ fn codex_turn(name: &str, dir: &Path, thread: &str, turn: &str, limited: bool) {
     for line in lines {
         put_line(name, dir, &line);
     }
+}
+
+/// What a turn in an opened thread prints before its end when the request to the model fails with `message`.
+fn codex_failed_turn(name: &str, dir: &Path, thread: &str, turn: &str, message: &str) {
+    let error = serde_json::json!({"message": message, "codexErrorInfo": "other"});
+    let params = serde_json::json!({
+        "error": error, "willRetry": false, "threadId": thread, "turnId": turn});
+    let told = serde_json::json!({"method": "error", "params": params});
+    put_line(name, dir, &told.to_string());
+    let done = in_thread(CODEX_TURN_COMPLETED, thread, turn);
+    let mut done: serde_json::Value = serde_json::from_str(&done).expect("a JSON line");
+    done["params"]["turn"]["status"] = "failed".into();
+    done["params"]["turn"]["error"] = error;
+    put_line(name, dir, &done.to_string());
 }
 
 /// Why Codex 0.179 does not resume a session: only a `-c` or a profile counts as a request for a provider.
@@ -672,6 +691,9 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
             Some("model/list") => {
                 lists_models = true;
                 append(&dir.join(format!("{name}.lists")), "model/list");
+                while dir.join(format!("{name}.slow-list")).exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
                 let models = models_of(name, dir).unwrap_or_default();
                 let ids = models.lines().filter_map(|line| line.split_once('\t'));
                 let data: Vec<_> = ids
@@ -729,7 +751,29 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                 let answer = serde_json::json!({"id": request["id"], "result": {"thread": shown}});
                 put_line(name, dir, &answer.to_string());
             }
-            Some(method @ ("thread/start" | "thread/resume")) => {
+            Some("thread/unsubscribe") => {
+                let thread = params["threadId"].as_str().unwrap_or_default();
+                opened.retain(|open| open.id != thread);
+                let answer =
+                    serde_json::json!({"id": request["id"], "result": {"status": "unsubscribed"}});
+                put_line(name, dir, &answer.to_string());
+                let closed =
+                    serde_json::json!({"method": "thread/closed", "params": {"threadId": thread}});
+                put_line(name, dir, &closed.to_string());
+            }
+            Some("thread/resume")
+                if params["threadId"]
+                    .as_str()
+                    .is_some_and(|thread| dir.join(format!("{thread}.missing")).exists()) =>
+            {
+                let error = serde_json::json!({"code": -32600, "message": "no rollout found"});
+                let answer = serde_json::json!({"id": request["id"], "error": error});
+                put_line(name, dir, &answer.to_string());
+            }
+            Some(method @ ("thread/start" | "thread/resume" | "thread/fork")) => {
+                // The answer to a fork is that of a new thread.
+                let method = method.replace("fork", "start");
+                let method = method.as_str();
                 let thread = match request["params"]["threadId"].as_str() {
                     Some(thread) if method == "thread/resume" => thread.to_owned(),
                     _ => format!("01a2a402-0000-7000-8000-00000000010{}", opened.len()),
@@ -802,7 +846,14 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                 if let Some(policy) = params.get("sandboxPolicy") {
                     open.live["sandbox"] = policy.clone();
                 }
+                let refusal = params["model"]
+                    .as_str()
+                    .and_then(|model| codex_model_refusal(name, dir, model));
                 match params["input"][0]["text"].as_str() {
+                    text if text == Some("fail") || refusal.is_some() => {
+                        let message = refusal.as_deref().unwrap_or("stream disconnected");
+                        codex_failed_turn(name, dir, thread, &turn, message);
+                    }
                     Some("wait") => open.turn = Some((turn, false)),
                     Some("ask") => {
                         let params = serde_json::json!({"threadId": thread, "turnId": turn});

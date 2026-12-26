@@ -698,6 +698,11 @@ impl Start {
         !self.prompted
     }
 
+    /// Without a prompt so far, it does not count in the next pick. A prompt still makes it count.
+    pub fn withdraw(&mut self) {
+        self.unmark();
+    }
+
     /// The account it was to prime, while it has no prompt.
     pub fn unused_prime(&self) -> Option<&AccountId> {
         (self.primes && self.pending()).then_some(&self.account)

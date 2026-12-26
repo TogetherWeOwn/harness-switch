@@ -104,6 +104,14 @@ The version floor is the only check of the variable at start, because asking Cla
 
 A chat at its limit gets it as Codex wrote it when no other account has room, when the host acts on that chat, after ten minutes, and when the chats cannot move at all. `chats::CARRIED` lists the requests that leave nothing behind in a process. After any other one, such as `process/spawn` or a sign-in, that app server keeps its chats. The log says why chats wait (`switch-waits`) or stay (`switch-skipped`).
 
+**A chat's home.** `drain::note_home` binds a chat the host opened to the account, with the `Home` of #47, on the first `item/completed` of the model (`agentMessage` or `reasoning`) in a turn and again when that turn ends. A subagent (`parentThreadId`) and an ephemeral chat get none. The process has to start before `initialize`, and only a later `thread/resume` or `thread/fork` names a chat. So `drain::go_home` acts on the first one of a process without a chat, before Codex has it:
+
+1. It lets Codex answer what the host has asked, for ten seconds at most, while the host's lines wait, and makes sure that `thread/loaded/list` is empty.
+2. `launch::for_session` picks as for `codex exec resume <id>`. The process's own start has done nothing yet, so it does not count in that pick.
+3. For another account it changes the process as in a move, with no chat to open. When the new one does not start, the old account gets a process again, and this app server tries no other home.
+
+The first chat decides for the process, and nothing moves an open chat for a later one. Starting on the account with the most chats instead needs no change of process, but it sends every chat of the other account away from home when a host runs one app server per chat, and a chat that is never opened counts as much as the one that is. T3 Code runs one app server per Codex instance (`providerSessionIdFor` in its `Orchestrator.ts`), other hosts one per chat.
+
 These facts hold for Codex 0.180.0. `scripts/codex-handoff-probe.py` shows them on the real Codex with two stub accounts and no network, also with harness-switch between, and fails when one changes:
 
 - **Only the order of the steps prevents two writers.** Codex locks a thread in `<CODEX_HOME>/thread-writer-locks`, and accounts share only `sessions/`. A second `app-server` on the same home is refused, one on another account's home is not. Both then write one session file, and the old one does not see the new one's turns.
