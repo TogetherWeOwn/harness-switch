@@ -265,11 +265,12 @@ fn keyring_is_per_home() -> Result<(), String> {
 }
 
 const PROBE_CONVERSATION: &str = "00000000-0000-4000-8000-00000000a9e0";
-const PROBE_WAIT: Duration = Duration::from_secs(10);
+const PROBE_WAIT: Duration = Duration::from_secs(30);
 
 /// Plants a conversation in a scratch folder and asks `agy` (offline) to list that folder's conversations. If it
 /// lists another folder's instead, `--app_data_dir` stopped working and an account could run on the wrong sign-in.
 fn override_still_works(program: &OsStr) -> Result<(), String> {
+    // Refresh and launch can both need the check. Only this process may reuse its result.
     static VERDICT: OnceLock<Result<(), String>> = OnceLock::new();
     VERDICT
         .get_or_init(|| {
@@ -281,10 +282,13 @@ fn override_still_works(program: &OsStr) -> Result<(), String> {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(
                     "this agy version ignores --app_data_dir, so accounts would share one sign-in; not starting it. \
-                     harness-switch needs a per-account home (google-antigravity/antigravity-cli#155)"
+                     Use agy's default account only, or install an agy version that honors --app_data_dir (google-antigravity/antigravity-cli#155)"
                         .to_owned(),
                 ),
-                Err(error) => Err(format!("cannot check agy's per-account home: {error}")),
+                Err(error) => Err(format!(
+                    "cannot check agy's per-account home: {error}; run `{} conversations list` to investigate",
+                    Path::new(program).display()
+                )),
             }
         })
         .clone()
@@ -300,13 +304,30 @@ fn probe_lists_planted(program: &OsStr, probe: &Path) -> Result<bool, String> {
         .arg(app_data_dir_flag(None, probe)?)
         .args(["conversations", "list"])
         .env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
-    let stdout = proc::stdout_within(&command, PROBE_WAIT).ok_or_else(|| {
-        format!(
-            "{} conversations list did not answer",
-            Path::new(program).display()
-        )
+    let started = std::time::Instant::now();
+    let output = proc::ask(&command, "", PROBE_WAIT, |_| true).ok_or_else(|| {
+        let display = Path::new(program).display();
+        if started.elapsed() >= PROBE_WAIT {
+            format!(
+                "{display} conversations list did not answer within {}s; wait for the machine to settle and retry",
+                PROBE_WAIT.as_secs()
+            )
+        } else {
+            format!("{display} conversations list did not answer; check that `{display}` is installed and executable")
+        }
     })?;
-    Ok(String::from_utf8_lossy(&stdout).contains(PROBE_CONVERSATION))
+    if output.stdout.is_empty()
+        && let Some(detail) = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+    {
+        return Err(format!(
+            "{} conversations list failed: {detail}",
+            Path::new(program).display()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).contains(PROBE_CONVERSATION))
 }
 
 fn flag_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a str> {

@@ -137,9 +137,15 @@ The linked `config.toml` can send the added account's sign-in to another address
 
 The caller's own account is left alone. `Account::is_added` decides which one that is, because the home variable alone does not: a Codex on an added account passes its `CODEX_HOME` on to the tools it runs.
 
-## Antigravity's home is an undocumented flag, checked on every start
+## Each Antigravity start checks its own home override
 
-`agy` reads no home variable, so `HomeVia::Custom` lets an adapter point the CLI at a home with arguments. `antigravity::point_at_home` is the one place that does it: the undocumented `--app_data_dir` (relative to `~/.gemini`), plus `DBUS_SESSION_BUS_ADDRESS=disabled:` because `agy` otherwise stores the sign-in in one system keyring entry shared by every folder ([#1610](https://github.com/google-antigravity/antigravity-cli/issues/1610)). An `agy` update could silently ignore the flag and run every account on one sign-in, so before each start on an added account it plants a conversation in a temp folder and asks `agy conversations list` (offline) to list it; if `agy` lists another folder, the start is refused. The probe lives outside every account home, so the wrapper still never looks inside one. macOS and Windows have a keychain no variable disables, so added accounts are refused there. A start that names agy's folders (T3 Code's `agy acp --gemini-dir <profile> --app-data-dir …`) keeps `--gemini-dir`, because `agy` reads the caller's settings and MCP servers there and resolves `--app_data_dir` against it, and loses its `--app-data-dir` to the account's. Nothing is copied out of the caller's folder. When [#155](https://github.com/google-antigravity/antigravity-cli/issues/155) ships a supported override, replace that function's body.
+`agy` reads no home variable, so `HomeVia::Custom` lets an adapter point the CLI at a home with arguments. `antigravity::point_at_home` sets the undocumented `--app_data_dir` flag (relative to `~/.gemini`) and `DBUS_SESSION_BUS_ADDRESS=disabled:`. Otherwise `agy` stores the sign-in in one system keyring entry shared by every folder ([#1610](https://github.com/google-antigravity/antigravity-cli/issues/1610)). macOS and Windows have a keychain no variable disables, so added accounts are refused there.
+
+Before starting an added account, the wrapper plants a conversation in a temporary folder outside every account home. It gives the offline `agy conversations list` check up to 30 seconds to list that conversation. A missing conversation or an unanswered check stops the launch. A process reuses its own result for usage refresh and launch, including a refusal. Overlapping processes each run their own check because a launcher such as a mise shim can change targets between starts or select a different target from each environment.
+
+An update completed before a new start is checked even when an older check is still running. As on main, an update during a start's own check or between that check and launch can still switch the executable underneath that start.
+
+A start that names agy's folders (T3 Code's `agy acp --gemini-dir <profile> --app-data-dir …`) keeps `--gemini-dir`, because `agy` reads the caller's settings and MCP servers there and resolves `--app_data_dir` against it, and loses its `--app-data-dir` to the account's. Nothing is copied out of the caller's folder. When [#155](https://github.com/google-antigravity/antigravity-cli/issues/155) ships a supported override, replace that function's body.
 
 ## Picking is pure, state is per file
 
