@@ -1,7 +1,8 @@
 //! Runs a CLI that cannot switch accounts mid-session. Its stdout is copied to the host line for line
 //! while each line is classified, so the next launch knows the account's usage and its limits. A usage
 //! line shows the pool across accounts; every other byte is the CLI's own. The session it names is bound to the
-//! account, again when the run ends, so the next start of that session comes back to it.
+//! account, again when the run ends, so the next start of that session comes back to it. One that lives on another
+//! account is bound only once a line shows that this one serves it.
 //! Stderr, signals and the exit code are the CLI's own. So is stdin, unless the host's prompts come there:
 //! then its bytes are copied unchanged, and the first prompt makes the start count. So does a turn that the CLI starts by
 //! itself, as Codex does for a goal.
@@ -21,7 +22,7 @@ use crate::launch::Picked;
 use crate::proc::{self, SignalForwarder, StandIn, StdioConfig};
 use crate::sessions::{Sessions, Start};
 use crate::store::{Store, WeekSource};
-use crate::usage::{self, Quota, Usage, UsageUpdate};
+use crate::usage::{self, AccountId, Quota, Usage, UsageUpdate};
 use crate::{claude, refresh};
 
 fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> {
@@ -68,6 +69,7 @@ pub fn record(store: &Store, account: &Account, signal: Signal, quota: Quota) {
         Signal::SignedOut { .. } => return sign_out(store, account, now),
         Signal::Unauthenticated => return doubt(store, account, now),
         Signal::BillingSuspended { .. } => return unpaid(store, account, now),
+        Signal::ModelRefused { model } => return refuse_model(store, account, &model, now),
         _ => {}
     }
     let full = match &signal {
@@ -97,6 +99,34 @@ pub fn record(store: &Store, account: &Account, signal: Signal, quota: Quota) {
     };
     if let Err(error) = recorded {
         eprintln!("harness-switch: cannot record usage: {error}");
+    }
+}
+
+/// A CLI can say it twice of one turn.
+pub fn refuse_model(store: &Store, account: &Account, model: &str, at: i64) {
+    let last = store.load(&account.id).models.refused_at(model);
+    if last.is_some_and(|last| at <= last + 1) {
+        return;
+    }
+    let entry = format!("model-refused account={} model={model}", account.id);
+    store.log(clock::now(), &entry);
+    if let Err(error) = store.refuse_model(&account.id, model, at) {
+        eprintln!("harness-switch: cannot record the refused model: {error}");
+    }
+}
+
+/// Whether the account refused `model` earlier, so that a run which it serves there is news.
+pub fn has_refused(store: &Store, account: &AccountId, model: Option<&str>) -> bool {
+    model.is_some_and(|model| store.load(account).models.refused_at(model).is_some())
+}
+
+/// The account served a run on `model`, if that was named.
+pub fn serve_model(store: &Store, account: &AccountId, model: Option<&str>) {
+    if !has_refused(store, account, model) {
+        return;
+    }
+    if let Err(error) = store.serve_model(account, model.unwrap_or_default()) {
+        eprintln!("harness-switch: cannot record the served model: {error}");
     }
 }
 
@@ -201,7 +231,12 @@ pub fn run(
     picked: Picked<'_>,
     stand_in: StandIn,
 ) -> i32 {
-    let Picked { account, start } = picked;
+    let Picked {
+        account,
+        start,
+        mut home,
+        model,
+    } = picked;
     let command = match adapter.command(&setup.binary, account, args) {
         Ok(command) => command,
         Err(error) => {
@@ -228,7 +263,7 @@ pub fn run(
                 "harness-switch: cannot start {}: {error}",
                 setup.binary.display()
             );
-            return 127;
+            return proc::NOT_STARTED;
         }
     };
     let Some(stdout) = child.take_stdout() else {
@@ -242,13 +277,16 @@ pub fn run(
         thread::spawn(move || relay(stdin, is_prompt, &start));
     }
 
-    let model = (adapter.model_arg)(args);
     let quota = store.quota(model.as_deref());
+    let mut was_refused = has_refused(store, &account.id, model.as_deref());
     let settings_decide = (adapter.settings_decide)(args);
     let mut reader = BufReader::new(stdout);
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
-    let mut session = None;
+    let mut served = false;
+    if let Some(home) = &mut home {
+        home.ran_on(&account.id, served);
+    }
     let mut silent = true;
     loop {
         line.clear();
@@ -256,15 +294,38 @@ pub fn run(
             break;
         }
         silent = false;
+        // A lone result is read for nothing else.
+        served |= settings_decide && (adapter.served)(&line);
         for event in events(&line, settings_decide) {
             let signal = (adapter.classify)(event);
             if signal == Signal::TurnStart {
                 let mut start = start.lock().unwrap_or_else(PoisonError::into_inner);
                 start.prompted(clock::now());
             }
+            let mut news = false;
             if let Signal::SessionId(named) = &signal {
-                sessions.bind_or_warn(named, &account.id);
-                session = Some(named.clone());
+                if home.as_ref().is_none_or(|home| home.session() != named) {
+                    home = Some(sessions.home(named));
+                    served = false;
+                }
+                news = true;
+            }
+            let away = home.as_ref().is_some_and(|home| home.is_not(&account.id));
+            if (was_refused || away && !served) && (adapter.served)(event) {
+                served = true;
+                news = true;
+                was_refused = false;
+                serve_model(store, &account.id, model.as_deref());
+            }
+            if let Some(home) = &mut home {
+                if let Signal::ModelRefused { model } = &signal
+                    && adapter.last_turn.is_some()
+                {
+                    home.last_run.model = Some(model.clone());
+                }
+                if news {
+                    home.ran_on(&account.id, served);
+                }
             }
             match signal {
                 // No turn of this run is older than the run, so only a block from before it can go.
@@ -295,8 +356,13 @@ pub fn run(
     if silent && code == 1 && adapter.name != claude::ADAPTER.name && !signed_out() {
         refresh::account_now(adapter, setup, store, account);
     }
-    if let Some(session) = session {
-        sessions.bind_or_warn(&session, &account.id);
+    if let Some(home) = &mut home {
+        // The stand-in starts well when the CLI then does not.
+        if silent && code == proc::NOT_STARTED {
+            home.never_ran();
+        } else {
+            home.ran_on(&account.id, served);
+        }
     }
     // `end_as` may not return, so what this process leaves behind goes first.
     drop(start);

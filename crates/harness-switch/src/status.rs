@@ -72,12 +72,16 @@ pub struct AccountReport {
     pub signed_out_since: Option<String>,
     /// Taken out of rotation with `account disable`: no new or resumed session runs here.
     pub disabled: bool,
+    /// Sessions seen here within `sticky_seconds`.
     pub sessions: u32,
     pub options: Options,
     pub home: String,
     pub priming: Priming,
     /// The models that another account has and this one does not. Nothing while its CLI has not listed its own.
     pub missing_models: Option<Vec<String>>,
+    /// The models that the account refused, whatever its CLI lists.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused_models: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -146,17 +150,18 @@ pub fn report(
     sessions: &Sessions,
     now: i64,
 ) -> Report {
-    let census = sessions.census(now, setup.sticky_seconds);
+    let active = sessions.active(now, setup.sticky_seconds);
     let preference = store.preference();
     let usages = if preference.is_some() {
-        launch::usages(setup, store, &census, None)
+        launch::usages(setup, store, &sessions.pending_until(now), None)
     } else {
         store.load_all(&setup.accounts, Quota::Main)
     };
     let primes = sessions.primes(now);
-    let cands = launch::candidates(setup, &usages, &census);
+    let recent_starts = sessions.recent_starts(now);
+    let cands = launch::candidates(setup, &usages, &recent_starts);
     let third_party = store.load_all(&setup.accounts, Quota::ThirdParty);
-    let third_party = launch::candidates(setup, &third_party, &census);
+    let third_party = launch::candidates(setup, &third_party, &recent_starts);
     let rank::Selection {
         order,
         next,
@@ -192,7 +197,7 @@ pub fn report(
             disabled_since: usage.disabled_at.map(clock::rfc3339),
             signed_out_since: usage.signed_out_at.map(clock::rfc3339),
             disabled: usage.disabled_by_user,
-            sessions: census.get(id).map_or(0, |count| count.bound),
+            sessions: active.get(id).copied().unwrap_or(0),
             options: options(account),
             home: account.home.display().to_string(),
             priming: Priming {
@@ -202,6 +207,7 @@ pub fn report(
             missing_models: missing[index]
                 .as_ref()
                 .map(|ids| ids.iter().map(|&id| id.to_owned()).collect()),
+            refused_models: usage.models.refused.keys().cloned().collect(),
         })
         .collect();
     Report {
@@ -413,7 +419,7 @@ pub fn table(report: &Report) -> String {
         })
         .collect();
     let mut text = format!(
-        "{} (binary: {}; strategy: {}; sessions stay {}s; new sessions avoid {} at {:.0}% or more; {} starts per account per minute; priming idle short windows: {})\n",
+        "{} (binary: {}; strategy: {}; sessions return to their account, active for {}s after their last activity; new sessions avoid {} at {:.0}% or more; {} starts per account per minute; priming idle short windows: {})\n",
         report.cli,
         report.binary,
         report.strategy,
@@ -462,6 +468,13 @@ pub fn table(report: &Report) -> String {
     for line in accounts.iter().filter_map(|it| models_text(it, listed)) {
         text.push_str(&line);
         text.push('\n');
+    }
+    for it in accounts.iter().filter(|it| !it.refused_models.is_empty()) {
+        text.push_str(&format!(
+            "{}: it refused {}, so a start that names one uses the other accounts first\n",
+            it.account,
+            it.refused_models.join(", ")
+        ));
     }
     text
 }

@@ -45,6 +45,10 @@ pub enum Signal {
         session: Option<String>,
         request_id: Option<String>,
     },
+    /// The account does not have this model. A failure that says less, such as that the model is busy, is no such signal.
+    ModelRefused {
+        model: String,
+    },
     /// The CLI has no sign-in, or one that its provider took back for good.
     SignedOut {
         session: Option<String>,
@@ -64,6 +68,8 @@ pub enum Signal {
         unauthenticated: bool,
         /// Whether it says how a turn ended, as only the answer to a prompt does.
         ends_turn: bool,
+        /// The host stopped that turn, perhaps before the CLI asked its model anything.
+        cancelled: bool,
         /// The MCP servers the CLI would not take, though it took the request.
         left_out: Vec<String>,
     },
@@ -95,6 +101,19 @@ impl Signal {
             }
             _ => None,
         }
+    }
+
+    /// Whether it says that a prompt's turn ended as it should, which takes an answer of the model.
+    pub fn ends_turn_well(&self) -> bool {
+        matches!(
+            self,
+            Self::Response {
+                refused: false,
+                ends_turn: true,
+                cancelled: false,
+                ..
+            }
+        )
     }
 
     /// Whether the line can be the answer to a prompt. A refusal can answer any request.
@@ -211,6 +230,15 @@ impl Replay {
     }
 }
 
+/// The model a request gives a session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    /// `None` when the request names none, because the CLI has only one or because it is new.
+    pub session: Option<String>,
+    /// `None` is the CLI's own default, which depends on the account, so it could be any model.
+    pub model: Option<String>,
+}
+
 /// What a CLI needs to provide for harness-switch to move a running session to another account.
 pub struct Switching {
     /// Whether this start can move to another account. One that cannot is observed instead.
@@ -242,9 +270,8 @@ pub struct Switching {
     pub withdrawn: fn(&str) -> Vec<u8>,
     /// A kept line the old child had accepted as the new child gets it, given the session it moves.
     pub reopen: fn(&[u8], &str) -> Vec<u8>,
-    /// The session's model after a kept line, given the one before it. `None` is the CLI's own default, which depends on
-    /// the account, so it could be any model.
-    pub chosen_model: fn(&[u8], Option<String>) -> Option<String>,
+    /// What a kept line does to its session's model. `None` when it leaves that as it is.
+    pub chosen_model: fn(&[u8]) -> Option<Choice>,
     /// The error the host gets for the request with this id when no child is left to answer it, with this text.
     pub unanswered: fn(&str, &str) -> Vec<u8>,
     /// The answer to the request with this id when the host cancelled it and no child will answer it. The flag tells a
@@ -279,6 +306,16 @@ pub struct ModelList {
     /// Each id with the name the CLI shows for it. `None` until the output has the answer, and empty when that does not say
     /// what the account's own plan has.
     pub listed: fn(&Output) -> Option<BTreeMap<String, String>>,
+}
+
+/// A run of the CLI that says how a session's last turn ended. It starts no turn.
+pub struct LastTurn {
+    pub args: &'static [&'static str],
+    /// As in [`Check::stdin`], for this session.
+    pub stdin: fn(&str) -> String,
+    /// When the turn began, in milliseconds, and what its end says: [`Signal::TurnEnd`] when it ended well. `None` until the
+    /// output has the answer.
+    pub ended: fn(&Output) -> Option<(i64, Signal)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,7 +366,8 @@ pub struct Adapter {
     /// Whether this invocation's stdout is a JSON-lines stream that `classify` can read.
     pub supervise: fn(&[OsString]) -> bool,
     /// Whether the user's settings decide if this supervised start prints its events, in one array, or only a result. Then
-    /// nothing but such an array is read, the output is passed on as it is, and the start never primes.
+    /// only such an array is read, and a lone result only by `served`. The output is passed on as it is, and the start never
+    /// primes.
     pub settings_decide: fn(&[OsString]) -> bool,
     /// The id of the session a start goes on with, when its arguments name one.
     pub session_id_arg: fn(&[OsString]) -> Option<String>,
@@ -343,6 +381,11 @@ pub struct Adapter {
     /// Whether this start only prints the account's usage, which takes none.
     pub shows_usage: fn(&[OsString]) -> bool,
     pub classify: fn(&[u8]) -> Signal,
+    /// Whether a stdout line of such a stream shows that the account serves the session's turn: the model answered. A CLI's
+    /// own words, such as a limit, a missing sign-in or the session's name, are no such line.
+    pub served: fn(&[u8]) -> bool,
+    /// Whether a start runs the prompt it is given and ends, so that its exit code says whether that worked.
+    pub one_shot: fn(&[OsString]) -> bool,
     /// Fills a stdout line's usage numbers and reset times with the pool's, keeping the CLI's own shape. `None` keeps
     /// the line as it is.
     pub rewrite: fn(&[u8], &LazyView) -> Option<Vec<u8>>,
@@ -351,6 +394,9 @@ pub struct Adapter {
     pub check: Check,
     /// `None` for a CLI whose list does not depend on the account.
     pub models: Option<ModelList>,
+    /// For a CLI that keeps how a session's last turn ended. Such a session goes on with the model of that turn unless a start
+    /// names another.
+    pub last_turn: Option<LastTurn>,
 }
 
 impl Adapter {

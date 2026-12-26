@@ -47,7 +47,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::adapter::{
-    self, Adapter, Check, HomeVia, IsPrompt, ModelList, SignIn, Signal, named_model,
+    self, Adapter, Check, HomeVia, IsPrompt, LastTurn, ModelList, SignIn, Signal, named_model,
 };
 use crate::clock::{self, MONTHS};
 use crate::proc::Output;
@@ -76,6 +76,8 @@ pub static ADAPTER: Adapter = Adapter {
     quota: |_| Quota::Main,
     shows_usage: |_| false,
     classify,
+    served,
+    one_shot: |args| matches!(positional(args), Some(("exec" | "e", _))),
     rewrite,
     switching: None,
     check: Check {
@@ -106,6 +108,11 @@ pub static ADAPTER: Adapter = Adapter {
         ),
         listed,
     }),
+    last_turn: Some(LastTurn {
+        args: &["app-server"],
+        stdin: ask_last_turn,
+        ended: last_turn_ended,
+    }),
 };
 
 /// The app server's answer to the request `id`, once all of it is there.
@@ -131,6 +138,37 @@ fn listed(output: &Output) -> Option<BTreeMap<String, String>> {
         .flatten();
     let ids = models.filter_map(|model| model["model"].as_str());
     Some(ids.map(|id| (id.to_owned(), id.to_owned())).collect())
+}
+
+/// Codex answers this from the session's file, without a request to its service (seen in 0.180.0).
+fn ask_last_turn(session: &str) -> String {
+    let params = serde_json::json!({
+        "threadId": session, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"});
+    let ask = serde_json::json!({"id": 2, "method": "thread/turns/list", "params": params});
+    let hello = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"harness-switch","version":"1"}}}"#;
+    format!("{hello}\n{}\n{ask}\n", r#"{"method":"initialized"}"#)
+}
+
+fn last_turn_ended(output: &Output) -> Option<(i64, Signal)> {
+    let answer = answer_to(output, 2)?;
+    let turn = &answer["result"]["data"][0];
+    let end = match turn["status"].as_str() {
+        Some("completed") => Signal::TurnEnd,
+        Some("failed") => app_server_error(&turn["error"]),
+        _ => Signal::Pass,
+    };
+    // Codex names the second it began in, so without its id the turn can be from the end of that second.
+    let id = turn["id"].as_str().and_then(made_at);
+    let began = id.or_else(|| Some(turn["startedAt"].as_i64()? * 1000 + 999));
+    Some((began.unwrap_or_default(), end))
+}
+
+/// When Codex made this id, in milliseconds: a version 7 UUID begins with the time.
+fn made_at(id: &str) -> Option<i64> {
+    let (time, rest) = id.split_at_checked(13)?;
+    let digits = time.replacen('-', "", 1);
+    let is_v7 = digits.len() == 12 && rest.starts_with("-7");
+    i64::from_str_radix(&digits, 16).ok().filter(|_| is_v7)
 }
 
 /// `-m` outranks a `-c model=`.
@@ -634,7 +672,36 @@ fn sign_in_failure(message: &str) -> Option<Signal> {
     }
 }
 
-const PARSE_MARKERS: [&[u8]; 8] = [
+/// What Codex's service says around the name of a model that the account does not have: the first with a ChatGPT sign-in, the
+/// others with an API key. Other failures of a turn can name a model too, as when it has no capacity.
+const MODEL_REFUSALS: [(&str, &str); 4] = [
+    (
+        "The '",
+        "' model is not supported when using Codex with a ChatGPT account",
+    ),
+    (
+        "The model `",
+        "` does not exist or you do not have access to it",
+    ),
+    ("The requested model '", "' does not exist"),
+    (" does not have access to model `", "`"),
+];
+
+fn model_refusal(message: &str) -> Option<Signal> {
+    let named = MODEL_REFUSALS.iter().find_map(|(before, after)| {
+        let (_, rest) = message.split_once(before)?;
+        let (model, _) = rest.split_once(after)?;
+        Some(model).filter(|model| !model.contains(['\'', '`', ' ']))
+    });
+    let model = named.filter(|model| !model.is_empty())?.to_owned();
+    Some(Signal::ModelRefused { model })
+}
+
+const PARSE_MARKERS: [&[u8]; 12] = [
+    b"model is not supported when using Codex",
+    b"does not exist or you do not have access",
+    b"The requested model '",
+    b"does not have access to model",
     b"rateLimits",
     b"usageLimitExceeded",
     b"usage limit",
@@ -666,6 +733,21 @@ fn classify(line: &[u8]) -> Signal {
         (None, Some("turn.failed")) => exec_error(value["error"]["message"].as_str()),
         _ => Signal::Pass,
     }
+}
+
+/// `codex exec --json` shows its own warnings and errors as items too, of the type `error`.
+fn served(line: &[u8]) -> bool {
+    if !contains(line, b"turn.completed") && !contains(line, b"item.completed") {
+        return false;
+    }
+    let event = serde_json::from_slice::<Value>(line).unwrap_or_default();
+    let from_the_model = || {
+        matches!(
+            event["item"]["type"].as_str(),
+            Some("agent_message" | "reasoning")
+        )
+    };
+    event["type"] == "turn.completed" || event["type"] == "item.completed" && from_the_model()
 }
 
 /// An answer has no method and no type. Two requests matter here: `account/rateLimits/read` and `account/read`.
@@ -757,7 +839,7 @@ fn full_reading(result: &Value) -> Signal {
 
 fn app_server_error(error: &Value) -> Signal {
     let message = error["message"].as_str().unwrap_or_default();
-    if let Some(failure) = sign_in_failure(message) {
+    if let Some(failure) = sign_in_failure(message).or_else(|| model_refusal(message)) {
         failure
     } else if error["codexErrorInfo"] == "usageLimitExceeded" && !is_per_model_limit(message) {
         Signal::LimitReached {
@@ -772,7 +854,8 @@ fn app_server_error(error: &Value) -> Signal {
 
 /// `codex exec --json` gives no error code, so the CLI's own limit message is the only signal.
 fn exec_error(message: Option<&str>) -> Signal {
-    if let Some(failure) = message.and_then(sign_in_failure) {
+    if let Some(failure) = message.and_then(|it| sign_in_failure(it).or_else(|| model_refusal(it)))
+    {
         failure
     } else if message.is_some_and(|m| after_limit_prefix(m).is_some() && !is_per_model_limit(m)) {
         Signal::LimitReached {
@@ -1104,6 +1187,28 @@ mod tests {
     #[test]
     fn prose_that_mentions_the_limit_is_not_a_limit() {
         assert_eq!(classify(EXEC_PROSE.as_bytes()), Signal::Pass);
+    }
+
+    #[test]
+    fn only_an_answer_of_the_model_shows_that_the_account_serves_the_session() {
+        let done = r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#;
+        for line in [EXEC_PROSE, done] {
+            assert!(served(line.as_bytes()), "{line}");
+        }
+        let started =
+            r#"{"type":"thread.started","thread_id":"0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30"}"#;
+        let warning = r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"no turn.completed"}}"#;
+        for line in [EXEC_ERROR, EXEC_FAILED, started, warning, ""] {
+            assert!(!served(line.as_bytes()), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_exec_is_one_shot() {
+        assert!((ADAPTER.one_shot)(&args(&["exec", "resume", "--last"])));
+        assert!((ADAPTER.one_shot)(&args(&["-c", "a=b", "e", "hi"])));
+        assert!(!(ADAPTER.one_shot)(&args(&["resume", "exec"])));
+        assert!(!(ADAPTER.one_shot)(&args(&[])));
     }
 
     #[test]
@@ -1527,5 +1632,87 @@ mod tests {
             output.stdout.push(b'\n');
             assert_eq!(sign_in(&output), Some(expected), "{answer}");
         }
+    }
+
+    /// Codex 0.180.0 printed each of these for an answer of a local server.
+    #[test]
+    fn only_the_words_for_a_missing_model_are_a_refusal() {
+        let exec = |message: &str| {
+            let line = serde_json::json!({"type": "error", "message": message});
+            classify(line.to_string().as_bytes())
+        };
+        let host = |message: &str, retries: bool| {
+            let error = serde_json::json!({"message": message, "codexErrorInfo": "other"});
+            let params = serde_json::json!({"error": error, "willRetry": retries});
+            let line = serde_json::json!({"method": "error", "params": params});
+            classify(line.to_string().as_bytes())
+        };
+        for refusal in [
+            r#"{"detail": "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}"#,
+            "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.",
+            "The model `gpt-6.3-astra` does not exist or you do not have access to it.",
+            "The requested model 'gpt-6.3-astra' does not exist.",
+            "Project `proj_x` does not have access to model `gpt-6.3-astra`",
+        ] {
+            let refused = Signal::ModelRefused {
+                model: "gpt-6.3-astra".to_owned(),
+            };
+            assert_eq!(exec(refusal), refused, "{refusal}");
+            assert_eq!(host(refusal, false), refused, "{refusal}");
+            assert_eq!(host(refusal, true), Signal::Pass, "{refusal}");
+        }
+        for other in [
+            "Selected model is at capacity. Please try a different model.",
+            "rate limit exceeded: The model `gpt-6.3-astra` has too many requests",
+            "We're currently experiencing high demand, which may cause temporary errors.",
+            "exceeded retry limit, last status: 429 Too Many Requests",
+            "unexpected status 404 Not Found: no such route",
+            "The model `` does not exist or you do not have access to it.",
+        ] {
+            assert_eq!(exec(other), Signal::Pass, "{other}");
+            assert_eq!(host(other, false), Signal::Pass, "{other}");
+        }
+    }
+
+    /// The answers of Codex 0.180.0, without what the wrapper does not read.
+    #[test]
+    fn the_last_turn_says_when_it_began_and_how_it_ended() {
+        let ended = |answer: &str| {
+            let stdout = format!("{answer}\n").into_bytes();
+            let output = Output {
+                stdout,
+                ..Output::default()
+            };
+            last_turn_ended(&output)
+        };
+        let made = |id: &str, status: &str, error: &str| {
+            format!(
+                r#"{{"id":2,"result":{{"data":[{{"id":"{id}","status":"{status}","error":{error},"startedAt":1798100639,"completedAt":1798100640}}],"nextCursor":null}}}}"#
+            )
+        };
+        let turn =
+            |status: &str, error: &str| made("01a2a77c-2244-7c91-a893-80ee4b2f1778", status, error);
+        let refused = r#"{"message":"The model `gpt-6.3-astra` does not exist or you do not have access to it.","codexErrorInfo":"modelNotFound"}"#;
+        let model = "gpt-6.3-astra".to_owned();
+        let at = 0x01a2_a77c_2244;
+        assert_eq!(
+            ended(&turn("failed", refused)),
+            Some((at, Signal::ModelRefused { model }))
+        );
+        assert_eq!(
+            ended(&turn("completed", "null")),
+            Some((at, Signal::TurnEnd))
+        );
+        assert_eq!(
+            ended(&turn("interrupted", "null")),
+            Some((at, Signal::Pass))
+        );
+        for id in ["5f4f5ae2-9519-40ca-add4-f76886ed463d", "turn-1", ""] {
+            let ended = ended(&made(id, "completed", "null"));
+            assert_eq!(ended, Some((1_798_100_639_999, Signal::TurnEnd)), "{id}");
+        }
+        let unknown = r#"{"id":2,"error":{"code":-32600,"message":"thread not loaded"}}"#;
+        assert_eq!(ended(unknown), Some((0, Signal::Pass)));
+        assert_eq!(ended(r#"{"id":1,"result":{"userAgent":"x"}}"#), None);
     }
 }

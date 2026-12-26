@@ -92,6 +92,10 @@ run_case bug-105-switched-reap-without-clear NoForeignSignal         || fail=1
 run_case bug-106-sigchld-ignored             NoForeignSignal         || fail=1
 run_case bug-106-watcher-stdout-held         PROPERTY                || fail=1
 
+echo "== Signal witness (reaping the CLI before it ends must fail) =="
+run_case bug-witness-reap-before-end         NoWitnessForeignSignal  || fail=1
+run_case bug-witness-stop-news-reaps         NoWitnessForeignSignal  || fail=1
+
 echo "== Historical main (397c9ee) and PR #108 (19c9cc7) gaps =="
 run_case before-main-linux-observed          NoForeignSignal || fail=1
 run_case before-main-linux-switched          NoOrphan        || fail=1

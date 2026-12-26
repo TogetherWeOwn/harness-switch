@@ -253,6 +253,7 @@ mod tests {
             refused,
             unauthenticated: false,
             ends_turn: false,
+            cancelled: false,
             left_out: left_out.iter().map(|&name| name.to_owned()).collect(),
         }
     }

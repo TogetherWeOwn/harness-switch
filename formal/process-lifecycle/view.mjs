@@ -60,6 +60,9 @@ export function state(v) {
       ? "Stopping CLI after PID reuse"
       : "Stopping CLI";
   }
+  if (v.wrapper === "taking_stop") {
+    return v.cli === "alive" ? "CLI stopped or went on" : "CLI ended after its stop was seen";
+  }
   if (v.wrapper === "wait_unreaped" || v.wrapper === "releasing" || v.wrapper === "clearing") {
     return v.pidOwner === "foreign"
       ? "Releasing handles on reused PID"
@@ -137,6 +140,10 @@ export function step(action, from, to) {
       return "wrapper finishes stdout loop";
     case "WrapperReleaseWatcher":
       return "wrapper releases watcher";
+    case "WrapperSeeStop":
+      return "wrapper sees that the CLI stopped or went on";
+    case "WrapperTakeStop":
+      return to.cli !== from.cli ? "wait for the stop reaps the ended CLI" : "wrapper takes the news of the stop";
     case "WrapperWaitUnreapedOk":
       return "wrapper waits unreaped";
     case "WrapperWaitUnreapedFail":
@@ -155,6 +162,21 @@ export function step(action, from, to) {
       return "wrapper switches to next account";
     case "WrapperExit":
       return "wrapper exits";
+    case "WrapperMeetWitness":
+      return "wrapper tells the witness the CLI's PID";
+    case "WitnessOpenPidfdOk":
+      if (to.witnessTarget === "foreign") return "witness binds to reused foreign PID";
+      return "witness opens pidfd";
+    case "WitnessOpenPidfdFail":
+      return "witness gets no pidfd and only counts";
+    case "WitnessBeginLook":
+      return "witness sees wrapper and CLI apart";
+    case "WitnessSignal":
+      return to.foreignSignalled ? "witness signals unrelated process" : "witness stops or continues CLI";
+    case "WrapperEndWitness":
+      return "wrapper ends the witness";
+    case "WitnessEof":
+      return "witness sees EOF and exits";
     case "Done":
       return "done";
     default:

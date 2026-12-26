@@ -157,7 +157,7 @@ Examples:
 ";
 
 const ACCOUNT_PREFER: &str = "\
-Prefer one account for new sessions and resumes with a cold cache.
+Prefer one account for new sessions.
 
 Usage:
   harness-switch account prefer <cli> <name> [--until <RFC3339>]
@@ -168,10 +168,13 @@ until the given time or, without --until, until you replace or clear it.
 Use a timestamp with a time zone, such as 2030-01-02T15:00:00Z.
 Clearing a preference twice is safe. Neither command changes the config.
 
-A usable warm session stays on its account. The preference beats priority,
-strategy and idle priming. Usage and burst limits still apply. If the account
-cannot take a session, normal selection resumes. The preference applies
-again when the account recovers. See `status <cli>` for the next pick.
+The preference beats priority, strategy and idle priming. Usage and burst
+limits still apply. If the account cannot take a session, normal selection
+resumes. The preference applies again when the account recovers. See
+`status <cli>` for the next pick.
+
+An existing session stays on the account it last ran on, however long it was
+idle. `account disable` moves sessions off an account.
 ";
 
 pub const COMMANDS: &[(&str, &str)] = &[
@@ -332,8 +335,9 @@ Config file (TOML; every key is optional):
                                                 (or ends_at) first
                                  most-headroom  the most usage left
                                  fill-first     config order
-  sticky_seconds = 3600        a session stays on its account this long
-                               after its last activity; 0 re-picks always
+  sticky_seconds = 3600        `status` counts a session as active this
+                               long after its last activity; it moves no
+                               session: each returns to its account
   new_session_max_used = 0.95  new sessions avoid an account whose 5-hour
                                window is this full (0 to 1; 1 = off); the
                                weekly one too when the session cannot move

@@ -3,19 +3,21 @@
 use std::fs;
 use std::process::{Output, Stdio};
 
+use harness_switch::clock;
+use harness_switch::sessions::Sessions;
 use harness_switch::usage::AccountId;
 
 use crate::sandbox::{Host, Sandbox};
 
-const SMALL: &str = "gemini-helium-low\tGemini Helium (Low)\n";
-const LARGE: &str =
+pub const SMALL: &str = "gemini-helium-low\tGemini Helium (Low)\n";
+pub const LARGE: &str =
     "gemini-4-neon-low\tGemini Neon (Low)\ngemini-helium-low\tGemini Helium (Low)\n";
-const CODEX_SMALL: &str = "gpt-6-luna\tGPT-6-Luna\n";
-const CODEX_LARGE: &str = "gpt-6.3-astra\tGPT-6.3-Astra\ngpt-6-luna\tGPT-6-Luna\n";
-const CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
+pub const CODEX_SMALL: &str = "gpt-6-luna\tGPT-6-Luna\n";
+pub const CODEX_LARGE: &str = "gpt-6.3-astra\tGPT-6.3-Astra\ngpt-6-luna\tGPT-6-Luna\n";
+pub const CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
 
 /// Accounts with these models, the earlier ones first in line. One without a list cannot say which it has.
-fn sandbox(name: &str, cli: &'static str, accounts: &[(&str, Option<&str>)]) -> Sandbox {
+pub fn sandbox(name: &str, cli: &'static str, accounts: &[(&str, Option<&str>)]) -> Sandbox {
     let sandbox = Sandbox::for_cli(name, cli);
     let names: Vec<_> = accounts.iter().map(|(account, _)| *account).collect();
     sandbox.write_config(&names);
@@ -31,18 +33,18 @@ fn sandbox(name: &str, cli: &'static str, accounts: &[(&str, Option<&str>)]) -> 
     sandbox
 }
 
-fn set_models(sandbox: &Sandbox, account: &str, models: &str) {
+pub fn set_models(sandbox: &Sandbox, account: &str, models: &str) {
     let file = sandbox.fake_dir.join(format!("{account}.models"));
     fs::write(file, models).expect("models");
 }
 
 /// Makes the next start ask the account's CLI for everything it reports, as after another sign-in.
-fn ask_again(sandbox: &Sandbox, account: &str) {
+pub fn ask_again(sandbox: &Sandbox, account: &str) {
     let account = AccountId::new(account);
     sandbox.store().expire(&account).expect("expire");
 }
 
-fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
+pub fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
     sandbox
         .wrapper(&[])
         .stdin(Stdio::null())
@@ -53,7 +55,7 @@ fn run(sandbox: &Sandbox, args: &[&str]) -> Output {
 }
 
 /// What a run printed to either stream.
-fn printed(output: &Output) -> String {
+pub fn printed(output: &Output) -> String {
     [&output.stdout, &output.stderr]
         .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
         .concat()
@@ -206,7 +208,67 @@ fn a_resumed_chat_leaves_an_account_whose_plan_lacks_its_model() {
     assert!(resume("gemini-helium-low").contains("ok from acctB"));
 }
 
-fn acp(sandbox: &Sandbox) -> Host {
+/// The chat last ran on `acctA`, five hours ago.
+pub fn lives_on_a(sandbox: &Sandbox) {
+    let sessions = Sessions::new(&sandbox.state, sandbox.cli);
+    sessions
+        .bind(
+            CONVERSATION,
+            &AccountId::new("acctA"),
+            clock::now() - 5 * 3_600,
+        )
+        .expect("bind");
+}
+
+/// A list can fail, and one from Codex with an API key never counts. That is no proof that the account lacks the model.
+#[test]
+fn a_resumed_chat_stays_on_an_account_that_has_not_listed_its_models() {
+    let agy_pool = sandbox(
+        "models-stay-agy",
+        "antigravity",
+        &[("acctA", None), ("acctB", Some(LARGE))],
+    );
+    let codex_pool = sandbox(
+        "models-stay-codex",
+        "codex",
+        &[("acctA", None), ("acctB", Some(CODEX_LARGE))],
+    );
+    let resume_agy = [
+        "--conversation",
+        CONVERSATION,
+        "--model",
+        "gemini-4-neon-low",
+    ];
+    let resume_codex = ["-m", "gpt-6.3-astra", "resume", CONVERSATION];
+    lives_on_a(&agy_pool);
+    lives_on_a(&codex_pool);
+    for _ in 0..2 {
+        let answer = agy(&agy_pool, &resume_agy);
+        assert!(answer.contains("ok from acctA"), "{answer}");
+        let answer = codex(&codex_pool, &resume_codex);
+        assert!(answer.contains("ok from acctA"), "{answer}");
+    }
+}
+
+#[test]
+fn a_chat_that_only_sees_the_limit_of_the_account_with_its_model_keeps_its_home() {
+    let plans = [("acctA", Some(SMALL)), ("acctB", Some(LARGE))];
+    let sandbox = sandbox("models-limit-home", "antigravity", &plans);
+    lives_on_a(&sandbox);
+    sandbox.set_behavior("acctB", "limited");
+    let resume = |model| {
+        agy(
+            &sandbox,
+            &["--conversation", CONVERSATION, "--model", model],
+        )
+    };
+    let answer = resume("gemini-4-neon-low");
+    assert!(answer.contains("exhausted your quota"), "{answer}");
+    let answer = resume("gemini-helium-low");
+    assert!(answer.contains("ok from acctA"), "{answer}");
+}
+
+pub fn acp(sandbox: &Sandbox) -> Host {
     let mut command = sandbox.wrapper(&[]);
     command.args(["agy", "acp"]);
     let mut host = Host::start(command);
@@ -219,7 +281,7 @@ fn acp(sandbox: &Sandbox) -> Host {
 }
 
 /// The lines up to the answer.
-fn request(host: &mut Host, id: u32, method: &str, params: &str) -> String {
+pub fn request(host: &mut Host, id: u32, method: &str, params: &str) -> String {
     let before = host.seen.len();
     host.send(&format!(
         r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"sessionId":"{CONVERSATION}",{params}}}}}"#

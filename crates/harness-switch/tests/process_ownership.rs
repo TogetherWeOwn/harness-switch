@@ -452,6 +452,71 @@ fn foreground_passthrough_survives_sigchld_ign_and_dies_with_sigkill() {
     }
 }
 
+/// A start that the wrapper waits for differs from one that it replaces itself with only in who has the pid.
+#[test]
+fn a_waiting_wrapper_starts_the_cli_with_the_signals_of_a_bare_start() {
+    let scratch = Scratch::new("fg-signals");
+    let settings = scratch.root.join("settings.json");
+    fs::write(&settings, r#"{"fastMode":true}"#).expect("write settings");
+    let stub = scratch.write_stub_cli(
+        "stub-fg-signals.sh",
+        "exec grep -E '^Sig(Blk|Ign)' /proc/self/status",
+    );
+    scratch.write_config_with_binary("claude", &stub, &["acctA"]);
+    let signals = |more: &[&Path]| {
+        let mut run = scratch.wrapper_cmd(&["/usr/bin/env", "--ignore-signal=HUP"]);
+        run.args(["claude", "-p", "hi"]).args(more);
+        let output = run.stdin(Stdio::null()).output().expect("run");
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let bare = signals(&[]);
+    assert_eq!(bare.lines().count(), 2, "{bare}");
+    assert_eq!(signals(&[Path::new("--settings"), &settings]), bare);
+}
+
+/// Ctrl-C can come while the CLI's process still binds itself to the wrapper.
+#[test]
+fn a_signal_right_before_the_cli_runs_ends_a_waiting_wrapper_the_same_way() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let scratch = Scratch::new("fg-early-signal");
+    let settings = scratch.root.join("settings.json");
+    fs::write(&settings, r#"{"fastMode":true}"#).expect("write settings");
+    let ran = scratch.root.join("ran");
+    let stub = scratch.write_stub_cli("stub-fg-ran.sh", &format!("touch '{}'", ran.display()));
+    scratch.write_config_with_binary("claude", &stub, &["acctA"]);
+    let hold = [STRACE, "-f", "-qq", "-o", "/dev/null", "-e", "trace=prctl"];
+    let hold = [&hold[..], &["-e", "inject=prctl:delay_enter=700000"]].concat();
+    let holds = Command::new(STRACE).args(&hold[1..]).arg("true").status();
+    if !holds.is_ok_and(|status| status.success()) {
+        return;
+    }
+    let mut run = scratch.wrapper_cmd(&hold);
+    run.args(["claude", "-p", "hi", "--settings"])
+        .arg(&settings);
+    run.stdin(Stdio::null()).stderr(Stdio::piped());
+    let child = run.process_group(0).spawn().expect("spawn");
+    let starts = |entry: fs::DirEntry| {
+        let args = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let args = String::from_utf8_lossy(&args).into_owned();
+        args.contains("\0__become\0")
+            && args.contains("\0-p\0")
+            && args.contains(&*stub.to_string_lossy())
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fs::read_dir("/proc").expect("proc").flatten().any(&starts) {
+        assert!(Instant::now() < deadline, "the CLI's process never came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let group = Pid::from_raw(i32::try_from(child.id()).expect("pid"));
+    nix::sys::signal::killpg(group, Signal::SIGINT).expect("signal");
+    let output = child.wait_with_output().expect("wait");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.signal(), Some(2), "{stderr}");
+    assert!(!stderr.contains("cannot start"), "{stderr}");
+    assert!(!ran.exists());
+}
+
 /// `check-week claude` binds its isolated check CLI to the wrapper via `PR_SET_PDEATHSIG(SIGKILL)`.
 #[test]
 fn sigkill_to_check_week_leaves_no_orphaned_cli() {

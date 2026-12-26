@@ -1,10 +1,20 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now() -> i64 {
+    now_ms() / 1000
+}
+
+/// In milliseconds.
+pub fn now_ms() -> i64 {
+    now_us() / 1000
+}
+
+/// In microseconds.
+pub fn now_us() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .and_then(|elapsed| i64::try_from(elapsed.as_micros()).ok())
         .unwrap_or(0)
 }
 
