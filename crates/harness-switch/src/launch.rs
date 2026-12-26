@@ -140,6 +140,8 @@ fn choose<'a>(
     priming: Priming,
     now: i64,
 ) -> Option<Picked<'a>> {
+    // The census removes expired bindings; keep this resume's history for cold-only priming.
+    let binding = session.and_then(|session| sessions.get(session));
     let picking = sessions.pick(now, setup.sticky_seconds);
     let usages = usages(setup, store, &picking.census, model);
     let cands = candidates(setup, &usages, &picking.census);
@@ -149,7 +151,6 @@ fn choose<'a>(
         let ranked = rank::order(&cands, &setup.rules, model, now);
         rank::unfit(&rank::access(&cands, model, now), index, &ranked, model)
     };
-    let binding = session.and_then(|session| sessions.get(session));
     let reason = match &binding {
         None => "new",
         Some(binding) if now - binding.seen_at >= setup.sticky_seconds => "cache-cold",
@@ -620,13 +621,47 @@ mod tests {
     }
 
     #[test]
-    fn a_session_idle_past_the_sticky_period_counts_as_new() {
-        let world = world("prime-cold", true);
-        world
-            .sessions
-            .bind(S1, &AccountId::new("busy"), NOW - 3600)
-            .expect("bind");
-        assert_eq!(world.start(Some(S1), Priming::ColdOnly, NOW), "idle");
+    fn cold_resumes_prime_after_expiry_without_making_unknown_sessions_cold() {
+        for (name, idle, account, decision) in [
+            ("warm", Some(3599), "busy", "stay account=busy"),
+            (
+                "boundary",
+                Some(3600),
+                "idle",
+                "prime account=idle reason=cache-cold",
+            ),
+            (
+                "expired",
+                Some(7200),
+                "idle",
+                "prime account=idle reason=cache-cold",
+            ),
+            ("unknown", None, "busy", "pick account=busy reason=new"),
+        ] {
+            let world = world(name, true);
+            if let Some(idle) = idle {
+                world
+                    .sessions
+                    .bind(S1, &AccountId::new("busy"), NOW - idle)
+                    .expect("bind");
+            }
+            // An unrelated expired binding must still be cleaned up by the pick.
+            world
+                .sessions
+                .bind(S2, &AccountId::new("busy"), NOW - 7200)
+                .expect("bind stale");
+            assert_eq!(
+                world.start(Some(S1), Priming::ColdOnly, NOW),
+                account,
+                "{name}"
+            );
+            let log = std::fs::read_to_string(world._dir.join("claude.log")).expect("log");
+            assert!(log.contains(decision), "{name}: {log}");
+            assert_eq!(world.sessions.get(S2), None, "{name}: stale cleanup");
+            if idle.is_some_and(|idle| idle > world.setup.sticky_seconds) {
+                assert_eq!(world.sessions.get(S1), None, "expired resume is cleaned up");
+            }
+        }
     }
 
     #[test]
