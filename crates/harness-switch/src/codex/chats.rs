@@ -104,6 +104,17 @@ const SETTINGS: [(&str, Option<&str>); 13] = [
     ("serviceTier", Some("serviceTier")),
 ];
 
+/// The settings that a multi-agent v2 subagent does not get from its parent. The first four are saved with it. For the service
+/// tier, Codex asks the chat at the top before each request of a subagent, so what a subagent shows of it says nothing.
+const NOT_FROM_PARENT: [&str; 5] = [
+    "collaborationMode",
+    "model",
+    "modelProvider",
+    "reasoningEffort",
+    SERVICE_TIER,
+];
+const SERVICE_TIER: &str = "serviceTier";
+
 /// The parts of a line that say what it is.
 #[derive(Deserialize)]
 pub struct Head<'a> {
@@ -360,8 +371,10 @@ impl Chats {
         if !live["sandbox"].is_object() || live["approvalPolicy"].is_null() {
             return Err(Stay::Always("thread/resume shows no permissions".into()));
         }
+        let v2_subagent = live["thread"]["canAcceptDirectInput"] == false;
         Ok(Chat {
             id: id.to_owned(),
+            owner: parents.get(id).filter(|_| v2_subagent).cloned(),
             repeated,
             goal,
             live,
@@ -373,13 +386,103 @@ impl Chats {
 #[derive(Debug, PartialEq)]
 pub struct Chat {
     pub id: String,
+    /// The parent of a multi-agent v2 subagent. Codex opens one only under its open parent, with the settings that has then,
+    /// and takes no setting for it afterwards.
+    pub owner: Option<String>,
     repeated: Map<String, Value>,
     /// Null without a goal, `None` when the account did not say.
     goal: Option<Value>,
     live: Value,
 }
 
+/// The chats in an order in which Codex can open them again: a v2 subagent after its parent.
+pub fn in_order(mut chats: Vec<Chat>) -> Result<Vec<Chat>, Stay> {
+    let mut ordered: Vec<Chat> = Vec::new();
+    while !chats.is_empty() {
+        let (next, later): (Vec<_>, _) = chats.into_iter().partition(|chat| {
+            let owner = chat.owner.as_ref();
+            owner.is_none_or(|owner| ordered.iter().any(|open| open.id == *owner))
+        });
+        if next.is_empty() {
+            return Err(Stay::Now("closed-parent"));
+        }
+        ordered.extend(next);
+        chats = later;
+    }
+    let stuck = |chat: &Chat| {
+        let owner = chat.owner_in(&ordered);
+        owner.is_some_and(|owner| !chat.can_open_under(owner))
+    };
+    if ordered.iter().any(stuck) {
+        return Err(Stay::Now("subagent-settings"));
+    }
+    Ok(ordered)
+}
+
+/// The parameters of the `thread/settings/update` that gives `chat` the settings `wanted` in place of `now`.
+fn update(chat: &str, wanted: &Value, now: &Value, except: &[&str]) -> Option<Value> {
+    let differs = |name: &&str| wanted[*name] != now[*name];
+    let mut params: Map<String, Value> = SETTINGS
+        .iter()
+        .filter(|(shown, _)| differs(shown) && !except.contains(shown))
+        .filter_map(|(shown, taken)| Some(((*taken)?.to_owned(), wanted[*shown].clone())))
+        .collect();
+    if ["sandbox", "activePermissionProfile"].iter().any(differs) {
+        // Codex takes one of the two, and the profile decides the sandbox.
+        match wanted["activePermissionProfile"]["id"].as_str() {
+            Some(profile) => params.insert("permissions".into(), json!(profile)),
+            None => params.insert("sandboxPolicy".into(), wanted["sandbox"].clone()),
+        };
+    }
+    if params.is_empty() {
+        return None;
+    }
+    params.insert("threadId".into(), json!(chat));
+    Some(params.into())
+}
+
+/// The workspace folders `roots` of a chat after its folder changes from `old` to `new`, as Codex changes them along.
+fn roots_after(roots: &Value, old: &Value, new: &Value) -> Value {
+    let Some(roots) = roots.as_array().filter(|_| old != new) else {
+        return roots.clone();
+    };
+    let mut after: Vec<Value> = Vec::new();
+    for root in roots {
+        let root = if root == old { new } else { root };
+        if !after.contains(root) {
+            after.push(root.clone());
+        }
+    }
+    after.into()
+}
+
 impl Chat {
+    pub fn owner_in<'c>(&self, chats: &'c [Chat]) -> Option<&'c Chat> {
+        let owner = self.owner.as_ref()?;
+        chats.iter().find(|chat| chat.id == *owner)
+    }
+
+    /// The parameters of the `thread/settings/update` that gives `owner` the settings this subagent has to be opened with.
+    pub fn lend(&self, owner: &Chat) -> Option<Value> {
+        update(&owner.id, &self.live, &owner.live, &NOT_FROM_PARENT)
+    }
+
+    /// Whether this subagent gets all of its settings when `owner` has what [`Self::lend`] gives it, and `owner` gets its own
+    /// back after that. Otherwise neither the next account nor the old one could open the subagent as it was.
+    fn can_open_under(&self, owner: &Chat) -> bool {
+        // Codex takes no setting for an owner that is a v2 subagent itself.
+        if owner.owner.is_some() && self.lend(owner).is_some() {
+            return false;
+        }
+        let (own, owners) = (&self.live, &owner.live);
+        let roots = "runtimeWorkspaceRoots";
+        let lent = roots_after(&owners[roots], &owners["cwd"], &own["cwd"]);
+        let back = roots_after(&lent, &own["cwd"], &owners["cwd"]);
+        lent == own[roots]
+            && back == owners[roots]
+            && own["multiAgentMode"] == owners["multiAgentMode"]
+    }
+
     /// The parameters of the `thread/resume` that opens it.
     pub fn resume(&self) -> Value {
         let mut params = self.repeated.clone();
@@ -390,29 +493,16 @@ impl Chat {
 
     /// The parameters of the `thread/settings/update` that gives it back what `now` lacks.
     pub fn restore(&self, now: &Value) -> Option<Value> {
-        let differs = |name: &&str| self.live[*name] != now[*name];
-        let mut params: Map<String, Value> = SETTINGS
-            .iter()
-            .filter(|(shown, _)| differs(shown))
-            .filter_map(|(shown, taken)| Some(((*taken)?.to_owned(), self.live[*shown].clone())))
-            .collect();
-        if ["sandbox", "activePermissionProfile"].iter().any(differs) {
-            // Codex takes one of the two, and the profile decides the sandbox.
-            match self.live["activePermissionProfile"]["id"].as_str() {
-                Some(profile) => params.insert("permissions".into(), json!(profile)),
-                None => params.insert("sandboxPolicy".into(), self.live["sandbox"].clone()),
-            };
-        }
-        if params.is_empty() {
+        if self.owner.is_some() {
             return None;
         }
-        params.insert("threadId".into(), json!(self.id));
-        Some(params.into())
+        update(&self.id, &self.live, now, &[])
     }
 
     /// The first setting that is not as it was.
     pub fn lost(&self, now: &Value) -> Option<&'static str> {
-        let mut settings = SETTINGS.iter().map(|(shown, _)| *shown);
+        let counts = |shown: &&str| self.owner.is_none() || *shown != SERVICE_TIER;
+        let mut settings = SETTINGS.iter().map(|(shown, _)| *shown).filter(counts);
         settings.find(|shown| self.live[*shown] != now[*shown])
     }
 
@@ -594,6 +684,92 @@ mod tests {
             Some(json!({"threadId": "a", "permissions": ":workspace"}))
         );
         assert!(matches!(chat(json!({"model": "m"})), Err(Stay::Always(_))));
+    }
+
+    #[test]
+    fn a_v2_subagent_opens_after_its_parent_and_with_its_own_permissions() {
+        let mut chats = Chats::default();
+        open(&mut chats, 1, "root", json!({}));
+        let parents = HashMap::from([
+            ("leaf".to_owned(), "kid".to_owned()),
+            ("kid".to_owned(), "root".to_owned()),
+        ]);
+        let chat = |id: &str, sandbox: &str, model: &str| {
+            let mut live = live(json!({"type": sandbox}));
+            live["model"] = json!(model);
+            live["thread"]["canAcceptDirectInput"] = json!(id == "root");
+            chats.chat(id, &parents, None, live).expect("a chat")
+        };
+        let ids = |chats: Result<Vec<Chat>, Stay>| {
+            chats.map(|chats| chats.into_iter().map(|chat| chat.id).collect::<Vec<_>>())
+        };
+        let (leaf, kid) = (chat("leaf", "readOnly", "s"), chat("kid", "readOnly", "s"));
+        let root = chat("root", "dangerFullAccess", "m");
+        assert_eq!(
+            kid.lend(&root),
+            Some(json!({"threadId": "root", "sandboxPolicy": {"type": "readOnly"}}))
+        );
+        assert_eq!(kid.lend(&chat("root", "readOnly", "m")), None);
+        assert_eq!(
+            ids(in_order(vec![leaf, kid, root])),
+            Ok(["root", "kid", "leaf"].map(str::to_owned).to_vec())
+        );
+
+        let closed = in_order(vec![chat("kid", "readOnly", "s")]);
+        assert_eq!(closed, Err(Stay::Now("closed-parent")));
+        let stuck = in_order(vec![
+            chat("root", "readOnly", "m"),
+            chat("kid", "readOnly", "s"),
+            chat("leaf", "dangerFullAccess", "s"),
+        ]);
+        assert_eq!(stuck, Err(Stay::Now("subagent-settings")));
+    }
+
+    #[test]
+    fn a_v2_subagent_waits_when_its_parent_cannot_lend_it_its_folders() {
+        let mut chats = Chats::default();
+        open(&mut chats, 1, "root", json!({}));
+        let parents = HashMap::from([("kid".to_owned(), "root".to_owned())]);
+        let chat = |id: &str, roots: &[&str]| {
+            let mut live = live(json!({"type": "readOnly"}));
+            live["cwd"] = json!(roots[0]);
+            live["runtimeWorkspaceRoots"] = json!(roots);
+            live["thread"]["canAcceptDirectInput"] = json!(id == "root");
+            chats.chat(id, &parents, None, live).expect("a chat")
+        };
+        for (root, kid, opens) in [
+            (&["/a", "/b"][..], &["/a", "/b"][..], true),
+            (&["/c", "/b"], &["/a", "/b"], true),
+            (&["/b"], &["/a", "/b"], false),
+            (&["/a"], &["/a", "/b"], false),
+            // It would get its folders, but the parent would lose one of its own.
+            (&["/b", "/a"], &["/a"], false),
+        ] {
+            let ordered = in_order(vec![chat("root", root), chat("kid", kid)]);
+            let stay = ordered.err();
+            let expected = (!opens).then_some(Stay::Now("subagent-settings"));
+            assert_eq!(stay, expected, "{root:?} {kid:?}");
+        }
+    }
+
+    #[test]
+    fn the_service_tier_of_a_v2_subagent_is_that_of_the_chat_at_the_top() {
+        let mut chats = Chats::default();
+        open(&mut chats, 1, "root", json!({}));
+        let parents = HashMap::from([("kid".to_owned(), "root".to_owned())]);
+        let chat = |id: &str, tier: Value| {
+            let mut live = live(json!({"type": "readOnly"}));
+            live["serviceTier"] = tier;
+            live["thread"]["canAcceptDirectInput"] = json!(id == "root");
+            chats.chat(id, &parents, None, live).expect("a chat")
+        };
+        let (root, kid) = (chat("root", json!("priority")), chat("kid", Value::Null));
+        assert_eq!(kid.lend(&root), None);
+        assert_eq!(
+            (kid.restore(&root.live), kid.lost(&root.live)),
+            (None, None)
+        );
+        assert_eq!(root.lost(&kid.live), Some("serviceTier"));
     }
 
     #[test]

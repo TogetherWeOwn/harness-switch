@@ -935,6 +935,85 @@ fn chats_without_a_goal_move_to_an_account_where_goals_are_turned_off() {
     chats.assert_goes_on_on_the_other_account();
 }
 
+/// What every open chat runs with, without the service tier of a subagent, which is that of the chat at the top.
+fn settings_of_all(host: &mut Host, id: u32) -> Vec<serde_json::Value> {
+    host.send(&request(id, "thread/loaded/list", serde_json::json!({})));
+    let loaded = answer_of(host, id)["result"]["data"].take();
+    let mut all = Vec::new();
+    for (id, chat) in (id + 1..).zip(loaded.as_array().expect("a list")) {
+        let params = serde_json::json!({"threadId": chat, "excludeTurns": true});
+        host.send(&request(id, "thread/resume", params));
+        let mut shown = answer_of(host, id)["result"].take();
+        if shown["thread"]["parentThreadId"].is_string() {
+            shown["serviceTier"].take();
+        }
+        shown["thread"] = chat.clone();
+        all.push(shown);
+    }
+    all.sort_by_key(|shown| shown["thread"].to_string());
+    all
+}
+
+/// An account that never had a multi-agent v2 subagent has to hear of it before it opens the chat that started it. Codex then
+/// opens the subagent as that chat is, and takes no setting for it. `changes` is what the host sets in that chat meanwhile.
+fn subagents_and_then<'a>(sandbox: &'a Sandbox, changes: &[serde_json::Value]) -> TwoChats<'a> {
+    let mut chats = TwoChats::start(sandbox);
+    chats.prompt(30, "spawn spawn");
+    for (id, change) in (31..).zip(changes) {
+        let mut params = change.clone();
+        params["threadId"] = chats.limited.as_str().into();
+        chats
+            .host
+            .send(&request(id, "thread/settings/update", params));
+        answer_of(&mut chats.host, id);
+    }
+    chats
+}
+
+#[test]
+fn a_limited_chat_goes_on_on_another_account_with_its_subagents() {
+    let fast = serde_json::json!({"serviceTier": "priority"});
+    let no_longer_fast = serde_json::json!({"serviceTier": null});
+    let sandboxed = serde_json::json!({"sandboxPolicy": sandbox_policy()});
+    let elsewhere = serde_json::json!({"cwd": "/elsewhere"});
+    for changes in [
+        vec![],
+        vec![sandboxed.clone()],
+        vec![fast.clone()],
+        vec![fast, no_longer_fast, sandboxed],
+        vec![elsewhere],
+    ] {
+        let sandbox = sandbox("app-server-subagents-move");
+        let mut chats = subagents_and_then(&sandbox, &changes);
+        let before = settings_of_all(&mut chats.host, 40);
+        assert_eq!(before.len(), 4, "two chats, a subagent and its subagent");
+        chats.hit_the_limit("turn");
+        chats.assert_busy_turn_is_whole();
+        let limit = |line: &str| line.contains("turn/completed") && line.contains("usageLimit");
+        chats.host.read_until("the limit", limit);
+        chats.assert_goes_on_on_the_other_account();
+        let after = settings_of_all(&mut chats.host, 50);
+        assert_eq!(after, before, "{changes:?}");
+        chats.assert_no_request_went_twice();
+        assert_eq!(chats.host.finish().1.code(), Some(0));
+    }
+}
+
+/// The chat's folder is now the second one that it and its subagents work in, so it cannot get both back.
+#[test]
+fn chats_stay_when_no_account_could_open_a_subagent_as_it_was() {
+    let sandbox = sandbox("app-server-subagents-stay");
+    let changes = [serde_json::json!({"cwd": "/more"})];
+    let mut chats = subagents_and_then(&sandbox, &changes);
+    chats.hit_the_limit("turn");
+    chats.finish_busy();
+    chats.wait_for_log("switch-waits account=acctA reason=subagent-settings");
+    chats.is_all_on_the_first_account();
+    chats.host.send(&turn(40, &chats.busy, "still there?"));
+    let started = answer_of(&mut chats.host, 40);
+    assert!(started["result"]["turn"].is_object(), "{started}");
+}
+
 /// Codex takes no goal and no end of one for a multi-agent v2 subagent.
 #[test]
 fn chats_with_a_subagent_go_on_where_they_were_when_the_move_fails() {
