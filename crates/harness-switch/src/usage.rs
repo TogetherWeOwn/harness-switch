@@ -530,9 +530,9 @@ const NOT_FULL: f64 = 0.99;
 /// neither adds usage nor keeps the pool from being out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pool {
-    /// Per [`rank::kind`] of window: the mean use over the accounts that report it, and its soonest reset still ahead. A
-    /// share that an account cannot use counts as used ([`rank::spent_until`]). A window is full only when no account can
-    /// take the work it limits, and then its reset is when the first one can again.
+    /// Per [`rank::kind`] of window: the mean use over the accounts that report it or have a [`stand_in`] for it, and its
+    /// soonest reset still ahead. A share that an account cannot use counts as used ([`rank::spent_until`]). A window is full
+    /// only when no account can take the work it limits, and then its reset is when the first one can again.
     pub windows: BTreeMap<String, Window>,
     /// When no account can take `model`'s work: when the first one can again, as [`crate::rank::free_at`] says.
     pub all_out_until: Option<i64>,
@@ -545,6 +545,27 @@ fn open<'a>(cands: &[Candidate<'a>], now: i64) -> Vec<&'a Usage> {
         .filter(|cand| rank::takes_new_sessions(cand, now) && cand.usage.signed_out_at.is_none())
         .map(|cand| cand.usage)
         .collect()
+}
+
+/// What an account with a week counts as in a `kind` of window that it does not have: full while it has no room, else unused
+/// in the 5 hours and as its week in the 30 days, whose line shows no week. So a window that only spent accounts have does not
+/// read as full beside it. Without a week it is a free plan or not fully read, and a missing model's week can be unread too.
+fn stand_in(usage: &Usage, kind: &str, now: i64) -> Option<Window> {
+    let own = |wanted| {
+        let mut windows = usage.windows.iter();
+        windows.find(|(name, window)| rank::kind(name, window.minutes) == wanted)
+    };
+    let (_, week) = own("seven_day")?;
+    let with_room = match kind {
+        "five_hour" => Window::new(0.0, 0),
+        "thirty_day" => *week,
+        _ => return None,
+    };
+    if own(kind).is_some() {
+        return None;
+    }
+    let out_until = rank::free_at(usage, Some(rank::OTHER_MODEL), now);
+    Some(out_until.map_or(with_room, |until| Window::new(1.0, until)))
 }
 
 pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
@@ -569,6 +590,9 @@ pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
                 shortest.insert(kind);
             }
         }
+    }
+    for (kind, windows) in &mut seen {
+        windows.extend(open.iter().filter_map(|usage| stand_in(usage, kind, now)));
     }
     let others_out = out_until(Some(rank::OTHER_MODEL)).is_some();
     let windows = seen
@@ -907,6 +931,63 @@ mod tests {
         assert_eq!(shown(&[week(0.25), week(0.99)]), 0.62);
         assert_eq!(shown(&[week(0.25), week(0.99), free_plan.clone()]), 0.62);
         assert_eq!(shown(&[week(0.76), week(0.45), free_plan]), 0.605);
+    }
+
+    #[test]
+    fn an_account_with_a_week_and_no_such_limit_counts_by_the_room_it_has() {
+        let hours = |used| ("five_hour", window(used, NOW + HOUR));
+        let week = |used, days| ("seven_day", window(used, NOW + days * DAY));
+        let month = |used| usage_with(&[("thirty_day", window(used, NOW + 20 * DAY))], None);
+        let spent = usage_with(&[hours(0.2), week(1.0, 2)], None);
+        let weekly = |used| usage_with(&[week(used, 6)], None);
+        let full_hours = usage_with(&[hours(1.0), week(0.3, 5)], None);
+        let open = usage_with(&[hours(0.4), week(0.5, 5)], None);
+        let blocked = usage_with(&[week(0.1, 6)], Some(NOW + HOUR));
+        let unread = Usage::default();
+        for (why, usages, kind, percent) in [
+            ("it has room", vec![&spent, &weekly(0.1)], "five_hour", 50),
+            (
+                "it has room beside full hours",
+                vec![&spent, &weekly(0.1), &full_hours],
+                "five_hour",
+                67,
+            ),
+            ("no room", vec![&spent, &weekly(1.0)], "five_hour", 100),
+            ("no reading", vec![&spent, &unread], "five_hour", 99),
+            ("both open", vec![&open, &weekly(0.1)], "five_hour", 20),
+            (
+                "its week is full",
+                vec![&open, &weekly(1.0)],
+                "five_hour",
+                70,
+            ),
+            ("blocked", vec![&open, &blocked], "five_hour", 70),
+            (
+                "a free plan is no week",
+                vec![&spent, &month(0.0)],
+                "five_hour",
+                99,
+            ),
+            (
+                "a spent free plan beside a week",
+                vec![&month(1.0), &weekly(0.1)],
+                "thirty_day",
+                55,
+            ),
+            (
+                "a spent free plan beside a week that is nearly full",
+                vec![&month(1.0), &weekly(0.98)],
+                "thirty_day",
+                99,
+            ),
+        ] {
+            let usages: Vec<_> = usages.into_iter().cloned().collect();
+            let shown = pooled(&usages).windows[kind].used * 100.0;
+            assert_eq!(shown.round() as i64, percent, "{why}");
+        }
+        let opus = usage_with(&[("seven_day_opus", window(0.4, NOW + DAY))], None);
+        let shown = pooled(&[opus, weekly(0.1)]).windows;
+        assert_eq!(shown["seven_day_opus"].used, 0.4, "it may have no reading");
     }
 
     /// Every mix of three accounts in these states, against the ranking that picks the account of a start.

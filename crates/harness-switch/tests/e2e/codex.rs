@@ -1439,9 +1439,32 @@ fn the_pool_averages_windows_of_one_length_wherever_codex_puts_them() {
 
     let seen = session_on(&sandbox, "acctB", both());
     let snapshot = &seen["result"]["rateLimits"];
-    assert_eq!(snapshot["primary"]["usedPercent"], 80);
+    assert_eq!(snapshot["primary"]["usedPercent"], 40, "acctA has none");
     assert_eq!(snapshot["primary"]["windowDurationMins"], FIVE_HOURS);
     assert_eq!(snapshot["secondary"]["usedPercent"], 30);
+}
+
+#[test]
+fn a_limit_that_only_a_spent_account_has_is_not_full_beside_a_week_with_room() {
+    for (name, spent, expected) in [
+        (
+            "pool-spent-week",
+            answer((20, FIVE_HOURS, HOUR), Some((100, WEEK, 2 * DAY))),
+            [Some(50), Some(55)],
+        ),
+        (
+            "pool-spent-free-plan",
+            answer((100, THIRTY_DAYS, 20 * DAY), None),
+            [Some(55), None],
+        ),
+    ] {
+        let sandbox = sandbox(name);
+        session_on(&sandbox, "acctB", answer((10, WEEK, 6 * DAY), None));
+        let seen = session_on(&sandbox, "acctA", spent);
+        let snapshot = &seen["result"]["rateLimits"];
+        let shown = ["primary", "secondary"].map(|name| snapshot[name]["usedPercent"].as_i64());
+        assert_eq!(shown, expected, "{name}");
+    }
 }
 
 #[test]
