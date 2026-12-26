@@ -2,14 +2,14 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use harness_switch::clock;
 use harness_switch::sessions::Sessions;
 use harness_switch::usage::AccountId;
 
-use crate::sandbox::{INITIALIZE, SESSION, Sandbox, user_message};
+use crate::sandbox::{INITIALIZE, Running, SESSION, Sandbox, user_message};
 
 const HOUR: i64 = 3_600;
 const DAY: i64 = 24 * HOUR;
@@ -249,7 +249,7 @@ impl Chat {
         command
     }
 
-    fn begin(&self, session: &str) -> Child {
+    fn begin(&self, session: &str) -> Running {
         for (_, note) in self.notes() {
             let _ = std::fs::remove_file(note);
         }
@@ -258,6 +258,7 @@ impl Chat {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
+            .map(Running)
             .expect("start wrapper");
         let mut stdin = wrapper.stdin.take().expect("stdin");
         if self.resume.on_stdin {
@@ -275,7 +276,7 @@ impl Chat {
 
     /// The account a start with `session` runs on.
     fn start(&self, session: &str) -> String {
-        let output = self.begin(session).wait_with_output().expect("output");
+        let output = self.begin(session).output();
         let got = |note| std::fs::read_to_string(note).is_ok_and(|args| args.contains(session));
         let notes = self.notes();
         let ran: Vec<_> = notes.iter().filter(|(_, note)| got(note)).collect();
@@ -585,7 +586,7 @@ fn a_chat_that_has_to_move_while_it_runs_changes_its_home_once_the_next_account_
             let chat = Chat::on_a(&CLAUDE_STREAM, "home-in-run", 5 * HOUR, "");
             chat.sandbox.set_behavior("acctA", leaves);
             chat.sandbox.set_behavior("acctB", next);
-            let output = chat.begin(SESSION).wait_with_output().expect("output");
+            let output = chat.begin(SESSION).output();
             let ran = chat.notes().map(|(_, note)| note.exists());
             assert_eq!(ran, [true, true, false], "{case}: {output:?}");
             assert_eq!(chat.home(), home, "{case}");
@@ -628,7 +629,7 @@ fn a_cli_that_cannot_be_started_moves_no_chat_and_records_no_new_one() {
         assert_ne!(missing, config);
         chat.sandbox.write_raw_config(&missing);
         for session in [SESSION, NEW] {
-            let output = chat.begin(session).wait_with_output().expect("output");
+            let output = chat.begin(session).output();
             assert!(!output.status.success(), "{}", resume.name);
         }
         assert_eq!(chat.home(), "acctA", "{}", resume.name);
@@ -663,7 +664,7 @@ fn a_start_that_ends_later_does_not_undo_the_move_of_another_one() {
             assert_eq!(chat.home(), "acctC", "{case}");
 
             chat.sandbox.set_behavior("acctB", ends);
-            let ended = slow.wait_with_output().expect("output").status;
+            let ended = slow.output().status;
             let code = if ends == "ok" { 0 } else { 3 };
             assert_eq!(ended.code(), Some(code), "{case}");
             assert_eq!(chat.home(), "acctC", "{case}");
@@ -700,7 +701,7 @@ fn a_start_that_ends_later_does_not_take_a_chat_that_came_back_to_its_account() 
             }
 
             chat.sandbox.set_behavior("acctB", ends);
-            let ended = slow.wait_with_output().expect("output").status;
+            let ended = slow.output().status;
             let code = if ends == "ok" { 0 } else { 3 };
             assert_eq!(ended.code(), Some(code), "{case}");
             for account in ["acctA", "acctB", "acctC"] {
@@ -768,7 +769,7 @@ fn a_plain_start_away_from_home_gets_the_signals_and_ends_by_them() {
             let chat = a_is_out(resume, "home-signals");
             chat.sandbox.set_behavior("acctB", "busy");
             // Even from a terminal, its Ctrl-C would not reach this group.
-            let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
+            let mut run = Running(chat.command(SESSION).process_group(0).spawn().expect("run"));
             wait_until(&case, || chat.busy_on_b().is_some());
             let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
             kill(wrapper, signal).expect("signal the wrapper");
@@ -793,7 +794,7 @@ fn a_plain_start_away_from_home_ignores_the_signals_that_its_caller_ignores() {
         let mut command = chat.sandbox.wrapper(&caller);
         command.args(chat.resume.args).arg(SESSION);
         command.process_group(0).stdout(Stdio::piped());
-        let run = command.spawn().expect("run");
+        let run = Running(command.spawn().expect("run"));
         let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
         (run, wrapper)
     };
@@ -815,7 +816,7 @@ fn a_plain_start_away_from_home_ignores_the_signals_that_its_caller_ignores() {
         }
         std::thread::sleep(Duration::from_millis(60));
         chat.sandbox.set_behavior("acctB", "ok");
-        let output = run.wait_with_output().expect("output");
+        let output = run.output();
         assert!(output.status.success(), "{name} {}", output.status);
         assert_eq!(output.stdout, b"acct=acctB\nraw\x00\xff\n", "{name}");
         assert_eq!(chat.home(), "acctB", "{name}");
@@ -902,7 +903,7 @@ fn a_plain_start_away_from_home_gets_each_signal_once_and_leaves_no_process() {
         for killed in [false, true] {
             let chat = a_is_out(resume, "home-each-once");
             chat.sandbox.set_behavior("acctB", "counting");
-            let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
+            let mut run = Running(chat.command(SESSION).process_group(0).spawn().expect("run"));
             wait_until(name, || chat.sandbox.signals_of("acctB").len() == 6);
             let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
             if killed {
@@ -936,6 +937,7 @@ fn a_plain_start_at_a_terminal_gets_each_key_and_each_signal_once() {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
+            .map(Running)
             .expect("run");
         let counts = || chat.sandbox.signals_of("acctB");
         wait_until(name, || counts().len() == 6);
@@ -975,7 +977,7 @@ fn a_signal_right_before_the_cli_runs_is_not_lost() {
             for _ in 0..12 {
                 let chat = a_is_out(&CODEX_EXEC, "home-early-signal");
                 chat.sandbox.set_behavior("acctB", "busy");
-                let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
+                let mut run = Running(chat.command(SESSION).process_group(0).spawn().expect("run"));
                 let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
                 let started = Instant::now();
                 while !handles(wrapper, Signal::SIGUSR2) {
@@ -1004,7 +1006,7 @@ fn a_stop_for_the_wrapper_alone_stops_the_cli_too() {
     for resume in plain_resumes() {
         let chat = a_is_out(resume, "home-stop-alone");
         chat.sandbox.set_behavior("acctB", "busy");
-        let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
+        let mut run = Running(chat.command(SESSION).process_group(0).spawn().expect("run"));
         wait_until(resume.name, || chat.busy_on_b().is_some());
         // A stop that comes before the wrapper is ready stops it without the CLI.
         std::thread::sleep(Duration::from_millis(100));
@@ -1041,7 +1043,7 @@ fn a_plain_start_away_from_home_stops_and_goes_on_with_its_group_each_time() {
             let case = format!("{} {signal}", resume.name);
             let chat = a_is_out(resume, "home-group-stop");
             chat.sandbox.set_behavior("acctB", "busy");
-            let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
+            let mut run = Running(chat.command(SESSION).process_group(0).spawn().expect("run"));
             wait_until(&case, || chat.busy_on_b().is_some());
             let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
             for round in 0..30 {
@@ -1076,7 +1078,7 @@ fn a_cli_that_ends_right_after_a_stop_does_not_stop_its_wrapper() {
     for step in 0..40 {
         let chat = a_is_out(&CLAUDE_INTERACTIVE, "home-ends-late");
         chat.sandbox.set_behavior("acctB", "busy");
-        let mut run = chat.command(SESSION).spawn().expect("run");
+        let mut run = Running(chat.command(SESSION).spawn().expect("run"));
         wait_until("busy", || chat.busy_on_b().is_some());
         let cli = chat.busy_on_b().expect("pid");
         std::thread::sleep(Duration::from_millis(20));
@@ -1106,7 +1108,7 @@ fn a_cli_that_ends_right_after_a_stop_does_not_stop_its_wrapper() {
 /// A shell at a terminal, and what its screen shows.
 #[cfg(target_os = "linux")]
 struct Shell {
-    script: Child,
+    _script: Running,
     keys: std::process::ChildStdin,
     screen: std::sync::Arc<std::sync::Mutex<String>>,
 }
@@ -1125,6 +1127,7 @@ impl Shell {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
+            .map(Running)
             .expect("open a shell");
         let mut output = script.stdout.take().expect("stdout");
         let screen = std::sync::Arc::<std::sync::Mutex<String>>::default();
@@ -1138,7 +1141,7 @@ impl Shell {
         });
         let keys = script.stdin.take().expect("stdin");
         Self {
-            script,
+            _script: script,
             keys,
             screen,
         }
@@ -1168,14 +1171,6 @@ impl Shell {
         let args = [chat.resume.args, &[SESSION]].concat().join(" ");
         self.types(&format!("'{}' {args}{tail}\n", wrapper.display()));
         self.waits_for("acctB reads", 1);
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Shell {
-    fn drop(&mut self) {
-        let _ = self.script.kill();
-        let _ = self.script.wait();
     }
 }
 
@@ -1258,7 +1253,7 @@ fn the_wrapper_and_the_cli_stop_and_go_on_together_whichever_of_them_was_told() 
     for resume in plain_resumes() {
         let chat = a_is_out(resume, "home-together");
         chat.sandbox.set_behavior("acctB", "busy");
-        let mut run = chat.command(SESSION).process_group(0).spawn().expect("run");
+        let mut run = Running(chat.command(SESSION).process_group(0).spawn().expect("run"));
         wait_until(resume.name, || chat.busy_on_b().is_some());
         wrapper_is_ready(&chat);
         let cli = chat.busy_on_b().expect("pid");
@@ -1423,7 +1418,7 @@ fn a_cli_that_stops_itself_stops_the_wrapper_and_goes_on_with_it() {
         let chat = a_is_out(resume, "home-stop");
         chat.sandbox.set_behavior("acctB", "suspended");
         let mut command = chat.command(SESSION);
-        let mut run = command.stdout(Stdio::null()).spawn().expect("run");
+        let mut run = Running(command.stdout(Stdio::null()).spawn().expect("run"));
         let wrapper = Pid::from_raw(i32::try_from(run.id()).expect("pid"));
         let seen = waitpid(wrapper, Some(WaitPidFlag::WUNTRACED)).expect("wait");
         let stopped = WaitStatus::Stopped(wrapper, Signal::SIGSTOP);
@@ -1464,6 +1459,7 @@ fn an_interactive_session_that_lasts_moves_the_chat_and_a_print_run_does_not() {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
+                .map(Running)
                 .expect("run");
             wait_until(&case, || chat.busy_on_b().is_some());
             if home == "acctB" {

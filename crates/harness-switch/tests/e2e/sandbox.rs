@@ -407,6 +407,10 @@ impl DerefMut for Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
+        // Once it has been waited for, its number can belong to another process.
+        if !matches!(self.0.try_wait(), Ok(None)) {
+            return;
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
