@@ -918,3 +918,90 @@ fn stale_usage_start_with_broken_agy_probes_only_once() {
         "one start probed a failing agy more than once"
     );
 }
+
+enum Selection {
+    Direct,
+    File,
+    Environment,
+}
+
+fn check_overlapping_update(selection: Selection) {
+    let sandbox = ProbeSandbox::new("overlap");
+    let agy = sandbox.agy_path();
+    let good = sandbox.bin.join("good");
+    let bad = sandbox.bin.join("bad");
+    let target = sandbox.fake.join("target");
+    let honoring = fake_agy_script(true, "old");
+    let ignoring = fake_agy_script(false, "new").replace("acct=ok", "acct=default");
+    install_script(&good, &honoring);
+    install_script(&bad, &ignoring);
+    match selection {
+        Selection::Direct => install_script(&agy, &honoring),
+        Selection::File => {
+            fs::write(&target, good.as_os_str().as_encoded_bytes()).expect("write launcher target");
+            install_script(
+                &agy,
+                "#!/bin/sh\nexec \"$(cat \"$FAKE_DIR/target\")\" \"$@\"\n",
+            );
+        }
+        Selection::Environment => install_script(&agy, "#!/bin/sh\nexec \"$AGY_TARGET\" \"$@\"\n"),
+    }
+    sandbox.write_config(&agy);
+    let start = |binary: &Path| {
+        Running(
+            sandbox
+                .wrapper()
+                .env("AGY_TARGET", binary)
+                .args(["antigravity", "-p", "hi"])
+                .spawn()
+                .expect("start wrapper"),
+        )
+    };
+    sandbox.arm_gate();
+    let first = start(&good);
+    wait_until("old version inside check", || sandbox.gate_asked());
+    match selection {
+        Selection::Direct => install_script(&agy, &ignoring),
+        Selection::File => {
+            fs::write(target, bad.as_os_str().as_encoded_bytes()).expect("write launcher target")
+        }
+        Selection::Environment => {}
+    }
+    let second = start(&bad);
+    // A buggy follower waits for the first check instead of entering its own.
+    // Release it too, so we can assert which account it actually started.
+    let waiting = Instant::now();
+    while sandbox.probe_count() < 2 && waiting.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    sandbox.open_gate();
+    let later = second.output();
+    let earlier = first.output();
+    assert!(earlier.status.success(), "{}", text(&earlier.stderr));
+    assert!(
+        !later.status.success() && text(&later.stderr).contains("ignores --app_data_dir"),
+        "later start: {:?}, stdout={}, stderr={}, probes={}, launches={}",
+        later.status,
+        text(&later.stdout),
+        text(&later.stderr),
+        sandbox.probe_count(),
+        sandbox.start_count()
+    );
+    assert_eq!(sandbox.probe_count(), 2);
+    assert_eq!(sandbox.start_count(), 1);
+}
+
+#[test]
+fn overlapping_direct_update() {
+    check_overlapping_update(Selection::Direct);
+}
+
+#[test]
+fn overlapping_file_selected_update() {
+    check_overlapping_update(Selection::File);
+}
+
+#[test]
+fn overlapping_environment_targets() {
+    check_overlapping_update(Selection::Environment);
+}
