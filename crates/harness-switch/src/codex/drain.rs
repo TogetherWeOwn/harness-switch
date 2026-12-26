@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::chats::{Chat, Chats, Head, OWN_ID, Stay};
+use super::chats::{Chat, Chats, Head, OWN_ID, Stay, in_order};
 use crate::adapter::{Adapter, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
@@ -610,7 +610,7 @@ impl<'a> Drain<'a> {
         }
         match self.chats.at_work() {
             Some(why) => Err(Stay::Now(why)),
-            None => Ok(chats),
+            None => in_order(chats),
         }
     }
 
@@ -769,16 +769,23 @@ impl<'a> Drain<'a> {
         if self.chats.initialized {
             self.tell(&json!({"method": "initialized"}));
         }
+        // Only the account that a v2 subagent started on knows of it. Another one learns that from its file, and an opened chat
+        // knows only the subagents that its account knew by then.
+        for chat in chats.iter().filter(|chat| chat.owner.is_some()) {
+            let params = json!({"threadId": chat.id, "includeTurns": false});
+            self.ask("thread/read", params, until)?;
+        }
         for chat in chats {
-            let mut now = self.ask("thread/resume", chat.resume(), until)?;
-            if let Some(params) = chat.restore(&now) {
-                self.ask("thread/settings/update", params, until)?;
-                let params = json!({"threadId": chat.id, "excludeTurns": true});
-                now = self.ask("thread/resume", params, until)?;
+            let owner = chat.owner_in(chats);
+            let lent = owner.and_then(|owner| Some((owner, chat.lend(owner)?)));
+            if let Some((_, params)) = &lent {
+                self.ask("thread/settings/update", params.clone(), until)?;
             }
-            // A chat never goes on with other permissions than it had.
-            if let Some(setting) = chat.lost(&now) {
-                return Err(Stay::Always(format!("a chat would lose its {setting}")));
+            let now = self.ask("thread/resume", chat.resume(), until)?;
+            let now = self.as_it_was(chat, now, until)?;
+            if let Some((owner, _)) = lent {
+                let now = self.live(owner, until)?;
+                self.as_it_was(owner, now, until)?;
             }
             if let Some(params) = chat.name(&now) {
                 self.ask("thread/name/set", params, until)?;
@@ -793,6 +800,24 @@ impl<'a> Drain<'a> {
             }
         }
         Ok(())
+    }
+
+    fn live(&mut self, chat: &Chat, until: Instant) -> Result<Value, Stay> {
+        let params = json!({"threadId": chat.id, "excludeTurns": true});
+        self.ask("thread/resume", params, until)
+    }
+
+    /// Gives an opened chat back the settings that `now` lacks, and returns what it has then.
+    fn as_it_was(&mut self, chat: &Chat, mut now: Value, until: Instant) -> Result<Value, Stay> {
+        if let Some(params) = chat.restore(&now) {
+            self.ask("thread/settings/update", params, until)?;
+            now = self.live(chat, until)?;
+        }
+        // A chat never goes on with other permissions than it had.
+        match chat.lost(&now) {
+            Some(setting) => Err(Stay::Always(format!("a chat would lose its {setting}"))),
+            None => Ok(now),
+        }
     }
 
     fn end(self) -> i32 {

@@ -1,7 +1,7 @@
 9df19c3ffb784323136e9a52b6d1eb21fc54f9da6dafbe856d9f4d298974849d  crates/harness-switch/src/proc.rs
 9b02188ad98137df2cb9fd74d90ab3f7baab2a202b02a79d5374fbea1cc490a6  crates/harness-switch/src/observe.rs
 352e517edc36089f9bf98195ace4e67d2641e9e1a93654209d06df8b8048e49b  crates/harness-switch/src/supervise.rs
-64705305a7e58f6580fbb861c7e348999d616bb74ed313692bf14a77455cde8c  crates/harness-switch/src/codex/drain.rs
+ff78e546daebe0b8e68b6b6849a8b9459335d48d00fb22099279cb1a2a1ff58a  crates/harness-switch/src/codex/drain.rs
 ac1285a5da6fb35d16072fcc8dd49871cd1c8aa26a215b78134fe413dc7a68ea  crates/harness-switch/src/launch.rs
 289bc73a67255f38c0d3c594851e9b03e24c63b8d0ad9faae4486fa9fc9262ce  crates/harness-switch/src/refresh.rs
 23b91eac48d8bccd130a0d055183c01140f5962f74e45d6c21c14dec5552fdf7  crates/harness-switch/src/claude/check_week.rs
