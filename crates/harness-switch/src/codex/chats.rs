@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use crate::rewrite::string_field;
+use crate::rewrite::{field, string_field};
 
 /// The start of every request id that is the wrapper's own.
 pub const OWN_ID: &str = "harness-switch/";
@@ -155,6 +155,33 @@ impl<'a> Head<'a> {
     pub fn chat(&self) -> Option<String> {
         string_field(self.params?, "threadId")
     }
+
+    /// The saved chat that this request opens or copies, and the model it names for that.
+    pub fn goes_on_with(&self) -> Option<(String, Option<String>)> {
+        let opens = matches!(
+            self.method.as_deref(),
+            Some("thread/resume" | "thread/fork")
+        );
+        let params = self.params.filter(|_| opens && self.id.is_some())?;
+        let params: Value = serde_json::from_str(params.get()).ok()?;
+        // Codex goes by these before the id.
+        if !params["path"].is_null() || !params["history"].is_null() {
+            return None;
+        }
+        let text = |name: &str| params[name].as_str().map(str::to_owned);
+        Some((text("threadId")?, text("model")))
+    }
+
+    /// Whether this is work of the model, which only an account that serves the chat brings. A turn can end well without any,
+    /// as one that only runs a command of the user's.
+    pub fn is_work(&self) -> bool {
+        let item = self
+            .params
+            .filter(|_| self.method.as_deref() == Some("item/completed"))
+            .and_then(|params| field(params, "item"));
+        let kind = item.and_then(|item| string_field(item, "type"));
+        matches!(kind.as_deref(), Some("agentMessage" | "reasoning"))
+    }
 }
 
 /// A request of the host's that Codex has yet to answer.
@@ -171,6 +198,15 @@ pub enum Stay {
     Now(&'static str),
     /// This process holds something that would not come along, or Codex does not say what it holds.
     Always(String),
+}
+
+impl Stay {
+    pub fn reason(self) -> String {
+        match self {
+            Self::Now(why) => why.to_owned(),
+            Self::Always(why) => why,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -245,17 +281,16 @@ impl Chats {
         self.asked.insert(id, asked);
     }
 
-    pub fn codex_said(&mut self, head: &Head) {
+    /// Returns the chat that this line opens, unless it is one that the host cannot open by itself later: a subagent, or one
+    /// that is never saved.
+    pub fn codex_said(&mut self, head: &Head) -> Option<String> {
         let Some(method) = head.method.as_deref() else {
-            let asked = head.id().and_then(|id| self.asked.remove(&id));
-            if let (Some(asked), Some(result)) = (asked, head.result) {
-                self.answered(asked, result);
-            }
-            return;
+            let asked = self.asked.remove(&head.id()?)?;
+            return self.answered(asked, head.result?);
         };
         if let Some(id) = head.id() {
             self.asking.insert(id);
-            return;
+            return None;
         }
         match (method, head.chat()) {
             ("turn/started", Some(chat)) => {
@@ -278,17 +313,20 @@ impl Chats {
             }
             _ => {}
         }
+        None
     }
 
-    fn answered(&mut self, asked: Asked, result: &RawValue) {
+    fn answered(&mut self, asked: Asked, result: &RawValue) -> Option<String> {
         match (asked.method.as_str(), asked.chat) {
             ("thread/start" | "thread/resume" | "thread/fork", _) => {
                 let result: Value = serde_json::from_str(result.get()).unwrap_or_default();
-                if let Some(chat) = result["thread"]["id"].as_str() {
-                    self.left.remove(chat);
-                    // Codex ignores what a loaded chat is opened with again.
-                    self.opened.entry(chat.to_owned()).or_insert(asked.repeated);
-                }
+                let thread = &result["thread"];
+                let chat = thread["id"].as_str()?;
+                self.left.remove(chat);
+                // Codex ignores what a loaded chat is opened with again.
+                self.opened.entry(chat.to_owned()).or_insert(asked.repeated);
+                let own = thread["parentThreadId"].is_null() && thread["ephemeral"] != true;
+                return own.then(|| chat.to_owned());
             }
             ("thread/unsubscribe", Some(chat)) => {
                 self.left.insert(chat);
@@ -298,6 +336,7 @@ impl Chats {
             }
             _ => {}
         }
+        None
     }
 
     pub fn keep(&mut self, what: &str) {
@@ -307,6 +346,17 @@ impl Chats {
     /// What from the host would not come along.
     pub fn kept_by(&self) -> Option<&str> {
         self.kept_by.as_deref()
+    }
+
+    /// Whether the host has no chat here, has asked for none and has done nothing that would not come along.
+    pub fn is_empty(&self) -> bool {
+        let opens = |asked: &Asked| {
+            matches!(
+                asked.method.as_str(),
+                "thread/start" | "thread/resume" | "thread/fork"
+            )
+        };
+        self.kept_by.is_none() && self.opened.is_empty() && !self.asked.values().any(opens)
     }
 
     /// Whether the host opened this chat, and not Codex for a subagent.
@@ -587,6 +637,58 @@ mod tests {
             json!({"id": 3, "error": {"code": 1, "message": "no"}}),
         );
         assert_eq!(chats.at_work(), None, "a refused turn never starts");
+    }
+
+    #[test]
+    fn only_a_saved_chat_of_the_hosts_own_gets_a_home_and_only_the_models_work_counts() {
+        let mut chats = Chats::default();
+        for (thread, own) in [
+            (json!({"id": "a", "parentThreadId": null}), true),
+            (json!({"id": "a", "parentThreadId": "b"}), false),
+            (json!({"id": "a", "ephemeral": true}), false),
+        ] {
+            ask(&mut chats, 1, "thread/resume", json!({"threadId": "a"}));
+            let line = json!({"id": 1, "result": {"thread": thread}}).to_string();
+            let opened = chats.codex_said(&Head::of(line.as_bytes()).expect("a line"));
+            assert_eq!(opened, own.then(|| "a".to_owned()), "{thread}");
+        }
+        for (kind, works) in [
+            ("agentMessage", true),
+            ("reasoning", true),
+            ("userMessage", false),
+            ("commandExecution", false),
+        ] {
+            let params = json!({"threadId": "a", "item": {"type": kind}});
+            let line = json!({"method": "item/completed", "params": params}).to_string();
+            let head = Head::of(line.as_bytes()).expect("a line");
+            assert_eq!(head.is_work(), works, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_request_that_opens_another_chat_than_its_id_says_names_none() {
+        let named = |line: Value| {
+            let line = line.to_string();
+            Head::of(line.as_bytes()).expect("a line").goes_on_with()
+        };
+        let chat = |model: Option<&str>| Some(("a".to_owned(), model.map(str::to_owned)));
+        for (method, params, expected) in [
+            ("thread/resume", json!({"threadId": "a"}), chat(None)),
+            (
+                "thread/fork",
+                json!({"threadId": "a", "model": "m"}),
+                chat(Some("m")),
+            ),
+            (
+                "thread/resume",
+                json!({"threadId": "a", "path": "/p"}),
+                None,
+            ),
+            ("thread/read", json!({"threadId": "a"}), None),
+        ] {
+            let line = json!({"id": 1, "method": method, "params": params});
+            assert_eq!(named(line), expected, "{method} {params}");
+        }
     }
 
     #[test]

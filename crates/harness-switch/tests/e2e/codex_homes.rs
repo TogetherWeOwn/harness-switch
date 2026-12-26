@@ -1,0 +1,443 @@
+//! The chats of a `codex app-server` return to the account that last served them. In each test acctB is the one that a new
+//! app server starts on.
+
+use std::fs;
+
+use harness_switch::clock;
+use harness_switch::sessions::Sessions;
+use harness_switch::usage::AccountId;
+use serde_json::{Value, json};
+
+use crate::codex::{
+    FAR_RESET, INITIALIZE, answer_of, is_the_wrappers, json, request, requests_to, sandbox, turn,
+    wait_for_note,
+};
+use crate::sandbox::{Host, Sandbox};
+use crate::starts::starts;
+
+const X: &str = "0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30";
+const Y: &str = "1c9f7b63-4e8f-4b2a-9d35-7a2f0e8c6b41";
+/// The first thread that the stub starts in a process.
+const NEW: &str = "01a2a402-0000-7000-8000-000000000100";
+
+struct App {
+    sandbox: Sandbox,
+}
+
+impl App {
+    fn new(name: &str) -> Self {
+        let sandbox = sandbox(name);
+        sandbox.prefer("acctB");
+        Self { sandbox }
+    }
+
+    /// With `chat` last served by `account`, a day ago.
+    fn with(self, chat: &str, account: &str) -> Self {
+        let at = clock::now() - 86_400;
+        self.sessions()
+            .bind(chat, &AccountId::new(account), at)
+            .expect("bind");
+        self
+    }
+
+    fn sessions(&self) -> Sessions {
+        Sessions::new(&self.sandbox.state, "codex")
+    }
+
+    fn home_of(&self, chat: &str) -> Option<String> {
+        let binding = self.sessions().get(chat)?;
+        Some(binding.account.to_string())
+    }
+
+    fn start(&self) -> Host {
+        let mut command = self.sandbox.wrapper(&[]);
+        let stderr = fs::File::create(self.sandbox.fake_dir.join("stderr")).expect("stderr");
+        command.args(["codex", "app-server"]).stderr(stderr);
+        let mut host = Host::start(command);
+        host.send(INITIALIZE);
+        host.send(r#"{"method":"initialized"}"#);
+        host
+    }
+
+    fn log(&self) -> String {
+        self.sandbox.decision_log()
+    }
+
+    fn changes(&self) -> usize {
+        self.log().matches("switch from=").count()
+    }
+
+    fn block(&self, file: &str) -> std::path::PathBuf {
+        let path = self.sandbox.fake_dir.join(file);
+        fs::write(&path, "").expect("block");
+        path
+    }
+
+    /// The ids of the host's requests that reached the account, in order.
+    fn ids_on(&self, account: &str) -> Vec<u64> {
+        let got = requests_to(&self.sandbox, account);
+        got.iter().filter_map(|line| line["id"].as_u64()).collect()
+    }
+
+    /// Each of the host's requests got one answer, from the one process that had its chat.
+    fn assert_answered_once(&self, host: &Host, ids: impl IntoIterator<Item = u64>) {
+        let seen = json(&host.seen);
+        for id in ids {
+            let answers = seen.iter().filter(|line| line["id"] == id).count();
+            assert_eq!(answers, 1, "{id}: {seen:#?}");
+        }
+        assert_eq!(seen.iter().find(|line| is_the_wrappers(line)), None);
+        assert_eq!(self.sandbox.fake_note("overlap"), "");
+    }
+}
+
+fn resume(host: &mut Host, id: u32, chat: &str) -> Value {
+    host.send(&request(id, "thread/resume", json!({"threadId": chat})));
+    answer_of(host, id)
+}
+
+/// The account that answers a prompt, or `None` when the turn fails.
+fn prompt(host: &mut Host, id: u32, chat: &str, text: &str) -> Option<String> {
+    end_of(host, chat, |host| host.send(&turn(id, chat, text)))
+}
+
+fn end_of(host: &mut Host, chat: &str, send: impl FnOnce(&mut Host)) -> Option<String> {
+    let from = host.seen.len();
+    send(host);
+    host.read_until("the end of the turn", |line| {
+        line.contains("turn/completed") && line.contains(chat)
+    });
+    json(&host.seen[from..]).iter().find_map(|line| {
+        let text = line["params"]["delta"].as_str()?;
+        text.strip_prefix("ok from ").map(str::to_owned)
+    })
+}
+
+#[test]
+fn a_chat_returns_to_its_account_after_a_restart_while_another_one_ranks_first() {
+    let app = App::new("homes-restart");
+    app.sandbox.prefer("acctA");
+    let mut host = app.start();
+    host.send(&request(2, "thread/start", json!({})));
+    answer_of(&mut host, 2);
+    assert_eq!(app.home_of(NEW), None, "no account has served it");
+    assert_eq!(prompt(&mut host, 3, NEW, "hi").as_deref(), Some("acctA"));
+    assert_eq!(host.finish().1.code(), Some(0));
+    assert_eq!(app.home_of(NEW).as_deref(), Some("acctA"));
+
+    app.sandbox.prefer("acctB");
+    let mut host = app.start();
+    resume(&mut host, 4, NEW);
+    assert_eq!(prompt(&mut host, 5, NEW, "hi").as_deref(), Some("acctA"));
+    app.assert_answered_once(&host, [1, 4, 5]);
+    assert_eq!(app.ids_on("acctB"), [1], "it never got the chat");
+    let log = app.log();
+    let stay = format!("stay account=acctA session={NEW}");
+    assert!(log.contains(&stay), "{log}");
+    assert!(log.contains("switch from=acctB to=acctA chats=0"), "{log}");
+    assert_eq!(host.finish().1.code(), Some(0));
+}
+
+#[test]
+fn a_copy_of_a_chat_starts_on_the_account_of_that_chat() {
+    let app = App::new("homes-fork").with(X, "acctA");
+    let mut host = app.start();
+    host.send(&request(2, "thread/fork", json!({"threadId": X})));
+    answer_of(&mut host, 2);
+    assert_eq!(prompt(&mut host, 3, NEW, "hi").as_deref(), Some("acctA"));
+    assert_eq!(app.home_of(NEW).as_deref(), Some("acctA"));
+}
+
+#[test]
+fn a_chat_whose_home_cannot_serve_it_goes_by_the_ranking() {
+    let a = AccountId::new("acctA");
+    for (why, home, next) in [
+        ("account-spent", "acctA", "acctB"),
+        ("account-disabled", "acctA", "acctB"),
+        ("account-signed-out", "acctA", "acctB"),
+        ("account-lacks-model", "acctA", "acctB"),
+        // acctB is only preferred for new chats.
+        ("account-gone", "acctZ", "acctA"),
+    ] {
+        let app = App::new("homes-out").with(X, home);
+        let store = app.sandbox.store();
+        let models = |id: &str| [(id.to_owned(), id.to_owned())].into();
+        match why {
+            "account-spent" => {
+                let full = [("primary", 1.0, FAR_RESET)];
+                app.sandbox.seed("acctA", &full, Some(FAR_RESET));
+            }
+            "account-disabled" => {
+                store.set_disabled_by_user(&a, true).expect("disable");
+            }
+            "account-signed-out" => {
+                app.sandbox.set_behavior("acctA", "signed-out");
+                store.sign_out(&a, clock::now()).expect("sign out");
+            }
+            "account-lacks-model" => {
+                let now = clock::now();
+                let b = AccountId::new("acctB");
+                store.record_models(&a, models("other"), now).expect("list");
+                store.record_models(&b, models("m"), now).expect("list");
+            }
+            _ => {}
+        }
+        let mut host = app.start();
+        let params = json!({"threadId": X, "model": "m"});
+        host.send(&request(2, "thread/resume", params));
+        answer_of(&mut host, 2);
+        assert_eq!(app.home_of(X).as_deref(), Some(home), "{why}: only opened");
+        let by = prompt(&mut host, 3, X, "hi");
+        assert_eq!(by.as_deref(), Some(next), "{why}");
+        assert_eq!(app.home_of(X).as_deref(), Some(next), "{why}: served");
+        let (log, pick) = (app.log(), format!("pick account={next} reason={why} "));
+        assert!(log.contains(&pick), "{why}: {log}");
+        assert_eq!(app.changes(), usize::from(next == "acctA"), "{why}");
+        app.assert_answered_once(&host, [1, 2, 3]);
+    }
+}
+
+#[test]
+fn the_first_of_two_chats_with_different_homes_decides_for_both() {
+    for pipelined in [false, true] {
+        for (first, second, account) in [(X, Y, "acctA"), (Y, X, "acctB")] {
+            let app = App::new("homes-mixed").with(X, "acctA").with(Y, "acctB");
+            let mut host = app.start();
+            if pipelined {
+                for (id, chat) in [(2, first), (3, second)] {
+                    host.send(&request(id, "thread/resume", json!({"threadId": chat})));
+                }
+                answer_of(&mut host, 3);
+            } else {
+                resume(&mut host, 2, first);
+                resume(&mut host, 3, second);
+            }
+            for (id, chat) in [(4, first), (5, second)] {
+                assert_eq!(prompt(&mut host, id, chat, "hi").as_deref(), Some(account));
+            }
+            app.assert_answered_once(&host, 1..=5);
+            assert_eq!(app.changes(), usize::from(account == "acctA"));
+            assert_eq!(host.finish().1.code(), Some(0));
+            // From here on both live there.
+            let mut host = app.start();
+            for (id, chat) in [(6, second), (7, first)] {
+                resume(&mut host, id, chat);
+                assert_eq!(
+                    prompt(&mut host, id + 10, chat, "hi").as_deref(),
+                    Some(account)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_open_chat_keeps_its_process_and_a_closed_one_does_not() {
+    let app = App::new("homes-closed").with(X, "acctA").with(Y, "acctB");
+    let mut host = app.start();
+    resume(&mut host, 2, Y);
+    host.send(&turn(3, Y, "wait"));
+    answer_of(&mut host, 3);
+    resume(&mut host, 4, X);
+    assert_eq!(app.changes(), 0);
+    for (id, chat) in [(5, X), (6, Y)] {
+        host.send(&request(
+            id,
+            "thread/unsubscribe",
+            json!({"threadId": chat}),
+        ));
+        host.read_until("its end", |line| line.contains("thread/closed"));
+    }
+    resume(&mut host, 7, X);
+    assert_eq!(prompt(&mut host, 8, X, "hi").as_deref(), Some("acctA"));
+    assert_eq!(app.changes(), 1);
+    app.assert_answered_once(&host, 1..=8);
+}
+
+#[test]
+fn requests_around_the_first_resume_keep_their_order_and_get_one_answer_each() {
+    let app = App::new("homes-pipelined").with(X, "acctA");
+    let list = app.block("acctB.slow-list");
+    let slow = app.block("acctA.slow");
+    let mut host = app.start();
+    host.send(&request(2, "model/list", json!({})));
+    host.send(&request(3, "thread/resume", json!({"threadId": X})));
+    host.send(&request(4, "model/list", json!({})));
+    wait_for_note(&app.sandbox, "acctB.lists");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(app.sandbox.fake_note("acctA.args"), "", "one still runs");
+    fs::remove_file(list).expect("answer");
+    wait_for_note(&app.sandbox, "acctA.starting");
+    host.send(&turn(5, X, "hi"));
+    host.send(&request(6, "model/list", json!({})));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    fs::remove_file(slow).expect("go on");
+    answer_of(&mut host, 6);
+    app.assert_answered_once(&host, 1..=6);
+    assert_eq!(app.ids_on("acctB"), [1, 2]);
+    assert_eq!(app.ids_on("acctA"), [3, 4, 5, 6]);
+}
+
+#[test]
+fn a_process_with_something_that_would_not_come_along_stays() {
+    let app = App::new("homes-kept").with(X, "acctA");
+    let mut host = app.start();
+    host.send(&request(2, "process/spawn", json!({})));
+    resume(&mut host, 3, X);
+    assert_eq!(prompt(&mut host, 4, X, "hi").as_deref(), Some("acctB"));
+    assert_eq!(app.changes(), 0);
+}
+
+#[test]
+fn only_an_answer_of_the_model_changes_a_chats_home() {
+    let app = App::new("homes-failed").with(X, "acctA");
+    let full = [("primary", 1.0, FAR_RESET)];
+    app.sandbox.seed("acctA", &full, Some(FAR_RESET));
+    let missing = app.block(&format!("{X}.missing"));
+    let mut host = app.start();
+    assert!(resume(&mut host, 2, X)["error"].is_object());
+    assert_eq!(app.home_of(X).as_deref(), Some("acctA"));
+    fs::remove_file(missing).expect("bring it back");
+    resume(&mut host, 3, X);
+    assert_eq!(prompt(&mut host, 4, X, "fail"), None);
+    assert_eq!(app.home_of(X).as_deref(), Some("acctA"));
+    assert_eq!(prompt(&mut host, 5, X, "hi").as_deref(), Some("acctB"));
+    assert_eq!(app.home_of(X).as_deref(), Some("acctB"));
+
+    host.send(&request(6, "thread/start", json!({})));
+    let new = answer_of(&mut host, 6)["result"]["thread"]["id"].take();
+    let new = new.as_str().expect("a thread");
+    assert_eq!(prompt(&mut host, 7, new, "fail"), None);
+    assert_eq!(app.home_of(new), None);
+}
+
+#[test]
+fn a_chat_whose_model_its_account_refused_opens_on_an_account_that_may_have_it() {
+    let app = App::new("homes-refused").with(X, "acctA");
+    fs::write(app.sandbox.fake_dir.join("acctA.models"), "other\tOther").expect("models");
+    let mut host = app.start();
+    resume(&mut host, 2, X);
+    let mut on_m: Value = serde_json::from_str(&turn(3, X, "hi")).expect("json");
+    on_m["params"]["model"] = json!("m");
+    let served = end_of(&mut host, X, |host| host.send(&on_m.to_string()));
+    assert_eq!(served, None, "acctA has no such model");
+    assert_eq!(app.home_of(X).as_deref(), Some("acctA"));
+    assert_eq!(host.finish().1.code(), Some(0));
+
+    let mut host = app.start();
+    resume(&mut host, 4, X);
+    let log = app.log();
+    let pick = "pick account=acctB reason=account-lacks-model";
+    assert!(log.contains(pick), "{log}");
+    assert_eq!(prompt(&mut host, 5, X, "hi").as_deref(), Some("acctB"));
+    assert_eq!(app.home_of(X).as_deref(), Some("acctB"));
+}
+
+#[test]
+fn after_a_move_at_a_limit_the_home_follows_once_the_new_account_has_served_the_chat() {
+    let app = App::new("homes-limit").with(X, "acctB");
+    app.sandbox.set_behavior("acctB", "limited");
+    let mut host = app.start();
+    resume(&mut host, 2, X);
+    assert_eq!(prompt(&mut host, 3, X, "hi"), None);
+    assert_eq!(app.changes(), 1, "{}", app.log());
+    assert_eq!(app.home_of(X).as_deref(), Some("acctB"), "only moved");
+    assert_eq!(prompt(&mut host, 4, X, "go on").as_deref(), Some("acctA"));
+    assert_eq!(host.finish().1.code(), Some(0));
+    assert_eq!(app.home_of(X).as_deref(), Some("acctA"));
+
+    // acctB has room again and ranks first.
+    app.sandbox.set_behavior("acctB", "ok");
+    let limit = app.sandbox.store().file(&AccountId::new("acctB"));
+    fs::remove_file(limit).expect("end the limit");
+    app.sandbox.write_config(&["acctA", "acctB"]);
+    let mut host = app.start();
+    resume(&mut host, 5, X);
+    assert_eq!(prompt(&mut host, 6, X, "hi").as_deref(), Some("acctA"));
+    assert_eq!(app.changes(), 2, "back from acctB");
+}
+
+#[test]
+fn a_new_chat_opens_on_the_picked_account_and_holds_the_process_there() {
+    let app = App::new("homes-new").with(X, "acctA");
+    let mut host = app.start();
+    host.send(&request(2, "thread/start", json!({})));
+    answer_of(&mut host, 2);
+    resume(&mut host, 3, X);
+    assert_eq!(prompt(&mut host, 4, NEW, "hi").as_deref(), Some("acctB"));
+    assert_eq!(app.home_of(NEW).as_deref(), Some("acctB"));
+    assert_eq!(app.changes(), 0);
+}
+
+#[test]
+fn a_chat_opens_on_the_first_account_when_its_own_does_not_start() {
+    let app = App::new("homes-broken").with(X, "acctA").with(Y, "acctA");
+    app.sandbox.set_behavior("acctA", "broken");
+    let missing = app.block(&format!("{X}.missing"));
+    let mut host = app.start();
+    assert!(resume(&mut host, 2, X)["error"].is_object());
+    fs::remove_file(missing).expect("bring it back");
+    resume(&mut host, 3, X);
+    assert_eq!(prompt(&mut host, 4, X, "hi").as_deref(), Some("acctB"));
+    app.assert_answered_once(&host, 1..=4);
+    let log = app.log();
+    let skipped = "switch-skipped account=acctA reason=cannot-start";
+    assert_eq!(log.matches(skipped).count(), 1, "tried once: {log}");
+    assert_eq!(starts(&app.sandbox), [0, 1]);
+    assert_eq!(host.finish().1.code(), Some(0));
+}
+
+#[test]
+fn only_the_process_that_gets_the_prompt_counts_as_a_start() {
+    let app = App::new("homes-starts").with(X, "acctA");
+    let mut host = app.start();
+    answer_of(&mut host, 1);
+    assert_eq!(starts(&app.sandbox), [0, 1], "it can still get one");
+    resume(&mut host, 2, X);
+    assert_eq!(starts(&app.sandbox), [1, 0]);
+    prompt(&mut host, 3, X, "hi");
+    prompt(&mut host, 4, X, "hi");
+    assert_eq!(starts(&app.sandbox), [1, 0]);
+    assert_eq!(host.finish().1.code(), Some(0));
+    assert_eq!(starts(&app.sandbox), [1, 0]);
+}
+
+#[test]
+fn a_host_that_leaves_while_the_accounts_change_ends_the_app_server() {
+    let app = App::new("homes-host-left").with(X, "acctA");
+    let slow = app.block("acctA.slow");
+    let mut host = app.start();
+    host.send_all_and_close(vec![request(2, "thread/resume", json!({"threadId": X}))]);
+    wait_for_note(&app.sandbox, "acctA.starting");
+    fs::remove_file(slow).expect("go on");
+    let (_, status) = host.wait();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(app.ids_on("acctA"), [2]);
+    assert_eq!(app.home_of(X).as_deref(), Some("acctA"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_while_the_accounts_change_ends_both() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for (blocked, note) in [
+        ("acctB.lingers", "acctB.lingering"),
+        ("acctA.slow", "acctA.starting"),
+    ] {
+        let app = App::new("homes-signal").with(X, "acctA");
+        app.block(blocked);
+        let mut host = app.start();
+        host.send(&request(2, "thread/resume", json!({"threadId": X})));
+        wait_for_note(&app.sandbox, note);
+        host.terminate_wrapper();
+        let (_, status) = host.wait();
+        assert_eq!(status.signal(), Some(15), "{blocked}: {status}");
+        let got_it = app.ids_on("acctA").contains(&2) || app.ids_on("acctB").contains(&2);
+        assert!(!got_it, "{blocked}: no process is left for the chat");
+        if blocked == "acctB.lingers" {
+            assert_eq!(app.sandbox.fake_note("acctA.args"), "", "none starts");
+        }
+        assert_eq!(app.home_of(X).as_deref(), Some("acctA"));
+    }
+}

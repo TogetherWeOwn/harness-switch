@@ -5,6 +5,7 @@ mod antigravity_failed_turns;
 #[cfg(target_os = "linux")]
 mod antigravity_limits;
 mod codex;
+mod codex_homes;
 mod home_account;
 #[cfg(target_os = "linux")]
 mod isolation;
