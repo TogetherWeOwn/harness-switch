@@ -427,7 +427,7 @@ impl<'a> Drain<'a> {
     }
 
     /// Whether `chat`, at its limit, can go on on another account.
-    fn can_leave(&self, chat: &str) -> bool {
+    fn can_leave(&mut self, chat: &str) -> bool {
         if self.host_ended || self.chats.kept_by().is_some() || !self.chats.opened(chat) {
             return false;
         }
@@ -436,11 +436,19 @@ impl<'a> Drain<'a> {
         self.next_account(&picking, now).is_some()
     }
 
-    fn next_account(&self, picking: &Picking<'_>, now: i64) -> Option<&'a Account> {
+    fn next_account(&mut self, picking: &Picking<'_>, now: i64) -> Option<&'a Account> {
         let mut out = self.tried.clone();
         out.push(self.account.id.clone());
         let model = self.model.as_deref();
-        launch::next_account(self.setup, self.store, picking, model, &out, now)
+        launch::next_account(
+            self.adapter,
+            &mut self.setup,
+            self.store,
+            picking,
+            model,
+            &out,
+            now,
+        )
     }
 
     fn show(&mut self, line: &[u8]) {
