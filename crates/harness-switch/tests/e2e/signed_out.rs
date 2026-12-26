@@ -606,6 +606,26 @@ fn a_check_from_before_the_login_finished_does_not_take_the_account_out() {
     assert_eq!(new_session(&sandbox, &["claude", "-p", "hi"]), NEW);
 }
 
+#[test]
+fn a_start_goes_by_the_config_as_it_is_after_the_check() {
+    let sandbox = sandbox("claude");
+    let home = sandbox.data.join("accounts/claude").join(NEW);
+    fs::create_dir_all(home).expect("account folder");
+    sandbox.set_behavior(NEW, "signed-out");
+    let hold = sandbox.fake_dir.join(format!("{NEW}.hold"));
+    fs::write(&hold, "").expect("hold the check");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["claude", "-p", "hi"]).stdout(Stdio::piped());
+    let start = Running(command.stdin(Stdio::null()).spawn().expect("start"));
+    wait_until("check", || checks(&sandbox, NEW) == 1);
+    let config = fs::read_to_string(&sandbox.config).expect("config");
+    sandbox.write_raw_config(&format!("{config}[claude.accounts.acctA]\ncordon = true\n"));
+    fs::remove_file(&hold).expect("release the check");
+    let output = start.output();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.starts_with("acct=acctB\n"), "{text}");
+}
+
 /// The next start then asks again, as if the check had never begun.
 #[cfg(target_os = "linux")]
 #[test]

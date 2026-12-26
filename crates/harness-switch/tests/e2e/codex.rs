@@ -968,6 +968,28 @@ fn chats_with_a_subagent_go_on_where_they_were_when_the_move_fails() {
         assert!(started["result"]["turn"].is_object(), "{started}");
         let next = chats.prompt(33, "Continue where you left off.");
         assert_eq!(text_of(&next), "ok from acctA", "{behavior} {goal_on:?}");
+        let back = requests_to(&sandbox, "acctA");
+        let recovery: Vec<_> = back
+            .iter()
+            .skip_while(|line| !is_the_wrappers(line) || line["method"] != "initialize")
+            .take_while(|line| line["method"] != "thread/loaded/list")
+            .collect();
+        assert_eq!(
+            recovery
+                .iter()
+                .filter(|line| line["method"] == "thread/resume")
+                .count(),
+            4,
+            "all three chats resume, with the busy chat resumed again after restoring settings"
+        );
+        assert!(
+            recovery.iter().all(|line| {
+                !line["method"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("thread/goal/"))
+            }),
+            "recovery must not depend on a goal read or write: {recovery:?}"
+        );
         let kept = goal(&mut chats.host, 34, "get", &subagent);
         let has = goal_on == Some("acctA");
         assert_eq!(kept["goal"].is_object(), has, "{behavior} {goal_on:?}");
@@ -1074,6 +1096,34 @@ fn with_every_account_out_an_app_server_chat_shows_the_soonest_reset_while_anoth
     );
     chats.assert_busy_turn_is_whole();
     chats.is_all_on_the_first_account();
+}
+
+#[test]
+fn waiting_chats_stay_off_an_account_that_the_config_has_closed_since() {
+    let sandbox = sandbox("app-server-closed-since");
+    let mut chats = TwoChats::start(&sandbox);
+    chats.hit_the_limit("turn");
+    sandbox.write_config(&["acctA"]);
+    chats.assert_busy_turn_is_whole();
+    let limits = limits_of(&chats.limited_turn());
+    assert!(
+        limits.len() == 2 && limits.iter().all(|it| it.ends_with(OWN_RESET)),
+        "{limits:?}"
+    );
+    chats.is_all_on_the_first_account();
+}
+
+#[test]
+fn chats_move_to_an_account_added_since_when_all_others_are_out() {
+    let sandbox = sandbox("app-server-added-since");
+    sandbox.seed("acctB", &[("primary", 1.0, FAR_RESET)], Some(FAR_RESET));
+    let mut chats = TwoChats::start(&sandbox);
+    sandbox.write_config(&["acctA", "acctB", "acctC"]);
+    chats.hit_the_limit("turn");
+    chats.assert_busy_turn_is_whole();
+    chats.limited_turn();
+    let next = chats.prompt(20, "Continue where you left off.");
+    assert_eq!(text_of(&next), "ok from acctC");
 }
 
 #[cfg(unix)]
