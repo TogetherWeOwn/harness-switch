@@ -2,9 +2,8 @@
 //! of quota, the conversation goes on on the next one. A prompt that `agy` had never runs again there.
 //!
 //! `agy` has no documented way to use another home folder. Until google-antigravity/antigravity-cli#155 ships one,
-//! [`point_at_home`] uses the undocumented `--app_data_dir` flag, and verifies that `agy` still honors it before
-//! starting an added account (with a 30 s wait and single-flight sharing across overlapping starts in [`probe`],
-//! never saving a pass across unrelated starts). When #155 ships, that function is the one place to change.
+//! [`point_at_home`] uses the undocumented `--app_data_dir` flag, and checks before every start that `agy` still
+//! honors it. When #155 ships, that function is the one place to change.
 //!
 //! Shapes come from `agy` 1.5.27's own output: `agy usage --json` (one JSON object, quota under
 //! `command.data.groups[].buckets[]` with `remaining_fraction` 0..1 and `reset_time` RFC 3339 UTC), and the
@@ -14,12 +13,13 @@
 //! `agy acp` speaks JSON-RPC on stdio. A move there resumes the session on the next account with `session/resume`,
 //! which `agy` 1.5.27 advertises and which restores a session without replaying its history.
 
-mod probe;
-
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -28,10 +28,10 @@ use crate::adapter::{
     Adapter, Cancels, Check, HomeVia, IsPrompt, ModelList, Opens, Replay, Shown, SignIn, Signal,
     Switching, model_arg,
 };
-use crate::clock;
 use crate::proc::Output;
 use crate::rewrite::{LazyView, Line, entries, field, items, string, string_field};
 use crate::usage::{Quota, UsageUpdate, Window};
+use crate::{clock, proc};
 
 pub static ADAPTER: Adapter = Adapter {
     name: "antigravity",
@@ -244,7 +244,7 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
     }
     let flag = app_data_dir_flag(caller.gemini_dir.as_deref(), home)?;
     if !default {
-        probe::override_still_works(command.get_program())?;
+        override_still_works(command.get_program())?;
         command.env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
     }
     command.arg(flag).args(caller.rest);
@@ -262,6 +262,72 @@ fn keyring_is_per_home() -> Result<(), String> {
     Err("on this system agy keeps its sign-in in the system keychain, one entry for every folder, so \
          harness-switch cannot keep Antigravity accounts apart here; use agy's default account only"
         .to_owned())
+}
+
+const PROBE_CONVERSATION: &str = "00000000-0000-4000-8000-00000000a9e0";
+const PROBE_WAIT: Duration = Duration::from_secs(30);
+
+/// Plants a conversation in a scratch folder and asks `agy` (offline) to list that folder's conversations. If it
+/// lists another folder's instead, `--app_data_dir` stopped working and an account could run on the wrong sign-in.
+fn override_still_works(program: &OsStr) -> Result<(), String> {
+    // Refresh and launch can both need the check. Only this process may reuse its result.
+    static VERDICT: OnceLock<Result<(), String>> = OnceLock::new();
+    VERDICT
+        .get_or_init(|| {
+            let probe = std::env::temp_dir()
+                .join(format!("harness-switch-agy-probe-{}", std::process::id()));
+            let listed = probe_lists_planted(program, &probe);
+            let _ = fs::remove_dir_all(&probe);
+            match listed {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(
+                    "this agy version ignores --app_data_dir, so accounts would share one sign-in; not starting it. \
+                     Use agy's default account only, or install an agy version that honors --app_data_dir (google-antigravity/antigravity-cli#155)"
+                        .to_owned(),
+                ),
+                Err(error) => Err(format!(
+                    "cannot check agy's per-account home: {error}; run `{} conversations list` to investigate",
+                    Path::new(program).display()
+                )),
+            }
+        })
+        .clone()
+}
+
+fn probe_lists_planted(program: &OsStr, probe: &Path) -> Result<bool, String> {
+    let conversations = probe.join("conversations");
+    fs::create_dir_all(&conversations)
+        .and_then(|()| fs::write(conversations.join(format!("{PROBE_CONVERSATION}.db")), b""))
+        .map_err(|e| format!("cannot write {}: {e}", probe.display()))?;
+    let mut command = Command::new(program);
+    command
+        .arg(app_data_dir_flag(None, probe)?)
+        .args(["conversations", "list"])
+        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
+    let started = std::time::Instant::now();
+    let output = proc::ask(&command, "", PROBE_WAIT, |_| true).ok_or_else(|| {
+        let display = Path::new(program).display();
+        if started.elapsed() >= PROBE_WAIT {
+            format!(
+                "{display} conversations list did not answer within {}s; wait for the machine to settle and retry",
+                PROBE_WAIT.as_secs()
+            )
+        } else {
+            format!("{display} conversations list did not answer; check that `{display}` is installed and executable")
+        }
+    })?;
+    if output.stdout.is_empty()
+        && let Some(detail) = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+    {
+        return Err(format!(
+            "{} conversations list failed: {detail}",
+            Path::new(program).display()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).contains(PROBE_CONVERSATION))
 }
 
 fn flag_value<'a>(args: &'a [OsString], flag: &str) -> Option<&'a str> {

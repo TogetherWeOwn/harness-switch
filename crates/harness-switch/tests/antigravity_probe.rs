@@ -397,54 +397,6 @@ fn slow_but_correct_probe_succeeds_and_later_start_checks_again() {
 }
 
 #[test]
-fn several_starts_at_once_run_the_probe_only_once() {
-    let sandbox = ProbeSandbox::new("parallel");
-    let agy = sandbox.agy_path();
-    install_script(&agy, &fake_agy_script(true, "v1"));
-    sandbox.write_config(&agy);
-    sandbox.arm_gate();
-
-    let children: Vec<_> = (0..4)
-        .map(|_| {
-            Running(
-                sandbox
-                    .wrapper()
-                    .args(["antigravity", "-p", "hi"])
-                    .spawn()
-                    .expect("spawn parallel wrapper"),
-            )
-        })
-        .collect();
-
-    wait_until("first probe to reach gate", || sandbox.gate_asked());
-    thread::sleep(Duration::from_millis(200));
-    sandbox.open_gate();
-
-    for (i, child) in children.into_iter().enumerate() {
-        let output = child.output();
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "parallel start {i}: {}",
-            text(&output.stderr)
-        );
-        assert_eq!(text(&output.stdout).trim(), "acct=ok");
-    }
-    assert_eq!(
-        sandbox.probe_count(),
-        1,
-        "parallel starts ran the probe more than once"
-    );
-    assert_eq!(sandbox.start_count(), 4);
-
-    sandbox.disarm_gate();
-    let later = sandbox.run_print();
-    assert_eq!(later.status.code(), Some(0), "{}", text(&later.stderr));
-    assert_eq!(sandbox.probe_count(), 2);
-    assert_eq!(sandbox.start_count(), 5);
-}
-
-#[test]
 fn wrong_folder_listed_refuses_to_start() {
     let sandbox = ProbeSandbox::new("wrong-folder");
     let agy = sandbox.agy_path();
