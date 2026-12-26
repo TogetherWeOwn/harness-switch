@@ -909,6 +909,63 @@ mod tests {
         assert_eq!(shown(&[week(0.76), week(0.45), free_plan]), 0.605);
     }
 
+    #[test]
+    fn an_account_with_a_week_and_no_such_limit_counts_by_the_room_it_has() {
+        let hours = |used| ("five_hour", window(used, NOW + HOUR));
+        let week = |used, days| ("seven_day", window(used, NOW + days * DAY));
+        let month = |used| usage_with(&[("thirty_day", window(used, NOW + 20 * DAY))], None);
+        let spent = usage_with(&[hours(0.2), week(1.0, 2)], None);
+        let weekly = |used| usage_with(&[week(used, 6)], None);
+        let full_hours = usage_with(&[hours(1.0), week(0.3, 5)], None);
+        let open = usage_with(&[hours(0.4), week(0.5, 5)], None);
+        let blocked = usage_with(&[week(0.1, 6)], Some(NOW + HOUR));
+        let unread = Usage::default();
+        for (why, usages, kind, percent) in [
+            ("it has room", vec![&spent, &weekly(0.1)], "five_hour", 50),
+            (
+                "it has room beside full hours",
+                vec![&spent, &weekly(0.1), &full_hours],
+                "five_hour",
+                67,
+            ),
+            ("no room", vec![&spent, &weekly(1.0)], "five_hour", 100),
+            ("no reading", vec![&spent, &unread], "five_hour", 99),
+            ("both open", vec![&open, &weekly(0.1)], "five_hour", 20),
+            (
+                "its week is full",
+                vec![&open, &weekly(1.0)],
+                "five_hour",
+                70,
+            ),
+            ("blocked", vec![&open, &blocked], "five_hour", 70),
+            (
+                "a free plan is no week",
+                vec![&spent, &month(0.0)],
+                "five_hour",
+                99,
+            ),
+            (
+                "a spent free plan beside a week",
+                vec![&month(1.0), &weekly(0.1)],
+                "thirty_day",
+                55,
+            ),
+            (
+                "a spent free plan beside a week that is nearly full",
+                vec![&month(1.0), &weekly(0.98)],
+                "thirty_day",
+                99,
+            ),
+        ] {
+            let usages: Vec<_> = usages.into_iter().cloned().collect();
+            let shown = pooled(&usages).windows[kind].used * 100.0;
+            assert_eq!(shown.round() as i64, percent, "{why}");
+        }
+        let opus = usage_with(&[("seven_day_opus", window(0.4, NOW + DAY))], None);
+        let shown = pooled(&[opus, weekly(0.1)]).windows;
+        assert_eq!(shown["seven_day_opus"].used, 0.4, "it may have no reading");
+    }
+
     /// Every mix of three accounts in these states, against the ranking that picks the account of a start.
     #[test]
     fn a_window_is_full_exactly_when_no_account_can_take_the_work_it_limits() {

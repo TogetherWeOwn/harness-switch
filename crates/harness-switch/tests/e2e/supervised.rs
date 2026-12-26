@@ -1858,7 +1858,8 @@ fn the_usage_answer_is_the_same_on_every_account() {
         })
     };
     let expected = [
-        vec![(60.into(), FAR - 14_400)],
+        // acctA has a week and no five hours, so it counts as unused in them.
+        vec![(30.into(), FAR - 14_400)],
         vec![(50.into(), FAR)],
         vec![(22.into(), FAR)],
     ];
@@ -1881,6 +1882,61 @@ fn the_usage_answer_is_full_when_no_account_can_take_work() {
     assert_eq!(limits["five_hour"]["utilization"], 100);
     assert_eq!(unix(&limits["five_hour"]["resets_at"]), first_free);
     assert_eq!(limits["seven_day"]["utilization"], 50);
+}
+
+/// `acctA` has a 5-hour limit and a spent week, `acctB` only a week.
+#[test]
+fn the_five_hours_of_a_spent_account_are_not_full_beside_a_week_with_room() {
+    let sandbox = Sandbox::new("usage-spent-week");
+    sandbox.write_config(&["acctA", "acctB"]);
+    std::fs::write(sandbox.fake_dir.join("acctB.usage"), USAGE).expect("usage");
+    let spent_week = [("five_hour", 0.2, FAR - 14_400), ("seven_day", 1.0, FAR)];
+    sandbox.seed("acctA", &spent_week, None);
+    sandbox.seed("acctB", &[("seven_day", 0.1, FAR + 86_400)], None);
+    let limits = rate_limits(&usage_on(&sandbox, "acctB"));
+    assert_eq!(limits["five_hour"]["utilization"], 50);
+    assert_eq!(unix(&limits["five_hour"]["resets_at"]), FAR);
+    assert_eq!(limits["seven_day"]["utilization"], 55);
+
+    let status = sandbox.wrapper(&[]).args(["status", "claude"]).output();
+    let status = String::from_utf8(status.expect("run").stdout).expect("utf-8");
+    for total in [
+        "5 hours: 0% left of 100%, 1 account\n",
+        "week: 90% left of 200%, 2 accounts\n",
+    ] {
+        assert!(status.contains(total), "{status}");
+    }
+
+    sandbox.write_config(&["acctA", "acctB", "acctC"]);
+    let first_free = FAR - 7_200;
+    let spent_hours = [("five_hour", 1.0, first_free), ("seven_day", 0.3, FAR)];
+    sandbox.seed("acctC", &spent_hours, None);
+    let limits = rate_limits(&usage_on(&sandbox, "acctB"));
+    assert_eq!(limits["five_hour"]["utilization"], 67);
+    assert_eq!(unix(&limits["five_hour"]["resets_at"]), first_free);
+}
+
+#[test]
+fn a_rate_limit_event_that_spends_the_week_leaves_the_five_hours_half_used_beside_a_week_with_room()
+{
+    let sandbox = Sandbox::new("event-spent-week");
+    sandbox.write_config(&["acctA", "acctB"]);
+    let own = [("five_hour", 0.2, FAR - 14_400), ("seven_day", 0.5, FAR)];
+    sandbox.seed("acctA", &own, None);
+    sandbox.seed("acctB", &[("seven_day", 0.1, FAR + 86_400)], None);
+    let event = |hours: f64, reset: i64, week: f64| {
+        format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","unifiedWindows":{{"five_hour":{{"utilization":{hours},"resetsAt":{reset},"status":"allowed"}},"seven_day":{{"utilization":{week},"resetsAt":{FAR},"status":"allowed"}}}}}},"session_id":"{SESSION}"}}"#
+        )
+    };
+    let result = format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"{SESSION}"}}"#
+    );
+    sandbox.set_script("acctA", &[event(0.2, FAR - 14_400, 1.0), result]);
+    let mut host = start(&sandbox);
+    host.read_until_type("result");
+    let (lines, _) = host.finish();
+    assert!(lines.contains(&event(0.5, FAR, 0.55)), "{lines:#?}");
 }
 
 #[test]

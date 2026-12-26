@@ -248,9 +248,10 @@ fn an_acp_session_stays_when_no_account_has_room_for_the_model() {
     assert!(sandbox.fake_note("acctB.stdin").is_empty());
 }
 
-/// The answer has only the limits of the account it comes from, and the account that ranks first has only one.
+/// The answer has only the limits of the account it comes from, and the account that ranks first has only one. It counts as
+/// unused in the Gemini hours, and not at all in the limits of the models its plan lacks.
 #[test]
-fn agy_usage_shows_the_pool_in_every_limit_over_the_accounts_that_have_it() {
+fn agy_usage_shows_the_pool_in_every_limit_over_the_accounts_that_have_its_models() {
     let sandbox = sandbox(
         "agy-limits-pool",
         &[
@@ -277,7 +278,7 @@ fn agy_usage_shows_the_pool_in_every_limit_over_the_accounts_that_have_it() {
     );
     let expected = usage_line(&[
         ("gemini-weekly", 0.7, Some(SOONER_WEEK)),
-        ("gemini-5h", 0.75, Some(HOUR)),
+        ("gemini-5h", 0.8333, Some(HOUR)),
         ("3p-weekly", 0.7, Some(WEEK)),
         ("3p-5h", 1.0, None),
     ]);
@@ -293,10 +294,10 @@ fn agy_usage_shows_every_limit_when_the_account_that_has_them_is_out() {
             ("acctB", &limits([0.0, 0.5, 0.4, 0.3])),
         ],
     );
-    // Its week is full, so it cannot use what is left of its 5 hours. acctA can still work, so that is not 100%.
+    // Its week is full, so it cannot use what is left of its 5 hours. acctA has room and no 5 hours.
     let expected = usage_line(&[
         ("gemini-weekly", 0.25, Some(WEEK)),
-        ("gemini-5h", 0.01, Some(WEEK)),
+        ("gemini-5h", 0.5, Some(WEEK)),
         ("3p-weekly", 0.4, Some(WEEK)),
         ("3p-5h", 0.3, Some(HOUR)),
     ]);
