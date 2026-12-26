@@ -669,7 +669,7 @@ impl<'a> Drain<'a> {
             self.setup.rules.strategy.name()
         );
         self.store.log(clock::now(), &entry);
-        let moved = self.open(next, &command, chats);
+        let moved = self.open(next, &command, chats, true);
         if let Err(why) = &moved {
             self.cannot_take(to, why);
             self.stop();
@@ -712,7 +712,7 @@ impl<'a> Drain<'a> {
         let picking = self.sessions.pick(now, self.setup.sticky_seconds);
         let picked = Picked::new(&picking, self.store, account, false, now);
         drop(picking);
-        self.open(picked, &command, chats)
+        self.open(picked, &command, chats, false)
     }
 
     /// Ends the process's input and waits until it has ended, as Codex does by itself with nothing left to do.
@@ -744,6 +744,7 @@ impl<'a> Drain<'a> {
         picked: Picked<'a>,
         command: &Command,
         chats: &[Chat],
+        sync_goals: bool,
     ) -> Result<(), String> {
         let until = Instant::now() + OPEN_WAIT;
         let stand_in = StandIn::start().map_err(|error| error.to_string())?;
@@ -754,14 +755,14 @@ impl<'a> Drain<'a> {
         (self.codex, self.number, self.codex_ended) = (codex, number, false);
         (self.account, self.start) = (picked.account, picked.start);
         self.questions.clear();
-        let opened = self.open_chats(chats, until);
+        let opened = self.open_chats(chats, until, sync_goals);
         opened.map_err(|stay| match stay {
             Stay::Now(why) => why.to_owned(),
             Stay::Always(why) => why,
         })
     }
 
-    fn open_chats(&mut self, chats: &[Chat], until: Instant) -> Result<(), Stay> {
+    fn open_chats(&mut self, chats: &[Chat], until: Instant, sync_goals: bool) -> Result<(), Stay> {
         if let Some(params) = self.chats.initialize.clone() {
             self.ask("initialize", params, until)?;
         }
@@ -782,9 +783,13 @@ impl<'a> Drain<'a> {
             if let Some(params) = chat.name(&now) {
                 self.ask("thread/name/set", params, until)?;
             }
-            let goal = self.goal(&chat.id, until)?.unwrap_or_default();
-            if let Some((method, params)) = chat.goal(&goal) {
-                self.ask(method, params, until)?;
+            // A failed move never changes goals on the original account. Reading them again
+            // could fail or time out and needlessly lose every chat during recovery.
+            if sync_goals {
+                let goal = self.goal(&chat.id, until)?.unwrap_or_default();
+                if let Some((method, params)) = chat.goal(&goal) {
+                    self.ask(method, params, until)?;
+                }
             }
         }
         Ok(())
