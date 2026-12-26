@@ -530,9 +530,9 @@ const NOT_FULL: f64 = 0.99;
 /// neither adds usage nor keeps the pool from being out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pool {
-    /// Per [`rank::kind`] of window: the mean use over the accounts that report it, and its soonest reset still ahead. A
-    /// share that an account cannot use counts as used ([`rank::spent_until`]). A window is full only when no account can
-    /// take the work it limits, and then its reset is when the first one can again.
+    /// Per [`rank::kind`] of window: the mean use over the accounts that report it or have a [`stand_in`] for it, and its
+    /// soonest reset still ahead. A share that an account cannot use counts as used ([`rank::spent_until`]). A window is full
+    /// only when no account can take the work it limits, and then its reset is when the first one can again.
     pub windows: BTreeMap<String, Window>,
     /// When no account can take `model`'s work: when the first one can again, as [`crate::rank::free_at`] says.
     pub all_out_until: Option<i64>,
@@ -545,6 +545,27 @@ fn open<'a>(cands: &[Candidate<'a>], now: i64) -> Vec<&'a Usage> {
         .filter(|cand| rank::takes_new_sessions(cand, now) && cand.usage.signed_out_at.is_none())
         .map(|cand| cand.usage)
         .collect()
+}
+
+/// What an account with a week counts as in a `kind` of window that it does not have: full while it has no room, else unused
+/// in the 5 hours and as its week in the 30 days, whose line shows no week. So a window that only spent accounts have does not
+/// read as full beside it. Without a week it is a free plan or not fully read, and a missing model's week can be unread too.
+fn stand_in(usage: &Usage, kind: &str, now: i64) -> Option<Window> {
+    let own = |wanted| {
+        let mut windows = usage.windows.iter();
+        windows.find(|(name, window)| rank::kind(name, window.minutes) == wanted)
+    };
+    let (_, week) = own("seven_day")?;
+    let with_room = match kind {
+        "five_hour" => Window::new(0.0, 0),
+        "thirty_day" => *week,
+        _ => return None,
+    };
+    if own(kind).is_some() {
+        return None;
+    }
+    let out_until = rank::free_at(usage, Some(rank::OTHER_MODEL), now);
+    Some(out_until.map_or(with_room, |until| Window::new(1.0, until)))
 }
 
 pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
@@ -569,6 +590,9 @@ pub fn pool(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Pool {
                 shortest.insert(kind);
             }
         }
+    }
+    for (kind, windows) in &mut seen {
+        windows.extend(open.iter().filter_map(|usage| stand_in(usage, kind, now)));
     }
     let others_out = out_until(Some(rank::OTHER_MODEL)).is_some();
     let windows = seen
