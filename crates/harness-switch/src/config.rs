@@ -3,6 +3,8 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -143,9 +145,31 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
     load_file(path).map(|(config, _)| config)
 }
 
+/// How long a config file without text can be one that an editor is saving.
+const SAVE: Duration = Duration::from_millis(500);
+
+/// The text of the config file. Many editors empty the file or move it away before they write the new text. So when there is
+/// none right after a change, this lets it `wait`. Else the start would go to accounts that the config leaves out.
+fn read_saved(path: &Path, mut wait: impl FnMut()) -> io::Result<String> {
+    let deadline = Instant::now() + SAVE;
+    loop {
+        let text = fs::read_to_string(path);
+        let changed = match &text {
+            Ok(text) if text.is_empty() => Some(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => path.parent(),
+            _ => None,
+        };
+        let since = |path| fs::metadata(path).ok()?.modified().ok()?.elapsed().ok();
+        if changed.and_then(since).is_none_or(|since| since >= SAVE) || Instant::now() >= deadline {
+            return text;
+        }
+        wait();
+    }
+}
+
 /// Both parts of the config file: the CLI tables and the `[api]` table.
 pub fn load_file(path: &Path) -> Result<(Config, ApiSection), ConfigError> {
-    let text = match fs::read_to_string(path) {
+    let text = match read_saved(path, || thread::sleep(Duration::from_millis(10))) {
         Ok(text) => text,
         Err(source) if source.kind() == io::ErrorKind::NotFound => {
             return Ok((Config::new(), ApiSection::default()));
@@ -414,6 +438,25 @@ homes = ["/a/x", "/b/x"]"#,
         let err = resolve(&claude::ADAPTER, Some(&section), Path::new("/nowhere"))
             .expect_err("one folder");
         assert!(matches!(err, ConfigError::Invalid(text) if text.contains("same folder")));
+    }
+
+    #[test]
+    fn a_config_file_that_is_being_saved_is_read_once_its_text_is_there() {
+        let dir = Scratch::new("config-save");
+        fs::create_dir_all(&*dir).expect("mkdir");
+        let file = dir.join("config.toml");
+        let text = "[claude]\ndefault_account = false\n";
+        let save = || fs::write(&file, text).expect("save");
+        assert_eq!(read_saved(&file, save).expect("moved away"), text);
+        fs::write(&file, "").expect("empty");
+        assert_eq!(read_saved(&file, save).expect("emptied"), text);
+
+        let empty = fs::File::create(&file).expect("empty");
+        let earlier = std::time::SystemTime::now() - 2 * SAVE;
+        empty.set_modified(earlier).expect("an earlier change");
+        let waits = || panic!("nobody is saving it");
+        assert_eq!(read_saved(&file, waits).expect("left empty"), "");
+        assert!(read_saved(&dir.join("none/config.toml"), waits).is_err());
     }
 
     #[test]

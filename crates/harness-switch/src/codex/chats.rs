@@ -374,6 +374,7 @@ impl Chats {
 pub struct Chat {
     pub id: String,
     repeated: Map<String, Value>,
+    /// Null without a goal, `None` when the account did not say.
     goal: Option<Value>,
     live: Value,
 }
@@ -422,9 +423,17 @@ impl Chat {
             .then(|| json!({"threadId": self.id, "name": name}))
     }
 
-    /// The parameters of the `thread/goal/set` that a goal needs, for the same reason. Its counters start again.
-    pub fn goal(&self) -> Option<Value> {
+    /// The request that gives the account the chat's goal, or takes away one from earlier, when its goal `now` is another.
+    /// Codex refuses both for a multi-agent v2 subagent, so on the way back to its own account it needs none.
+    pub fn goal(&self, now: &Value) -> Option<(&'static str, Value)> {
         let goal = self.goal.as_ref()?;
+        let same = |key: &&str| goal[*key] == now[*key];
+        if ["objective", "status", "tokenBudget"].iter().all(same) {
+            return None;
+        }
+        if goal.is_null() {
+            return Some(("thread/goal/clear", json!({"threadId": self.id})));
+        }
         let mut params = json!({
             "threadId": self.id,
             "objective": goal["objective"],
@@ -433,7 +442,7 @@ impl Chat {
         if !goal["tokenBudget"].is_null() {
             params["tokenBudget"] = goal["tokenBudget"].clone();
         }
-        Some(params)
+        Some(("thread/goal/set", params))
     }
 }
 
@@ -588,28 +597,34 @@ mod tests {
     }
 
     #[test]
-    fn a_name_and_a_goal_go_along_and_only_when_there_is_one() {
+    fn a_name_and_a_goal_go_along_and_a_missing_goal_only_when_it_is_known() {
         let mut chats = Chats::default();
         open(&mut chats, 1, "a", json!({}));
+        let chat = |goal| {
+            let live = live(json!({"type": "readOnly"}));
+            let chat = chats.chat("a", &HashMap::new(), goal, live);
+            chat.expect("a chat")
+        };
         let goal = json!({"objective": "o", "status": "usageLimited", "tokenBudget": null, "tokensUsed": 5});
-        let chat = chats
-            .chat(
-                "a",
-                &HashMap::new(),
-                Some(goal),
-                live(json!({"type": "readOnly"})),
-            )
-            .expect("a chat");
+        let clear = ("thread/goal/clear", json!({"threadId": "a"}));
+        assert_eq!(chat(Some(Value::Null)).goal(&goal), Some(clear));
+        assert_eq!(chat(Some(Value::Null)).goal(&Value::Null), None);
+        assert_eq!(chat(None).goal(&goal), None, "goals are off");
+        let chat = chat(Some(goal.clone()));
+        assert_eq!(chat.goal(&goal), None, "it is there");
         let unnamed = json!({"thread": {"name": null}});
         assert_eq!(
             chat.name(&unnamed),
             Some(json!({"threadId": "a", "name": "n"}))
         );
         assert_eq!(chat.name(&json!({"thread": {"name": "n"}})), None);
-        assert_eq!(
-            chat.goal(),
-            Some(json!({"threadId": "a", "objective": "o", "status": "usageLimited"}))
-        );
+        let set = json!({"threadId": "a", "objective": "o", "status": "usageLimited"});
+        for old in [
+            Value::Null,
+            json!({"objective": "o", "status": "paused", "tokenBudget": null}),
+        ] {
+            assert_eq!(chat.goal(&old), Some(("thread/goal/set", set.clone())));
+        }
     }
 
     #[test]

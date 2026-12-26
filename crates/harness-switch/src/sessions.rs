@@ -855,18 +855,18 @@ mod tests {
         let mut run = sessions.home(S1);
         run.ran_on(&a, false);
         assert_eq!(on_file().as_ref(), Some(&a));
-        for account in [&a, &b] {
+        for (failures, account) in [(1, &a), (2, &b)] {
             run.failed();
             run.ran_on(account, false);
-            assert_eq!(on_file(), None, "{account}");
+            assert_eq!(on_file(), None, "after {failures} failed");
         }
         run.ran_on(&b, true);
         assert_eq!(on_file().as_ref(), Some(&b));
         // An account has served it by now, so no later failure takes the record back.
-        for account in [&b, &c] {
+        for (failures, account) in [(1, &b), (2, &c)] {
             run.ran_on(account, false);
             run.failed();
-            assert_eq!(on_file().as_ref(), Some(&b), "{account}");
+            assert_eq!(on_file().as_ref(), Some(&b), "after {failures} failed");
         }
     }
 
@@ -887,7 +887,7 @@ mod tests {
             run.ran_on(account, false);
             let home = on_file();
             assert_eq!(&home.account, if moved { &c } else { &a });
-            assert_eq!(home.runs, before.runs + u32::from(moved), "{account}");
+            assert_eq!(home.runs, before.runs + u32::from(moved), "moved: {moved}");
             // Its late answer does not take the session back.
             if moved {
                 run.ran_on(account, true);

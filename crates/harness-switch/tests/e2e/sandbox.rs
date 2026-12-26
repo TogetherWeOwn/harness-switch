@@ -45,6 +45,21 @@ fn copy(from: &Path, to: &Path) {
     fs::copy(from, to).expect("copy executable");
 }
 
+/// Creates an executable that the test then starts. As in `copy`, another program writes it.
+#[cfg(unix)]
+pub fn write_exec(path: &Path, bytes: &[u8], mode: u32) {
+    let draft = path.with_added_extension("draft");
+    fs::write(&draft, bytes).expect("write executable draft");
+    let installed = Command::new("install")
+        .args(["-m", &format!("{mode:o}")])
+        .args([draft.as_path(), path])
+        .status();
+    assert!(
+        installed.expect("run install").success(),
+        "install executable"
+    );
+}
+
 pub fn fake_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_hs-fake-cli"))
 }
