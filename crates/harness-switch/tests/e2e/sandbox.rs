@@ -5,7 +5,8 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ pub const RESULT_LIMIT: &str = include_str!("../fixtures/result_limit.json");
 
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn wrapper_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_harness-switch"))
@@ -43,6 +45,21 @@ fn copy(from: &Path, to: &Path) {
 #[cfg(not(unix))]
 fn copy(from: &Path, to: &Path) {
     fs::copy(from, to).expect("copy executable");
+}
+
+/// Creates an executable that the test then starts. As in `copy`, another program writes it.
+#[cfg(unix)]
+pub fn write_exec(path: &Path, bytes: &[u8], mode: u32) {
+    let draft = path.with_added_extension("draft");
+    fs::write(&draft, bytes).expect("write executable draft");
+    let installed = Command::new("install")
+        .args(["-m", &format!("{mode:o}")])
+        .args([draft.as_path(), path])
+        .status();
+    assert!(
+        installed.expect("run install").success(),
+        "install executable"
+    );
 }
 
 pub fn fake_exe() -> PathBuf {
@@ -418,13 +435,17 @@ impl Host {
     }
 
     fn start_with(mut command: Command, read: impl FnOnce(&mut Child, Sender<String>)) -> Self {
-        let mut child = Running(
+        // macOS lacks pipe2(O_CLOEXEC), so concurrent spawns can inherit a sibling's stdin write
+        // end before fcntl(FD_CLOEXEC) runs and deadlock Host::finish.
+        let child = {
+            let _guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
-                .expect("start wrapper"),
-        );
+                .expect("start wrapper")
+        };
+        let mut child = Running(child);
         let (tx, lines) = mpsc::channel();
         read(&mut child, tx);
         let stdin = child.stdin.take();
@@ -517,11 +538,31 @@ impl Host {
     }
 
     pub fn wait(mut self) -> (Vec<String>, ExitStatus) {
-        while let Ok(line) = self.lines.recv_timeout(TIMEOUT) {
-            self.seen.push(line);
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(remaining) {
+                Ok(line) => self.seen.push(line),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!(
+                    "timed out waiting for wrapper {} stdout to close; saw {:#?}",
+                    self.child.id(),
+                    self.seen
+                ),
+            }
         }
-        let status = self.child.wait().expect("wait for wrapper");
-        (self.seen, status)
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait for wrapper") {
+                return (self.seen, status);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for wrapper {} to exit; saw {:#?}",
+                self.child.id(),
+                self.seen
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

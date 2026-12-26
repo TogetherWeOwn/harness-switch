@@ -1046,6 +1046,28 @@ fn chats_with_a_subagent_go_on_where_they_were_when_the_move_fails() {
         assert!(started["result"]["turn"].is_object(), "{started}");
         let next = chats.prompt(33, "Continue where you left off.");
         assert_eq!(text_of(&next), "ok from acctA", "{behavior} {goal_on:?}");
+        let back = requests_to(&sandbox, "acctA");
+        let recovery: Vec<_> = back
+            .iter()
+            .skip_while(|line| !is_the_wrappers(line) || line["method"] != "initialize")
+            .take_while(|line| line["method"] != "thread/loaded/list")
+            .collect();
+        assert_eq!(
+            recovery
+                .iter()
+                .filter(|line| line["method"] == "thread/resume")
+                .count(),
+            4,
+            "all three chats resume, with the busy chat resumed again after restoring settings"
+        );
+        assert!(
+            recovery.iter().all(|line| {
+                !line["method"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("thread/goal/"))
+            }),
+            "recovery must not depend on a goal read or write: {recovery:?}"
+        );
         let kept = goal(&mut chats.host, 34, "get", &subagent);
         let has = goal_on == Some("acctA");
         assert_eq!(kept["goal"].is_object(), has, "{behavior} {goal_on:?}");
