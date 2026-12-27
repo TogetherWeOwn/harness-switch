@@ -1579,6 +1579,9 @@ mod tests {
         const NO_LOGIN: &str = "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: x";
         const TEMPORARY: &str =
             "unexpected status 401 Unauthorized: Your authentication token has been invalidated.";
+        const REFUSED: &str =
+            "Your access token could not be refreshed. Please log out and sign in again.";
+        const OTHER_LOGIN: &str = "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.";
         let revoked = |why: &str| format!("{REVOKED}{why}. Please log out and sign in again.");
         let gone = Signal::SignedOut { session: None };
         for (message, expected) in [
@@ -1587,6 +1590,8 @@ mod tests {
             (&revoked("was revoked"), &gone),
             (&revoked("has expired"), &gone),
             (&revoked("was already used"), &gone),
+            (REFUSED, &gone),
+            (OTHER_LOGIN, &Signal::Pass),
         ] {
             for line in [
                 json!({"method": "error", "params": {"error": {"message": message}, "willRetry": false}}),
@@ -1654,6 +1659,10 @@ mod tests {
                 SignIn::Gone,
             ),
             (json!({"error": {"message": revoked}}), SignIn::Gone),
+            (
+                json!({"error": {"message": "Your access token could not be refreshed. Please log out and sign in again."}}),
+                SignIn::Gone,
+            ),
             (
                 json!({"result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true}}),
                 SignIn::Works,
