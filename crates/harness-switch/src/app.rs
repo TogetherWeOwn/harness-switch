@@ -308,12 +308,13 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             // Only agy needs a usage reading to tell whether the login finished.
             let checked = adapter.name == crate::antigravity::ADAPTER.name;
             let usage = store.load(&id);
-            let is_new = checked || usage.signed_out_at.is_some() || usage.never_signed_in();
             let recorded = match code {
-                0 if is_new => store.sign_in(&id, clock::now()),
-                0 => store.sign_in_again(&id, clock::now()),
+                0 if checked => store.sign_in(&id, clock::now()),
+                0 => store.confirm_sign_in(&id, clock::now()),
                 // `agy` left with Ctrl-C may still have signed in, so the next start checks after any exit code.
-                _ if is_new => store.expire(&id),
+                _ if checked || usage.signed_out_at.is_some() || usage.never_signed_in() => {
+                    store.expire(&id)
+                }
                 _ => Ok(()),
             };
             if let Err(error) = recorded {

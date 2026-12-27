@@ -83,7 +83,14 @@ pub fn record(store: &Store, account: &Account, signal: Signal, quota: Quota) {
         return;
     };
     if let Some(until) = update.blocked_until {
-        log_limit(store, account, until, quota, now);
+        let of = match quota {
+            Quota::Main => "",
+            Quota::ThirdParty => " limits=3p",
+        };
+        store.log(
+            now,
+            &format!("limit account={} blocked-until={until}{of}", account.id),
+        );
     }
     let recorded = match (full, quota, update.blocked_until) {
         (Some(confirmed_usable), ..) => store.replace(&account.id, update, confirmed_usable, now),
@@ -93,66 +100,6 @@ pub fn record(store: &Store, account: &Account, signal: Signal, quota: Quota) {
     if let Err(error) = recorded {
         eprintln!("harness-switch: cannot record usage: {error}");
     }
-}
-
-fn log_limit(store: &Store, account: &Account, until: i64, quota: Quota, now: i64) {
-    let of = match quota {
-        Quota::Main => "",
-        Quota::ThirdParty => " limits=3p",
-    };
-    store.log(
-        now,
-        &format!("limit account={} blocked-until={until}{of}", account.id),
-    );
-}
-
-/// Records what a check of `account` told in one write: whether its sign-in `works` and a `full` reading. Neither counts
-/// when something newer was recorded after it `asked`. Returns whether it recorded a reading.
-pub fn check(
-    store: &Store,
-    account: &Account,
-    asked: &Usage,
-    works: bool,
-    full: Option<Signal>,
-    reports_usage: bool,
-) -> bool {
-    let now = clock::now();
-    let usable = matches!(
-        full,
-        Some(Signal::FullUsage {
-            confirmed_usable: true,
-            ..
-        })
-    );
-    let full = full.and_then(|full| update_for(full, asked, now));
-    let told = full.is_some();
-    let limit = full.as_ref().and_then(|full| full.blocked_until);
-    let recorded = store.answer(&account.id, asked, now, |usage| {
-        let is_out = usage.signed_out_at.is_some() || usage.never_signed_in();
-        let in_doubt = usage.in_doubt();
-        let is_login = works && is_out;
-        let mut usage = if is_login {
-            usage.signed_in(now)
-        } else {
-            usage
-        };
-        if let Some(full) = full {
-            return usage::replace(usage, full, usable, now);
-        }
-        // It told no usage, so the next check waits as after a reading.
-        if reports_usage || (!is_login && (is_out || in_doubt)) {
-            usage.updated_at = now;
-        }
-        usage
-    });
-    let is_recorded = recorded.unwrap_or_else(|error| {
-        eprintln!("harness-switch: cannot record the check: {error}");
-        false
-    });
-    if let Some(until) = limit.filter(|_| is_recorded) {
-        log_limit(store, account, until, Quota::Main, now);
-    }
-    told && is_recorded
 }
 
 /// A CLI can say it twice of one turn.
@@ -207,18 +154,7 @@ fn disable(store: &Store, account: &Account, now: i64) {
 }
 
 fn sign_out(store: &Store, account: &Account, now: i64) {
-    tell_signed_out(store, account, store.sign_out(&account.id, now), now);
-}
-
-/// Records that a check of `account` found no sign-in, unless something newer than when it `asked` shows one.
-pub fn no_sign_in(store: &Store, account: &Account, asked: &Usage) {
-    let now = clock::now();
-    let recorded = store.answer_signed_out(&account.id, asked, now);
-    tell_signed_out(store, account, recorded, now);
-}
-
-fn tell_signed_out(store: &Store, account: &Account, recorded: io::Result<bool>, now: i64) {
-    match recorded {
+    match store.sign_out(&account.id, now) {
         Ok(true) => {
             store.log(now, &format!("signed-out account={}", account.id));
             // The host can keep this text, and an account's folder can have a person's name. Only the log names it.

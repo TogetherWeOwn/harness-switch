@@ -10,6 +10,8 @@
 //! which a reading, a check that finds it signed in and `harness-switch account add` clear. `"doubted_at"` is when a
 //! session last failed without saying whether the sign-in is gone. It only limits how often that leads to a check.
 //! `"signed_in_at"` is when a finished login or a check last showed a sign-in.
+//! `"as_of"` is when the question was asked whose answer is on record for the sign-in and the usage, and `"unsure_since"` when
+//! something last happened that only a later question can settle, both in unix microseconds.
 //! An account whose plan has ended or whose payment is past due has
 //! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports a usage window or a limit's
 //! reset time. The windows that limit only Antigravity's Claude and GPT models end in `_3p`, and `"blocked_until_3p"` is
@@ -127,6 +129,13 @@ pub struct Usage {
     /// When a finished login or a check last showed that the account has a sign-in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signed_in_at: Option<i64>,
+    /// When a check asked for what this says of the sign-in and the usage, in microseconds. What a session or a login tells
+    /// counts from when it was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<i64>,
+    /// When a session last failed without saying why or a login was given up, in microseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsure_since: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unpaid: Option<Unpaid>,
     #[serde(skip_serializing_if = "Models::never_asked")]
@@ -322,39 +331,28 @@ impl Usage {
         self.doubted_at.is_some() && self.updated_at == 0
     }
 
-    /// Whether the sign-in and the reading are still those of `earlier`. Listing the account's models changes neither.
-    pub(crate) fn is_as_in(&self, earlier: &Self) -> bool {
-        let known = |usage: &Self| {
-            let sign_in = (usage.signed_in_at, usage.signed_out_at, usage.doubted_at);
-            (sign_in, usage.updated_at)
-        };
-        known(self) == known(earlier)
-    }
-
-    /// Whether a login or a reading came in after `earlier`. Either shows a sign-in.
-    pub(crate) fn shows_sign_in_since(&self, earlier: &Self) -> bool {
-        let has_reading = self.updated_at > 0 && self.updated_at != earlier.updated_at;
-        has_reading || self.signed_in_at != earlier.signed_in_at
-    }
-
-    /// Notes a login. No two get the same time, so that a check sees one that finished while it waited.
-    pub(crate) fn with_login(self, now: i64) -> Self {
-        let at = self.signed_in_at.map_or(now, |last| now.max(last + 1));
+    /// The account after a sign-in, which can have put another one behind its home.
+    #[must_use]
+    pub(crate) fn signed_in(self, now: i64) -> Self {
         Self {
-            signed_in_at: Some(at),
+            signed_out_at: None,
+            doubted_at: None,
+            signed_in_at: Some(now),
+            models: self.models.expired(),
+            updated_at: 0,
             ..self
         }
     }
 
-    /// The account after a login, which can have put another one behind its home.
-    pub(crate) fn signed_in(self, now: i64) -> Self {
-        let usage = self.with_login(now);
-        Self {
-            signed_out_at: None,
-            doubted_at: None,
-            models: usage.models.expired(),
-            updated_at: 0,
-            ..usage
+    /// Dates news that shows a sign-in. Where the account stays signed out, the news did not count.
+    #[must_use]
+    pub(crate) fn dated(self, as_of: i64) -> Self {
+        match self.signed_out_at {
+            Some(_) => self,
+            None => Self {
+                as_of: Some(as_of),
+                ..self
+            },
         }
     }
 }

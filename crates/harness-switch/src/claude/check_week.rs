@@ -55,6 +55,7 @@ pub(crate) fn run(
         }
         #[cfg(not(unix))]
         fs::create_dir(&dir)?;
+        let store = store.asking(&account.id);
         let answer = check(&setup.binary, &account.home, &dir);
         fs::remove_dir_all(&dir)?;
         if !still_configured() {
