@@ -675,16 +675,18 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-/// How the message starts once a refresh was refused for good. The rest says that the refresh token has expired, was
-/// already used or was revoked. Any other failed refresh reads differently.
+/// How the message starts once a refresh was refused for good. The rest of the first says that the refresh token has
+/// expired, was already used or was revoked. Codex says the second when the refusal names none of these, as with OAuth's
+/// `invalid_grant` (`login/src/auth/manager.rs` at `rust-v0.180.0`). Any other failed refresh reads differently.
 const REVOKED: &str = "Your access token could not be refreshed because your refresh token ";
+const REFUSED: &str = "Your access token could not be refreshed. ";
 /// Codex sends a request without a sign-in too, and gets this 401. One it gets with a sign-in can pass. A session on another
 /// provider goes without the account's sign-in (`turn_routes_off`), so that provider can say this of an account that is
 /// signed in.
 const NO_CREDENTIAL: &str = "401 Unauthorized: Missing bearer or basic authentication in header";
 
 fn sign_in_failure(message: &str) -> Option<Signal> {
-    if message.starts_with(REVOKED) {
+    if message.starts_with(REVOKED) || message.starts_with(REFUSED) {
         Some(Signal::SignedOut { session: None })
     } else {
         message
@@ -718,7 +720,7 @@ fn model_refusal(message: &str) -> Option<Signal> {
     Some(Signal::ModelRefused { model })
 }
 
-const PARSE_MARKERS: [&[u8]; 12] = [
+const PARSE_MARKERS: [&[u8]; 13] = [
     b"model is not supported when using Codex",
     b"does not exist or you do not have access",
     b"The requested model '",
@@ -730,6 +732,7 @@ const PARSE_MARKERS: [&[u8]; 12] = [
     b"turn/started",
     b"requiresOpenaiAuth",
     REVOKED.as_bytes(),
+    REFUSED.as_bytes(),
     NO_CREDENTIAL.as_bytes(),
 ];
 
@@ -1579,6 +1582,7 @@ mod tests {
         const NO_LOGIN: &str = "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: x";
         const TEMPORARY: &str =
             "unexpected status 401 Unauthorized: Your authentication token has been invalidated.";
+        const OTHER_LOGIN: &str = "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.";
         let revoked = |why: &str| format!("{REVOKED}{why}. Please log out and sign in again.");
         let gone = Signal::SignedOut { session: None };
         for (message, expected) in [
@@ -1587,6 +1591,11 @@ mod tests {
             (&revoked("was revoked"), &gone),
             (&revoked("has expired"), &gone),
             (&revoked("was already used"), &gone),
+            (
+                &format!("{REFUSED}Please log out and sign in again."),
+                &gone,
+            ),
+            (OTHER_LOGIN, &Signal::Pass),
         ] {
             for line in [
                 json!({"method": "error", "params": {"error": {"message": message}, "willRetry": false}}),
@@ -1654,6 +1663,10 @@ mod tests {
                 SignIn::Gone,
             ),
             (json!({"error": {"message": revoked}}), SignIn::Gone),
+            (
+                json!({"error": {"message": "Your access token could not be refreshed. Please log out and sign in again."}}),
+                SignIn::Gone,
+            ),
             (
                 json!({"result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true}}),
                 SignIn::Works,
