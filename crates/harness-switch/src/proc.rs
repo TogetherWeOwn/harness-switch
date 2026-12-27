@@ -266,9 +266,11 @@ fn read_into(
     });
 }
 
-/// Runs a child with inherited stdio and waits for it to exit.
+/// Runs a child with inherited stdio and waits for it to exit. On Unix a signal that would end us, as Ctrl-C does, ends only
+/// the child, so the caller can still act on how it ended.
 pub fn run_status(command: &Command) -> io::Result<ExitStatus> {
-    let mut child = OwnedChild::spawn(command, StdioConfig::inherit())?;
+    let forwarder = SignalForwarder::start();
+    let mut child = OwnedChild::spawn_forwarded(command, StdioConfig::inherit(), &forwarder)?;
     child.wait()
 }
 

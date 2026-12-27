@@ -305,17 +305,24 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let code = accounts::add(adapter, &paths, &binary, &name).map_err(|e| fail(e, 1))?;
             let store = Store::new(&paths.state_dir, adapter.name);
             let id = AccountId::new(name.as_str());
-            let checked = adapter.check.reports_usage;
+            // Only agy needs a usage reading to tell whether the login finished.
+            let checked = adapter.name == crate::antigravity::ADAPTER.name;
             let usage = store.load(&id);
-            if checked || usage.signed_out_at.is_some() || usage.never_signed_in() {
-                // `agy` left with Ctrl-C may still have signed in, so the next start checks after any exit code.
-                let recorded = match code {
-                    0 => store.sign_in(&id, clock::now()),
-                    _ => store.expire(&id),
-                };
-                if let Err(error) = recorded {
-                    eprintln!("harness-switch: cannot record the sign-in: {error}");
+            let recorded = match code {
+                0 if checked => store.sign_in(&id, clock::now()),
+                0 => store.confirm_sign_in(&id, clock::now()),
+                // The login can have changed the sign-in all the same, so the next start checks after any exit code. Not on a
+                // signed-in Claude account, which a start would not check, and `check-week` needs the time of its reading.
+                _ if adapter.check.reports_usage
+                    || usage.signed_out_at.is_some()
+                    || usage.never_signed_in() =>
+                {
+                    store.expire(&id)
                 }
+                _ => Ok(()),
+            };
+            if let Err(error) = recorded {
+                eprintln!("harness-switch: cannot record the sign-in: {error}");
             }
             if checked && code == 0 {
                 check_sign_in(adapter, &paths, &config, &name);

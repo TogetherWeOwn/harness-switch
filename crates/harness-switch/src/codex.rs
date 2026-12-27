@@ -90,8 +90,10 @@ pub static ADAPTER: Adapter = Adapter {
             "\n",
             r#"{"id":2,"method":"account/read","params":{}}"#,
             "\n",
+            r#"{"id":4,"method":"account/rateLimits/read"}"#,
+            "\n",
         ),
-        reports_usage: false,
+        reports_usage: true,
         sign_in,
     },
     models: Some(ModelList {
@@ -123,6 +125,25 @@ fn answer_to(output: &Output, id: i64) -> Option<Value> {
         .filter(|line| line.ends_with(b"\n"))
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .find(|line| line["id"] == id && line["method"].is_null())
+}
+
+/// Whether a check has its answers. The one for the usage can be an error, and a signed-out account has none to tell.
+pub(crate) fn told_all(output: &Output) -> bool {
+    match sign_in(output) {
+        Some(SignIn::Gone) => true,
+        Some(_) => answer_to(output, 4).is_some(),
+        None => false,
+    }
+}
+
+/// Only a full reading for the signed-in ChatGPT account can replace its windows. A limit counts without one.
+pub(crate) fn checked_usage(output: &Output) -> Option<Signal> {
+    let account = answer_to(output, 2)?;
+    if account["result"]["account"]["type"] != "chatgpt" {
+        return None;
+    }
+    let reading = full_reading(&answer_to(output, 4)?["result"]);
+    matches!(reading, Signal::FullUsage { .. } | Signal::Rejected(_)).then_some(reading)
 }
 
 /// When Codex cannot ask its service, as without a network or with an API key, it lists the models it ships with, which say
@@ -820,20 +841,23 @@ fn snapshot_signal(snapshot: &Value) -> Signal {
     }
 }
 
-/// The answer to `account/rateLimits/read` names every window the account has. One without any window says nothing, because
-/// Codex also prints that when its backend left the limits out.
+/// The answer to `account/rateLimits/read` names every window the account has. One without any window says nothing of them,
+/// because Codex also prints that when its backend left the limits out. It can still say that the account cannot be used.
 fn full_reading(result: &Value) -> Signal {
-    let signal = snapshot_signal(&result["rateLimits"]);
-    let limited = matches!(signal, Signal::Rejected(_));
-    match signal {
-        Signal::Usage(update) | Signal::Rejected(update) if !update.windows.is_empty() => {
-            Signal::FullUsage {
-                update,
-                limited,
-                confirmed_usable: result["ordinaryUsageAllowed"] == true,
-            }
-        }
-        other => other,
+    let allowed = result["ordinaryUsageAllowed"].as_bool();
+    let (update, limited) = match snapshot_signal(&result["rateLimits"]) {
+        Signal::Usage(update) => (update, allowed == Some(false)),
+        Signal::Rejected(update) => (update, true),
+        _ if allowed == Some(false) => (UsageUpdate::default(), true),
+        other => return other,
+    };
+    if update.windows.is_empty() {
+        return Signal::Rejected(update);
+    }
+    Signal::FullUsage {
+        update,
+        limited,
+        confirmed_usable: allowed == Some(true),
     }
 }
 
@@ -1601,6 +1625,27 @@ mod tests {
     }
 
     #[test]
+    fn the_check_waits_for_both_answers_in_either_order() {
+        let account = json!({"id": 2, "result": {"account": {"type": "chatgpt"}}});
+        let limits = json!({"id": 4, "error": {"message": "offline"}});
+        for (first, last) in [(&account, &limits), (&limits, &account)] {
+            let mut output = Output {
+                stdout: format!("{first}\n{last}").into_bytes(),
+                ..Output::default()
+            };
+            assert!(!told_all(&output));
+            output.stdout.push(b'\n');
+            assert!(told_all(&output));
+        }
+        let gone = json!({"id": 2, "result": {"account": null, "requiresOpenaiAuth": true}});
+        let output = Output {
+            stdout: format!("{gone}\n").into_bytes(),
+            ..Output::default()
+        };
+        assert!(told_all(&output), "nobody is signed in, so no usage comes");
+    }
+
+    #[test]
     fn the_account_answer_tells_whether_the_sign_in_works() {
         let revoked = format!("{REVOKED}was revoked. Please log out and sign in again.");
         for (answer, expected) in [
@@ -1631,6 +1676,9 @@ mod tests {
             assert_eq!(sign_in(&output), None, "not all of it is there yet");
             output.stdout.push(b'\n');
             assert_eq!(sign_in(&output), Some(expected), "{answer}");
+            if expected == SignIn::Gone {
+                assert_eq!((ADAPTER.check.sign_in)(&output), Some(SignIn::Gone));
+            }
         }
     }
 

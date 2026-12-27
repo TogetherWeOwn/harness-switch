@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
+use std::process::{Command, Stdio};
 
 use harness_switch::sessions::Sessions;
 use harness_switch::usage::AccountId;
@@ -19,7 +20,15 @@ const TURN_START: &str = r#"{"id":2,"method":"turn/start","params":{"threadId":"
 
 pub fn sandbox(name: &str) -> Sandbox {
     let sandbox = Sandbox::for_cli(name, "codex");
-    sandbox.write_config(&["acctA", "acctB"]);
+    let accounts = ["acctA", "acctB"];
+    sandbox.write_config(&accounts);
+    // Keep the check's input and output out of the host's transcript.
+    for account in accounts {
+        sandbox
+            .store()
+            .checked(&AccountId::new(account), harness_switch::clock::now())
+            .expect("recent check");
+    }
     sandbox
 }
 
@@ -1291,6 +1300,438 @@ fn next_start(sandbox: &Sandbox) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let first = stdout.lines().next().unwrap_or_default();
     first.strip_prefix("acct=").unwrap_or_default().to_owned()
+}
+
+/// A's week resets first. It would take the next start if it had room.
+fn early_reset(used: f64, age: i64) -> Sandbox {
+    let sandbox = sandbox("early-reset");
+    let now = harness_switch::clock::now();
+    let reset = now + 3 * DAY;
+    let block = (used == 1.0).then_some(reset);
+    sandbox.seed("acctA", &[("primary", used, reset)], block);
+    sandbox.seed("acctB", &[("primary", 0.50, now + 6 * DAY)], None);
+    sandbox
+        .store()
+        .checked(&AccountId::new("acctA"), now - age)
+        .expect("date the reading");
+    fs::write(
+        sandbox.fake_dir.join("acctA.limits"),
+        answer((0, WEEK, 4 * DAY), None),
+    )
+    .expect("new week");
+    sandbox
+}
+
+#[test]
+fn the_next_start_uses_a_week_that_reset_early() {
+    let sandbox = early_reset(0.96, 700);
+    assert_eq!(next_start(&sandbox), "acctA");
+    assert_eq!(sandbox.usage_of("acctA").windows["primary"].used, 0.0);
+}
+
+#[test]
+fn signing_back_in_with_a_full_reading_clears_an_old_model_refusal() {
+    let sandbox = early_reset(0.96, 700);
+    let account = AccountId::new("acctA");
+    let then = harness_switch::clock::now() - 700;
+    let store = sandbox.store();
+    store
+        .refuse_model(&account, "gpt-a", then)
+        .expect("refusal");
+    store.sign_out(&account, then).expect("sign out");
+
+    let output = sandbox
+        .wrapper(&[])
+        .args(["codex", "exec", "--model", "gpt-a", "hi"])
+        .output()
+        .expect("run wrapper");
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=acctA"));
+    assert_eq!(sandbox.usage_of("acctA").windows["primary"].used, 0.0);
+}
+
+#[test]
+fn a_failed_usage_read_keeps_the_old_week_and_waits_before_asking_again() {
+    for reply in [
+        r#"{"error":{"code":-32601,"message":"Method not found"}}"#,
+        r#"{"result":{"rateLimits":{}}}"#,
+    ] {
+        let sandbox = early_reset(0.96, 700);
+        fs::write(sandbox.fake_dir.join("acctA.limits"), reply).expect("usage answer");
+        let before = sandbox.usage_of("acctA").windows;
+        for _ in 0..2 {
+            assert_eq!(next_start(&sandbox), "acctB");
+            assert_eq!(sandbox.usage_of("acctA").windows, before);
+        }
+        let requests = sandbox.fake_note("acctA.stdin");
+        assert_eq!(requests.matches("account/rateLimits/read").count(), 1);
+    }
+}
+
+/// Codex tells the sign-in from its own files, and has to ask its service for the usage.
+#[test]
+fn a_usage_answer_that_never_comes_still_brings_an_account_back_that_signed_in_again() {
+    let sandbox = early_reset(0.96, 700);
+    let then = harness_switch::clock::now() - 700;
+    let store = sandbox.store();
+    store
+        .sign_out(&AccountId::new("acctA"), then)
+        .expect("sign out");
+    fs::write(sandbox.fake_dir.join("acctA.no-limits"), "").expect("no usage answer");
+    assert_eq!(next_start(&sandbox), "acctB");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(usage.signed_out_at, None);
+    assert_eq!(usage.windows["primary"].used, 0.96);
+}
+
+/// Runs `args`, whose check of acctA has its answer before `meanwhile` and hands it over after that.
+fn with_a_slow_answer(sandbox: &Sandbox, args: &[&str], meanwhile: impl FnOnce()) -> String {
+    let hold = sandbox.fake_dir.join("acctA.hold");
+    fs::write(&hold, "").expect("hold the check");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(args);
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    let run = Running(command.spawn().expect("run"));
+    crate::home_account::wait_until("the check", || !sandbox.fake_note("acctA.held").is_empty());
+    meanwhile();
+    fs::remove_file(&hold).expect("release the check");
+    String::from_utf8_lossy(&run.output().stdout).into_owned()
+}
+
+/// The account that a start uses when acctA answers its check only after `meanwhile`.
+fn start_with_a_slow_answer(sandbox: &Sandbox, meanwhile: impl FnOnce()) -> String {
+    let stdout = with_a_slow_answer(sandbox, &["codex", "exec", "hi"], meanwhile);
+    let first = stdout.lines().next().unwrap_or_default();
+    first.strip_prefix("acct=").unwrap_or_default().to_owned()
+}
+
+/// As when a session finds the sign-in revoked while the check of another start still waits for its answer.
+#[test]
+fn a_check_from_before_a_sign_out_does_not_bring_the_account_back() {
+    let sandbox = early_reset(0.96, 700);
+    let now = harness_switch::clock::now();
+    let served = start_with_a_slow_answer(&sandbox, || {
+        let store = sandbox.store();
+        store
+            .sign_out(&AccountId::new("acctA"), now)
+            .expect("sign out");
+    });
+    assert_eq!(served, "acctB");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(usage.signed_out_at, Some(now));
+    assert_eq!(usage.windows["primary"].used, 0.96);
+}
+
+/// The account counted as signed in before the login, so only the login itself shows that the answer is an old one.
+#[test]
+fn a_check_from_before_a_repeated_login_does_not_take_the_account_out() {
+    let sandbox = early_reset(0.96, 700);
+    sandbox.set_behavior("acctA", "signed-out");
+    let served = start_with_a_slow_answer(&sandbox, || {
+        sandbox.set_behavior("acctA", "ok");
+        let mut login = sandbox.wrapper(&[]);
+        login.args(["account", "add", "codex", "acctA"]);
+        assert!(login.output().expect("log in").status.success());
+    });
+    assert_eq!(served, "acctA", "it asked again and heard of the new week");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(usage.signed_out_at, None);
+    assert_eq!(usage.windows["primary"].used, 0.0);
+}
+
+/// acctA counts as signed in, `give_up` ends a new login that has taken that sign-in away, and only then the answer from
+/// before all that comes in.
+fn a_login_given_up_outdates_the_check(give_up: impl FnOnce(&Sandbox, Command)) {
+    let sandbox = early_reset(0.96, 700);
+    with_a_slow_answer(&sandbox, &["status", "codex", "--json"], || {
+        let mut login = sandbox.wrapper(&[]);
+        login.args(["account", "add", "codex", "acctA"]);
+        give_up(&sandbox, login);
+        sandbox.set_behavior("acctA", "signed-out");
+    });
+    assert_eq!(next_start(&sandbox), "acctB");
+    assert!(sandbox.usage_of("acctA").signed_out_at.is_some());
+}
+
+#[test]
+fn a_check_from_before_a_login_that_failed_does_not_count() {
+    a_login_given_up_outdates_the_check(|_, mut login| {
+        let ended = login.env("FAKE_LOGIN_EXIT", "1").status();
+        assert_eq!(ended.expect("log in").code(), Some(1));
+    });
+}
+
+/// The same, when the check is the one of a start, which has not picked yet.
+#[test]
+fn a_start_asks_again_after_a_login_that_failed_during_its_check() {
+    let sandbox = early_reset(0.96, 700);
+    let served = start_with_a_slow_answer(&sandbox, || {
+        let mut login = sandbox.wrapper(&[]);
+        login.args(["account", "add", "codex", "acctA"]);
+        let ended = login.env("FAKE_LOGIN_EXIT", "1").status();
+        assert_eq!(ended.expect("log in").code(), Some(1));
+        sandbox.set_behavior("acctA", "signed-out");
+    });
+    assert_eq!(served, "acctB");
+    assert!(sandbox.usage_of("acctA").signed_out_at.is_some());
+}
+
+/// acctA's check has its answer, a new login of it fails, the answer comes in, and the next check cannot tell anything. What
+/// was on record holds then, unless the answer takes acctA out.
+#[test]
+fn a_check_from_before_a_login_that_failed_brings_no_account_back_when_the_next_one_cannot_tell() {
+    for (used, was_out, answer, is_out) in [
+        (0.96, false, "ok", false),
+        (0.02, true, "ok", true),
+        (0.02, false, "signed-out", true),
+    ] {
+        let sandbox = early_reset(used, 700);
+        if was_out {
+            let then = harness_switch::clock::now() - 700;
+            let store = sandbox.store();
+            let account = AccountId::new("acctA");
+            store.sign_out(&account, then).expect("sign out");
+        }
+        sandbox.set_behavior("acctA", answer);
+        with_a_slow_answer(&sandbox, &["status", "codex", "--json"], || {
+            let mut login = sandbox.wrapper(&[]);
+            login.args(["account", "add", "codex", "acctA"]);
+            let ended = login.env("FAKE_LOGIN_EXIT", "1").status();
+            assert_eq!(ended.expect("log in").code(), Some(1));
+            sandbox.set_behavior("acctA", "broken");
+        });
+        for start in 1..=2 {
+            assert_eq!(next_start(&sandbox), "acctB", "{answer}, start {start}");
+        }
+        let usage = sandbox.usage_of("acctA");
+        assert_eq!(usage.windows["primary"].used, used, "{answer}");
+        assert_eq!(usage.signed_out_at.is_some(), is_out, "{answer}");
+    }
+}
+
+/// Ctrl-C at a terminal goes to the login and to harness-switch.
+#[cfg(unix)]
+#[test]
+fn a_check_from_before_a_login_that_ctrl_c_ended_does_not_count() {
+    use std::os::unix::process::CommandExt;
+    a_login_given_up_outdates_the_check(|sandbox, mut login| {
+        login.env("FAKE_LOGIN_OPEN", "1").process_group(0);
+        let mut login = Running(login.spawn().expect("log in"));
+        crate::home_account::wait_until("the login", || !sandbox.fake_note("login.txt").is_empty());
+        let group = nix::unistd::Pid::from_raw(i32::try_from(login.id()).expect("pid"));
+        nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGINT).expect("Ctrl-C");
+        assert!(!login.wait().expect("wait").success());
+    });
+}
+
+#[test]
+fn a_check_from_before_a_newer_reading_does_not_take_the_account_out() {
+    let sandbox = early_reset(0.96, 700);
+    sandbox.set_behavior("acctA", "signed-out");
+    let reset = harness_switch::clock::now() + 4 * DAY;
+    let served = start_with_a_slow_answer(&sandbox, || {
+        sandbox.seed("acctA", &[("primary", 0.0, reset)], None);
+    });
+    assert_eq!(served, "acctA");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(usage.signed_out_at, None);
+    assert_eq!(usage.windows["primary"].used, 0.0);
+}
+
+/// A check that failed learned nothing, so the answer of the other one still counts.
+#[test]
+fn a_check_that_finds_no_sign_in_counts_after_another_check_failed_meanwhile() {
+    let sandbox = early_reset(0.01, 700);
+    sandbox.set_behavior("acctA", "signed-out");
+    let served = start_with_a_slow_answer(&sandbox, || {
+        sandbox.set_behavior("acctA", "broken");
+        let mut status = sandbox.wrapper(&[]);
+        status.args(["status", "codex", "--json"]);
+        assert!(status.output().expect("run status").status.success());
+        sandbox.set_behavior("acctA", "signed-out");
+    });
+    assert_eq!(served, "acctB");
+    assert!(sandbox.usage_of("acctA").signed_out_at.is_some());
+    assert_eq!(next_start(&sandbox), "acctB");
+}
+
+/// The status asked before the account lost its sign-in and the start after it. The older answer comes in first.
+#[test]
+fn a_check_that_finds_no_sign_in_counts_after_the_answer_of_an_older_check() {
+    let sandbox = early_reset(0.96, 700);
+    let (hold, slow) = (
+        sandbox.fake_dir.join("acctA.hold"),
+        sandbox.fake_dir.join("acctA.slow"),
+    );
+    let run = |args: &[&str]| {
+        let mut command = sandbox.wrapper(&[]);
+        command.args(args).stdin(Stdio::null());
+        Running(command.stdout(Stdio::piped()).spawn().expect("run"))
+    };
+    let noted = |file: &str| {
+        crate::home_account::wait_until("the check", || !sandbox.fake_note(file).is_empty());
+    };
+    fs::write(&hold, "").expect("hold the older check");
+    let older = run(&["status", "codex", "--json"]);
+    noted("acctA.held");
+    sandbox.set_behavior("acctA", "signed-out");
+    fs::write(&slow, "").expect("hold the newer check");
+    let start = run(&["codex", "exec", "hi"]);
+    noted("acctA.starting");
+
+    fs::remove_file(&hold).expect("release the older check");
+    assert!(older.output().status.success());
+    assert_eq!(sandbox.usage_of("acctA").windows["primary"].used, 0.0);
+    fs::remove_file(&slow).expect("release the newer check");
+    let output = start.output();
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=acctB"));
+    assert!(sandbox.usage_of("acctA").signed_out_at.is_some());
+    assert_eq!(next_start(&sandbox), "acctB");
+}
+
+/// A session that failed for an unknown reason shows no sign-in, so it does not outdate the answer.
+#[test]
+fn a_check_that_finds_no_sign_in_counts_after_a_session_failed_meanwhile() {
+    let sandbox = early_reset(0.50, 700);
+    sandbox.set_behavior("acctA", "signed-out");
+    let served = start_with_a_slow_answer(&sandbox, || {
+        let now = harness_switch::clock::now();
+        let store = sandbox.store();
+        store.doubt(&AccountId::new("acctA"), now).expect("doubt");
+    });
+    assert_eq!(served, "acctB");
+    assert!(sandbox.usage_of("acctA").signed_out_at.is_some());
+}
+
+#[test]
+fn a_start_does_not_ask_codex_for_a_recent_reading() {
+    let sandbox = early_reset(0.96, 300);
+    assert_eq!(next_start(&sandbox), "acctB");
+    assert!(sandbox.fake_note("acctA.stdin").is_empty());
+    assert!(sandbox.fake_note("acctB.stdin").is_empty());
+}
+
+#[test]
+fn a_usage_check_needs_a_chatgpt_account_to_replace_its_reading() {
+    for behavior in ["offline", "api-key", "signed-out"] {
+        let sandbox = early_reset(0.96, 700);
+        if behavior == "api-key" {
+            fs::write(sandbox.fake_dir.join("acctA.api-key"), "").expect("API key");
+        } else {
+            sandbox.set_behavior("acctA", behavior);
+        }
+        assert_eq!(next_start(&sandbox), "acctB", "{behavior}");
+        let usage = sandbox.usage_of("acctA");
+        assert_eq!(usage.windows["primary"].used, 0.96, "{behavior}");
+        assert_eq!(usage.signed_out_at.is_some(), behavior == "signed-out");
+    }
+}
+
+#[test]
+fn a_blocked_account_returns_only_when_codex_reports_room_again() {
+    let sandbox = early_reset(1.0, 700);
+    assert_eq!(next_start(&sandbox), "acctA");
+    assert_eq!(sandbox.usage_of("acctA").blocked_until, None);
+
+    let sandbox = early_reset(1.0, 700);
+    let mut reply: serde_json::Value =
+        serde_json::from_str(&answer((100, WEEK, 3 * DAY), None)).expect("reading");
+    reply["result"]["ordinaryUsageAllowed"] = false.into();
+    fs::write(sandbox.fake_dir.join("acctA.limits"), reply.to_string()).expect("usage answer");
+    assert_eq!(next_start(&sandbox), "acctB");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(
+        usage.blocked_until,
+        Some(usage.windows["primary"].resets_at)
+    );
+}
+
+/// No full window says how long such a limit lasts. The block that is on record does.
+#[test]
+fn an_account_that_codex_says_cannot_be_used_keeps_a_longer_block() {
+    let mut reply: serde_json::Value =
+        serde_json::from_str(&answer((2, WEEK, 4 * DAY), None)).expect("reading");
+    reply["result"]["ordinaryUsageAllowed"] = false.into();
+    let with_room = reply.to_string();
+    put_windows(&mut reply["result"]["rateLimits"], None, None);
+    for denied in [with_room, reply.to_string()] {
+        let sandbox = early_reset(0.50, 700);
+        let until = harness_switch::clock::now() + 3 * DAY;
+        sandbox.seed("acctA", &[("primary", 0.50, until)], Some(until));
+        let then = harness_switch::clock::now() - 700;
+        let store = sandbox.store();
+        store
+            .checked(&AccountId::new("acctA"), then)
+            .expect("date the reading");
+        fs::write(sandbox.fake_dir.join("acctA.limits"), &denied).expect("usage answer");
+        assert_eq!(next_start(&sandbox), "acctB", "{denied}");
+        let block = sandbox.usage_of("acctA").blocked_until;
+        assert_eq!(block, Some(until), "{denied}");
+    }
+}
+
+/// `ordinaryUsageAllowed` is Codex's word on whether the account can be used, whatever its windows show. Only null is unknown.
+#[test]
+fn an_account_that_codex_says_cannot_be_used_takes_no_start() {
+    let room = answer((2, WEEK, 4 * DAY), None);
+    let mut bare: serde_json::Value = serde_json::from_str(&room).expect("reading");
+    put_windows(&mut bare["result"]["rateLimits"], None, None);
+    let bare = bare.to_string();
+    let reached = r#""rate_limit_reached""#;
+    for (reading, allowed, limit, expected) in [
+        (&room, "false", "null", "acctB"),
+        (&bare, "false", "null", "acctB"),
+        (&bare, "null", reached, "acctB"),
+        (&room, "null", "null", "acctA"),
+        (&bare, "null", "null", "acctA"),
+        (&room, "true", "null", "acctA"),
+    ] {
+        let sandbox = early_reset(0.50, 700);
+        let reply = reading
+            .replace(
+                r#""ordinaryUsageAllowed":true"#,
+                &format!(r#""ordinaryUsageAllowed":{allowed}"#),
+            )
+            .replace(
+                r#""rateLimitReachedType":null"#,
+                &format!(r#""rateLimitReachedType":{limit}"#),
+            );
+        fs::write(sandbox.fake_dir.join("acctA.limits"), &reply).expect("usage answer");
+        for _ in 0..2 {
+            assert_eq!(next_start(&sandbox), expected, "{reply}");
+        }
+        let is_out = sandbox.usage_of("acctA").blocked_until.is_some();
+        assert_eq!(is_out, expected == "acctB", "{reply}");
+    }
+}
+
+#[test]
+fn with_one_account_only_status_asks_codex_for_usage() {
+    let sandbox = early_reset(0.96, 700);
+    sandbox.write_config(&["acctA"]);
+    assert_eq!(next_start(&sandbox), "acctA");
+    assert!(sandbox.fake_note("acctA.stdin").is_empty());
+
+    let output = sandbox
+        .wrapper(&[])
+        .args(["status", "codex", "--json"])
+        .output()
+        .expect("run status");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status JSON");
+    let account = &json["clis"][0]["accounts"][0];
+    assert_eq!(account["windows"][0]["used_percent"], 0.0);
+}
+
+#[test]
+fn a_start_on_the_only_account_notices_that_it_signed_in_again() {
+    let sandbox = early_reset(0.96, 700);
+    sandbox.write_config(&["acctA"]);
+    let then = harness_switch::clock::now() - 700;
+    let store = sandbox.store();
+    store
+        .sign_out(&AccountId::new("acctA"), then)
+        .expect("sign out");
+    assert_eq!(next_start(&sandbox), "acctA");
+    assert_eq!(sandbox.usage_of("acctA").signed_out_at, None);
 }
 
 #[test]

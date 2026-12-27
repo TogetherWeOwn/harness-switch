@@ -10,6 +10,8 @@
 //! which a reading, a check that finds it signed in and `harness-switch account add` clear. `"doubted_at"` is when a
 //! session last failed without saying whether the sign-in is gone. It only limits how often that leads to a check.
 //! `"signed_in_at"` is when a finished login or a check last showed a sign-in.
+//! `"as_of"` is when the question was asked whose answer is on record for the sign-in and the usage, and `"unsure_since"` when
+//! something last happened that only a later question can settle, both in unix microseconds.
 //! An account whose plan has ended or whose payment is past due has
 //! `"unpaid":{"wait":3600,"until":<unix seconds>}` until a turn on it reports a usage window or a limit's
 //! reset time. The windows that limit only Antigravity's Claude and GPT models end in `_3p`, and `"blocked_until_3p"` is
@@ -127,6 +129,13 @@ pub struct Usage {
     /// When a finished login or a check last showed that the account has a sign-in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signed_in_at: Option<i64>,
+    /// When a check asked for what this says of the sign-in and the usage, in microseconds. What a session or a login tells
+    /// counts from when it was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<i64>,
+    /// When a session last failed without saying why or a login was given up, in microseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsure_since: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unpaid: Option<Unpaid>,
     #[serde(skip_serializing_if = "Models::never_asked")]
@@ -320,6 +329,31 @@ impl Usage {
     /// A session failed without saying whether the sign-in is gone, and no reading or check has come in since.
     pub fn in_doubt(&self) -> bool {
         self.doubted_at.is_some() && self.updated_at == 0
+    }
+
+    /// The account after a sign-in, which can have put another one behind its home.
+    #[must_use]
+    pub(crate) fn signed_in(self, now: i64) -> Self {
+        Self {
+            signed_out_at: None,
+            doubted_at: None,
+            signed_in_at: Some(now),
+            models: self.models.expired(),
+            updated_at: 0,
+            ..self
+        }
+    }
+
+    /// Dates news that shows a sign-in. Where the account stays signed out, the news did not count.
+    #[must_use]
+    pub(crate) fn dated(self, as_of: i64) -> Self {
+        match self.signed_out_at {
+            Some(_) => self,
+            None => Self {
+                as_of: Some(as_of),
+                ..self
+            },
+        }
     }
 }
 
@@ -516,11 +550,17 @@ fn full_until(windows: &BTreeMap<String, Window>, now: i64) -> Option<i64> {
 }
 
 /// When a limit lifts: the reset time the CLI reported, else the latest reset among windows that are full,
-/// else a short wait, so a limit never blocks an account for ever.
-pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now: i64) -> i64 {
+/// else a short wait, so a limit never blocks an account for ever. That guess does not shorten the `block` on record.
+pub fn block_end(
+    windows: &BTreeMap<String, Window>,
+    reported: Option<i64>,
+    block: Option<i64>,
+    now: i64,
+) -> i64 {
+    let guess = now + UNKNOWN_RESET_WAIT;
     reported
         .or_else(|| full_until(windows, now))
-        .unwrap_or(now + UNKNOWN_RESET_WAIT)
+        .unwrap_or_else(|| block.map_or(guess, |until| until.max(guess)))
 }
 
 /// The most a window shows while an account can still take the work it limits. Apps stop at 100, also when they round.
@@ -1185,16 +1225,20 @@ mod tests {
     }
 
     #[test]
-    fn block_end_prefers_the_reported_time_then_full_windows_then_a_short_wait() {
+    fn block_end_prefers_the_reported_time_then_full_windows_then_a_longer_block_then_a_short_wait()
+    {
         let windows: BTreeMap<_, _> = [
             ("five_hour".to_owned(), window(1.0, NOW + 100)),
             ("seven_day".to_owned(), window(0.3, NOW + 9_000)),
             ("old".to_owned(), window(1.0, NOW - 5)),
         ]
         .into();
-        assert_eq!(block_end(&windows, Some(NOW + 7), NOW), NOW + 7);
-        assert_eq!(block_end(&windows, None, NOW), NOW + 100);
-        assert_eq!(block_end(&BTreeMap::new(), None, NOW), NOW + 3600);
+        let long = Some(NOW + 9_000);
+        assert_eq!(block_end(&windows, Some(NOW + 7), long, NOW), NOW + 7);
+        assert_eq!(block_end(&windows, None, long, NOW), NOW + 100);
+        for (block, end) in [(None, 3_600), (Some(NOW + 60), 3_600), (long, 9_000)] {
+            assert_eq!(block_end(&BTreeMap::new(), None, block, NOW), NOW + end);
+        }
     }
 
     #[test]

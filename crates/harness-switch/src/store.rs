@@ -33,6 +33,8 @@ pub struct Store {
     cli: String,
     dir: PathBuf,
     log: PathBuf,
+    /// Set in the store of a check: when it asked, in microseconds, and what was on record then.
+    asked: Option<(i64, Usage)>,
 }
 
 impl Store {
@@ -41,7 +43,25 @@ impl Store {
             cli: cli.to_owned(),
             dir: state_dir.join(cli),
             log: state_dir.join(format!("{cli}.log")),
+            asked: None,
         }
+    }
+
+    /// The store for a check of the account that asks right after this.
+    pub fn asking(&self, id: &AccountId) -> Self {
+        // First, so that nothing on it is from after the question.
+        let before = self.load(id);
+        Self {
+            asked: Some((clock::now_us(), before)),
+            ..self.clone()
+        }
+    }
+
+    /// The time that what comes in now is from, in microseconds. An answer is from when its check asked.
+    fn as_of(&self) -> i64 {
+        self.asked
+            .as_ref()
+            .map_or_else(clock::now_us, |(at, _)| *at)
     }
 
     pub fn cli(&self) -> &str {
@@ -178,7 +198,8 @@ impl Store {
             }
             WeekSource::Turn(_, update) if !usage.keeps_block(now) => {
                 let signed_out = usage.signed_out_at.is_some();
-                write_json(&self.file(id), &usage::apply(usage, update, now))?;
+                let usage = usage::apply(usage, update, now).dated(self.as_of());
+                write_json(&self.file(id), &usage)?;
                 if signed_out {
                     self.log(now, &format!("signed-in account={id}"));
                 }
@@ -190,7 +211,7 @@ impl Store {
                 current && week.is_some_and(|week| usage.recover_week(week, started, now))
             }
         };
-        write_json(&self.file(id), &usage)?;
+        write_json(&self.file(id), &usage.dated(self.as_of()))?;
         drop(lock);
         if recovered {
             self.log(now, &format!("weekly-reset account={id}"));
@@ -198,21 +219,14 @@ impl Store {
         Ok(())
     }
 
-    /// A change that takes the mark off a signed-out account, which the log tells.
+    /// Records what shows a sign-in. That takes the mark off a signed-out account, which the log tells.
     fn change_signed_in(
         &self,
         id: &AccountId,
         now: i64,
         edit: impl FnOnce(Usage) -> Usage,
     ) -> io::Result<()> {
-        let mut was_signed_out = false;
-        self.change(id, |usage| {
-            let signed_out = usage.signed_out_at.is_some();
-            let after = edit(usage);
-            was_signed_out = signed_out && after.signed_out_at.is_none();
-            after
-        })?;
-        if was_signed_out {
+        if self.tell(id, |usage| edit(usage).dated(self.as_of()))? {
             self.log(now, &format!("signed-in account={id}"));
         }
         Ok(())
@@ -235,42 +249,52 @@ impl Store {
     pub fn expire(&self, id: &AccountId) -> io::Result<()> {
         self.change(id, |usage| Usage {
             models: usage.models.expired(),
+            unsure_since: Some(self.as_of()),
             updated_at: 0,
             ..usage
         })
     }
 
     /// As [`Self::expire`], at most once in [`DOUBT_AFTER`] seconds. Only an earlier doubt counts, because a sign-in can be
-    /// lost right after a reading. A signed-out account is not in doubt.
+    /// lost right after a reading. A signed-out account is not in doubt, unless a check that asked before brings it back.
     pub fn doubt(&self, id: &AccountId, now: i64) -> io::Result<()> {
-        self.change(id, |usage| {
-            let just_doubted = usage.doubted_at.is_some_and(|at| now - at < DOUBT_AFTER);
-            if just_doubted || usage.signed_out_at.is_some() {
+        self.tell(id, |usage| {
+            if usage.doubted_at.is_some_and(|at| now - at < DOUBT_AFTER) {
                 return usage;
+            }
+            let unsure = Usage {
+                unsure_since: Some(self.as_of()),
+                ..usage
+            };
+            if unsure.signed_out_at.is_some() {
+                return unsure;
             }
             Usage {
                 doubted_at: Some(now),
                 updated_at: 0,
-                ..usage
+                ..unsure
             }
-        })
+        })?;
+        Ok(())
     }
 
     /// Notes that a check of the account told nothing new, so the next one waits as after a reading.
     pub fn checked(&self, id: &AccountId, now: i64) -> io::Result<()> {
-        self.change(id, |usage| Usage {
+        self.tell(id, |usage| Usage {
             updated_at: now,
             ..usage
-        })
+        })?;
+        Ok(())
     }
 
     /// Returns whether the account counted as signed in before.
     pub fn sign_out(&self, id: &AccountId, now: i64) -> io::Result<bool> {
         let mut was_signed_in = false;
-        self.change(id, |usage| {
+        self.tell(id, |usage| {
             was_signed_in = usage.signed_out_at.is_none();
             Usage {
                 signed_out_at: usage.signed_out_at.or(Some(now)),
+                as_of: Some(self.as_of()),
                 updated_at: now,
                 ..usage
             }
@@ -280,13 +304,18 @@ impl Store {
 
     /// As [`Self::expire`], for an account that is signed in for all anyone knows.
     pub fn sign_in(&self, id: &AccountId, now: i64) -> io::Result<()> {
-        self.change_signed_in(id, now, |usage| Usage {
-            signed_out_at: None,
-            doubted_at: None,
-            signed_in_at: Some(now),
-            models: usage.models.expired(),
-            updated_at: 0,
-            ..usage
+        self.change_signed_in(id, now, |usage| usage.signed_in(now))
+    }
+
+    /// As [`Self::sign_in`], but an account that counted as signed in keeps its reading and the time of it, which an early
+    /// end of a Claude week needs.
+    pub fn confirm_sign_in(&self, id: &AccountId, now: i64) -> io::Result<()> {
+        self.change_signed_in(id, now, |usage| {
+            if usage.signed_out_at.is_some() || usage.never_signed_in() {
+                usage.signed_in(now)
+            } else {
+                usage
+            }
         })
     }
 
@@ -333,13 +362,14 @@ impl Store {
         self.change(id, |usage| {
             let unpaid = Unpaid::again(usage.unpaid, now);
             until = unpaid.until;
-            Usage {
+            let usage = Usage {
                 blocked_until: Some(until),
                 weekly_blocked_at: None,
                 unpaid: Some(unpaid),
                 updated_at: now,
                 ..usage
-            }
+            };
+            usage.dated(self.as_of())
         })?;
         Ok(until)
     }
@@ -394,6 +424,41 @@ impl Store {
             }
         })?;
         Ok(was)
+    }
+
+    /// Records what a check, a session or a login tells, in whatever order that comes in, and returns whether that brings a
+    /// signed-out account back. An answer gives way to all that is from after its question. When only a later check can settle
+    /// what happened since, an answer counts for nothing but a sign-out, and that check stays due.
+    fn tell(&self, id: &AccountId, edit: impl FnOnce(Usage) -> Usage) -> io::Result<bool> {
+        let mut is_back = false;
+        self.change(id, |usage| {
+            let is_later = |time: fn(&Usage) -> Option<i64>| {
+                self.asked.as_ref().is_some_and(|(at, before)| {
+                    // What was on record then is older, whatever a clock that was set back since makes of it.
+                    time(&usage) > Some(*at) && time(&usage) != time(before)
+                })
+            };
+            if is_later(|usage| usage.as_of) {
+                return usage;
+            }
+            let is_outdated = is_later(|usage| usage.unsure_since);
+            let was_out = usage.signed_out_at.is_some();
+            let told = edit(usage.clone());
+            let is_out = told.signed_out_at.is_some();
+            if !is_outdated {
+                is_back = was_out && !is_out;
+                return told;
+            }
+            if was_out || !is_out {
+                return usage;
+            }
+            Usage {
+                unsure_since: usage.unsure_since,
+                updated_at: 0,
+                ..told
+            }
+        })?;
+        Ok(is_back)
     }
 
     /// Wrappers on one account change its file at once, so the read, edit and write hold that account's lock.
@@ -495,8 +560,9 @@ mod tests {
             scope.spawn(|| store.set_disabled_by_user(&id, true).expect("user"));
         });
         store.expire(&id).expect("expire");
+        let after = store.load(&id);
         assert_eq!(
-            store.load(&id),
+            after,
             Usage {
                 windows: limit.windows,
                 blocked_until: limit.blocked_until,
@@ -506,6 +572,8 @@ mod tests {
                 signed_out_at: None,
                 doubted_at: None,
                 signed_in_at: None,
+                as_of: after.as_of,
+                unsure_since: after.unsure_since,
                 unpaid: None,
                 models: Models::default(),
                 updated_at: 0,
@@ -643,6 +711,62 @@ mod tests {
 
         store.sign_out(&a, 166).expect("sign out");
         assert_eq!(doubt(1_000), 166);
+    }
+
+    /// A session that still runs an older version leaves the times out, and after a clock was set back they can lie ahead
+    /// until it catches up.
+    #[test]
+    fn the_newer_check_wins_whatever_times_were_on_record_when_it_asked() {
+        for ahead in [None, Some(20_000)] {
+            let dir = Scratch::new("store-times");
+            let (store, a) = (Store::new(&dir, "codex"), AccountId::new("a"));
+            store.checked(&a, 5).expect("a record");
+            let time = ahead.map(|ahead| clock::now_us() + ahead);
+            let recorded = Usage {
+                as_of: time,
+                unsure_since: time,
+                ..store.load(&a)
+            };
+            write_json(&store.file(&a), &recorded).expect("times");
+            let (older, newer) = (store.asking(&a), store.asking(&a));
+            std::thread::sleep(std::time::Duration::from_micros(20_000));
+            assert!(newer.sign_out(&a, 10).expect("newer answer"), "{ahead:?}");
+            older
+                .update(&a, UsageUpdate::default(), 20)
+                .expect("older answer");
+            let after = store.load(&a);
+            assert_eq!((after.signed_out_at, after.updated_at), (Some(10), 10));
+        }
+    }
+
+    #[test]
+    fn a_weekly_check_lifts_a_block_from_before_a_repeated_login_and_counts_from_when_it_asked() {
+        let dir = Scratch::new("store-weekly-check");
+        let (store, a) = (Store::new(&dir, "claude"), AccountId::new("a"));
+        let now = clock::now();
+        let until = now + 86_400;
+        let limit = UsageUpdate {
+            windows: [("seven_day".into(), Window::new(1.0, until))].into(),
+            blocked_until: Some(until),
+        };
+        store.update(&a, limit, now - 60).expect("limit");
+        store.confirm_sign_in(&a, now).expect("repeated login");
+
+        let before = store.load(&a);
+        let [older, weekly, newer] = [(); 3].map(|()| store.asking(&a));
+        let week = OpenWeek::new(0.2, until + 86_400).expect("a week with room");
+        // It does not wait for the lock, which a process that another test starts can hold for a moment.
+        let is_lifted = (0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            weekly
+                .record_week(&a, now, WeekSource::Check(week, &before))
+                .expect("weekly check");
+            store.load(&a).blocked_until.is_none()
+        });
+        assert!(is_lifted);
+        assert!(!older.sign_out(&a, now).expect("older answer"));
+        assert_eq!(store.load(&a).signed_out_at, None);
+        assert!(newer.sign_out(&a, now).expect("newer answer"));
     }
 
     #[test]

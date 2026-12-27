@@ -1,8 +1,9 @@
-//! Runs a CLI's own check (`Adapter::check`) on the accounts that need one and records what it says: on all of them for a CLI
-//! whose sessions do not report usage, else on those that are signed out, in doubt or never seen signed in. The CLI does the
-//! asking; the wrapper only reads its output. The same goes for the models each account has (`Adapter::models`) and for the
-//! last run of the session to resume, when nobody read whether its account refused the model.
+//! Before a start and for `status`, asks Codex and Antigravity for each stale account's usage (`Adapter::check`). A start
+//! with just one Codex account asks only when its sign-in is unsure. Claude Code is asked only about accounts that are
+//! signed out, in doubt or never seen signed in. The CLI itself also lists each account's models (`Adapter::models`) and
+//! says how the session to resume last ran, when nobody read whether its account refused the model.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::thread;
@@ -14,13 +15,13 @@ use crate::proc::{self, Output};
 use crate::sessions::{Home, LastRun, Unread};
 use crate::store::Store;
 use crate::usage::{Models, Quota, Usage};
-use crate::{clock, launch, observe, rank};
+use crate::{clock, codex, launch, observe, rank};
 
 pub const STALE_AFTER: i64 = 600;
 const WAIT: Duration = Duration::from_secs(20);
 
 /// Whether it takes a check to tell that the account is signed in.
-fn unsure(adapter: &Adapter, account: &Account, usage: &Usage) -> bool {
+pub fn unsure(adapter: &Adapter, account: &Account, usage: &Usage) -> bool {
     usage.signed_out_at.is_some()
         || usage.in_doubt()
         || (usage.never_signed_in() && account.is_added(adapter))
@@ -196,11 +197,42 @@ fn ask(
 /// reading, so an account that is signed out or offline is not asked again on every launch.
 pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: &Account) -> bool {
     let check = &adapter.check;
-    let signed_in_at = store.load(&account.id).signed_in_at;
-    let answered = |output: &Output| (check.sign_in)(output).is_some();
+    let store = store.asking(&account.id);
+    // Codex tells the sign-in first. When the usage never comes, no output is left to read it from.
+    let heard = Cell::new(None);
+    let answered = |output: &Output| {
+        heard.set((check.sign_in)(output));
+        if adapter.name == codex::ADAPTER.name {
+            codex::told_all(output)
+        } else {
+            heard.get().is_some()
+        }
+    };
     let output = ask(adapter, setup, account, check.args, check.stdin, answered);
+    let sign_in = (check.sign_in)(&output).or(heard.get());
+    record_check(adapter, &store, account, sign_in, &output)
+}
+
+/// Records what a check told, in the store from [`Store::asking`]. Returns whether that was usage.
+fn record_check(
+    adapter: &Adapter,
+    store: &Store,
+    account: &Account,
+    sign_in: Option<SignIn>,
+    output: &Output,
+) -> bool {
+    let mut recorded = Ok(());
+    if sign_in == Some(SignIn::Works) {
+        // Before the usage, which takes the mark off a signed-out account too, but leaves its old models.
+        recorded = store.confirm_sign_in(&account.id, clock::now());
+    }
     let mut reported = false;
-    if check.reports_usage {
+    if adapter.name == codex::ADAPTER.name {
+        if let Some(usage) = codex::checked_usage(output) {
+            observe::record(store, account, usage, Quota::Main);
+            reported = true;
+        }
+    } else if adapter.check.reports_usage {
         for line in output.stdout.split(|&byte| byte == b'\n') {
             let signal = (adapter.classify)(line);
             reported |= matches!(
@@ -213,30 +245,305 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
     if reported {
         return true;
     }
-    let before = store.load(&account.id);
-    let was_signed_out = before.signed_out_at.is_some();
-    let recorded = match (check.sign_in)(&output) {
-        // A login finished while the CLI answered, so the answer can be from before it.
-        Some(SignIn::Gone) if before.signed_in_at != signed_in_at => Ok(()),
-        Some(SignIn::Gone) => {
-            let gone = Signal::SignedOut { session: None };
-            observe::record(store, account, gone, Quota::Main);
-            Ok(())
-        }
-        Some(SignIn::Works) if was_signed_out || before.never_signed_in() => {
-            store.sign_in(&account.id, clock::now())
-        }
-        _ if was_signed_out
-            || before.in_doubt()
-            || before.never_signed_in()
-            || check.reports_usage =>
-        {
-            store.checked(&account.id, clock::now())
-        }
-        _ => Ok(()),
-    };
+    if sign_in == Some(SignIn::Gone) {
+        let gone = Signal::SignedOut { session: None };
+        observe::record(store, account, gone, Quota::Main);
+    } else if adapter.check.reports_usage || unsure(adapter, account, &store.load(&account.id)) {
+        recorded = recorded.and_then(|()| store.checked(&account.id, clock::now()));
+    }
     if let Err(error) = recorded {
         eprintln!("harness-switch: cannot record the check: {error}");
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch::Scratch;
+    use crate::usage::{AccountId, UsageUpdate, Window};
+    use crate::{antigravity, claude};
+
+    /// What is true of the account, whoever knows it.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Truth {
+        signed_in: bool,
+        used: f64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Change {
+        /// `harness-switch account add`.
+        Login,
+        /// The same, but given up, so nobody knows whether it signed in. Here it did not.
+        LoginGivenUp,
+        /// Here it did.
+        LoginGivenUpLate,
+        /// With the CLI itself.
+        LoginElsewhere,
+        /// The same, and then a session on the account reports usage.
+        LoginSeen,
+        Loss,
+        /// A session on the account says that it is signed out.
+        LossSeen,
+        /// A session on the account fails and does not say why.
+        LossSuspected,
+        /// The same for want of a network. The account is as it was.
+        FalseAlarm,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Step {
+        Change,
+        Ask(usize),
+        /// The provider looks at the account.
+        Read(usize),
+        Answer(usize),
+        /// The CLI ends without an answer.
+        Fail(usize),
+    }
+
+    /// Every way to run both at once that keeps the order within each.
+    fn merged(a: &[Step], b: &[Step]) -> Vec<Vec<Step>> {
+        let ([first_a, rest_a @ ..], [first_b, rest_b @ ..]) = (a, b) else {
+            return vec![[a, b].concat()];
+        };
+        let after = |first: &Step, rest: Vec<Vec<Step>>| {
+            let first = *first;
+            rest.into_iter()
+                .map(move |rest| [vec![first], rest].concat())
+        };
+        after(first_a, merged(rest_a, b))
+            .chain(after(first_b, merged(a, rest_b)))
+            .collect()
+    }
+
+    /// Two checks and the change. The first check is asked first.
+    fn orders() -> Vec<Vec<Step>> {
+        let check = |n| {
+            [
+                vec![Step::Ask(n), Step::Read(n), Step::Answer(n)],
+                vec![Step::Ask(n), Step::Fail(n)],
+            ]
+        };
+        let mut orders = Vec::new();
+        for (first, second) in check(0)
+            .iter()
+            .flat_map(|a| check(1).map(|b| (a.clone(), b)))
+        {
+            for checks in merged(&first[1..], &second) {
+                let checks = [vec![Step::Ask(0)], checks].concat();
+                orders.extend(merged(&checks, &[Step::Change]));
+            }
+        }
+        orders
+    }
+
+    fn week(used: f64) -> UsageUpdate {
+        let mut week = Window::new(used, clock::now() + 86_400);
+        week.minutes = Some(7 * 24 * 60);
+        UsageUpdate {
+            windows: [("primary".to_owned(), week)].into(),
+            blocked_until: None,
+        }
+    }
+
+    /// What the check of each CLI prints then.
+    fn output(adapter: &Adapter, truth: Truth) -> Output {
+        let (stdout, stderr) = match (adapter.name, truth.signed_in) {
+            ("claude", signed_in) => (serde_json::json!({"loggedIn": signed_in}).to_string(), ""),
+            ("codex", signed_in) => {
+                let account = signed_in.then(|| serde_json::json!({"type": "chatgpt"}));
+                let account = serde_json::json!({
+                    "id": 2, "result": {"account": account, "requiresOpenaiAuth": true}});
+                let window = &week(truth.used).windows["primary"];
+                let limits = serde_json::json!({"primary": {
+                    "usedPercent": window.used * 100.0, "windowDurationMins": window.minutes,
+                    "resetsAt": window.resets_at}});
+                let usage = serde_json::json!({"id": 4, "result": {"rateLimits": limits}});
+                let answers = if signed_in {
+                    format!("{account}\n{usage}\n")
+                } else {
+                    format!("{account}\n")
+                };
+                (answers, "")
+            }
+            (_, true) => (
+                include_str!("../tests/fixtures/antigravity_usage.json").to_owned(),
+                "",
+            ),
+            (_, false) => (String::new(), "Please sign in to view account usage"),
+        };
+        Output {
+            stdout: stdout.into_bytes(),
+            stderr: stderr.into(),
+        }
+    }
+
+    /// Goes through `order` and says what is wrong with the record at the end.
+    fn wrong_after(
+        adapter: &Adapter,
+        store: &Store,
+        account: &Account,
+        start: Truth,
+        change: Change,
+        order: &[Step],
+    ) -> Option<String> {
+        let id = &account.id;
+        let mut truth = start;
+        let mut asked = [None, None];
+        let mut read = [None, None];
+        let position = |wanted| order.iter().position(|step| *step == wanted);
+        let told_at = position(Step::Change);
+        let asked_after =
+            |time: Option<usize>| (0..2).filter(move |&n| position(Step::Ask(n)) > time);
+        // Only a check that asks after such a change can tell what it did, also when it did nothing.
+        let leaves_open = matches!(
+            change,
+            Change::LoginGivenUp
+                | Change::LoginGivenUpLate
+                | Change::LossSuspected
+                | Change::FalseAlarm
+        );
+        for (at, step) in order.iter().enumerate() {
+            match *step {
+                Step::Ask(n) => asked[n] = Some(store.asking(id)),
+                Step::Read(n) => read[n] = Some(truth),
+                Step::Answer(n) | Step::Fail(n) => {
+                    let output = read[n].map(|truth| output(adapter, truth));
+                    let output = output.unwrap_or_default();
+                    let sign_in = (adapter.check.sign_in)(&output);
+                    let before = store.load(id);
+                    let store = asked[n].as_ref().expect("asked before");
+                    record_check(adapter, store, account, sign_in, &output);
+                    let after = store.load(id);
+                    let is_outdated = leaves_open
+                        && told_at < Some(at)
+                        && !asked_after(told_at).any(|later| later == n);
+                    let is_back = before.signed_out_at.is_some() && after.signed_out_at.is_none();
+                    if is_outdated && (is_back || after.windows != before.windows) {
+                        return Some(format!("an outdated answer counts, {after:?}"));
+                    }
+                }
+                Step::Change => {
+                    let tell = |signal| observe::record(store, account, signal, Quota::Main);
+                    match change {
+                        Change::LoginGivenUp | Change::FalseAlarm => {}
+                        Change::Loss | Change::LossSeen | Change::LossSuspected => {
+                            truth.signed_in = false;
+                        }
+                        _ => {
+                            truth = Truth {
+                                signed_in: true,
+                                used: 0.1,
+                            }
+                        }
+                    }
+                    match change {
+                        Change::Login => store.confirm_sign_in(id, clock::now()).expect("login"),
+                        Change::LoginGivenUp | Change::LoginGivenUpLate => {
+                            store.expire(id).expect("no login");
+                        }
+                        Change::LoginSeen => tell(Signal::Usage(week(truth.used))),
+                        Change::LossSeen => tell(Signal::SignedOut { session: None }),
+                        Change::LossSuspected | Change::FalseAlarm => tell(Signal::Unauthenticated),
+                        Change::LoginElsewhere | Change::Loss => {}
+                    }
+                }
+            }
+        }
+
+        let settled_from = told_at.filter(|_| leaves_open || truth != start);
+        let is_answered = asked_after(settled_from).any(|n| read[n].is_some());
+        let was_told = matches!(change, Change::Login | Change::LoginSeen | Change::LossSeen);
+        let usage = store.load(id);
+        if (is_answered || was_told) && usage.signed_out_at.is_none() != truth.signed_in {
+            return Some(format!("the sign-in, {usage:?}"));
+        }
+        if adapter.name == "codex"
+            && (is_answered || change == Change::LoginSeen)
+            && truth.signed_in
+            && (usage.windows["primary"].used - truth.used).abs() > 0.001
+        {
+            return Some(format!("the usage, {usage:?}"));
+        }
+        // Then the next start has to ask. A failed session says nothing new of an account that no start uses.
+        let is_open = match change {
+            Change::LoginGivenUp | Change::LoginGivenUpLate => true,
+            Change::LossSuspected | Change::FalseAlarm => usage.signed_out_at.is_none(),
+            _ => false,
+        };
+        (is_open && asked_after(told_at).next().is_none() && usage.updated_at != 0)
+            .then(|| format!("no check is due, {usage:?}"))
+    }
+
+    /// A check that was asked after the last change settles what is true if it got an answer, and so does a change that we
+    /// are told of. Whatever comes in later from before then must not undo it. After a change that leaves open what is true, an
+    /// answer from before can only take the account out. The record is wrong at first where a change from before all of this
+    /// went unseen.
+    #[test]
+    fn two_checks_and_a_change_leave_the_right_record_in_every_order() {
+        let orders = orders();
+        assert_eq!(orders.len(), 145);
+        let dir = Scratch::new("every-order");
+        let changes = [
+            Change::Login,
+            Change::LoginGivenUp,
+            Change::LoginGivenUpLate,
+            Change::LoginElsewhere,
+            Change::LoginSeen,
+            Change::Loss,
+            Change::LossSeen,
+            Change::LossSuspected,
+            Change::FalseAlarm,
+        ];
+        let try_all = |adapter: &Adapter, change: Change| {
+            let store = Store::new(&dir, adapter.name);
+            let account = Account::new(AccountId::new(format!("{change:?}")), dir.join("home"));
+            let mut wrong = Vec::new();
+            for (recorded, signed_in) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                for order in &orders {
+                    let (id, then) = (&account.id, clock::now() - 700);
+                    let _ = std::fs::remove_file(store.file(id));
+                    store.update(id, week(0.5), then).expect("a reading");
+                    if !recorded {
+                        store.sign_out(id, then).expect("signed out");
+                    }
+                    let start = Truth {
+                        signed_in,
+                        used: 0.2,
+                    };
+                    let found = wrong_after(adapter, &store, &account, start, change, order);
+                    wrong.extend(found.map(|what| {
+                        format!(
+                            "{}, recorded as signed in: {recorded}, {start:?}, {change:?} in {order:?}: {what}",
+                            adapter.name
+                        )
+                    }));
+                }
+            }
+            wrong
+        };
+        // `agy` on Windows never tells that nobody is signed in.
+        let adapters = [&codex::ADAPTER, &claude::ADAPTER, &antigravity::ADAPTER];
+        let adapters = &adapters[..if cfg!(windows) { 2 } else { 3 }];
+        let wrong: Vec<String> = thread::scope(|scope| {
+            let runs: Vec<_> = adapters
+                .iter()
+                .flat_map(|adapter| changes.map(|change| (*adapter, change)))
+                .map(|(adapter, change)| scope.spawn(move || try_all(adapter, change)))
+                .collect();
+            runs.into_iter()
+                .flat_map(|run| run.join().expect("run"))
+                .collect()
+        });
+        assert!(
+            wrong.is_empty(),
+            "{} orders:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
 }
