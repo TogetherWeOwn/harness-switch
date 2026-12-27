@@ -393,7 +393,19 @@ mod tests {
         let mut truth = start;
         let mut asked = [None, None];
         let mut read = [None, None];
-        for step in order {
+        let position = |wanted| order.iter().position(|step| *step == wanted);
+        let told_at = position(Step::Change);
+        let asked_after =
+            |time: Option<usize>| (0..2).filter(move |&n| position(Step::Ask(n)) > time);
+        // Only a check that asks after such a change can tell what it did, also when it did nothing.
+        let leaves_open = matches!(
+            change,
+            Change::LoginGivenUp
+                | Change::LoginGivenUpLate
+                | Change::LossSuspected
+                | Change::FalseAlarm
+        );
+        for (at, step) in order.iter().enumerate() {
             match *step {
                 Step::Ask(n) => asked[n] = Some(store.asking(id)),
                 Step::Read(n) => read[n] = Some(truth),
@@ -401,8 +413,17 @@ mod tests {
                     let output = read[n].map(|truth| output(adapter, truth));
                     let output = output.unwrap_or_default();
                     let sign_in = (adapter.check.sign_in)(&output);
+                    let before = store.load(id);
                     let store = asked[n].as_ref().expect("asked before");
                     record_check(adapter, store, account, sign_in, &output);
+                    let after = store.load(id);
+                    let is_outdated = leaves_open
+                        && told_at < Some(at)
+                        && !asked_after(told_at).any(|later| later == n);
+                    let is_back = before.signed_out_at.is_some() && after.signed_out_at.is_none();
+                    if is_outdated && (is_back || after.windows != before.windows) {
+                        return Some(format!("an outdated answer counts, {after:?}"));
+                    }
                 }
                 Step::Change => {
                     let tell = |signal| observe::record(store, account, signal, Quota::Main);
@@ -432,12 +453,8 @@ mod tests {
             }
         }
 
-        let position = |wanted| order.iter().position(|step| *step == wanted);
-        let told_at = position(Step::Change);
-        let asked_after =
-            |time: Option<usize>| (0..2).filter(move |&n| position(Step::Ask(n)) > time);
-        let is_answered =
-            asked_after(told_at.filter(|_| truth != start)).any(|n| read[n].is_some());
+        let settled_from = told_at.filter(|_| leaves_open || truth != start);
+        let is_answered = asked_after(settled_from).any(|n| read[n].is_some());
         let was_told = matches!(change, Change::Login | Change::LoginSeen | Change::LossSeen);
         let usage = store.load(id);
         if (is_answered || was_told) && usage.signed_out_at.is_none() != truth.signed_in {
@@ -461,8 +478,9 @@ mod tests {
     }
 
     /// A check that was asked after the last change settles what is true if it got an answer, and so does a change that we
-    /// are told of. Whatever comes in later from before then must not undo it. The record is wrong at first where a change
-    /// from before all of this went unseen.
+    /// are told of. Whatever comes in later from before then must not undo it. After a change that leaves open what is true, an
+    /// answer from before can only take the account out. The record is wrong at first where a change from before all of this
+    /// went unseen.
     #[test]
     fn two_checks_and_a_change_leave_the_right_record_in_every_order() {
         let orders = orders();

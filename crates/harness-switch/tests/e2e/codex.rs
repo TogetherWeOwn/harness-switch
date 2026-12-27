@@ -1475,6 +1475,39 @@ fn a_start_asks_again_after_a_login_that_failed_during_its_check() {
     assert!(sandbox.usage_of("acctA").signed_out_at.is_some());
 }
 
+/// acctA's check has its answer, a new login of it fails, the answer comes in, and the next check cannot tell anything. What
+/// was on record holds then, unless the answer takes acctA out.
+#[test]
+fn a_check_from_before_a_login_that_failed_brings_no_account_back_when_the_next_one_cannot_tell() {
+    for (used, was_out, answer, is_out) in [
+        (0.96, false, "ok", false),
+        (0.02, true, "ok", true),
+        (0.02, false, "signed-out", true),
+    ] {
+        let sandbox = early_reset(used, 700);
+        if was_out {
+            let then = harness_switch::clock::now() - 700;
+            let store = sandbox.store();
+            let account = AccountId::new("acctA");
+            store.sign_out(&account, then).expect("sign out");
+        }
+        sandbox.set_behavior("acctA", answer);
+        with_a_slow_answer(&sandbox, &["status", "codex", "--json"], || {
+            let mut login = sandbox.wrapper(&[]);
+            login.args(["account", "add", "codex", "acctA"]);
+            let ended = login.env("FAKE_LOGIN_EXIT", "1").status();
+            assert_eq!(ended.expect("log in").code(), Some(1));
+            sandbox.set_behavior("acctA", "broken");
+        });
+        for start in 1..=2 {
+            assert_eq!(next_start(&sandbox), "acctB", "{answer}, start {start}");
+        }
+        let usage = sandbox.usage_of("acctA");
+        assert_eq!(usage.windows["primary"].used, used, "{answer}");
+        assert_eq!(usage.signed_out_at.is_some(), is_out, "{answer}");
+    }
+}
+
 /// Ctrl-C at a terminal goes to the login and to harness-switch.
 #[cfg(unix)]
 #[test]

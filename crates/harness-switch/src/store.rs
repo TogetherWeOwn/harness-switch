@@ -226,14 +226,7 @@ impl Store {
         now: i64,
         edit: impl FnOnce(Usage) -> Usage,
     ) -> io::Result<()> {
-        let mut was_signed_out = false;
-        self.tell(id, |usage| {
-            let signed_out = usage.signed_out_at.is_some();
-            let after = edit(usage).dated(self.as_of());
-            was_signed_out = signed_out && after.signed_out_at.is_none();
-            after
-        })?;
-        if was_signed_out {
+        if self.tell(id, |usage| edit(usage).dated(self.as_of()))? {
             self.log(now, &format!("signed-in account={id}"));
         }
         Ok(())
@@ -281,7 +274,8 @@ impl Store {
                 updated_at: 0,
                 ..unsure
             }
-        })
+        })?;
+        Ok(())
     }
 
     /// Notes that a check of the account told nothing new, so the next one waits as after a reading.
@@ -289,7 +283,8 @@ impl Store {
         self.tell(id, |usage| Usage {
             updated_at: now,
             ..usage
-        })
+        })?;
+        Ok(())
     }
 
     /// Returns whether the account counted as signed in before.
@@ -431,9 +426,11 @@ impl Store {
         Ok(was)
     }
 
-    /// Records what a check, a session or a login tells, in whatever order that comes in. An answer gives way to all that is
-    /// from after its question, and leaves the account due for a check if only a later one can settle what happened since.
-    fn tell(&self, id: &AccountId, edit: impl FnOnce(Usage) -> Usage) -> io::Result<()> {
+    /// Records what a check, a session or a login tells, in whatever order that comes in, and returns whether that brings a
+    /// signed-out account back. An answer gives way to all that is from after its question. When only a later check can settle
+    /// what happened since, an answer counts for nothing but a sign-out, and that check stays due.
+    fn tell(&self, id: &AccountId, edit: impl FnOnce(Usage) -> Usage) -> io::Result<bool> {
+        let mut is_back = false;
         self.change(id, |usage| {
             let is_later = |time: fn(&Usage) -> Option<i64>| {
                 self.asked.as_ref().is_some_and(|(at, before)| {
@@ -444,15 +441,24 @@ impl Store {
             if is_later(|usage| usage.as_of) {
                 return usage;
             }
-            if !is_later(|usage| usage.unsure_since) {
-                return edit(usage);
+            let is_outdated = is_later(|usage| usage.unsure_since);
+            let was_out = usage.signed_out_at.is_some();
+            let told = edit(usage.clone());
+            let is_out = told.signed_out_at.is_some();
+            if !is_outdated {
+                is_back = was_out && !is_out;
+                return told;
+            }
+            if was_out || !is_out {
+                return usage;
             }
             Usage {
                 unsure_since: usage.unsure_since,
                 updated_at: 0,
-                ..edit(usage)
+                ..told
             }
-        })
+        })?;
+        Ok(is_back)
     }
 
     /// Wrappers on one account change its file at once, so the read, edit and write hold that account's lock.
