@@ -1,7 +1,7 @@
-//! Runs a CLI's own check (`Adapter::check`) on the accounts that need one and records what it says: on all of them for a CLI
-//! whose sessions do not report usage, else on those that are signed out, in doubt or never seen signed in. The CLI does the
-//! asking; the wrapper only reads its output. The same goes for the models each account has (`Adapter::models`) and for the
-//! last run of the session to resume, when nobody read whether its account refused the model.
+//! Before a start and for `status`, asks Codex and Antigravity for each stale account's usage (`Adapter::check`). A start
+//! with just one Codex account skips the check. Claude Code is asked only about accounts that are signed out, in doubt or
+//! never seen signed in. The CLI itself also lists each account's models (`Adapter::models`) and says how the session to
+//! resume last ran, when nobody read whether its account refused the model.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -14,7 +14,7 @@ use crate::proc::{self, Output};
 use crate::sessions::{Home, LastRun, Unread};
 use crate::store::Store;
 use crate::usage::{Models, Quota, Usage};
-use crate::{clock, launch, observe, rank};
+use crate::{clock, codex, launch, observe, rank};
 
 pub const STALE_AFTER: i64 = 600;
 const WAIT: Duration = Duration::from_secs(20);
@@ -199,8 +199,11 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
     let signed_in_at = store.load(&account.id).signed_in_at;
     let answered = |output: &Output| (check.sign_in)(output).is_some();
     let output = ask(adapter, setup, account, check.args, check.stdin, answered);
-    let mut reported = false;
-    if check.reports_usage {
+    let mut reading = None;
+    if adapter.name == codex::ADAPTER.name {
+        reading = codex::checked_usage(&output);
+    } else if check.reports_usage {
+        let mut reported = false;
         for line in output.stdout.split(|&byte| byte == b'\n') {
             let signal = (adapter.classify)(line);
             reported |= matches!(
@@ -209,9 +212,9 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
             );
             observe::record(store, account, signal, Quota::Main);
         }
-    }
-    if reported {
-        return true;
+        if reported {
+            return true;
+        }
     }
     let before = store.load(&account.id);
     let was_signed_out = before.signed_out_at.is_some();
@@ -224,8 +227,16 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
             Ok(())
         }
         Some(SignIn::Works) if was_signed_out || before.never_signed_in() => {
-            store.sign_in(&account.id, clock::now())
+            let now = clock::now();
+            let login = store.sign_in(&account.id, now);
+            // A login expires the reading, but this check already asked for one.
+            if check.reports_usage && reading.is_none() {
+                login.and_then(|()| store.checked(&account.id, now))
+            } else {
+                login
+            }
         }
+        _ if reading.is_some() => Ok(()),
         _ if was_signed_out
             || before.in_doubt()
             || before.never_signed_in()
@@ -237,6 +248,10 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
     };
     if let Err(error) = recorded {
         eprintln!("harness-switch: cannot record the check: {error}");
+    }
+    if let Some(reading) = reading {
+        observe::record(store, account, reading, Quota::Main);
+        return true;
     }
     false
 }

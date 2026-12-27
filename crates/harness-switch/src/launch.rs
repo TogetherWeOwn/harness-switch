@@ -404,7 +404,10 @@ pub fn launch(
         let ran = run_in_place(Command::new(&setup.binary).args(&args));
         return ran.unwrap_or_else(|error| cannot_start(setup, &error));
     }
-    refresh::stale(adapter, setup, store, home().as_ref());
+    // With only one Codex account a usage reading cannot change the pick. `status` still asks.
+    if adapter.name != codex::ADAPTER.name || setup.accounts.len() > 1 {
+        refresh::stale(adapter, setup, store, home().as_ref());
+    }
     let mut setup = match current(adapter, setup, store) {
         Ok(setup) => setup.clone(),
         Err(error) => {

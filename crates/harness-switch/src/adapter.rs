@@ -291,7 +291,7 @@ pub struct Check {
     pub args: &'static [&'static str],
     /// What the CLI reads. It gets no more until it has answered, and an empty text means no stdin.
     pub stdin: &'static str,
-    /// Whether its stdout reports usage, for a CLI whose sessions do not. Such a check runs on every account, any other only
+    /// Whether its stdout reports usage. Such a check runs on each stale account, any other only
     /// on one that is signed out, in doubt or never seen signed in.
     pub reports_usage: bool,
     /// `None` until the output has the answer.

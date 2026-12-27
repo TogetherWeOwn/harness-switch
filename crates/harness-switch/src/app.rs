@@ -305,7 +305,8 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let code = accounts::add(adapter, &paths, &binary, &name).map_err(|e| fail(e, 1))?;
             let store = Store::new(&paths.state_dir, adapter.name);
             let id = AccountId::new(name.as_str());
-            let checked = adapter.check.reports_usage;
+            // Only agy needs a usage reading to tell whether the login finished.
+            let checked = adapter.name == crate::antigravity::ADAPTER.name;
             let usage = store.load(&id);
             if checked || usage.signed_out_at.is_some() || usage.never_signed_in() {
                 // `agy` left with Ctrl-C may still have signed in, so the next start checks after any exit code.

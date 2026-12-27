@@ -26,11 +26,12 @@ whose sign-in is gone. Starts use the other accounts until then. A line there
 also names each Codex or Antigravity account whose plan lacks models that
 another account has, and so why starts pass it over.
 `disabled` is your `account disable`; `provider-disabled` is the provider's.
-Usage is known only for accounts that ran through harness-switch with
-machine-readable output (Claude Code stream-json, or `-p` with json and
-verbose output; Codex `exec --json` or `app-server`). For Antigravity,
-harness-switch runs `agy usage --json` on each account whose reading is over
-10 minutes old, before a start and for status.
+Claude Code reports usage in stream-json or verbose `-p` json output.
+Codex reports usage in `app-server` and limits in `exec --json`.
+Before a start and for status, harness-switch asks each account whose last
+reading or check is at least 10 minutes old for `account/rateLimits/read`
+in `codex app-server` or runs `agy usage --json` for Antigravity.
+With only one Codex account, only status asks.
 
 Examples:
   harness-switch status
