@@ -136,14 +136,14 @@ pub(crate) fn told_all(output: &Output) -> bool {
     }
 }
 
-/// Only a full reading for the signed-in ChatGPT account can replace its windows.
+/// Only a full reading for the signed-in ChatGPT account can replace its windows. A limit counts without one.
 pub(crate) fn checked_usage(output: &Output) -> Option<Signal> {
     let account = answer_to(output, 2)?;
     if account["result"]["account"]["type"] != "chatgpt" {
         return None;
     }
     let reading = full_reading(&answer_to(output, 4)?["result"]);
-    matches!(reading, Signal::FullUsage { .. }).then_some(reading)
+    matches!(reading, Signal::FullUsage { .. } | Signal::Rejected(_)).then_some(reading)
 }
 
 /// When Codex cannot ask its service, as without a network or with an API key, it lists the models it ships with, which say
@@ -841,20 +841,23 @@ fn snapshot_signal(snapshot: &Value) -> Signal {
     }
 }
 
-/// The answer to `account/rateLimits/read` names every window the account has. One without any window says nothing, because
-/// Codex also prints that when its backend left the limits out.
+/// The answer to `account/rateLimits/read` names every window the account has. One without any window says nothing of them,
+/// because Codex also prints that when its backend left the limits out. It can still say that the account cannot be used.
 fn full_reading(result: &Value) -> Signal {
-    let signal = snapshot_signal(&result["rateLimits"]);
-    let limited = matches!(signal, Signal::Rejected(_));
-    match signal {
-        Signal::Usage(update) | Signal::Rejected(update) if !update.windows.is_empty() => {
-            Signal::FullUsage {
-                update,
-                limited,
-                confirmed_usable: result["ordinaryUsageAllowed"] == true,
-            }
-        }
-        other => other,
+    let allowed = result["ordinaryUsageAllowed"].as_bool();
+    let (update, limited) = match snapshot_signal(&result["rateLimits"]) {
+        Signal::Usage(update) => (update, allowed == Some(false)),
+        Signal::Rejected(update) => (update, true),
+        _ if allowed == Some(false) => (UsageUpdate::default(), true),
+        other => return other,
+    };
+    if update.windows.is_empty() {
+        return Signal::Rejected(update);
+    }
+    Signal::FullUsage {
+        update,
+        limited,
+        confirmed_usable: allowed == Some(true),
     }
 }
 
