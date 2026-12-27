@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use harness_switch::sessions::Sessions;
 use harness_switch::usage::AccountId;
@@ -1383,19 +1383,23 @@ fn a_usage_answer_that_never_comes_still_brings_an_account_back_that_signed_in_a
     assert_eq!(usage.windows["primary"].used, 0.96);
 }
 
-/// The account that a start uses when acctA answers its check only after `meanwhile`.
-fn start_with_a_slow_answer(sandbox: &Sandbox, meanwhile: impl FnOnce()) -> String {
+/// Runs `args`, whose check of acctA has its answer before `meanwhile` and hands it over after that.
+fn with_a_slow_answer(sandbox: &Sandbox, args: &[&str], meanwhile: impl FnOnce()) -> String {
     let hold = sandbox.fake_dir.join("acctA.hold");
     fs::write(&hold, "").expect("hold the check");
     let mut command = sandbox.wrapper(&[]);
-    command.args(["codex", "exec", "hi"]);
+    command.args(args);
     command.stdin(Stdio::null()).stdout(Stdio::piped());
-    let start = Running(command.spawn().expect("start"));
+    let run = Running(command.spawn().expect("run"));
     crate::home_account::wait_until("the check", || !sandbox.fake_note("acctA.held").is_empty());
     meanwhile();
     fs::remove_file(&hold).expect("release the check");
-    let output = start.output();
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    String::from_utf8_lossy(&run.output().stdout).into_owned()
+}
+
+/// The account that a start uses when acctA answers its check only after `meanwhile`.
+fn start_with_a_slow_answer(sandbox: &Sandbox, meanwhile: impl FnOnce()) -> String {
+    let stdout = with_a_slow_answer(sandbox, &["codex", "exec", "hi"], meanwhile);
     let first = stdout.lines().next().unwrap_or_default();
     first.strip_prefix("acct=").unwrap_or_default().to_owned()
 }
@@ -1433,6 +1437,43 @@ fn a_check_from_before_a_repeated_login_does_not_take_the_account_out() {
     assert_eq!(usage.signed_out_at, None);
     assert_eq!(usage.windows["primary"].used, 0.96);
     assert_eq!(next_start(&sandbox), "acctA");
+}
+
+/// acctA counts as signed in, `give_up` ends a new login that has taken that sign-in away, and only then the answer from
+/// before all that comes in.
+fn a_login_given_up_outdates_the_check(give_up: impl FnOnce(&Sandbox, Command)) {
+    let sandbox = early_reset(0.96, 700);
+    with_a_slow_answer(&sandbox, &["status", "codex", "--json"], || {
+        let mut login = sandbox.wrapper(&[]);
+        login.args(["account", "add", "codex", "acctA"]);
+        give_up(&sandbox, login);
+        sandbox.set_behavior("acctA", "signed-out");
+    });
+    assert_eq!(next_start(&sandbox), "acctB");
+    assert!(sandbox.usage_of("acctA").signed_out_at.is_some());
+}
+
+#[test]
+fn a_check_from_before_a_login_that_failed_does_not_count() {
+    a_login_given_up_outdates_the_check(|_, mut login| {
+        let ended = login.env("FAKE_LOGIN_EXIT", "1").status();
+        assert_eq!(ended.expect("log in").code(), Some(1));
+    });
+}
+
+/// Ctrl-C at a terminal goes to the login and to harness-switch.
+#[cfg(unix)]
+#[test]
+fn a_check_from_before_a_login_that_ctrl_c_ended_does_not_count() {
+    use std::os::unix::process::CommandExt;
+    a_login_given_up_outdates_the_check(|sandbox, mut login| {
+        login.env("FAKE_LOGIN_OPEN", "1").process_group(0);
+        let mut login = Running(login.spawn().expect("log in"));
+        crate::home_account::wait_until("the login", || !sandbox.fake_note("login.txt").is_empty());
+        let group = nix::unistd::Pid::from_raw(i32::try_from(login.id()).expect("pid"));
+        nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGINT).expect("Ctrl-C");
+        assert!(!login.wait().expect("wait").success());
+    });
 }
 
 #[test]
@@ -1545,13 +1586,51 @@ fn a_blocked_account_returns_only_when_codex_reports_room_again() {
     assert_eq!(sandbox.usage_of("acctA").blocked_until, None);
 
     let sandbox = early_reset(1.0, 700);
-    let block = sandbox.usage_of("acctA").blocked_until;
     let mut reply: serde_json::Value =
         serde_json::from_str(&answer((100, WEEK, 3 * DAY), None)).expect("reading");
     reply["result"]["ordinaryUsageAllowed"] = false.into();
     fs::write(sandbox.fake_dir.join("acctA.limits"), reply.to_string()).expect("usage answer");
     assert_eq!(next_start(&sandbox), "acctB");
-    assert_eq!(sandbox.usage_of("acctA").blocked_until, block);
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(
+        usage.blocked_until,
+        Some(usage.windows["primary"].resets_at)
+    );
+}
+
+/// `ordinaryUsageAllowed` is Codex's word on whether the account can be used, whatever its windows show. Only null is unknown.
+#[test]
+fn an_account_that_codex_says_cannot_be_used_takes_no_start() {
+    let room = answer((2, WEEK, 4 * DAY), None);
+    let mut bare: serde_json::Value = serde_json::from_str(&room).expect("reading");
+    put_windows(&mut bare["result"]["rateLimits"], None, None);
+    let bare = bare.to_string();
+    let reached = r#""rate_limit_reached""#;
+    for (reading, allowed, limit, expected) in [
+        (&room, "false", "null", "acctB"),
+        (&bare, "false", "null", "acctB"),
+        (&bare, "null", reached, "acctB"),
+        (&room, "null", "null", "acctA"),
+        (&bare, "null", "null", "acctA"),
+        (&room, "true", "null", "acctA"),
+    ] {
+        let sandbox = early_reset(0.50, 700);
+        let reply = reading
+            .replace(
+                r#""ordinaryUsageAllowed":true"#,
+                &format!(r#""ordinaryUsageAllowed":{allowed}"#),
+            )
+            .replace(
+                r#""rateLimitReachedType":null"#,
+                &format!(r#""rateLimitReachedType":{limit}"#),
+            );
+        fs::write(sandbox.fake_dir.join("acctA.limits"), &reply).expect("usage answer");
+        for _ in 0..2 {
+            assert_eq!(next_start(&sandbox), expected, "{reply}");
+        }
+        let is_out = sandbox.usage_of("acctA").blocked_until.is_some();
+        assert_eq!(is_out, expected == "acctB", "{reply}");
+    }
 }
 
 #[test]
