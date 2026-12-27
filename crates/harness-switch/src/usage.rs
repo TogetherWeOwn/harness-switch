@@ -331,15 +331,30 @@ impl Usage {
         known(self) == known(earlier)
     }
 
+    /// Whether a login or a reading came in after `earlier`. Either shows a sign-in.
+    pub(crate) fn shows_sign_in_since(&self, earlier: &Self) -> bool {
+        let has_reading = self.updated_at > 0 && self.updated_at != earlier.updated_at;
+        has_reading || self.signed_in_at != earlier.signed_in_at
+    }
+
+    /// Notes a login. No two get the same time, so that a check sees one that finished while it waited.
+    pub(crate) fn with_login(self, now: i64) -> Self {
+        let at = self.signed_in_at.map_or(now, |last| now.max(last + 1));
+        Self {
+            signed_in_at: Some(at),
+            ..self
+        }
+    }
+
     /// The account after a login, which can have put another one behind its home.
     pub(crate) fn signed_in(self, now: i64) -> Self {
+        let usage = self.with_login(now);
         Self {
             signed_out_at: None,
             doubted_at: None,
-            signed_in_at: Some(now),
-            models: self.models.expired(),
+            models: usage.models.expired(),
             updated_at: 0,
-            ..self
+            ..usage
         }
     }
 }

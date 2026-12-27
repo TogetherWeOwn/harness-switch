@@ -1383,10 +1383,8 @@ fn a_usage_answer_that_never_comes_still_brings_an_account_back_that_signed_in_a
     assert_eq!(usage.windows["primary"].used, 0.96);
 }
 
-/// As when a session finds the sign-in revoked while the check of another start still waits for its answer.
-#[test]
-fn a_check_from_before_a_sign_out_does_not_bring_the_account_back() {
-    let sandbox = early_reset(0.96, 700);
+/// The account that a start uses when acctA answers its check only after `meanwhile`.
+fn start_with_a_slow_answer(sandbox: &Sandbox, meanwhile: impl FnOnce()) -> String {
     let hold = sandbox.fake_dir.join("acctA.hold");
     fs::write(&hold, "").expect("hold the check");
     let mut command = sandbox.wrapper(&[]);
@@ -1394,19 +1392,75 @@ fn a_check_from_before_a_sign_out_does_not_bring_the_account_back() {
     command.stdin(Stdio::null()).stdout(Stdio::piped());
     let start = Running(command.spawn().expect("start"));
     crate::home_account::wait_until("the check", || !sandbox.fake_note("acctA.held").is_empty());
-    let now = harness_switch::clock::now();
-    let store = sandbox.store();
-    store
-        .sign_out(&AccountId::new("acctA"), now)
-        .expect("sign out");
+    meanwhile();
     fs::remove_file(&hold).expect("release the check");
-
     let output = start.output();
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.starts_with("acct=acctB"), "{text}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first = stdout.lines().next().unwrap_or_default();
+    first.strip_prefix("acct=").unwrap_or_default().to_owned()
+}
+
+/// As when a session finds the sign-in revoked while the check of another start still waits for its answer.
+#[test]
+fn a_check_from_before_a_sign_out_does_not_bring_the_account_back() {
+    let sandbox = early_reset(0.96, 700);
+    let now = harness_switch::clock::now();
+    let served = start_with_a_slow_answer(&sandbox, || {
+        let store = sandbox.store();
+        store
+            .sign_out(&AccountId::new("acctA"), now)
+            .expect("sign out");
+    });
+    assert_eq!(served, "acctB");
     let usage = sandbox.usage_of("acctA");
     assert_eq!(usage.signed_out_at, Some(now));
     assert_eq!(usage.windows["primary"].used, 0.96);
+}
+
+/// The account counted as signed in before the login, so only the login itself shows that the answer is an old one.
+#[test]
+fn a_check_from_before_a_repeated_login_does_not_take_the_account_out() {
+    let sandbox = early_reset(0.96, 700);
+    sandbox.set_behavior("acctA", "signed-out");
+    let served = start_with_a_slow_answer(&sandbox, || {
+        sandbox.set_behavior("acctA", "ok");
+        let mut login = sandbox.wrapper(&[]);
+        login.args(["account", "add", "codex", "acctA"]);
+        assert!(login.output().expect("log in").status.success());
+    });
+    assert_eq!(served, "acctB", "its week still counts as nearly used up");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(usage.signed_out_at, None);
+    assert_eq!(usage.windows["primary"].used, 0.96);
+    assert_eq!(next_start(&sandbox), "acctA");
+}
+
+#[test]
+fn a_check_from_before_a_newer_reading_does_not_take_the_account_out() {
+    let sandbox = early_reset(0.96, 700);
+    sandbox.set_behavior("acctA", "signed-out");
+    let reset = harness_switch::clock::now() + 4 * DAY;
+    let served = start_with_a_slow_answer(&sandbox, || {
+        sandbox.seed("acctA", &[("primary", 0.0, reset)], None);
+    });
+    assert_eq!(served, "acctA");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(usage.signed_out_at, None);
+    assert_eq!(usage.windows["primary"].used, 0.0);
+}
+
+/// A session that failed for an unknown reason shows no sign-in, so it does not outdate the answer.
+#[test]
+fn a_check_that_finds_no_sign_in_counts_after_a_session_failed_meanwhile() {
+    let sandbox = early_reset(0.50, 700);
+    sandbox.set_behavior("acctA", "signed-out");
+    let served = start_with_a_slow_answer(&sandbox, || {
+        let now = harness_switch::clock::now();
+        let store = sandbox.store();
+        store.doubt(&AccountId::new("acctA"), now).expect("doubt");
+    });
+    assert_eq!(served, "acctB");
+    assert!(sandbox.usage_of("acctA").signed_out_at.is_some());
 }
 
 #[test]

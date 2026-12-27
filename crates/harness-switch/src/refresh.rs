@@ -227,11 +227,7 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
     }
     let sign_in = (check.sign_in)(&output).or(heard.get());
     if sign_in == Some(SignIn::Gone) {
-        // After a login while the CLI answered, the answer can be from before it.
-        if store.load(&account.id).signed_in_at == asked.signed_in_at {
-            let gone = Signal::SignedOut { session: None };
-            observe::record(store, account, gone, Quota::Main);
-        }
+        observe::no_sign_in(store, account, &asked);
         return false;
     }
     let works = sign_in == Some(SignIn::Works);

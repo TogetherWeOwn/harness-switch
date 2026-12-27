@@ -283,8 +283,25 @@ impl Store {
 
     /// Returns whether the account counted as signed in before.
     pub fn sign_out(&self, id: &AccountId, now: i64) -> io::Result<bool> {
+        self.sign_out_unless(id, now, |_| false)
+    }
+
+    /// As [`Self::sign_out`], for a check that found no sign-in. Its answer is from before any that came in since it `asked`.
+    pub fn answer_signed_out(&self, id: &AccountId, asked: &Usage, now: i64) -> io::Result<bool> {
+        self.sign_out_unless(id, now, |usage| usage.shows_sign_in_since(asked))
+    }
+
+    fn sign_out_unless(
+        &self,
+        id: &AccountId,
+        now: i64,
+        is_signed_in: impl FnOnce(&Usage) -> bool,
+    ) -> io::Result<bool> {
         let mut was_signed_in = false;
         self.change(id, |usage| {
+            if is_signed_in(&usage) {
+                return usage;
+            }
             was_signed_in = usage.signed_out_at.is_none();
             Usage {
                 signed_out_at: usage.signed_out_at.or(Some(now)),
@@ -298,6 +315,12 @@ impl Store {
     /// As [`Self::expire`], for an account that is signed in for all anyone knows.
     pub fn sign_in(&self, id: &AccountId, now: i64) -> io::Result<()> {
         self.change_signed_in(id, now, |usage| usage.signed_in(now))
+    }
+
+    /// Notes a login on an account that already counted as signed in, so that no check from before it signs the account out.
+    /// The reading holds until the next check.
+    pub fn sign_in_again(&self, id: &AccountId, now: i64) -> io::Result<()> {
+        self.change(id, |usage| usage.with_login(now))
     }
 
     /// Records the models the account's CLI listed. None of them means that it was asked and could not tell.

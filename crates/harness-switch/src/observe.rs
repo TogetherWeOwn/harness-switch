@@ -207,7 +207,18 @@ fn disable(store: &Store, account: &Account, now: i64) {
 }
 
 fn sign_out(store: &Store, account: &Account, now: i64) {
-    match store.sign_out(&account.id, now) {
+    tell_signed_out(store, account, store.sign_out(&account.id, now), now);
+}
+
+/// Records that a check of `account` found no sign-in, unless something newer than when it `asked` shows one.
+pub fn no_sign_in(store: &Store, account: &Account, asked: &Usage) {
+    let now = clock::now();
+    let recorded = store.answer_signed_out(&account.id, asked, now);
+    tell_signed_out(store, account, recorded, now);
+}
+
+fn tell_signed_out(store: &Store, account: &Account, recorded: io::Result<bool>, now: i64) {
+    match recorded {
         Ok(true) => {
             store.log(now, &format!("signed-out account={}", account.id));
             // The host can keep this text, and an account's folder can have a person's name. Only the log names it.

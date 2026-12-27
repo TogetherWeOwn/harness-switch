@@ -308,15 +308,16 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             // Only agy needs a usage reading to tell whether the login finished.
             let checked = adapter.name == crate::antigravity::ADAPTER.name;
             let usage = store.load(&id);
-            if checked || usage.signed_out_at.is_some() || usage.never_signed_in() {
+            let is_new = checked || usage.signed_out_at.is_some() || usage.never_signed_in();
+            let recorded = match code {
+                0 if is_new => store.sign_in(&id, clock::now()),
+                0 => store.sign_in_again(&id, clock::now()),
                 // `agy` left with Ctrl-C may still have signed in, so the next start checks after any exit code.
-                let recorded = match code {
-                    0 => store.sign_in(&id, clock::now()),
-                    _ => store.expire(&id),
-                };
-                if let Err(error) = recorded {
-                    eprintln!("harness-switch: cannot record the sign-in: {error}");
-                }
+                _ if is_new => store.expire(&id),
+                _ => Ok(()),
+            };
+            if let Err(error) = recorded {
+                eprintln!("harness-switch: cannot record the sign-in: {error}");
             }
             if checked && code == 0 {
                 check_sign_in(adapter, &paths, &config, &name);
