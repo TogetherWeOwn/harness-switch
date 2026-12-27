@@ -1168,10 +1168,19 @@ mod tests {
             .start(&store(&sessions), &a, true, 6_000);
         let (path, file) = start.marker.take().expect("a marker");
         drop(file);
-        assert_eq!(sessions.recent_starts(6_001).get(&a), None);
-        assert_eq!(sessions.primes(6_001).accounts, [].into());
+        // A process that another test starts has our open file, and so the lock, until its own program runs.
+        let soon = |is_so: &dyn Fn() -> bool| {
+            (0..1000).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                is_so()
+            })
+        };
+        assert!(soon(&|| !sessions.recent_starts(6_001).contains_key(&a)));
+        assert!(soon(&|| sessions.primes(6_001).accounts.is_empty()));
         assert!(path.exists(), "its wrapper may be about to lock it");
-        sessions.recent_starts(6_015);
-        assert!(!path.exists());
+        assert!(soon(&|| {
+            sessions.recent_starts(6_015);
+            !path.exists()
+        }));
     }
 }
