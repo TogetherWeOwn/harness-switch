@@ -311,8 +311,12 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             let recorded = match code {
                 0 if checked => store.sign_in(&id, clock::now()),
                 0 => store.confirm_sign_in(&id, clock::now()),
-                // `agy` left with Ctrl-C may still have signed in, so the next start checks after any exit code.
-                _ if checked || usage.signed_out_at.is_some() || usage.never_signed_in() => {
+                // The login can have changed the sign-in all the same, so the next start checks after any exit code. Not on a
+                // signed-in Claude account, which a start would not check, and `check-week` needs the time of its reading.
+                _ if adapter.check.reports_usage
+                    || usage.signed_out_at.is_some()
+                    || usage.never_signed_in() =>
+                {
                     store.expire(&id)
                 }
                 _ => Ok(()),
