@@ -412,6 +412,8 @@ pub fn launch(
         || setup.accounts.iter().any(unsure)
     {
         refresh::stale(adapter, setup, store, home().as_ref());
+        // Asks again only where a login or a session has outdated the answer meanwhile.
+        refresh::stale(adapter, setup, store, None);
     }
     let mut setup = match current(adapter, setup, store) {
         Ok(setup) => setup.clone(),
