@@ -19,7 +19,15 @@ const TURN_START: &str = r#"{"id":2,"method":"turn/start","params":{"threadId":"
 
 pub fn sandbox(name: &str) -> Sandbox {
     let sandbox = Sandbox::for_cli(name, "codex");
-    sandbox.write_config(&["acctA", "acctB"]);
+    let accounts = ["acctA", "acctB"];
+    sandbox.write_config(&accounts);
+    // Keep the check's input and output out of the host's transcript.
+    for account in accounts {
+        sandbox
+            .store()
+            .checked(&AccountId::new(account), harness_switch::clock::now())
+            .expect("recent check");
+    }
     sandbox
 }
 
@@ -1291,6 +1299,128 @@ fn next_start(sandbox: &Sandbox) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let first = stdout.lines().next().unwrap_or_default();
     first.strip_prefix("acct=").unwrap_or_default().to_owned()
+}
+
+/// A's week resets first. It would take the next start if it had room.
+fn early_reset(used: f64, age: i64) -> Sandbox {
+    let sandbox = sandbox("early-reset");
+    let now = harness_switch::clock::now();
+    let reset = now + 3 * DAY;
+    let block = (used == 1.0).then_some(reset);
+    sandbox.seed("acctA", &[("primary", used, reset)], block);
+    sandbox.seed("acctB", &[("primary", 0.50, now + 6 * DAY)], None);
+    sandbox
+        .store()
+        .checked(&AccountId::new("acctA"), now - age)
+        .expect("date the reading");
+    fs::write(
+        sandbox.fake_dir.join("acctA.limits"),
+        answer((0, WEEK, 4 * DAY), None),
+    )
+    .expect("new week");
+    sandbox
+}
+
+#[test]
+fn the_next_start_uses_a_week_that_reset_early() {
+    let sandbox = early_reset(0.96, 700);
+    assert_eq!(next_start(&sandbox), "acctA");
+    assert_eq!(sandbox.usage_of("acctA").windows["primary"].used, 0.0);
+}
+
+#[test]
+fn signing_back_in_with_a_full_reading_clears_an_old_model_refusal() {
+    let sandbox = early_reset(0.96, 700);
+    let account = AccountId::new("acctA");
+    let then = harness_switch::clock::now() - 700;
+    let store = sandbox.store();
+    store
+        .refuse_model(&account, "gpt-a", then)
+        .expect("refusal");
+    store.sign_out(&account, then).expect("sign out");
+
+    let output = sandbox
+        .wrapper(&[])
+        .args(["codex", "exec", "--model", "gpt-a", "hi"])
+        .output()
+        .expect("run wrapper");
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=acctA"));
+    assert_eq!(sandbox.usage_of("acctA").windows["primary"].used, 0.0);
+}
+
+#[test]
+fn a_failed_usage_read_keeps_the_old_week_and_waits_before_asking_again() {
+    for reply in [
+        r#"{"error":{"code":-32601,"message":"Method not found"}}"#,
+        r#"{"result":{"rateLimits":{}}}"#,
+    ] {
+        let sandbox = early_reset(0.96, 700);
+        fs::write(sandbox.fake_dir.join("acctA.limits"), reply).expect("usage answer");
+        let before = sandbox.usage_of("acctA").windows;
+        for _ in 0..2 {
+            assert_eq!(next_start(&sandbox), "acctB");
+            assert_eq!(sandbox.usage_of("acctA").windows, before);
+        }
+        let requests = sandbox.fake_note("acctA.stdin");
+        assert_eq!(requests.matches("account/rateLimits/read").count(), 1);
+    }
+}
+
+#[test]
+fn a_start_does_not_ask_codex_for_a_recent_reading() {
+    let sandbox = early_reset(0.96, 300);
+    assert_eq!(next_start(&sandbox), "acctB");
+    assert!(sandbox.fake_note("acctA.stdin").is_empty());
+    assert!(sandbox.fake_note("acctB.stdin").is_empty());
+}
+
+#[test]
+fn a_usage_check_needs_a_chatgpt_account_to_replace_its_reading() {
+    for behavior in ["offline", "api-key", "signed-out"] {
+        let sandbox = early_reset(0.96, 700);
+        if behavior == "api-key" {
+            fs::write(sandbox.fake_dir.join("acctA.api-key"), "").expect("API key");
+        } else {
+            sandbox.set_behavior("acctA", behavior);
+        }
+        assert_eq!(next_start(&sandbox), "acctB", "{behavior}");
+        let usage = sandbox.usage_of("acctA");
+        assert_eq!(usage.windows["primary"].used, 0.96, "{behavior}");
+        assert_eq!(usage.signed_out_at.is_some(), behavior == "signed-out");
+    }
+}
+
+#[test]
+fn a_blocked_account_returns_only_when_codex_reports_room_again() {
+    let sandbox = early_reset(1.0, 700);
+    assert_eq!(next_start(&sandbox), "acctA");
+    assert_eq!(sandbox.usage_of("acctA").blocked_until, None);
+
+    let sandbox = early_reset(1.0, 700);
+    let block = sandbox.usage_of("acctA").blocked_until;
+    let mut reply: serde_json::Value =
+        serde_json::from_str(&answer((100, WEEK, 3 * DAY), None)).expect("reading");
+    reply["result"]["ordinaryUsageAllowed"] = false.into();
+    fs::write(sandbox.fake_dir.join("acctA.limits"), reply.to_string()).expect("usage answer");
+    assert_eq!(next_start(&sandbox), "acctB");
+    assert_eq!(sandbox.usage_of("acctA").blocked_until, block);
+}
+
+#[test]
+fn with_one_account_only_status_asks_codex_for_usage() {
+    let sandbox = early_reset(0.96, 700);
+    sandbox.write_config(&["acctA"]);
+    assert_eq!(next_start(&sandbox), "acctA");
+    assert!(sandbox.fake_note("acctA.stdin").is_empty());
+
+    let output = sandbox
+        .wrapper(&[])
+        .args(["status", "codex", "--json"])
+        .output()
+        .expect("run status");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status JSON");
+    let account = &json["clis"][0]["accounts"][0];
+    assert_eq!(account["windows"][0]["used_percent"], 0.0);
 }
 
 #[test]

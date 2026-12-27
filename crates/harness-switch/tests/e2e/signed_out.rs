@@ -542,10 +542,9 @@ fn a_login_that_was_given_up_leaves_the_account_out() {
     }
 }
 
-/// Its folder can be from before harness-switch noted a finished login. Only one start waits for the check, and an account
-/// with no reading still counts as unused.
+/// Its folder can be from before harness-switch noted a finished login. An account with no reading still counts as unused.
 #[test]
-fn a_signed_in_account_with_no_reading_is_asked_once_and_stays_first() {
+fn a_signed_in_account_with_no_reading_stays_first_and_only_codex_rechecks_usage() {
     for (cli, args) in [
         ("claude", &["claude", "-p", "hi"][..]),
         ("codex", &["codex", "exec", "hi"]),
@@ -555,9 +554,11 @@ fn a_signed_in_account_with_no_reading_is_asked_once_and_stays_first() {
         fs::create_dir_all(home).expect("account folder");
         for _ in 0..2 {
             assert_eq!(new_session(&sandbox, args), NEW, "{cli}");
-            aged(&sandbox, NEW, 700);
         }
         assert_eq!(checks(&sandbox, NEW), 1, "{cli}");
+        aged(&sandbox, NEW, 700);
+        assert_eq!(new_session(&sandbox, args), NEW, "{cli}");
+        assert_eq!(checks(&sandbox, NEW), if cli == "codex" { 2 } else { 1 });
         assert_eq!(
             checks(&sandbox, "acctA"),
             0,
