@@ -204,9 +204,11 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
     let answered = |output: &Output| {
         let sign_in = (check.sign_in)(output);
         heard.set(sign_in);
-        // A signed-out account has no usage to tell.
-        let is_whole = !is_codex || sign_in == Some(SignIn::Gone) || codex::told_usage(output);
-        sign_in.is_some() && is_whole
+        if is_codex {
+            codex::told_all(output)
+        } else {
+            sign_in.is_some()
+        }
     };
     let output = ask(adapter, setup, account, check.args, check.stdin, answered);
     if check.reports_usage && !is_codex {

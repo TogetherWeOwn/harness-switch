@@ -127,9 +127,13 @@ fn answer_to(output: &Output, id: i64) -> Option<Value> {
         .find(|line| line["id"] == id && line["method"].is_null())
 }
 
-/// Whether Codex has answered the question for the usage, also with an error.
-pub(crate) fn told_usage(output: &Output) -> bool {
-    answer_to(output, 4).is_some()
+/// Whether a check has its answers. The one for the usage can be an error, and a signed-out account has none to tell.
+pub(crate) fn told_all(output: &Output) -> bool {
+    match sign_in(output) {
+        Some(SignIn::Gone) => true,
+        Some(_) => answer_to(output, 4).is_some(),
+        None => false,
+    }
 }
 
 /// Only a full reading for the signed-in ChatGPT account can replace its windows.
@@ -1621,16 +1625,21 @@ mod tests {
     fn the_check_waits_for_both_answers_in_either_order() {
         let account = json!({"id": 2, "result": {"account": {"type": "chatgpt"}}});
         let limits = json!({"id": 4, "error": {"message": "offline"}});
-        let check = ADAPTER.check.sign_in;
         for (first, last) in [(&account, &limits), (&limits, &account)] {
             let mut output = Output {
                 stdout: format!("{first}\n{last}").into_bytes(),
                 ..Output::default()
             };
-            assert_eq!(check(&output), None);
+            assert!(!told_all(&output));
             output.stdout.push(b'\n');
-            assert_eq!(check(&output), Some(SignIn::Works));
+            assert!(told_all(&output));
         }
+        let gone = json!({"id": 2, "result": {"account": null, "requiresOpenaiAuth": true}});
+        let output = Output {
+            stdout: format!("{gone}\n").into_bytes(),
+            ..Output::default()
+        };
+        assert!(told_all(&output), "nobody is signed in, so no usage comes");
     }
 
     #[test]
