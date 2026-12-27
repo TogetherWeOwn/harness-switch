@@ -1,0 +1,27 @@
+name: agent-run
+on:
+  push:
+    branches: ["agent-run/**"]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ef92bea4203ecec4494a65bddb21568a1cb1a980
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: |
+          test "$(git rev-parse HEAD)" = ef92bea4203ecec4494a65bddb21568a1cb1a980
+          cargo build --release --locked --bin harness-switch --bin harness-switch-api
+          mkdir out && cp target/release/harness-switch target/release/harness-switch-api out/
+          cd out && sha256sum harness-switch harness-switch-api | tee SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harness-switch-ef92bea4203ecec4494a65bddb21568a1cb1a980
+          path: out/
+          retention-days: 3
