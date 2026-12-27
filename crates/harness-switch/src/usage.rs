@@ -321,6 +321,27 @@ impl Usage {
     pub fn in_doubt(&self) -> bool {
         self.doubted_at.is_some() && self.updated_at == 0
     }
+
+    /// Whether the sign-in and the reading are still those of `earlier`. Listing the account's models changes neither.
+    pub(crate) fn is_as_in(&self, earlier: &Self) -> bool {
+        let known = |usage: &Self| {
+            let sign_in = (usage.signed_in_at, usage.signed_out_at, usage.doubted_at);
+            (sign_in, usage.updated_at)
+        };
+        known(self) == known(earlier)
+    }
+
+    /// The account after a login, which can have put another one behind its home.
+    pub(crate) fn signed_in(self, now: i64) -> Self {
+        Self {
+            signed_out_at: None,
+            doubted_at: None,
+            signed_in_at: Some(now),
+            models: self.models.expired(),
+            updated_at: 0,
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

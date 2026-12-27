@@ -1,8 +1,9 @@
 //! Before a start and for `status`, asks Codex and Antigravity for each stale account's usage (`Adapter::check`). A start
-//! with just one Codex account skips the check. Claude Code is asked only about accounts that are signed out, in doubt or
-//! never seen signed in. The CLI itself also lists each account's models (`Adapter::models`) and says how the session to
-//! resume last ran, when nobody read whether its account refused the model.
+//! with just one Codex account asks only when its sign-in is unsure. Claude Code is asked only about accounts that are
+//! signed out, in doubt or never seen signed in. The CLI itself also lists each account's models (`Adapter::models`) and
+//! says how the session to resume last ran, when nobody read whether its account refused the model.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::thread;
@@ -20,7 +21,7 @@ pub const STALE_AFTER: i64 = 600;
 const WAIT: Duration = Duration::from_secs(20);
 
 /// Whether it takes a check to tell that the account is signed in.
-fn unsure(adapter: &Adapter, account: &Account, usage: &Usage) -> bool {
+pub fn unsure(adapter: &Adapter, account: &Account, usage: &Usage) -> bool {
     usage.signed_out_at.is_some()
         || usage.in_doubt()
         || (usage.never_signed_in() && account.is_added(adapter))
@@ -196,13 +197,19 @@ fn ask(
 /// reading, so an account that is signed out or offline is not asked again on every launch.
 pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: &Account) -> bool {
     let check = &adapter.check;
-    let signed_in_at = store.load(&account.id).signed_in_at;
-    let answered = |output: &Output| (check.sign_in)(output).is_some();
+    let is_codex = adapter.name == codex::ADAPTER.name;
+    let asked = store.load(&account.id);
+    // Codex tells the sign-in first. When the usage never comes, no output is left to read it from.
+    let heard = Cell::new(None);
+    let answered = |output: &Output| {
+        let sign_in = (check.sign_in)(output);
+        heard.set(sign_in);
+        // A signed-out account has no usage to tell.
+        let is_whole = !is_codex || sign_in == Some(SignIn::Gone) || codex::told_usage(output);
+        sign_in.is_some() && is_whole
+    };
     let output = ask(adapter, setup, account, check.args, check.stdin, answered);
-    let mut reading = None;
-    if adapter.name == codex::ADAPTER.name {
-        reading = codex::checked_usage(&output);
-    } else if check.reports_usage {
+    if check.reports_usage && !is_codex {
         let mut reported = false;
         for line in output.stdout.split(|&byte| byte == b'\n') {
             let signal = (adapter.classify)(line);
@@ -216,42 +223,16 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
             return true;
         }
     }
-    let before = store.load(&account.id);
-    let was_signed_out = before.signed_out_at.is_some();
-    let recorded = match (check.sign_in)(&output) {
-        // A login finished while the CLI answered, so the answer can be from before it.
-        Some(SignIn::Gone) if before.signed_in_at != signed_in_at => Ok(()),
-        Some(SignIn::Gone) => {
+    let sign_in = (check.sign_in)(&output).or(heard.get());
+    if sign_in == Some(SignIn::Gone) {
+        // After a login while the CLI answered, the answer can be from before it.
+        if store.load(&account.id).signed_in_at == asked.signed_in_at {
             let gone = Signal::SignedOut { session: None };
             observe::record(store, account, gone, Quota::Main);
-            Ok(())
         }
-        Some(SignIn::Works) if was_signed_out || before.never_signed_in() => {
-            let now = clock::now();
-            let login = store.sign_in(&account.id, now);
-            // A login expires the reading, but this check already asked for one.
-            if check.reports_usage && reading.is_none() {
-                login.and_then(|()| store.checked(&account.id, now))
-            } else {
-                login
-            }
-        }
-        _ if reading.is_some() => Ok(()),
-        _ if was_signed_out
-            || before.in_doubt()
-            || before.never_signed_in()
-            || check.reports_usage =>
-        {
-            store.checked(&account.id, clock::now())
-        }
-        _ => Ok(()),
-    };
-    if let Err(error) = recorded {
-        eprintln!("harness-switch: cannot record the check: {error}");
+        return false;
     }
-    if let Some(reading) = reading {
-        observe::record(store, account, reading, Quota::Main);
-        return true;
-    }
-    false
+    let works = sign_in == Some(SignIn::Works);
+    let full = is_codex.then(|| codex::checked_usage(&output)).flatten();
+    observe::check(store, account, &asked, works, full, check.reports_usage)
 }

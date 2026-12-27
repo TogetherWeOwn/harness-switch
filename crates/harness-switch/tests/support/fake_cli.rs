@@ -47,7 +47,8 @@
 //! As Codex (`CODEX_HOME` set) it speaks `app-server` and `exec --json`, honors `ok` and `limited`, and records
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
 //! `exec --json` has named its session and does not end. Both honor `working`. `<name>.limits` holds the answer to
-//! `account/rateLimits/read`, with the id supplied by the request. `app-server` opens a thread per
+//! `account/rateLimits/read`, with the id supplied by the request, and while `<name>.no-limits` exists none comes.
+//! `app-server` opens a thread per
 //! `thread/start`, `thread/fork` and `thread/resume` ([`CodexThread`]), and none for a thread that
 //! `$FAKE_DIR/<thread>.missing` names. In a thread opened so, also while `limited`, a turn whose text is
 //! `wait` stays open until a `turn/steer` and one whose text is `ask` until the host answers its question, `fail` fails, `background`
@@ -718,6 +719,7 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                 };
                 put_line(name, dir, &answer.to_string());
             }
+            Some("account/rateLimits/read") if dir.join(format!("{name}.no-limits")).exists() => {}
             Some("account/rateLimits/read") => {
                 let mut answer = match fs::read(dir.join(format!("{name}.limits"))) {
                     Ok(bytes) => serde_json::from_slice(&bytes).expect("rate limits answer"),

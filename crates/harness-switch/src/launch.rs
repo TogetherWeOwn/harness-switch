@@ -404,8 +404,13 @@ pub fn launch(
         let ran = run_in_place(Command::new(&setup.binary).args(&args));
         return ran.unwrap_or_else(|error| cannot_start(setup, &error));
     }
-    // With only one Codex account a usage reading cannot change the pick. `status` still asks.
-    if adapter.name != codex::ADAPTER.name || setup.accounts.len() > 1 {
+    // With only one Codex account a usage reading cannot change the pick, so only an unsure sign-in is asked for. `status`
+    // asks for both.
+    let unsure = |account| refresh::unsure(adapter, account, &store.load(&account.id));
+    if adapter.name != codex::ADAPTER.name
+        || setup.accounts.len() > 1
+        || setup.accounts.iter().any(unsure)
+    {
         refresh::stale(adapter, setup, store, home().as_ref());
     }
     let mut setup = match current(adapter, setup, store) {

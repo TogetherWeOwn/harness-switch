@@ -218,6 +218,23 @@ impl Store {
         Ok(())
     }
 
+    /// Records what a check found, unless the sign-in or the reading changed after it `asked`. The answer can be from before
+    /// that. Returns whether it was recorded.
+    pub fn answer(
+        &self,
+        id: &AccountId,
+        asked: &Usage,
+        now: i64,
+        edit: impl FnOnce(Usage) -> Usage,
+    ) -> io::Result<bool> {
+        let mut is_current = false;
+        self.change_signed_in(id, now, |usage| {
+            is_current = usage.is_as_in(asked);
+            if is_current { edit(usage) } else { usage }
+        })?;
+        Ok(is_current)
+    }
+
     pub fn replace(
         &self,
         id: &AccountId,
@@ -280,14 +297,7 @@ impl Store {
 
     /// As [`Self::expire`], for an account that is signed in for all anyone knows.
     pub fn sign_in(&self, id: &AccountId, now: i64) -> io::Result<()> {
-        self.change_signed_in(id, now, |usage| Usage {
-            signed_out_at: None,
-            doubted_at: None,
-            signed_in_at: Some(now),
-            models: usage.models.expired(),
-            updated_at: 0,
-            ..usage
-        })
+        self.change_signed_in(id, now, |usage| usage.signed_in(now))
     }
 
     /// Records the models the account's CLI listed. None of them means that it was asked and could not tell.

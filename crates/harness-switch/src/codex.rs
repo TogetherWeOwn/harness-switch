@@ -94,14 +94,7 @@ pub static ADAPTER: Adapter = Adapter {
             "\n",
         ),
         reports_usage: true,
-        sign_in: |output| {
-            let account = sign_in(output)?;
-            // A signed-out account has no usage to read. A timeout would lose the sign-out too.
-            if account != SignIn::Gone {
-                answer_to(output, 4)?;
-            }
-            Some(account)
-        },
+        sign_in,
     },
     models: Some(ModelList {
         args: &["app-server"],
@@ -132,6 +125,11 @@ fn answer_to(output: &Output, id: i64) -> Option<Value> {
         .filter(|line| line.ends_with(b"\n"))
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .find(|line| line["id"] == id && line["method"].is_null())
+}
+
+/// Whether Codex has answered the question for the usage, also with an error.
+pub(crate) fn told_usage(output: &Output) -> bool {
+    answer_to(output, 4).is_some()
 }
 
 /// Only a full reading for the signed-in ChatGPT account can replace its windows.

@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
+use std::process::Stdio;
 
 use harness_switch::sessions::Sessions;
 use harness_switch::usage::AccountId;
@@ -1366,6 +1367,48 @@ fn a_failed_usage_read_keeps_the_old_week_and_waits_before_asking_again() {
     }
 }
 
+/// Codex tells the sign-in from its own files, and has to ask its service for the usage.
+#[test]
+fn a_usage_answer_that_never_comes_still_brings_an_account_back_that_signed_in_again() {
+    let sandbox = early_reset(0.96, 700);
+    let then = harness_switch::clock::now() - 700;
+    let store = sandbox.store();
+    store
+        .sign_out(&AccountId::new("acctA"), then)
+        .expect("sign out");
+    fs::write(sandbox.fake_dir.join("acctA.no-limits"), "").expect("no usage answer");
+    assert_eq!(next_start(&sandbox), "acctB");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(usage.signed_out_at, None);
+    assert_eq!(usage.windows["primary"].used, 0.96);
+}
+
+/// As when a session finds the sign-in revoked while the check of another start still waits for its answer.
+#[test]
+fn a_check_from_before_a_sign_out_does_not_bring_the_account_back() {
+    let sandbox = early_reset(0.96, 700);
+    let hold = sandbox.fake_dir.join("acctA.hold");
+    fs::write(&hold, "").expect("hold the check");
+    let mut command = sandbox.wrapper(&[]);
+    command.args(["codex", "exec", "hi"]);
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    let start = Running(command.spawn().expect("start"));
+    crate::home_account::wait_until("the check", || !sandbox.fake_note("acctA.held").is_empty());
+    let now = harness_switch::clock::now();
+    let store = sandbox.store();
+    store
+        .sign_out(&AccountId::new("acctA"), now)
+        .expect("sign out");
+    fs::remove_file(&hold).expect("release the check");
+
+    let output = start.output();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.starts_with("acct=acctB"), "{text}");
+    let usage = sandbox.usage_of("acctA");
+    assert_eq!(usage.signed_out_at, Some(now));
+    assert_eq!(usage.windows["primary"].used, 0.96);
+}
+
 #[test]
 fn a_start_does_not_ask_codex_for_a_recent_reading() {
     let sandbox = early_reset(0.96, 300);
@@ -1421,6 +1464,19 @@ fn with_one_account_only_status_asks_codex_for_usage() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status JSON");
     let account = &json["clis"][0]["accounts"][0];
     assert_eq!(account["windows"][0]["used_percent"], 0.0);
+}
+
+#[test]
+fn a_start_on_the_only_account_notices_that_it_signed_in_again() {
+    let sandbox = early_reset(0.96, 700);
+    sandbox.write_config(&["acctA"]);
+    let then = harness_switch::clock::now() - 700;
+    let store = sandbox.store();
+    store
+        .sign_out(&AccountId::new("acctA"), then)
+        .expect("sign out");
+    assert_eq!(next_start(&sandbox), "acctA");
+    assert_eq!(sandbox.usage_of("acctA").signed_out_at, None);
 }
 
 #[test]

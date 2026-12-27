@@ -31,7 +31,7 @@ Codex reports usage in `app-server` and limits in `exec --json`.
 Before a start and for status, harness-switch asks each account whose last
 reading or check is at least 10 minutes old for `account/rateLimits/read`
 in `codex app-server` or runs `agy usage --json` for Antigravity.
-With only one Codex account, only status asks.
+With only one Codex account, a start asks only to find its sign-in again.
 
 Examples:
   harness-switch status
