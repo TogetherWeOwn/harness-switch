@@ -1449,6 +1449,57 @@ fn a_check_from_before_a_newer_reading_does_not_take_the_account_out() {
     assert_eq!(usage.windows["primary"].used, 0.0);
 }
 
+/// A check that failed learned nothing, so the answer of the other one still counts.
+#[test]
+fn a_check_that_finds_no_sign_in_counts_after_another_check_failed_meanwhile() {
+    let sandbox = early_reset(0.01, 700);
+    sandbox.set_behavior("acctA", "signed-out");
+    let served = start_with_a_slow_answer(&sandbox, || {
+        sandbox.set_behavior("acctA", "broken");
+        let mut status = sandbox.wrapper(&[]);
+        status.args(["status", "codex", "--json"]);
+        assert!(status.output().expect("run status").status.success());
+        sandbox.set_behavior("acctA", "signed-out");
+    });
+    assert_eq!(served, "acctB");
+    assert!(sandbox.usage_of("acctA").signed_out_at.is_some());
+    assert_eq!(next_start(&sandbox), "acctB");
+}
+
+/// The status asked before the account lost its sign-in and the start after it. The older answer comes in first.
+#[test]
+fn a_check_that_finds_no_sign_in_counts_after_the_answer_of_an_older_check() {
+    let sandbox = early_reset(0.96, 700);
+    let (hold, slow) = (
+        sandbox.fake_dir.join("acctA.hold"),
+        sandbox.fake_dir.join("acctA.slow"),
+    );
+    let run = |args: &[&str]| {
+        let mut command = sandbox.wrapper(&[]);
+        command.args(args).stdin(Stdio::null());
+        Running(command.stdout(Stdio::piped()).spawn().expect("run"))
+    };
+    let noted = |file: &str| {
+        crate::home_account::wait_until("the check", || !sandbox.fake_note(file).is_empty());
+    };
+    fs::write(&hold, "").expect("hold the older check");
+    let older = run(&["status", "codex", "--json"]);
+    noted("acctA.held");
+    sandbox.set_behavior("acctA", "signed-out");
+    fs::write(&slow, "").expect("hold the newer check");
+    let start = run(&["codex", "exec", "hi"]);
+    noted("acctA.starting");
+
+    fs::remove_file(&hold).expect("release the older check");
+    assert!(older.output().status.success());
+    assert_eq!(sandbox.usage_of("acctA").windows["primary"].used, 0.0);
+    fs::remove_file(&slow).expect("release the newer check");
+    let output = start.output();
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("acct=acctB"));
+    assert!(sandbox.usage_of("acctA").signed_out_at.is_some());
+    assert_eq!(next_start(&sandbox), "acctB");
+}
+
 /// A session that failed for an unknown reason shows no sign-in, so it does not outdate the answer.
 #[test]
 fn a_check_that_finds_no_sign_in_counts_after_a_session_failed_meanwhile() {
