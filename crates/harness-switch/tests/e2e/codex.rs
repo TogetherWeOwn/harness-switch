@@ -1612,6 +1612,30 @@ fn a_blocked_account_returns_only_when_codex_reports_room_again() {
     );
 }
 
+/// No full window says how long such a limit lasts. The block that is on record does.
+#[test]
+fn an_account_that_codex_says_cannot_be_used_keeps_a_longer_block() {
+    let mut reply: serde_json::Value =
+        serde_json::from_str(&answer((2, WEEK, 4 * DAY), None)).expect("reading");
+    reply["result"]["ordinaryUsageAllowed"] = false.into();
+    let with_room = reply.to_string();
+    put_windows(&mut reply["result"]["rateLimits"], None, None);
+    for denied in [with_room, reply.to_string()] {
+        let sandbox = early_reset(0.50, 700);
+        let until = harness_switch::clock::now() + 3 * DAY;
+        sandbox.seed("acctA", &[("primary", 0.50, until)], Some(until));
+        let then = harness_switch::clock::now() - 700;
+        let store = sandbox.store();
+        store
+            .checked(&AccountId::new("acctA"), then)
+            .expect("date the reading");
+        fs::write(sandbox.fake_dir.join("acctA.limits"), &denied).expect("usage answer");
+        assert_eq!(next_start(&sandbox), "acctB", "{denied}");
+        let block = sandbox.usage_of("acctA").blocked_until;
+        assert_eq!(block, Some(until), "{denied}");
+    }
+}
+
 /// `ordinaryUsageAllowed` is Codex's word on whether the account can be used, whatever its windows show. Only null is unknown.
 #[test]
 fn an_account_that_codex_says_cannot_be_used_takes_no_start() {

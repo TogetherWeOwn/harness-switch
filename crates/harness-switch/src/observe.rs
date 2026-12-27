@@ -34,8 +34,8 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
             ..
         } => {
             let main = Quota::Main.windows(&update.windows);
-            update.blocked_until =
-                limited.then(|| usage::block_end(&main, update.blocked_until, now));
+            update.blocked_until = limited
+                .then(|| usage::block_end(&main, update.blocked_until, current.blocked_until, now));
             return Some(update);
         }
         Signal::Rejected(update) => {
@@ -57,7 +57,12 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
     }
     let mut windows = current.windows.clone();
     windows.extend(update.windows.clone());
-    update.blocked_until = Some(usage::block_end(&windows, reported, now));
+    update.blocked_until = Some(usage::block_end(
+        &windows,
+        reported,
+        current.blocked_until,
+        now,
+    ));
     Some(update)
 }
 

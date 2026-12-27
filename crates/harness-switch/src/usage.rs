@@ -550,11 +550,17 @@ fn full_until(windows: &BTreeMap<String, Window>, now: i64) -> Option<i64> {
 }
 
 /// When a limit lifts: the reset time the CLI reported, else the latest reset among windows that are full,
-/// else a short wait, so a limit never blocks an account for ever.
-pub fn block_end(windows: &BTreeMap<String, Window>, reported: Option<i64>, now: i64) -> i64 {
+/// else a short wait, so a limit never blocks an account for ever. That guess does not shorten the `block` on record.
+pub fn block_end(
+    windows: &BTreeMap<String, Window>,
+    reported: Option<i64>,
+    block: Option<i64>,
+    now: i64,
+) -> i64 {
+    let guess = now + UNKNOWN_RESET_WAIT;
     reported
         .or_else(|| full_until(windows, now))
-        .unwrap_or(now + UNKNOWN_RESET_WAIT)
+        .unwrap_or_else(|| block.map_or(guess, |until| until.max(guess)))
 }
 
 /// The most a window shows while an account can still take the work it limits. Apps stop at 100, also when they round.
@@ -1219,16 +1225,20 @@ mod tests {
     }
 
     #[test]
-    fn block_end_prefers_the_reported_time_then_full_windows_then_a_short_wait() {
+    fn block_end_prefers_the_reported_time_then_full_windows_then_a_longer_block_then_a_short_wait()
+    {
         let windows: BTreeMap<_, _> = [
             ("five_hour".to_owned(), window(1.0, NOW + 100)),
             ("seven_day".to_owned(), window(0.3, NOW + 9_000)),
             ("old".to_owned(), window(1.0, NOW - 5)),
         ]
         .into();
-        assert_eq!(block_end(&windows, Some(NOW + 7), NOW), NOW + 7);
-        assert_eq!(block_end(&windows, None, NOW), NOW + 100);
-        assert_eq!(block_end(&BTreeMap::new(), None, NOW), NOW + 3600);
+        let long = Some(NOW + 9_000);
+        assert_eq!(block_end(&windows, Some(NOW + 7), long, NOW), NOW + 7);
+        assert_eq!(block_end(&windows, None, long, NOW), NOW + 100);
+        for (block, end) in [(None, 3_600), (Some(NOW + 60), 3_600), (long, 9_000)] {
+            assert_eq!(block_end(&BTreeMap::new(), None, block, NOW), NOW + end);
+        }
     }
 
     #[test]
