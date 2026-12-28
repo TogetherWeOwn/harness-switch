@@ -15,6 +15,7 @@ mod model_access;
 #[cfg(target_os = "linux")]
 mod model_refused;
 mod passthrough;
+mod remote;
 mod sandbox;
 mod signed_out;
 mod starts;
