@@ -5,6 +5,7 @@ use crate::adapter::{self, ADAPTERS, Adapter};
 use crate::cli::{self, Command};
 use crate::config::{self, CliSetup, Config};
 use crate::paths::Paths;
+use crate::remote::{self, RemoteCommand};
 use crate::sessions::Sessions;
 use crate::status::{AccountReport, Report};
 use crate::store::{Preference, Store};
@@ -380,5 +381,105 @@ fn dispatch(command: Command) -> Result<i32, i32> {
         }
         Command::AccountDisable { cli, name } => set_disabled(&cli, &name, true),
         Command::AccountEnable { cli, name } => set_disabled(&cli, &name, false),
+        Command::Remote(cmd) => dispatch_remote(cmd),
     }
+}
+
+fn dispatch_remote(command: RemoteCommand) -> Result<i32, i32> {
+    let cli = match &command {
+        RemoteCommand::Check { cli, .. }
+        | RemoteCommand::Start { cli, .. }
+        | RemoteCommand::Next { cli, .. }
+        | RemoteCommand::Record { cli, .. }
+        | RemoteCommand::End { cli, .. } => cli.as_str(),
+    };
+    let adapter = adapter_named(cli)?;
+    let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
+    let setup = setup_for(adapter, &paths, &load_config(&paths)?)?;
+    let store = Store::new(&paths.state_dir, adapter.name);
+    let sessions = Sessions::new(&paths.state_dir, adapter.name);
+    let code = match command {
+        RemoteCommand::Check {
+            model,
+            session,
+            allow,
+            json,
+            ..
+        } => remote::check(
+            adapter,
+            &paths,
+            &setup,
+            &store,
+            &sessions,
+            model.as_deref(),
+            session.as_deref(),
+            &allow,
+            json,
+        ),
+        RemoteCommand::Start {
+            run_id,
+            model,
+            session,
+            allow,
+            ttl,
+            json,
+            ..
+        } => remote::start(
+            adapter, &paths, &setup, &store, &sessions, &run_id, model, session, &allow, ttl, json,
+        ),
+        RemoteCommand::Next {
+            run_id,
+            step,
+            output,
+            model,
+            session,
+            allow,
+            ttl,
+            json,
+            ..
+        } => remote::next(
+            adapter,
+            &paths,
+            &setup,
+            &store,
+            &sessions,
+            &run_id,
+            step,
+            output.as_deref(),
+            model,
+            session,
+            &allow,
+            ttl,
+            json,
+        ),
+        RemoteCommand::Record {
+            run_id,
+            output,
+            json,
+            ..
+        } => remote::record(
+            adapter,
+            &setup,
+            &store,
+            &sessions,
+            &run_id,
+            output.as_deref(),
+            json,
+        ),
+        RemoteCommand::End {
+            run_id,
+            output,
+            json,
+            ..
+        } => remote::end(
+            adapter,
+            &setup,
+            &store,
+            &sessions,
+            &run_id,
+            output.as_deref(),
+            json,
+        ),
+    };
+    Ok(code)
 }
