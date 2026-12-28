@@ -1283,3 +1283,158 @@ fn late_record_resolves_ended_run_learns_session_and_end_never_reads_stdin_unask
     assert_eq!(check.status.code(), Some(0), "{}", printed(&check));
     assert_eq!(json_of(&check)["account"], "acctB");
 }
+
+#[test]
+fn unended_run_with_new_session_drops_both_counts_on_ttl_and_unserved_failure_leaves_session_unbound()
+ {
+    let sandbox = prioritized_sandbox(
+        "remote-ttl-session",
+        "claude",
+        &["acctA", "acctB"],
+        "strategy = 'fill-first'\nprime_idle_windows = false\n",
+    );
+    let start = run(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "claude",
+            "job-ttl-s",
+            "--session",
+            SESSION_A,
+            "--allow",
+            "acctA=1",
+            "--ttl",
+            "1",
+            "--json",
+        ],
+    );
+    assert_eq!(start.status.code(), Some(0), "{}", printed(&start));
+    let expires_at =
+        clock::parse_rfc3339_utc(json_of(&start)["expires_at"].as_str().expect("expires_at"))
+            .expect("parse");
+    assert_eq!(status_account(&sandbox, "acctA")["sessions"], 1);
+    assert_eq!(status_account(&sandbox, "acctA")["active_runs"], 1);
+
+    while clock::now() < expires_at {
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    assert_eq!(status_account(&sandbox, "acctA")["sessions"], 0);
+    assert_eq!(status_account(&sandbox, "acctA")["active_runs"], 0);
+    assert!(
+        Sessions::new(&sandbox.state, "claude")
+            .get(SESSION_A)
+            .is_none()
+    );
+
+    // A brand-new session that hits a limit before serving leaves no bogus home binding.
+    let start2 = run(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "claude",
+            "job-unserved",
+            "--session",
+            SESSION_B,
+            "--json",
+        ],
+    );
+    assert_eq!(start2.status.code(), Some(0), "{}", printed(&start2));
+    assert_eq!(json_of(&start2)["account"], "acctA");
+    let limit_file = sandbox.temp.join("unserved-limit.jsonl");
+    fs::write(
+        &limit_file,
+        format!(
+            "{}\n",
+            claude_rejected_line(clock::now() + 3_600, Some(SESSION_B))
+        ),
+    )
+    .expect("write");
+    let end2 = run(
+        &sandbox,
+        &[
+            "run",
+            "end",
+            "claude",
+            "job-unserved",
+            "--output",
+            limit_file.to_str().expect("path"),
+            "--json",
+        ],
+    );
+    assert_eq!(end2.status.code(), Some(0), "{}", printed(&end2));
+    assert!(
+        Sessions::new(&sandbox.state, "claude")
+            .get(SESSION_B)
+            .is_none()
+    );
+}
+
+#[test]
+fn concurrent_next_step_retries_with_output_never_poison_the_new_account() {
+    let sandbox = prioritized_sandbox(
+        "remote-next-race",
+        "claude",
+        &["acctA", "acctB"],
+        "strategy = 'fill-first'\nprime_idle_windows = false\n",
+    );
+    let start = run(&sandbox, &["run", "start", "claude", "job-nr", "--json"]);
+    assert_eq!(start.status.code(), Some(0), "{}", printed(&start));
+    assert_eq!(json_of(&start)["account"], "acctA");
+
+    let limit_a = sandbox.temp.join("race-limit-a.jsonl");
+    fs::write(
+        &limit_a,
+        format!("{}\n", claude_rejected_line(clock::now() + 3_600, None)),
+    )
+    .expect("write");
+    let limit_path = limit_a.to_str().expect("path").to_owned();
+
+    let gate = Barrier::new(4);
+    let raced: Vec<Value> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let gate = &gate;
+                let sandbox = &sandbox;
+                let limit_path = &limit_path;
+                scope.spawn(move || {
+                    gate.wait();
+                    let out = run(
+                        sandbox,
+                        &[
+                            "run", "next", "claude", "job-nr", "--step", "1", "--output",
+                            limit_path, "--json",
+                        ],
+                    );
+                    assert_eq!(out.status.code(), Some(0), "{}", printed(&out));
+                    json_of(&out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect()
+    });
+    assert!(raced.iter().all(|v| v["account"] == "acctB"));
+    assert_eq!(raced.iter().filter(|v| v["reused"] == false).count(), 1);
+    assert_eq!(raced.iter().filter(|v| v["reused"] == true).count(), 3);
+
+    // acctA must be blocked, and acctB must NOT have been poisoned by a racing retry.
+    assert!(
+        sandbox
+            .store()
+            .load(&AccountId::new("acctA"))
+            .blocked_until
+            .is_some()
+    );
+    assert!(
+        sandbox
+            .store()
+            .load(&AccountId::new("acctB"))
+            .blocked_until
+            .is_none()
+    );
+}

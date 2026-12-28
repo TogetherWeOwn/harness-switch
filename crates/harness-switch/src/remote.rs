@@ -841,7 +841,7 @@ pub fn start(
     ) {
         Ok(picked) => {
             let account = &setup.accounts[picked.index];
-            let mut record = RunRecord {
+            let record = RunRecord {
                 run_id: run_id.as_str().to_owned(),
                 account: account.id.clone(),
                 model,
@@ -856,11 +856,6 @@ pub fn start(
                 failed: false,
                 home_before: binding,
             };
-            if let Some(sid) = record.session.as_deref() {
-                let mut home = sessions.home_from_known(sid, record.home_before.clone());
-                home.ran_on_locked(&record.account, false);
-                record.home_before = home.known;
-            }
             if let Err(error) = save_run(sessions, &record) {
                 return fail(format!("cannot save run `{run_id}`: {error}"), 1);
             }
@@ -969,23 +964,18 @@ fn account_for_record(setup: &CliSetup, id: &AccountId) -> Account {
         })
 }
 
-fn ingest_output(
+/// Applies already-read CLI stdout lines to `record.account` while the caller holds `.pick.lock`.
+/// Lock order matches `Picking::record_started` (`.pick.lock` -> per-account `Store` lock).
+fn apply_output_lines(
     adapter: &Adapter,
     setup: &CliSetup,
     store: &Store,
     sessions: &Sessions,
-    run_id: &RemoteRunId,
-    output: Option<&str>,
-) -> Result<RecordJson, i32> {
-    let initial = {
-        let _lock = sessions.lock_picks();
-        load_run(sessions, run_id.as_str())
-            .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?
-    };
-
-    let lines = read_output_lines(output)?;
-    let account = account_for_record(setup, &initial.account);
-    let quota = store.quota(initial.model.as_deref());
+    record: &mut RunRecord,
+    lines: &[Vec<u8>],
+) -> RecordJson {
+    let account = account_for_record(setup, &record.account);
+    let quota = store.quota(record.model.as_deref());
 
     let mut signals = 0u32;
     let mut served = false;
@@ -997,7 +987,7 @@ fn ingest_output(
     let mut learned_session: Option<String> = None;
     let mut last_run_model: Option<String> = None;
 
-    for line in &lines {
+    for line in lines {
         for event in observe::events(line, false) {
             let signal = (adapter.classify)(event);
             if signal != Signal::Pass {
@@ -1005,14 +995,14 @@ fn ingest_output(
             }
             if let Signal::SessionId(named) = &signal
                 && sessions::is_session_id(named)
-                && initial.session.is_none()
+                && record.session.is_none()
                 && learned_session.is_none()
             {
                 learned_session = Some(named.clone());
             }
             if (adapter.served)(event) {
                 served = true;
-                observe::serve_model(store, &account.id, initial.model.as_deref());
+                observe::serve_model(store, &account.id, record.model.as_deref());
             }
             match &signal {
                 Signal::Rejected(_)
@@ -1042,7 +1032,7 @@ fn ingest_output(
             match signal {
                 Signal::ClaudeWeek(week, update) => {
                     let source = WeekSource::Turn(week, update);
-                    if let Err(error) = store.record_week(&account.id, initial.started_at, source) {
+                    if let Err(error) = store.record_week(&account.id, record.started_at, source) {
                         eprintln!("harness-switch: cannot record usage: {error}");
                     }
                 }
@@ -1051,21 +1041,16 @@ fn ingest_output(
         }
     }
 
-    let _lock = sessions.lock_picks();
-    let mut record = load_run(sessions, run_id.as_str())
-        .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
-    let mut new_session = false;
     if record.session.is_none()
         && let Some(sid) = learned_session
     {
         record.home_before = sessions.get(&sid);
         record.session = Some(sid);
-        new_session = true;
     }
     record.served |= served;
     record.failed |= failed;
     if let Some(sid) = record.session.as_deref()
-        && (served || new_session || last_run_model.is_some())
+        && (served || last_run_model.is_some())
     {
         let mut home = sessions.home_from_known(sid, record.home_before.clone());
         if let Some(ref refused_model) = last_run_model {
@@ -1074,21 +1059,43 @@ fn ingest_output(
         home.ran_on_locked(&record.account, record.served);
         record.home_before = home.known;
     }
-    save_run(sessions, &record)
-        .map_err(|error| fail(format!("cannot save run `{run_id}`: {error}"), 1))?;
 
-    Ok(RecordJson {
+    RecordJson {
         cli: adapter.name,
-        run_id: record.run_id,
+        run_id: record.run_id.clone(),
         account: record.account.to_string(),
-        session: record.session,
+        session: record.session.clone(),
         signals,
         served,
         limited,
         signed_out,
         disabled,
         model_refused,
-    })
+    }
+}
+
+fn ingest_output(
+    adapter: &Adapter,
+    setup: &CliSetup,
+    store: &Store,
+    sessions: &Sessions,
+    run_id: &RemoteRunId,
+    output: Option<&str>,
+) -> Result<RecordJson, i32> {
+    {
+        let _lock = sessions.lock_picks();
+        if load_run(sessions, run_id.as_str()).is_none() {
+            return Err(fail(format!("unknown run `{run_id}`"), 1));
+        }
+    }
+    let lines = read_output_lines(output)?;
+    let _lock = sessions.lock_picks();
+    let mut record = load_run(sessions, run_id.as_str())
+        .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
+    let summary = apply_output_lines(adapter, setup, store, sessions, &mut record, &lines);
+    save_run(sessions, &record)
+        .map_err(|error| fail(format!("cannot save run `{run_id}`: {error}"), 1))?;
+    Ok(summary)
 }
 
 fn emit_next_reused(adapter: &Adapter, setup: &CliSetup, record: &RunRecord, json: bool) -> i32 {
@@ -1179,11 +1186,13 @@ pub fn next(
         }
     };
 
-    if let Some(path) = output
-        && let Err(code) = ingest_output(adapter, setup, store, sessions, run_id, Some(path))
-    {
-        return code;
-    }
+    let lines = match output {
+        Some(path) => match read_output_lines(Some(path)) {
+            Ok(lines) => Some(lines),
+            Err(code) => return code,
+        },
+        None => None,
+    };
 
     let refresh_session = session.as_deref().or(initial.session.as_deref());
     let setup = match refresh_and_resolve(adapter, paths, setup, store, sessions, refresh_session) {
@@ -1201,6 +1210,13 @@ pub fn next(
         Ok(true) => return emit_next_reused(adapter, &setup, &record, json),
         Ok(false) => {}
         Err(code) => return code,
+    }
+
+    if let Some(lines) = &lines {
+        apply_output_lines(adapter, &setup, store, sessions, &mut record, lines);
+        if let Err(error) = save_run(sessions, &record) {
+            return fail(format!("cannot save run `{run_id}`: {error}"), 1);
+        }
     }
 
     let effective_model = match model {
@@ -1251,11 +1267,6 @@ pub fn next(
                 record.expires_at = now.saturating_add(ttl);
             }
             record.home_before = record.session.as_deref().and_then(|sid| sessions.get(sid));
-            if let Some(sid) = record.session.as_deref() {
-                let mut home = sessions.home_from_known(sid, record.home_before.clone());
-                home.ran_on_locked(&record.account, false);
-                record.home_before = home.known;
-            }
             if let Err(error) = save_run(sessions, &record) {
                 return fail(format!("cannot save run `{run_id}`: {error}"), 1);
             }
@@ -1371,11 +1382,13 @@ pub fn end(
         }
     }
 
-    if let Some(path) = output
-        && let Err(code) = ingest_output(adapter, setup, store, sessions, run_id, Some(path))
-    {
-        return code;
-    }
+    let lines = match output {
+        Some(path) => match read_output_lines(Some(path)) {
+            Ok(lines) => Some(lines),
+            Err(code) => return code,
+        },
+        None => None,
+    };
 
     let _lock = sessions.lock_picks();
     let now = clock::now();
@@ -1399,6 +1412,10 @@ pub fn end(
             );
         }
         return 0;
+    }
+
+    if let Some(lines) = &lines {
+        apply_output_lines(adapter, setup, store, sessions, &mut record, lines);
     }
 
     if let Some(sid) = record.session.as_deref()
