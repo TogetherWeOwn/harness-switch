@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -140,7 +140,8 @@ pub enum RemoteCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecord {
     pub run_id: String,
-    pub account: AccountId,
+    #[serde(rename = "account")]
+    pub holder: AccountId,
     pub model: Option<String>,
     pub session: Option<String>,
     pub reason: String,
@@ -238,7 +239,8 @@ struct RunUnavailableJson<'a> {
 struct RecordJson {
     cli: &'static str,
     run_id: String,
-    account: String,
+    #[serde(rename = "account")]
+    holder: String,
     session: Option<String>,
     signals: u32,
     served: bool,
@@ -263,9 +265,15 @@ fn fail(message: impl std::fmt::Display, code: i32) -> i32 {
     code
 }
 
+fn write_stdout(line: &str) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.write_all(b"\n");
+}
+
 fn print_json(value: &impl Serialize) {
     if let Ok(text) = serde_json::to_string(value) {
-        println!("{text}");
+        write_stdout(&text);
     }
 }
 
@@ -337,7 +345,7 @@ fn active_run_counts(runs: &[RunRecord], exclude_run_id: Option<&str>) -> BTreeM
         if exclude_run_id == Some(run.run_id.as_str()) {
             continue;
         }
-        *counts.entry(run.account.clone()).or_insert(0) += 1;
+        *counts.entry(run.holder.clone()).or_insert(0) += 1;
     }
     counts
 }
@@ -349,7 +357,7 @@ fn soonest_active_expiry(
 ) -> Option<i64> {
     runs.iter()
         .filter(|run| exclude_run_id != Some(run.run_id.as_str()))
-        .filter(|run| accounts.contains(&run.account))
+        .filter(|run| accounts.contains(&run.holder))
         .map(|run| run.expires_at)
         .min()
 }
@@ -603,15 +611,15 @@ fn refresh_and_resolve(
     resolve_current(adapter, paths, setup, store).map_err(|error| fail(error, 1))
 }
 
-fn account_home(setup: &CliSetup, id: &AccountId) -> Result<PathBuf, i32> {
+fn account_home(setup: &CliSetup, run_id: &str, id: &AccountId) -> Result<PathBuf, i32> {
     setup
         .accounts
         .iter()
-        .find(|account| &account.id == id)
-        .map(|account| account.home.clone())
+        .find(|entry| &entry.id == id)
+        .map(|entry| entry.home.clone())
         .ok_or_else(|| {
             fail(
-                format!("account {id} is no longer in the configured pool"),
+                format!("run `{run_id}` refers to an account no longer in the configured pool"),
                 1,
             )
         })
@@ -670,22 +678,22 @@ pub fn check(
         now,
     ) {
         Ok(picked) => {
-            let account = &setup.accounts[picked.index];
+            let chosen = &setup.accounts[picked.index];
             if json {
                 print_json(&CheckAvailableJson {
                     available: true,
                     cli: adapter.name,
-                    account: account.id.as_str(),
-                    home: account.home.display().to_string(),
+                    account: chosen.id.as_str(),
+                    home: chosen.home.display().to_string(),
                     reason: picked.reason,
                 });
             } else {
-                println!(
+                write_stdout(&format!(
                     "{} {} ({})",
-                    account.id,
-                    account.home.display(),
+                    chosen.id,
+                    chosen.home.display(),
                     picked.reason
-                );
+                ));
             }
             0
         }
@@ -700,7 +708,7 @@ pub fn check(
                     free_at: unavailable.free_at.map(clock::rfc3339),
                 });
             } else {
-                println!("{}", format_unavailable_text(&unavailable));
+                write_stdout(&format_unavailable_text(&unavailable));
             }
             EXIT_UNAVAILABLE
         }
@@ -733,7 +741,7 @@ fn check_existing_start(
             2,
         );
     }
-    let home = match account_home(setup, &existing.account) {
+    let home = match account_home(setup, &existing.run_id, &existing.holder) {
         Ok(home) => home,
         Err(code) => return code,
     };
@@ -742,7 +750,7 @@ fn check_existing_start(
             available: true,
             cli: adapter.name,
             run_id: &existing.run_id,
-            account: existing.account.as_str(),
+            account: existing.holder.as_str(),
             home: home.display().to_string(),
             reason: &existing.reason,
             moves: existing.moves,
@@ -750,14 +758,14 @@ fn check_existing_start(
             reused: true,
         });
     } else {
-        println!(
+        write_stdout(&format!(
             "{} {} (run_id={}, reason={}, expires_at={}, reused=true)",
-            existing.account,
+            existing.holder,
             home.display(),
             existing.run_id,
             existing.reason,
             clock::rfc3339(existing.expires_at)
-        );
+        ));
     }
     0
 }
@@ -840,10 +848,10 @@ pub fn start(
         now,
     ) {
         Ok(picked) => {
-            let account = &setup.accounts[picked.index];
+            let chosen = &setup.accounts[picked.index];
             let record = RunRecord {
                 run_id: run_id.as_str().to_owned(),
-                account: account.id.clone(),
+                holder: chosen.id.clone(),
                 model,
                 session,
                 reason: picked.reason.to_owned(),
@@ -859,13 +867,13 @@ pub fn start(
             if let Err(error) = save_run(sessions, &record) {
                 return fail(format!("cannot save run `{run_id}`: {error}"), 1);
             }
-            picking.record_started(store, &account.id, picked.primes, now);
+            picking.record_started(store, &chosen.id, picked.primes, now);
             let sid = record.session.as_deref().unwrap_or("-");
             store.log(
                 now,
                 &format!(
                     "remote-start run={} account={} reason={} session={sid} expires-at={}",
-                    record.run_id, record.account, record.reason, record.expires_at
+                    record.run_id, record.holder, record.reason, record.expires_at
                 ),
             );
             if json {
@@ -873,22 +881,22 @@ pub fn start(
                     available: true,
                     cli: adapter.name,
                     run_id: &record.run_id,
-                    account: account.id.as_str(),
-                    home: account.home.display().to_string(),
+                    account: chosen.id.as_str(),
+                    home: chosen.home.display().to_string(),
                     reason: &record.reason,
                     moves: record.moves,
                     expires_at: clock::rfc3339(record.expires_at),
                     reused: false,
                 });
             } else {
-                println!(
+                write_stdout(&format!(
                     "{} {} (run_id={}, reason={}, expires_at={})",
-                    account.id,
-                    account.home.display(),
+                    chosen.id,
+                    chosen.home.display(),
                     record.run_id,
                     record.reason,
                     clock::rfc3339(record.expires_at)
-                );
+                ));
             }
             0
         }
@@ -912,7 +920,7 @@ pub fn start(
                     free_at: unavailable.free_at.map(clock::rfc3339),
                 });
             } else {
-                println!("{}", format_unavailable_text(&unavailable));
+                write_stdout(&format_unavailable_text(&unavailable));
             }
             EXIT_UNAVAILABLE
         }
@@ -964,7 +972,7 @@ fn account_for_record(setup: &CliSetup, id: &AccountId) -> Account {
         })
 }
 
-/// Applies already-read CLI stdout lines to `record.account` while the caller holds `.pick.lock`.
+/// Applies already-read CLI stdout lines to `record.holder` while the caller holds `.pick.lock`.
 /// Lock order matches `Picking::record_started` (`.pick.lock` -> per-account `Store` lock).
 fn apply_output_lines(
     adapter: &Adapter,
@@ -974,7 +982,7 @@ fn apply_output_lines(
     record: &mut RunRecord,
     lines: &[Vec<u8>],
 ) -> RecordJson {
-    let account = account_for_record(setup, &record.account);
+    let target = account_for_record(setup, &record.holder);
     let quota = store.quota(record.model.as_deref());
 
     let mut signals = 0u32;
@@ -1002,7 +1010,7 @@ fn apply_output_lines(
             }
             if (adapter.served)(event) {
                 served = true;
-                observe::serve_model(store, &account.id, record.model.as_deref());
+                observe::serve_model(store, &target.id, record.model.as_deref());
             }
             match &signal {
                 Signal::Rejected(_)
@@ -1032,11 +1040,11 @@ fn apply_output_lines(
             match signal {
                 Signal::ClaudeWeek(week, update) => {
                     let source = WeekSource::Turn(week, update);
-                    if let Err(error) = store.record_week(&account.id, record.started_at, source) {
+                    if let Err(error) = store.record_week(&target.id, record.started_at, source) {
                         eprintln!("harness-switch: cannot record usage: {error}");
                     }
                 }
-                signal => observe::record(store, &account, signal, quota),
+                signal => observe::record(store, &target, signal, quota),
             }
         }
     }
@@ -1056,14 +1064,14 @@ fn apply_output_lines(
         if let Some(ref refused_model) = last_run_model {
             home.last_run.model = Some(refused_model.clone());
         }
-        home.ran_on_locked(&record.account, record.served);
+        home.ran_on_locked(&record.holder, record.served);
         record.home_before = home.known;
     }
 
     RecordJson {
         cli: adapter.name,
         run_id: record.run_id.clone(),
-        account: record.account.to_string(),
+        holder: record.holder.to_string(),
         session: record.session.clone(),
         signals,
         served,
@@ -1099,7 +1107,7 @@ fn ingest_output(
 }
 
 fn emit_next_reused(adapter: &Adapter, setup: &CliSetup, record: &RunRecord, json: bool) -> i32 {
-    let home = match account_home(setup, &record.account) {
+    let home = match account_home(setup, &record.run_id, &record.holder) {
         Ok(home) => home,
         Err(code) => return code,
     };
@@ -1109,7 +1117,7 @@ fn emit_next_reused(adapter: &Adapter, setup: &CliSetup, record: &RunRecord, jso
             available: true,
             cli: adapter.name,
             run_id: &record.run_id,
-            account: record.account.as_str(),
+            account: record.holder.as_str(),
             previous_account: previous,
             home: home.display().to_string(),
             reason: "switch",
@@ -1118,14 +1126,14 @@ fn emit_next_reused(adapter: &Adapter, setup: &CliSetup, record: &RunRecord, jso
             reused: true,
         });
     } else {
-        println!(
+        write_stdout(&format!(
             "{} {} (run_id={}, moves={}, expires_at={}, reused=true)",
-            record.account,
+            record.holder,
             home.display(),
             record.run_id,
             record.moves,
             clock::rfc3339(record.expires_at)
-        );
+        ));
     }
     0
 }
@@ -1237,7 +1245,7 @@ pub fn next(
     let access = rank::remote_access(&cands, effective_model.as_deref(), now);
 
     let mut already_tried = record.tried.clone();
-    already_tried.push(record.account.clone());
+    already_tried.push(record.holder.clone());
     let exclude = build_exclude(&cands, &access, allow, &active_counts, &already_tried);
 
     let selection = rank::select_eligible(
@@ -1253,10 +1261,10 @@ pub fn next(
 
     match selection.next {
         Some((index, _)) => {
-            let old_account = record.account.clone();
-            let new_account = &setup.accounts[index];
-            record.tried.push(old_account.clone());
-            record.account = new_account.id.clone();
+            let previous = record.holder.clone();
+            let chosen = &setup.accounts[index];
+            record.tried.push(previous.clone());
+            record.holder = chosen.id.clone();
             record.moves = record.moves.saturating_add(1);
             record.reason = "switch".to_owned();
             record.served = false;
@@ -1270,12 +1278,12 @@ pub fn next(
             if let Err(error) = save_run(sessions, &record) {
                 return fail(format!("cannot save run `{run_id}`: {error}"), 1);
             }
-            picking.record_started(store, &new_account.id, false, now);
+            picking.record_started(store, &chosen.id, false, now);
             store.log(
                 now,
                 &format!(
                     "remote-switch run={} from={} to={} moves={}",
-                    record.run_id, old_account, record.account, record.moves
+                    record.run_id, previous, record.holder, record.moves
                 ),
             );
             if json {
@@ -1283,23 +1291,23 @@ pub fn next(
                     available: true,
                     cli: adapter.name,
                     run_id: &record.run_id,
-                    account: new_account.id.as_str(),
-                    previous_account: Some(old_account.as_str()),
-                    home: new_account.home.display().to_string(),
+                    account: chosen.id.as_str(),
+                    previous_account: Some(previous.as_str()),
+                    home: chosen.home.display().to_string(),
                     reason: "switch",
                     moves: record.moves,
                     expires_at: clock::rfc3339(record.expires_at),
                     reused: false,
                 });
             } else {
-                println!(
+                write_stdout(&format!(
                     "{} {} (run_id={}, moves={}, expires_at={})",
-                    new_account.id,
-                    new_account.home.display(),
+                    chosen.id,
+                    chosen.home.display(),
                     record.run_id,
                     record.moves,
                     clock::rfc3339(record.expires_at)
-                );
+                ));
             }
             0
         }
@@ -1332,7 +1340,7 @@ pub fn next(
                     free_at: unavailable.free_at.map(clock::rfc3339),
                 });
             } else {
-                println!("{}", format_unavailable_text(&unavailable));
+                write_stdout(&format_unavailable_text(&unavailable));
             }
             EXIT_UNAVAILABLE
         }
@@ -1354,10 +1362,10 @@ pub fn record(
             if json {
                 print_json(&summary);
             } else {
-                println!(
+                write_stdout(&format!(
                     "recorded run={} account={} signals={} served={}",
-                    summary.run_id, summary.account, summary.signals, summary.served
-                );
+                    summary.run_id, summary.holder, summary.signals, summary.served
+                ));
             }
             0
         }
@@ -1400,16 +1408,16 @@ pub fn end(
             print_json(&EndJson {
                 cli: adapter.name,
                 run_id: &record.run_id,
-                account: record.account.as_str(),
+                account: record.holder.as_str(),
                 session: record.session.as_deref(),
                 ended_at: clock::rfc3339(ended_at),
                 already_ended: true,
             });
         } else {
-            println!(
+            write_stdout(&format!(
                 "ended run={} account={} (already ended)",
-                record.run_id, record.account
-            );
+                record.run_id, record.holder
+            ));
         }
         return 0;
     }
@@ -1422,7 +1430,7 @@ pub fn end(
         && (record.served || !record.failed)
     {
         let mut home = sessions.home_from_known(sid, record.home_before.clone());
-        home.ran_on_locked(&record.account, true);
+        home.ran_on_locked(&record.holder, true);
         record.home_before = home.known;
     }
     record.ended_at = Some(now);
@@ -1433,20 +1441,23 @@ pub fn end(
         now,
         &format!(
             "remote-end run={} account={} served={} failed={}",
-            record.run_id, record.account, record.served, record.failed
+            record.run_id, record.holder, record.served, record.failed
         ),
     );
     if json {
         print_json(&EndJson {
             cli: adapter.name,
             run_id: &record.run_id,
-            account: record.account.as_str(),
+            account: record.holder.as_str(),
             session: record.session.as_deref(),
             ended_at: clock::rfc3339(now),
             already_ended: false,
         });
     } else {
-        println!("ended run={} account={}", record.run_id, record.account);
+        write_stdout(&format!(
+            "ended run={} account={}",
+            record.run_id, record.holder
+        ));
     }
     0
 }
@@ -1482,7 +1493,7 @@ mod tests {
     fn run_record(id: &str, acct: &str, started_at: i64, expires_at: i64) -> RunRecord {
         RunRecord {
             run_id: id.to_owned(),
-            account: AccountId::new(acct),
+            holder: AccountId::new(acct),
             model: None,
             session: None,
             reason: "new".to_owned(),

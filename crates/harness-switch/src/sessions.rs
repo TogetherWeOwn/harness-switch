@@ -502,7 +502,7 @@ impl Sessions {
     pub fn active_runs(&self, now: i64) -> BTreeMap<AccountId, u32> {
         let mut counts = BTreeMap::new();
         for run in crate::remote::active_run_records(self, now) {
-            *counts.entry(run.account).or_insert(0) += 1;
+            *counts.entry(run.holder).or_insert(0) += 1;
         }
         counts
     }
@@ -522,11 +522,11 @@ impl Sessions {
         }
         for run in crate::remote::active_run_records(self, now) {
             if let Some(session) = run.session
-                && !seen.insert((run.account.clone(), session))
+                && !seen.insert((run.holder.clone(), session))
             {
                 continue;
             }
-            *counts.entry(run.account).or_insert(0) += 1;
+            *counts.entry(run.holder).or_insert(0) += 1;
         }
         counts
     }

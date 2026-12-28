@@ -137,10 +137,8 @@ fn push_allow(allow: &mut Vec<AllowSpec>, value: &str) -> Result<(), String> {
         .iter()
         .any(|existing| existing.account == spec.account)
     {
-        return Err(format!(
-            "duplicate --allow account `{}`",
-            spec.account.as_str()
-        ));
+        let label = value.split_once('=').map_or(value, |(name, _)| name);
+        return Err(format!("duplicate --allow account `{label}`"));
     }
     allow.push(spec);
     Ok(())

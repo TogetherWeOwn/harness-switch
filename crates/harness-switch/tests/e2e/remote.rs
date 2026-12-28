@@ -6,7 +6,6 @@ use std::io::Write;
 use std::process::{Output, Stdio};
 use std::sync::Barrier;
 use std::thread;
-use std::time::Duration;
 
 use harness_switch::clock;
 use harness_switch::sessions::Sessions;
@@ -583,6 +582,16 @@ fn repeated_start_next_and_end_are_idempotent_without_double_counting() {
     assert_eq!(total_starts, 1);
 }
 
+fn expire_run(sandbox: &Sandbox, cli: &str, run_id: &str) {
+    let path = Sessions::new(&sandbox.state, cli)
+        .runs_dir()
+        .join(format!("{run_id}.json"));
+    let mut record: Value =
+        serde_json::from_slice(&fs::read(&path).expect("read run record")).expect("parse run");
+    record["expires_at"] = Value::from(clock::now() - 1);
+    fs::write(&path, serde_json::to_vec(&record).expect("encode run")).expect("write run");
+}
+
 // Scenario 5: A run that never reports its end expires by TTL
 #[test]
 fn remote_run_without_end_expires_by_ttl_and_frees_its_place() {
@@ -592,6 +601,7 @@ fn remote_run_without_end_expires_by_ttl_and_frees_its_place() {
         &["acctA"],
         "prime_idle_windows = false\n",
     );
+    let started_before = clock::now();
     let start = run(
         &sandbox,
         &[
@@ -602,14 +612,21 @@ fn remote_run_without_end_expires_by_ttl_and_frees_its_place() {
             "--allow",
             "acctA=1",
             "--ttl",
-            "1",
+            "3600",
             "--json",
         ],
     );
+    let started_after = clock::now();
     assert_eq!(start.status.code(), Some(0), "{}", printed(&start));
     let body = json_of(&start);
     let expires_at = clock::parse_rfc3339_utc(body["expires_at"].as_str().expect("expires_at"))
         .expect("parse expires_at");
+    assert!(
+        (started_before + 3_600..=started_after + 3_600).contains(&expires_at),
+        "expires_at {expires_at} not in [{}..={}]",
+        started_before + 3_600,
+        started_after + 3_600
+    );
 
     let before = status_account(&sandbox, "acctA");
     assert_eq!(before["sessions"], 1);
@@ -630,9 +647,8 @@ fn remote_run_without_end_expires_by_ttl_and_frees_its_place() {
     assert_eq!(blocked.status.code(), Some(75), "{}", printed(&blocked));
     assert_eq!(json_of(&blocked)["reason"], "all-busy");
 
-    while clock::now() < expires_at {
-        thread::sleep(Duration::from_millis(100));
-    }
+    // Simulate time passing past `expires_at` with no `run end`, independent of runner speed.
+    expire_run(&sandbox, "claude", "job-ttl-1");
 
     let after = status_account(&sandbox, "acctA");
     assert_eq!(after["sessions"], 0);
@@ -647,11 +663,17 @@ fn remote_run_without_end_expires_by_ttl_and_frees_its_place() {
             "job-ttl-3",
             "--allow",
             "acctA=1",
+            "--ttl",
+            "1",
             "--json",
         ],
     );
     assert_eq!(next.status.code(), Some(0), "{}", printed(&next));
-    assert_eq!(json_of(&next)["account"], "acctA");
+    let next_body = json_of(&next);
+    assert_eq!(next_body["account"], "acctA");
+    let next_exp = clock::parse_rfc3339_utc(next_body["expires_at"].as_str().expect("expires_at"))
+        .expect("parse next expires_at");
+    assert!(next_exp <= clock::now() + 2);
 }
 
 // Scenario 6: Full account or model refusal reported by a remote run is avoided by a local start
@@ -1305,20 +1327,15 @@ fn unended_run_with_new_session_drops_both_counts_on_ttl_and_unserved_failure_le
             "--allow",
             "acctA=1",
             "--ttl",
-            "1",
+            "3600",
             "--json",
         ],
     );
     assert_eq!(start.status.code(), Some(0), "{}", printed(&start));
-    let expires_at =
-        clock::parse_rfc3339_utc(json_of(&start)["expires_at"].as_str().expect("expires_at"))
-            .expect("parse");
     assert_eq!(status_account(&sandbox, "acctA")["sessions"], 1);
     assert_eq!(status_account(&sandbox, "acctA")["active_runs"], 1);
 
-    while clock::now() < expires_at {
-        thread::sleep(Duration::from_millis(100));
-    }
+    expire_run(&sandbox, "claude", "job-ttl-s");
 
     assert_eq!(status_account(&sandbox, "acctA")["sessions"], 0);
     assert_eq!(status_account(&sandbox, "acctA")["active_runs"], 0);
