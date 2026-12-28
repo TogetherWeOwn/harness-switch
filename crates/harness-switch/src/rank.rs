@@ -15,8 +15,8 @@ use crate::usage::{AccountId, Usage, Window};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Strategy {
-    /// Earliest deadline first: the account whose weekly window resets (or whose `ends_at` comes) soonest, so
-    /// weekly usage that would expire unspent is spent first. Accounts with no weekly reading come last.
+    /// Start each group at the earliest remaining weekly reset or `ends_at`. Deadlines less than an hour
+    /// later join that group. More headroom wins within a group. Unknown deadlines form the last group.
     #[default]
     DrainSoonest,
     /// The account with the most usage left on its tightest window.
@@ -372,35 +372,71 @@ pub fn soonest_free(
 /// Indices of the accounts a new session may start on, best first. Blocked, disabled, signed-out, cordoned and ended accounts
 /// are left out, and those that lack the model.
 pub fn order(cands: &[Candidate<'_>], rules: &Rules, model: Option<&str>, now: i64) -> Vec<usize> {
+    order_excluding(cands, rules, model, now, &[])
+}
+
+fn order_excluding(
+    cands: &[Candidate<'_>],
+    rules: &Rules,
+    model: Option<&str>,
+    now: i64,
+    exclude: &[AccountId],
+) -> Vec<usize> {
+    struct Ranked {
+        index: usize,
+        precedence: (Access, i64, bool, bool),
+        due: Option<i64>,
+        room: f64,
+    }
+
     let access = access(cands, model, now);
-    let mut ranked: Vec<(usize, f64)> = cands
+    let mut ranked: Vec<_> = cands
         .iter()
         .enumerate()
         .filter(|&(index, cand)| takes_new_sessions(cand, now) && access[index] != Access::Lacks)
-        .filter_map(|(index, cand)| Some((index, headroom(cand.usage, model, now)?)))
-        .filter(|&(_, room)| room > 0.0)
-        .collect();
-    ranked.sort_by(|&(a, room_a), &(b, room_b)| {
-        let (ca, cb) = (&cands[a], &cands[b]);
-        let due = |cand: &Candidate<'_>| {
-            deadline(cand.usage, model, cand.ends_at, now).unwrap_or(i64::MAX)
-        };
-        access[a]
-            .cmp(&access[b])
-            .then(ca.priority.cmp(&cb.priority))
-            .then(
-                ca.at_threshold(rules, model, now)
-                    .cmp(&cb.at_threshold(rules, model, now)),
-            )
-            .then(ca.busy(rules).cmp(&cb.busy(rules)))
-            .then_with(|| match rules.strategy {
-                Strategy::DrainSoonest => due(ca).cmp(&due(cb)).then(room_b.total_cmp(&room_a)),
-                Strategy::MostHeadroom => room_b.total_cmp(&room_a),
-                Strategy::FillFirst => std::cmp::Ordering::Equal,
+        .filter(|(_, cand)| !exclude.contains(cand.id))
+        .filter_map(|(index, cand)| {
+            let room = headroom(cand.usage, model, now).filter(|&room| room > 0.0)?;
+            let precedence = (
+                access[index],
+                cand.priority,
+                cand.at_threshold(rules, model, now),
+                cand.busy(rules),
+            );
+            let due = match rules.strategy {
+                Strategy::DrainSoonest => deadline(cand.usage, model, cand.ends_at, now),
+                Strategy::MostHeadroom | Strategy::FillFirst => None,
+            };
+            Some(Ranked {
+                index,
+                precedence,
+                due,
+                room,
             })
-            .then(a.cmp(&b))
-    });
-    ranked.into_iter().map(|(index, _)| index).collect()
+        })
+        .collect();
+    ranked.sort_by_key(|row| (row.precedence, row.due.is_none(), row.due));
+
+    if rules.strategy != Strategy::FillFirst {
+        let mut rest = ranked.as_mut_slice();
+        while let Some(first) = rest.first() {
+            let size = rest
+                .iter()
+                .take_while(|row| {
+                    row.precedence == first.precedence
+                        && match (first.due, row.due) {
+                            (Some(anchor), Some(due)) => due.abs_diff(anchor) < 3600,
+                            (None, None) => true,
+                            _ => false,
+                        }
+                })
+                .count();
+            let (group, tail) = rest.split_at_mut(size);
+            group.sort_by(|a, b| b.room.total_cmp(&a.room).then(a.index.cmp(&b.index)));
+            rest = tail;
+        }
+    }
+    ranked.into_iter().map(|row| row.index).collect()
 }
 
 /// The best account for a new session that is not in `exclude`.
@@ -411,10 +447,9 @@ pub fn pick<'a>(
     now: i64,
     exclude: &[AccountId],
 ) -> Option<&'a AccountId> {
-    order(cands, rules, model, now)
-        .into_iter()
-        .map(|index| cands[index].id)
-        .find(|id| !exclude.contains(id))
+    order_excluding(cands, rules, model, now, exclude)
+        .first()
+        .map(|&index| cands[index].id)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -744,6 +779,52 @@ mod tests {
     }
 
     #[test]
+    fn drain_soonest_prefers_more_room_less_than_an_hour_after_the_first_reset() {
+        let reset = 12 * DAY - 34;
+        for (gap, expected) in [(68, "B"), (3599, "B"), (3600, "A")] {
+            let pool = Pool::new(vec![
+                ("A", usage(&[("seven_day", 0.19, reset)], None)),
+                ("B", usage(&[("seven_day", 0.02, reset + gap)], None)),
+            ]);
+            assert_eq!(
+                first(&pool.cands(), &Rules::default()).as_deref(),
+                Some(expected),
+                "{gap} seconds apart"
+            );
+        }
+    }
+
+    #[test]
+    fn drain_soonest_anchors_each_group_at_its_earliest_deadline() {
+        let reset = NOW + DAY;
+        let pool = Pool::new(vec![
+            ("C", usage(&[("seven_day", 0.1, reset + 4800)], None)),
+            ("A", usage(&[("seven_day", 0.5, reset)], None)),
+            ("B", usage(&[("seven_day", 0.3, reset + 2400)], None)),
+        ]);
+        let mut cands = pool.cands();
+        assert_eq!(order(&cands, &Rules::default(), None, NOW), [2, 1, 0]);
+        let exclude = [AccountId::new("A")];
+        let next = pick(&cands, &Rules::default(), None, NOW, &exclude);
+        assert_eq!(next.map(AccountId::as_str), Some("C"));
+        cands[1].priority = -1;
+        assert_eq!(order(&cands, &Rules::default(), None, NOW), [1, 0, 2]);
+    }
+
+    #[test]
+    fn drain_soonest_breaks_equal_room_ties_by_config_order() {
+        let pool = Pool::new(vec![
+            ("first", usage(&[("seven_day", 0.3, NOW + DAY)], None)),
+            ("second", usage(&[("seven_day", 0.3, NOW + 2 * DAY)], None)),
+        ]);
+        let mut cands = pool.cands();
+        cands[1].ends_at = Some(NOW + DAY - 1);
+        assert_eq!(order(&cands, &Rules::default(), None, NOW), [0, 1]);
+        cands[1].ends_at = Some(NOW + DAY - 3600);
+        assert_eq!(order(&cands, &Rules::default(), None, NOW), [1, 0]);
+    }
+
+    #[test]
     fn an_end_date_counts_as_the_deadline_when_it_comes_first() {
         let pool = spread();
         let mut cands = pool.cands();
@@ -763,7 +844,7 @@ mod tests {
     fn accounts_without_a_weekly_reading_come_after_known_ones() {
         let pool = Pool::new(vec![
             ("unknown", Usage::default()),
-            ("known", usage(&[("seven_day", 0.5, NOW + 5 * DAY)], None)),
+            ("known", usage(&[("seven_day", 0.5, i64::MAX)], None)),
         ]);
         assert_eq!(
             first(&pool.cands(), &Rules::default()).as_deref(),

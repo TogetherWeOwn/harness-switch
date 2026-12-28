@@ -332,8 +332,12 @@ Config file (TOML; every key is optional):
                                accounts, and their order breaks ties
   default_account = true       false leaves the CLI's default home out
   strategy = \"drain-soonest\"   how a new session picks an account:
-                                 drain-soonest  the soonest weekly reset
-                                                (or ends_at) first
+                                 drain-soonest  start with the earliest weekly
+                                                reset or ends_at. Group it with
+                                                deadlines less than an hour
+                                                later. Prefer the most usage
+                                                left in each group. Unknown
+                                                deadlines come last.
                                  most-headroom  the most usage left
                                  fill-first     config order
   sticky_seconds = 3600        `status` counts a session as active this
