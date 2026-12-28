@@ -395,6 +395,32 @@ Your tool talks to harness-switch as it would to the CLI: the same commands, fla
 - Windows: Ctrl-C reaches both harness-switch and the CLI; signal forwarding is Unix-only.
 - Claude Code reads auth environment variables before its home folder, so a token in the environment overrides the account harness-switch picked.
 
+## Remote runs
+
+An orchestrator that starts official CLIs on another machine, such as a GitHub runner, can ask `harness-switch` which account to use and feed the CLI's stdout back into the same local usage, limit, refusal and session state:
+
+```sh
+# Dry-run selection without creating a run or start marker
+harness-switch run check claude --model opus --allow work=2 --allow personal=1 --json
+
+# Allocate an account and count the run until `run end` or TTL expiry (default 3600s)
+harness-switch run start claude job-123 --model opus --session <uuid> --allow work=2 --ttl 1800 --json
+
+# Switch an active run to the next eligible account after feeding its CLI output
+harness-switch run next claude job-123 --step 1 --output cli-out.jsonl --allow work=2 --json
+
+# Feed CLI stdout lines (from --output or stdin) into usage, limit and session state
+harness-switch run record claude job-123 --output cli-out.jsonl --json
+
+# Release the run's active place (idempotent; never reads stdin unless `--output -` is passed)
+harness-switch run end claude job-123 --output cli-out.jsonl --json
+```
+
+- **Exit codes:** `0` when an account is picked or recorded, `75` when no eligible account has room (with `reason` and `free_at` in JSON), `2` on invalid arguments or mismatched idempotent parameters, and `1` on runtime or unknown-run errors.
+- **Idempotency and concurrency:** `.pick.lock` serializes concurrent picks so two requests never claim the same capped `--allow <account>=<places>` slot. Repeating `run start <cli> <run-id>` with matching `--model` and `--session`, `run next --step <n>`, or `run end` returns the existing outcome without double-counting.
+- **TTL expiry:** if a remote runner crashes without calling `run end`, its run stops counting once `expires_at` passes. Ended and expired records remain for 24 hours so late `run record` or `run end` calls still resolve the account.
+- **Shared state:** `status --json` reports `active_runs` alongside `sessions` (deduplicated on `(account, session)`), and limits, model refusals, and session bindings recorded by remote runs apply immediately to local starts and vice versa.
+
 ## Usage API
 
 `harness-switch-api` is a second binary that serves the usage harness-switch has already recorded over a read-only HTTP API. It follows the management routes of [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (v8.1.18), so a tool that takes a CLIProxyAPI base URL and management key can list your accounts and their quota without changes. It is not a proxy: it serves no model traffic, makes no outbound connection, and reads only the wrapper's config and its own usage files, never anything inside an account home.
