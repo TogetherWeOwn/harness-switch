@@ -185,7 +185,7 @@ pub fn doubt(store: &Store, account: &Account, now: i64) {
 
 /// The events in a stdout line. `claude -p --output-format json` with verbose output prints all of a run's in one array as
 /// it ends.
-fn events(line: &[u8], only_array: bool) -> Vec<&[u8]> {
+pub(crate) fn events(line: &[u8], only_array: bool) -> Vec<&[u8]> {
     match serde_json::from_slice::<Vec<&RawValue>>(line) {
         Ok(events) => events.iter().map(|event| event.get().as_bytes()).collect(),
         Err(_) if only_array => Vec::new(),

@@ -20,11 +20,11 @@
 //! Every pick holds `<state>/<cli>-sessions/.pick.lock` from reading the starts to writing its own, so wrappers that
 //! start at once each see the others' picks. A [`Home`] holds it from reading a session's file to writing it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -209,6 +209,10 @@ impl Sessions {
         }
     }
 
+    pub fn runs_dir(&self) -> PathBuf {
+        self.dir.join("runs")
+    }
+
     fn file(&self, session: &str) -> Option<PathBuf> {
         is_session_id(session).then(|| self.dir.join(format!("{session}.json")))
     }
@@ -265,11 +269,16 @@ impl Sessions {
 
     /// The home of `session`, for a run that starts now.
     pub fn home(&self, session: &str) -> Home {
+        self.home_from_known(session, self.get(session))
+    }
+
+    /// A [`Home`] seeded with a previously snapshotted binding, for a run that spans commands.
+    pub fn home_from_known(&self, session: &str, known: Option<Binding>) -> Home {
         Home {
             sessions: self.clone(),
             session: session.to_owned(),
             run: RunId::new(),
-            known: self.get(session),
+            known,
             last_run: LastRun::default(),
             replaced: None,
             served: false,
@@ -292,7 +301,7 @@ impl Sessions {
     }
 
     /// The operating system releases the lock when its holder dies, so a crashed wrapper never keeps others waiting.
-    fn lock_picks(&self) -> io::Result<fs::File> {
+    pub(crate) fn lock_picks(&self) -> io::Result<fs::File> {
         fs::create_dir_all(&self.dir)?;
         let file = fs::OpenOptions::new()
             .create(true)
@@ -489,13 +498,35 @@ impl Sessions {
             .collect()
     }
 
-    /// Per account: sessions seen within the last `period` seconds.
+    /// Per account: active remote runs whose TTL has not expired and that have not ended.
+    pub fn active_runs(&self, now: i64) -> BTreeMap<AccountId, u32> {
+        let mut counts = BTreeMap::new();
+        for run in crate::remote::active_run_records(self, now) {
+            *counts.entry(run.account).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// Per account: sessions seen within the last `period` seconds plus active remote runs, deduplicated on
+    /// `(account, session)` when a remote run shares a bound session.
     pub fn active(&self, now: i64, period: i64) -> BTreeMap<AccountId, u32> {
         let mut counts = BTreeMap::new();
-        for (_, binding) in self.all() {
+        let mut seen = BTreeSet::new();
+        for (path, binding) in self.all() {
             if now - binding.seen_at < period {
+                if let Some(session) = path.file_stem().and_then(|stem| stem.to_str()) {
+                    seen.insert((binding.account.clone(), session.to_owned()));
+                }
                 *counts.entry(binding.account).or_insert(0) += 1;
             }
+        }
+        for run in crate::remote::active_run_records(self, now) {
+            if let Some(session) = run.session
+                && !seen.insert((run.account.clone(), session))
+            {
+                continue;
+            }
+            *counts.entry(run.account).or_insert(0) += 1;
         }
         counts
     }
@@ -551,6 +582,23 @@ impl Home {
             return self.leave_word();
         }
         let _lock = self.sessions.lock_picks();
+        self.ran_on_inner(account);
+    }
+
+    /// Like [`Home::ran_on`], when the caller already holds `.pick.lock`.
+    pub(crate) fn ran_on_locked(&mut self, account: &AccountId, served: bool) {
+        self.served |= served;
+        self.failed &= !served;
+        if self.failed {
+            return;
+        }
+        if self.is_not(account) && !served {
+            return self.leave_word_locked();
+        }
+        self.ran_on_inner(account);
+    }
+
+    fn ran_on_inner(&mut self, account: &AccountId) {
         let now = self.sessions.get(&self.session);
         if let Some(now) = &now
             && &now.account != account
@@ -583,6 +631,19 @@ impl Home {
             return;
         }
         let _lock = self.sessions.lock_picks();
+        self.leave_word_inner();
+    }
+
+    /// Like [`Home::leave_word`], when the caller already holds `.pick.lock`.
+    pub(crate) fn leave_word_locked(&mut self) {
+        let news = |known: &Binding| known.last_run != self.last_run;
+        if !self.known.as_ref().is_some_and(news) {
+            return;
+        }
+        self.leave_word_inner();
+    }
+
+    fn leave_word_inner(&mut self) {
         let now = self.sessions.get(&self.session);
         let known = self.known.as_ref();
         if let Some((now, known)) = now.zip(known)
@@ -648,13 +709,19 @@ fn marked(marker: &Path) -> Option<(i64, String)> {
     Some((at.parse().ok()?, id.to_owned()))
 }
 
+fn unique_start_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{seq}.start", std::process::id())
+}
+
 impl Picking<'_> {
     /// Records a start on `account`, which `primes` it or not. It is pending so far.
     pub fn start(&self, store: &Store, account: &AccountId, primes: bool, now: i64) -> Start {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.subsec_nanos());
-        let id = format!("{}-{nanos}.start", std::process::id());
+        let id = unique_start_id();
         let marker = self.sessions.mark_pending(&id, account, primes, now);
         Start {
             sessions: self.sessions.clone(),
@@ -665,6 +732,26 @@ impl Picking<'_> {
             primes,
             prompted: false,
             marker: marker.inspect_err(not_recorded).ok(),
+        }
+    }
+
+    /// Records a remote start directly in `starts/`, claims a prime slot if `primes`, and tests an unpaid account.
+    pub(crate) fn record_started(
+        &self,
+        store: &Store,
+        account: &AccountId,
+        primes: bool,
+        now: i64,
+    ) {
+        let id = unique_start_id();
+        if let Err(error) = self.sessions.started(&id, account, now) {
+            not_recorded(&error);
+        }
+        if primes && let Err(error) = self.sessions.claim_prime(account, now) {
+            eprintln!("harness-switch: cannot record the priming pick: {error}");
+        }
+        if let Err(error) = store.test_unpaid(account, now) {
+            eprintln!("harness-switch: cannot record the test of an unpaid account: {error}");
         }
     }
 }
