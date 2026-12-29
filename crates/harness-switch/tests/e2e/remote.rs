@@ -1455,3 +1455,75 @@ fn concurrent_next_step_retries_with_output_never_poison_the_new_account() {
             .is_none()
     );
 }
+
+/// The caller gets an account's name and folder. What lies in that folder, and what the CLI of the run said, stays out of
+/// every answer and out of the state, also when the CLI printed it.
+#[test]
+fn no_run_command_prints_or_keeps_a_sign_in() {
+    keeps_quiet("remote-secret-text", None);
+    keeps_quiet("remote-secret-json", Some("--json"));
+}
+
+fn keeps_quiet(name: &str, json: Option<&str>) {
+    const SECRET: &str = "planted-sign-in-7c1f0b";
+    let sandbox = prioritized_sandbox(
+        name,
+        "claude",
+        &["acctA", "acctB"],
+        "strategy = 'fill-first'\nprime_idle_windows = false\n",
+    );
+    for account in ["acctA", "acctB"] {
+        fs::write(sandbox.home_of(account).join("sign-in"), SECRET).expect("plant");
+    }
+    let said = |refusal: String| {
+        format!(
+            "{SECRET}\n{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{SESSION_A}\",\"apiKeySource\":\"{SECRET}\"}}\n\
+             {{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{SECRET}\"}}]}},\"session_id\":\"{SESSION_A}\"}}\n{refusal}\n"
+        )
+    };
+    let limited = said(claude_rejected_line(clock::now() + 3_600, Some(SESSION_A)));
+    let plain = said(String::new());
+
+    let mut shown = String::new();
+    for (command, input, code) in [
+        (vec!["check", "claude"], "", 0),
+        (vec!["start", "claude", "job"], "", 0),
+        (vec!["start", "claude", "job"], "", 0),
+        (vec!["record", "claude", "job"], &plain, 0),
+        (vec!["record", "claude", "job"], &limited, 0),
+        (vec!["next", "claude", "job"], "", 0),
+        (vec!["next", "claude", "job"], "", 75),
+        (vec!["end", "claude", "job"], "", 0),
+        (vec!["end", "claude", "job"], "", 0),
+    ] {
+        let args: Vec<&str> = ["run"].into_iter().chain(command).chain(json).collect();
+        let out = run_with_stdin(&sandbox, &args, input);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {}", printed(&out));
+        shown.push_str(&printed(&out));
+    }
+    assert!(
+        shown.contains("acctA") && shown.contains("acctB"),
+        "{shown}"
+    );
+    assert!(!shown.contains(SECRET), "{shown}");
+
+    let mut folders = vec![sandbox.state.clone()];
+    let mut files = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).expect("state") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                files += 1;
+                let bytes = fs::read(&path).expect("state file");
+                assert!(
+                    !String::from_utf8_lossy(&bytes).contains(SECRET),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(files > 2, "{files}");
+}
