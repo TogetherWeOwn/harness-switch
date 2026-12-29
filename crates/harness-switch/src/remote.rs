@@ -1047,9 +1047,6 @@ fn apply_output_lines(
     let mut failed = false;
     let mut learned_session: Option<String> = None;
     let mut last_run_model: Option<String> = None;
-    let has_output = lines
-        .iter()
-        .any(|line| !line.iter().all(u8::is_ascii_whitespace));
 
     for line in lines {
         for event in observe::events(line, false) {
@@ -1127,7 +1124,7 @@ fn apply_output_lines(
         record.home_before = sessions.get(&sid);
         record.session = Some(sid);
     }
-    record.output_recorded |= has_output;
+    record.output_recorded = true;
     record.served |= served;
     record.failed |= failed;
     if let Some(sid) = record.session.as_deref()
