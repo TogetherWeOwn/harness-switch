@@ -379,6 +379,68 @@ fn status_says_why_a_start_passes_an_account_over() {
     assert_eq!(missing, expected);
 }
 
+/// `missing_models` of each account in `status --json`.
+fn missing_models(sandbox: &Sandbox) -> Vec<serde_json::Value> {
+    let json = run(sandbox, &["status", "antigravity", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).expect("json");
+    let accounts = json["clis"][0]["accounts"].as_array().expect("accounts");
+    let missing = accounts.iter().map(|it| it["missing_models"].clone());
+    missing.collect()
+}
+
+/// Whoever reads the status would else take a model that only `acctB` has for one that `acctA` can run.
+#[test]
+fn status_names_the_models_of_an_account_that_is_out_of_rotation() {
+    let expected = [
+        serde_json::json!(["gemini-4-neon-low"]),
+        serde_json::json!([]),
+        serde_json::Value::Null,
+    ];
+    for out in [
+        "disabled",
+        "signed out",
+        "cordon = true",
+        "ends_at = 2020-01-01",
+    ] {
+        let plans = [
+            ("acctA", Some(SMALL)),
+            ("acctB", Some(LARGE)),
+            ("acctC", None),
+        ];
+        let sandbox = sandbox("models-status-out", "antigravity", &plans);
+        assert_eq!(missing_models(&sandbox), expected, "before {out}");
+        match out {
+            "disabled" => {
+                run(&sandbox, &["account", "disable", "antigravity", "acctB"]);
+            }
+            "signed out" => {
+                sandbox.set_behavior("acctB", "signed-out");
+                ask_again(&sandbox, "acctB");
+                run(&sandbox, &["status", "antigravity"]);
+            }
+            option => {
+                let config = fs::read_to_string(&sandbox.config).expect("config");
+                let account = "[antigravity.accounts.acctB]\n";
+                sandbox.write_raw_config(&config.replace(account, &format!("{account}{option}\n")));
+            }
+        }
+        assert_eq!(missing_models(&sandbox), expected, "{out}");
+    }
+}
+
+/// What a start can't get anyway does not put an account behind others.
+#[test]
+fn a_start_without_a_model_ignores_the_models_of_an_account_that_is_out_of_rotation() {
+    let plans = [
+        ("acctA", Some(SMALL)),
+        ("acctB", Some(LARGE)),
+        ("acctC", None),
+    ];
+    let sandbox = sandbox("models-any-out", "antigravity", &plans);
+    run(&sandbox, &["account", "disable", "antigravity", "acctB"]);
+    assert!(agy(&sandbox, &[]).contains("ok from acctA"));
+}
+
 #[test]
 fn a_list_counts_until_it_is_due_or_the_account_signs_in_again() {
     let plans = [("acctA", Some(SMALL)), ("acctB", Some(LARGE))];
