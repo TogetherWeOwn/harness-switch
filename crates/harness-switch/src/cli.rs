@@ -1,7 +1,8 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use crate::{adapter, help};
+use crate::remote::{self, AllowSpec, RemoteCommand, RemoteRunId};
+use crate::{adapter, help, sessions};
 
 const SYMLINK_PREFIX: &str = "harness-switch-";
 
@@ -45,9 +46,10 @@ pub enum Command {
     AccountUnprefer {
         cli: String,
     },
+    Remote(RemoteCommand),
 }
 
-const USAGE: &str = "usage: harness-switch <cli> [args...] | check-week claude | status [<cli>] [--json] | account add|disable|enable|restore <cli> <name> | account prefer <cli> <name> [--until <RFC3339>] | account unprefer <cli> | account list [<cli>] | help [<command>] | --version";
+const USAGE: &str = "usage: harness-switch <cli> [args...] | run check|start|next|record|end ... | check-week claude | status [<cli>] [--json] | account add|disable|enable|restore <cli> <name> | account prefer <cli> <name> [--until <RFC3339>] | account unprefer <cli> | account list [<cli>] | help [<command>] | --version";
 
 fn text(arg: Option<&OsString>) -> Result<Option<String>, String> {
     arg.map(|arg| {
@@ -75,6 +77,237 @@ fn expiry(value: &str) -> Result<i64, String> {
         return Err(invalid());
     }
     crate::config::unix_seconds(&when).ok_or_else(invalid)
+}
+
+fn next_value<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    flag: &str,
+    inline: Option<&'a str>,
+) -> Result<&'a str, String> {
+    if let Some(value) = inline {
+        return Ok(value);
+    }
+    *index += 1;
+    args.get(*index)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_model_flag(value: &str) -> Result<Option<String>, String> {
+    if value.is_empty() {
+        return Err("--model must not be empty".to_owned());
+    }
+    Ok(adapter::named_model(value))
+}
+
+fn parse_session_flag(value: &str) -> Result<String, String> {
+    if !sessions::is_session_id(value) {
+        return Err(format!("invalid --session `{value}`: must be a UUID"));
+    }
+    Ok(value.to_owned())
+}
+
+fn parse_ttl_flag(value: &str) -> Result<i64, String> {
+    let ttl = value
+        .parse::<i64>()
+        .map_err(|_| format!("invalid --ttl `{value}`: must be an integer"))?;
+    if !(1..=remote::MAX_TTL_SECONDS).contains(&ttl) {
+        return Err(format!(
+            "--ttl must be between 1 and {} seconds",
+            remote::MAX_TTL_SECONDS
+        ));
+    }
+    Ok(ttl)
+}
+
+fn parse_step_flag(value: &str) -> Result<u32, String> {
+    let step = value
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --step `{value}`: must be a positive integer"))?;
+    if step == 0 {
+        return Err("--step must be at least 1".to_owned());
+    }
+    Ok(step)
+}
+
+fn push_allow(allow: &mut Vec<AllowSpec>, value: &str) -> Result<(), String> {
+    let spec = AllowSpec::parse(value)?;
+    if allow
+        .iter()
+        .any(|existing| existing.account == spec.account)
+    {
+        return Err(format!(
+            "duplicate --allow account `{}`",
+            spec.account.as_str()
+        ));
+    }
+    allow.push(spec);
+    Ok(())
+}
+
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((flag, value)) => (flag, Some(value)),
+        None => (arg, None),
+    }
+}
+
+fn parse_remote(raw: &[OsString]) -> Result<Command, String> {
+    let args: Vec<String> = raw
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "arguments must be valid UTF-8".to_owned())
+        })
+        .collect::<Result<_, _>>()?;
+    let Some((sub, rest)) = args.split_first() else {
+        return Err(USAGE.to_owned());
+    };
+    let mut positionals: Vec<String> = Vec::new();
+    let mut model: Option<Option<String>> = None;
+    let mut session: Option<String> = None;
+    let mut allow: Vec<AllowSpec> = Vec::new();
+    let mut ttl: Option<i64> = None;
+    let mut step: Option<u32> = None;
+    let mut output: Option<String> = None;
+    let mut json = false;
+
+    let allows_selection = matches!(sub.as_str(), "check" | "start" | "next");
+    let allows_ttl = matches!(sub.as_str(), "start" | "next");
+    let allows_step = sub == "next";
+    let allows_output = matches!(sub.as_str(), "next" | "record" | "end");
+    if !matches!(sub.as_str(), "check" | "start" | "next" | "record" | "end") {
+        return Err(USAGE.to_owned());
+    }
+
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = &rest[i];
+        if arg.starts_with("--") {
+            let (flag, inline) = split_flag(arg);
+            match flag {
+                "--json" if inline.is_none() => json = true,
+                "--model" if allows_selection => {
+                    let value = next_value(rest, &mut i, "--model", inline)?;
+                    model = Some(parse_model_flag(value)?);
+                }
+                "--session" if allows_selection => {
+                    let value = next_value(rest, &mut i, "--session", inline)?;
+                    session = Some(parse_session_flag(value)?);
+                }
+                "--allow" if allows_selection => {
+                    let value = next_value(rest, &mut i, "--allow", inline)?;
+                    push_allow(&mut allow, value)?;
+                }
+                "--ttl" if allows_ttl => {
+                    let value = next_value(rest, &mut i, "--ttl", inline)?;
+                    ttl = Some(parse_ttl_flag(value)?);
+                }
+                "--step" if allows_step => {
+                    let value = next_value(rest, &mut i, "--step", inline)?;
+                    step = Some(parse_step_flag(value)?);
+                }
+                "--output" if allows_output => {
+                    let value = next_value(rest, &mut i, "--output", inline)?;
+                    if value.is_empty() {
+                        return Err("--output must not be empty".to_owned());
+                    }
+                    output = Some(value.to_owned());
+                }
+                _ => return Err(format!("unknown option `{arg}` for `run {sub}`")),
+            }
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option `{arg}` for `run {sub}`"));
+        } else {
+            positionals.push(arg.clone());
+        }
+        i += 1;
+    }
+
+    let cmd = match sub.as_str() {
+        "check" => {
+            if positionals.len() != 1 {
+                return Err("usage: harness-switch run check <cli> [--model <model>] [--session <uuid>] [--allow <acct>[=<places>]]... [--json]".to_owned());
+            }
+            RemoteCommand::Check {
+                cli: positionals.remove(0),
+                model: model.flatten(),
+                session,
+                allow,
+                json,
+            }
+        }
+        "start" => {
+            if positionals.len() != 2 {
+                return Err("usage: harness-switch run start <cli> <run-id> [--model <model>] [--session <uuid>] [--allow <acct>[=<places>]]... [--ttl <seconds>] [--json]".to_owned());
+            }
+            let cli = positionals.remove(0);
+            let run_id = RemoteRunId::parse(&positionals.remove(0))?;
+            RemoteCommand::Start {
+                cli,
+                run_id,
+                model: model.flatten(),
+                session,
+                allow,
+                ttl: ttl.unwrap_or(remote::DEFAULT_TTL_SECONDS),
+                json,
+            }
+        }
+        "next" => {
+            if positionals.len() != 2 {
+                return Err("usage: harness-switch run next <cli> <run-id> [--step <n>] [--output <path>] [--model <model>] [--session <uuid>] [--allow <acct>[=<places>]]... [--ttl <seconds>] [--json]".to_owned());
+            }
+            let cli = positionals.remove(0);
+            let run_id = RemoteRunId::parse(&positionals.remove(0))?;
+            RemoteCommand::Next {
+                cli,
+                run_id,
+                step,
+                output,
+                model,
+                session,
+                allow,
+                ttl,
+                json,
+            }
+        }
+        "record" => {
+            if positionals.len() != 2 {
+                return Err(
+                    "usage: harness-switch run record <cli> <run-id> [--output <path>] [--json]"
+                        .to_owned(),
+                );
+            }
+            let cli = positionals.remove(0);
+            let run_id = RemoteRunId::parse(&positionals.remove(0))?;
+            RemoteCommand::Record {
+                cli,
+                run_id,
+                output,
+                json,
+            }
+        }
+        "end" => {
+            if positionals.len() != 2 {
+                return Err(
+                    "usage: harness-switch run end <cli> <run-id> [--output <path>] [--json]"
+                        .to_owned(),
+                );
+            }
+            let cli = positionals.remove(0);
+            let run_id = RemoteRunId::parse(&positionals.remove(0))?;
+            RemoteCommand::End {
+                cli,
+                run_id,
+                output,
+                json,
+            }
+        }
+        _ => return Err(USAGE.to_owned()),
+    };
+    Ok(Command::Remote(cmd))
 }
 
 fn status(args: &[OsString]) -> Result<Command, String> {
@@ -152,6 +385,7 @@ pub fn parse(argv: &[OsString]) -> Result<Command, String> {
             Ok(Command::CheckClaudeWeek)
         }
         Some("check-week") => Err(USAGE.to_owned()),
+        Some("run") => parse_remote(&rest[1..]),
         Some("status") => status(&rest[1..]),
         Some("account") => match text(rest.get(1))?.as_deref() {
             Some("add") => Ok(Command::AccountAdd {
@@ -379,5 +613,210 @@ mod tests {
         assert!(parse(&argv(&["harness-switch", "account", "enable"])).is_err());
         assert!(parse(&argv(&["harness-switch", "status", "claude", "codex"])).is_err());
         assert!(parse(&argv(&["harness-switch", "status", "--jsn"])).is_err());
+    }
+
+    #[test]
+    fn remote_run_commands_parse_and_validate() {
+        let sid = "0b8f6a52-3d7e-4a19-8c24-6f1e9d7b5a30";
+        assert_eq!(
+            parse(&argv(&[
+                "harness-switch",
+                "run",
+                "check",
+                "claude",
+                "--model",
+                "opus",
+                "--session",
+                sid,
+                "--allow",
+                "acctA=2",
+                "--allow=acctB",
+                "--json"
+            ])),
+            Ok(Command::Remote(RemoteCommand::Check {
+                cli: "claude".into(),
+                model: Some("opus".into()),
+                session: Some(sid.into()),
+                allow: vec![
+                    AllowSpec::parse("acctA=2").expect("allow"),
+                    AllowSpec::parse("acctB").expect("allow"),
+                ],
+                json: true,
+            }))
+        );
+        assert_eq!(
+            parse(&argv(&[
+                "harness-switch",
+                "run",
+                "start",
+                "codex",
+                "job-1",
+                "--model",
+                "default",
+                "--ttl",
+                "120",
+            ])),
+            Ok(Command::Remote(RemoteCommand::Start {
+                cli: "codex".into(),
+                run_id: RemoteRunId::parse("job-1").expect("id"),
+                model: None,
+                session: None,
+                allow: Vec::new(),
+                ttl: 120,
+                json: false,
+            }))
+        );
+        assert_eq!(
+            parse(&argv(&[
+                "harness-switch",
+                "run",
+                "next",
+                "claude",
+                "job-1",
+                "--step",
+                "1",
+                "--output",
+                "-",
+                "--json",
+            ])),
+            Ok(Command::Remote(RemoteCommand::Next {
+                cli: "claude".into(),
+                run_id: RemoteRunId::parse("job-1").expect("id"),
+                step: Some(1),
+                output: Some("-".into()),
+                model: None,
+                session: None,
+                allow: Vec::new(),
+                ttl: None,
+                json: true,
+            }))
+        );
+        assert_eq!(
+            parse(&argv(&[
+                "harness-switch",
+                "run",
+                "record",
+                "claude",
+                "job-1",
+                "--output",
+                "/tmp/out.jsonl",
+            ])),
+            Ok(Command::Remote(RemoteCommand::Record {
+                cli: "claude".into(),
+                run_id: RemoteRunId::parse("job-1").expect("id"),
+                output: Some("/tmp/out.jsonl".into()),
+                json: false,
+            }))
+        );
+        assert_eq!(
+            parse(&argv(&[
+                "harness-switch",
+                "run",
+                "end",
+                "claude",
+                "job-1",
+                "--output",
+                "-",
+                "--json",
+            ])),
+            Ok(Command::Remote(RemoteCommand::End {
+                cli: "claude".into(),
+                run_id: RemoteRunId::parse("job-1").expect("id"),
+                output: Some("-".into()),
+                json: true,
+            }))
+        );
+        // Validation errors at CLI boundary
+        for bad in [
+            &["harness-switch", "run"][..],
+            &["harness-switch", "run", "bogus", "claude"],
+            &["harness-switch", "run", "start", "claude", ".bad"],
+            &["harness-switch", "run", "start", "claude", "a/b"],
+            &[
+                "harness-switch",
+                "run",
+                "start",
+                "claude",
+                "job-1",
+                "--ttl",
+                "0",
+            ],
+            &[
+                "harness-switch",
+                "run",
+                "start",
+                "claude",
+                "job-1",
+                "--ttl",
+                "86401",
+            ],
+            &[
+                "harness-switch",
+                "run",
+                "start",
+                "claude",
+                "job-1",
+                "--session",
+                "not-a-uuid",
+            ],
+            &[
+                "harness-switch",
+                "run",
+                "start",
+                "claude",
+                "job-1",
+                "--allow",
+                "a",
+                "--allow",
+                "a=1",
+            ],
+            &[
+                "harness-switch",
+                "run",
+                "next",
+                "claude",
+                "job-1",
+                "--step",
+                "0",
+            ],
+            &[
+                "harness-switch",
+                "run",
+                "record",
+                "claude",
+                "job-1",
+                "--ttl",
+                "60",
+            ],
+            &[
+                "harness-switch",
+                "run",
+                "end",
+                "claude",
+                "job-1",
+                "--allow",
+                "a",
+            ],
+        ] {
+            assert!(parse(&argv(bad)).is_err(), "{bad:?}");
+        }
+        // Help pages for run subcommands
+        for (args, words) in [
+            (&["run", "--help"][..], &["run"][..]),
+            (&["run", "check", "--help"], &["run", "check"]),
+            (&["run", "start", "--help"], &["run", "start"]),
+            (&["run", "next", "--help"], &["run", "next"]),
+            (&["run", "record", "--help"], &["run", "record"]),
+            (&["run", "end", "--help"], &["run", "end"]),
+            (&["help", "run", "next"], &["run", "next"]),
+        ] {
+            let mut full = vec!["harness-switch"];
+            full.extend(args);
+            assert_eq!(
+                parse(&argv(&full)),
+                Ok(Command::Help(help::page(words))),
+                "{args:?}"
+            );
+        }
     }
 }

@@ -325,6 +325,18 @@ pub fn access(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Vec<Acc
     missing.collect()
 }
 
+/// The [`Access`] of each account for a remote run. Unlike [`access`], a named model never falls back to treating missing
+/// models as eligible when no account has it, so a remote runner refuses instead of starting where the plan lacks the model.
+pub fn remote_access(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Vec<Access> {
+    match model {
+        Some(model) => cands
+            .iter()
+            .map(|cand| access_to(model, cand, now))
+            .collect(),
+        None => access(cands, None, now),
+    }
+}
+
 /// Per account, the ids of the models that another one in the pool has and it does not. `None` while its own are not known.
 pub fn missing_models<'a>(cands: &[Candidate<'a>], now: i64) -> Vec<Option<BTreeSet<&'a str>>> {
     let known = |cand: &Candidate<'a>| Some(cand.usage.models.known.as_ref()?.keys());
@@ -375,8 +387,9 @@ pub fn order(cands: &[Candidate<'_>], rules: &Rules, model: Option<&str>, now: i
     order_excluding(cands, rules, model, now, &[])
 }
 
-fn order_excluding(
+pub(crate) fn order_with_access(
     cands: &[Candidate<'_>],
+    access: &[Access],
     rules: &Rules,
     model: Option<&str>,
     now: i64,
@@ -389,7 +402,6 @@ fn order_excluding(
         room: f64,
     }
 
-    let access = access(cands, model, now);
     let mut ranked: Vec<_> = cands
         .iter()
         .enumerate()
@@ -437,6 +449,17 @@ fn order_excluding(
         }
     }
     ranked.into_iter().map(|row| row.index).collect()
+}
+
+fn order_excluding(
+    cands: &[Candidate<'_>],
+    rules: &Rules,
+    model: Option<&str>,
+    now: i64,
+    exclude: &[AccountId],
+) -> Vec<usize> {
+    let access = access(cands, model, now);
+    order_with_access(cands, &access, rules, model, now, exclude)
 }
 
 /// The best account for a new session that is not in `exclude`.
@@ -491,8 +514,9 @@ pub fn short_window(usage: &Usage, now: i64) -> ShortWindow {
 
 pub const PRIME_MAX_WEEKLY_USED: f64 = 0.9;
 
-fn prime(
+fn prime_with_access(
     cands: &[Candidate<'_>],
+    access: &[Access],
     ranked: &[usize],
     model: Option<&str>,
     now: i64,
@@ -500,7 +524,6 @@ fn prime(
 ) -> Option<usize> {
     let best = *ranked.first()?;
     let top = cands[best].priority;
-    let access = access(cands, model, now);
     let index = ranked.iter().copied().find(|&index| {
         let cand = &cands[index];
         cand.priority == top
@@ -529,19 +552,25 @@ pub struct Selection {
     pub skipped: Option<&'static str>,
 }
 
-fn preferred(
+#[allow(clippy::too_many_arguments)]
+fn preferred_with_access(
     preference: &Preference,
     cands: &[Candidate<'_>],
+    access: &[Access],
     ranked: &[usize],
     rules: &Rules,
     model: Option<&str>,
     now: i64,
+    exclude: &[AccountId],
 ) -> Result<usize, &'static str> {
     let index = cands
         .iter()
         .position(|c| *c.id == preference.account)
         .ok_or("not in pool")?;
     let cand = &cands[index];
+    if exclude.contains(cand.id) {
+        return Err("excluded");
+    }
     if let Some(closed) = closed(cand, now) {
         return Err(closed.reason());
     }
@@ -551,7 +580,7 @@ fn preferred(
     if cand.usage.blocked_until.is_some_and(|until| until > now) {
         return Err("blocked");
     }
-    if unfit(&access(cands, model, now), index, ranked, model) {
+    if unfit(access, index, ranked, model) {
         return Err("its plan is not known to have the model");
     }
     if !ranked.contains(&index) {
@@ -570,27 +599,33 @@ fn preferred(
     Ok(index)
 }
 
-pub fn select(
+#[allow(clippy::too_many_arguments)]
+fn select_with_access(
     cands: &[Candidate<'_>],
+    access: &[Access],
     rules: &Rules,
     model: Option<&str>,
     now: i64,
+    exclude: &[AccountId],
     preference: Option<&Preference>,
     primes: Option<&crate::sessions::Primes>,
+    allow_fallback: bool,
 ) -> Selection {
-    let order = order(cands, rules, model, now);
+    let order = order_with_access(cands, access, rules, model, now, exclude);
     let active = preference.filter(|pref| pref.expires_at.is_none_or(|until| until > now));
     let skipped = match active {
-        Some(pref) => match preferred(pref, cands, &order, rules, model, now) {
-            Ok(index) => {
-                return Selection {
-                    order,
-                    next: Some((index, NextReason::Preference)),
-                    skipped: None,
-                };
+        Some(pref) => {
+            match preferred_with_access(pref, cands, access, &order, rules, model, now, exclude) {
+                Ok(index) => {
+                    return Selection {
+                        order,
+                        next: Some((index, NextReason::Preference)),
+                        skipped: None,
+                    };
+                }
+                Err(reason) => Some(reason),
             }
-            Err(reason) => Some(reason),
-        },
+        }
         None => preference.map(|_| "expired"),
     };
     let alternatives = active.map(|pref| {
@@ -605,19 +640,62 @@ pub fn select(
         .filter(|p| rules.prime_idle_windows && p.slot_free)
         .and_then(|p| {
             let recent: Vec<_> = p.accounts.keys().cloned().collect();
-            prime(cands, ranked, model, now, &recent)
+            prime_with_access(cands, access, ranked, model, now, &recent)
         });
     let next = prime
         .map(|index| (index, NextReason::Prime))
         .or_else(|| ranked.first().map(|&index| (index, NextReason::Rank)))
         .or_else(|| {
-            soonest_free(cands, model, now).map(|(index, _)| (index, NextReason::Fallback))
+            allow_fallback
+                .then(|| {
+                    soonest_free(cands, model, now).map(|(index, _)| (index, NextReason::Fallback))
+                })
+                .flatten()
         });
     Selection {
         order,
         next,
         skipped,
     }
+}
+
+pub fn select(
+    cands: &[Candidate<'_>],
+    rules: &Rules,
+    model: Option<&str>,
+    now: i64,
+    preference: Option<&Preference>,
+    primes: Option<&crate::sessions::Primes>,
+) -> Selection {
+    let access = access(cands, model, now);
+    select_with_access(
+        cands,
+        &access,
+        rules,
+        model,
+        now,
+        &[],
+        preference,
+        primes,
+        true,
+    )
+}
+
+/// Like [`select`], using precomputed `access`, excluding `exclude`, and never falling back to a blocked/full account.
+#[allow(clippy::too_many_arguments)]
+pub fn select_eligible(
+    cands: &[Candidate<'_>],
+    access: &[Access],
+    rules: &Rules,
+    model: Option<&str>,
+    now: i64,
+    exclude: &[AccountId],
+    preference: Option<&Preference>,
+    primes: Option<&crate::sessions::Primes>,
+) -> Selection {
+    select_with_access(
+        cands, access, rules, model, now, exclude, preference, primes, false,
+    )
 }
 
 #[cfg(test)]
@@ -1170,8 +1248,10 @@ mod tests {
 
     fn primed(cands: &[Candidate<'_>], recent: &[&str]) -> Option<String> {
         let recent: Vec<_> = recent.iter().map(|name| AccountId::new(*name)).collect();
-        prime(
+        let access = access(cands, None, NOW);
+        prime_with_access(
             cands,
+            &access,
             &order(cands, &Rules::default(), None, NOW),
             None,
             NOW,
@@ -1215,5 +1295,54 @@ mod tests {
         cands[2].priority = 1;
         cands[1].cordon = true;
         assert_eq!(primed(&cands, &[]), None);
+    }
+
+    #[test]
+    fn remote_access_keeps_lacks_even_when_no_account_has_the_model() {
+        let mut small = Usage::default();
+        small.models.known = Some([("small-model".to_owned(), "Small".to_owned())].into());
+        let pool = Pool::new(vec![("a", small.clone()), ("b", small)]);
+        let cands = pool.cands();
+        assert_eq!(
+            remote_access(&cands, Some("big-model"), NOW),
+            vec![Access::Lacks, Access::Lacks]
+        );
+        assert_eq!(
+            remote_access(&cands, Some("small-model"), NOW),
+            vec![Access::Has, Access::Has]
+        );
+        assert_eq!(
+            remote_access(&cands, None, NOW),
+            vec![Access::Has, Access::Has]
+        );
+    }
+
+    #[test]
+    fn select_eligible_never_falls_back_and_respects_exclusions() {
+        let full = usage(&[("five_hour", 1.0, NOW + 3600)], None);
+        let pool = Pool::new(vec![("a", full.clone()), ("b", full)]);
+        let cands = pool.cands();
+        let acc = remote_access(&cands, None, NOW);
+        let sel = select_eligible(&cands, &acc, &Rules::default(), None, NOW, &[], None, None);
+        assert_eq!(sel.next, None);
+
+        let open = Pool::new(vec![("a", Usage::default()), ("b", Usage::default())]);
+        let cands = open.cands();
+        let acc = remote_access(&cands, None, NOW);
+        let pref = Preference {
+            account: AccountId::new("a"),
+            expires_at: None,
+        };
+        let sel = select_eligible(
+            &cands,
+            &acc,
+            &Rules::default(),
+            None,
+            NOW,
+            &[AccountId::new("a")],
+            Some(&pref),
+            None,
+        );
+        assert_eq!(sel.next, Some((1, NextReason::Rank)));
     }
 }

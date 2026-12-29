@@ -31,6 +31,22 @@ pub fn unsure(adapter: &Adapter, account: &Account, usage: &Usage) -> bool {
 /// [`STALE_AFTER`], and lists the models of those whose list is due, all in parallel. Also asks what the last run of the
 /// session at `home` left open.
 pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store, home: Option<&Home>) {
+    stale_inner(adapter, setup, store, home, false);
+}
+
+/// Like [`stale`], but also lists models and checks unread session state when the pool has only one account, because a
+/// remote caller can refuse to start when that sole account lacks the requested model.
+pub fn stale_with_models(adapter: &Adapter, setup: &CliSetup, store: &Store, home: Option<&Home>) {
+    stale_inner(adapter, setup, store, home, true);
+}
+
+fn stale_inner(
+    adapter: &Adapter,
+    setup: &CliSetup,
+    store: &Store,
+    home: Option<&Home>,
+    list_single_account: bool,
+) {
     let now = clock::now();
     thread::scope(|scope| {
         for account in &setup.accounts {
@@ -39,8 +55,18 @@ pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store, home: Option<&H
                 continue;
             }
             let open = home
-                .filter(|_| setup.accounts.len() > 1)
-                .filter(|home| left_open(adapter, setup, store, home, account, &usage.models));
+                .filter(|_| list_single_account || setup.accounts.len() > 1)
+                .filter(|home| {
+                    left_open(
+                        adapter,
+                        setup,
+                        store,
+                        home,
+                        account,
+                        &usage.models,
+                        list_single_account,
+                    )
+                });
             if adapter.last_turn.is_none()
                 && open.is_some_and(|home| last_run(home).model.is_some())
             {
@@ -52,7 +78,7 @@ pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store, home: Option<&H
                 if let Some(home) = open {
                     last_turn(adapter, setup, store, account, home);
                 }
-                due_models(adapter, setup, store, account);
+                due_models(adapter, setup, store, account, list_single_account);
             };
             let unsure = unsure(adapter, account, &usage);
             // One from later than now is from a clock that was ahead, so nobody knows how old it is.
@@ -91,6 +117,7 @@ fn left_open(
     home: &Home,
     account: &Account,
     models: &Models,
+    list_single_account: bool,
 ) -> bool {
     let LastRun { model, unread } = last_run(home);
     let model = model.as_deref();
@@ -100,7 +127,11 @@ fn left_open(
     let refused = model.is_some_and(|model| models.refused_at(model).is_some());
     refused
         || match adapter.last_turn {
-            Some(_) => home.is_not(&account.id) || another_may_have(setup, store, account, model),
+            Some(_) => {
+                list_single_account
+                    || home.is_not(&account.id)
+                    || another_may_have(setup, store, account, model)
+            }
             None => models.known.is_none() || models.unlisted,
         }
 }
@@ -150,13 +181,20 @@ fn last_turn(adapter: &Adapter, setup: &CliSetup, store: &Store, account: &Accou
 }
 
 /// Lists the account's models if that is due and it is not signed out. A check that could not tell is no reason against it:
-/// `agy` has no usage to report for some accounts that are signed in. An account alone in its pool gets every start anyway.
-fn due_models(adapter: &Adapter, setup: &CliSetup, store: &Store, account: &Account) {
+/// `agy` has no usage to report for some accounts that are signed in. For local starts an account alone in its pool gets
+/// every start anyway; remote checks pass `list_single_account = true` so a missing model is refused up front.
+fn due_models(
+    adapter: &Adapter,
+    setup: &CliSetup,
+    store: &Store,
+    account: &Account,
+    list_single_account: bool,
+) {
     let Some(list) = &adapter.models else {
         return;
     };
     let before = store.load(&account.id);
-    if setup.accounts.len() < 2
+    if (!list_single_account && setup.accounts.len() < 2)
         || before.models.ask_again_at > clock::now()
         || before.signed_out_at.is_some()
     {

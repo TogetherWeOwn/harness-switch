@@ -26,6 +26,7 @@ pub(crate) mod private;
 pub(crate) mod proc;
 pub(crate) mod rank;
 pub(crate) mod refresh;
+pub mod remote;
 pub(crate) mod rewrite;
 #[cfg(test)]
 mod scratch;

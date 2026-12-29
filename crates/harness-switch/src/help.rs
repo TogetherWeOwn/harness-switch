@@ -178,12 +178,111 @@ An existing session stays on the account it last ran on, however long it was
 idle. `account disable` moves sessions off an account.
 ";
 
+const RUN: &str = "\
+Pick and track accounts for remote runs such as GitHub agents.
+
+Usage:
+  harness-switch run check <cli> [options]          dry-run account pick
+  harness-switch run start <cli> <run-id> [options] start and count a run
+  harness-switch run next <cli> <run-id> [options]  switch account mid-run
+  harness-switch run record <cli> <run-id> [opts]   ingest CLI stdout
+  harness-switch run end <cli> <run-id> [options]   end a run (idempotent)
+
+Active runs count until `run end` or TTL expiry. Exit 75 means no eligible
+account has room right now (with `free_at` in JSON when known).
+See `harness-switch run <subcommand> --help` for each command's options.
+";
+
+const RUN_CHECK: &str = "\
+Dry-run account selection for a remote run without recording a run or start.
+
+Usage:
+  harness-switch run check <cli> [--model <model>] [--session <uuid>]
+    [--allow <acct>[=<places>]]... [--json]
+
+  <cli>                     claude, codex or antigravity (agy)
+  --model <model>           model name (`default` clears it)
+  --session <uuid>          conversation UUID for session affinity
+  --allow <acct>[=<places>] restrict to listed accounts and optional active cap
+  --json                    print machine-readable JSON
+
+Exits 0 when an eligible account is available, 75 when none has room.
+";
+
+const RUN_START: &str = "\
+Pick an account for a remote run and count it until `run end` or TTL expiry.
+
+Usage:
+  harness-switch run start <cli> <run-id> [--model <model>] [--session <uuid>]
+    [--allow <acct>[=<places>]]... [--ttl <seconds>] [--json]
+
+  <run-id>                  1..=128 ASCII chars in [A-Za-z0-9._-], no leading .
+  --model <model>           model name (`default` clears it)
+  --session <uuid>          conversation UUID for session affinity
+  --allow <acct>[=<places>] restrict to listed accounts and optional active cap
+  --ttl <seconds>           lease time in seconds (1..=86400, default 3600)
+  --json                    print machine-readable JSON
+
+Repeating `run start` with an active <run-id> and matching model/session is
+idempotent (`reused: true`). Exits 0 on pick, 75 when no account has room.
+";
+
+const RUN_NEXT: &str = "\
+Switch an active remote run to the next eligible account on the same machine.
+
+Usage:
+  harness-switch run next <cli> <run-id> [--step <n>] [--output <path>]
+    [--model <model>] [--session <uuid>] [--allow <acct>[=<places>]]...
+    [--ttl <seconds>] [--json]
+
+  --step <n>                1-based move number for idempotent retries
+  --output <path>           CLI stdout file (or `-` for stdin) to record first
+  --model <model>           override model for the next pick
+  --session <uuid>          override session UUID
+  --allow <acct>[=<places>] restrict to listed accounts and optional active cap
+  --ttl <seconds>           refresh lease TTL on switch (1..=86400)
+  --json                    print machine-readable JSON
+
+Previously tried accounts are excluded. Exits 0 on switch, 75 when none left.
+";
+
+const RUN_RECORD: &str = "\
+Feed official CLI stdout lines from a remote run into harness-switch state.
+
+Usage:
+  harness-switch run record <cli> <run-id> [--output <path>] [--json]
+
+  --output <path>           CLI stdout file (or `-` / omitted for stdin)
+  --json                    print summary JSON
+
+Updates usage, limits, refusals, disabled/signed-out flags and session binding
+using the same readers as local observed runs. Works while in 24h retention.
+";
+
+const RUN_END: &str = "\
+End a remote run so its active place is freed immediately.
+
+Usage:
+  harness-switch run end <cli> <run-id> [--output <path>] [--json]
+
+  --output <path>           CLI stdout file (or `-` for stdin) to record first
+  --json                    print summary JSON
+
+Never reads stdin unless `--output -` is passed. Safe to call repeatedly.
+";
+
 pub const COMMANDS: &[(&str, &str)] = &[
     ("status", STATUS),
     (
         "check-week",
         "Usage: harness-switch check-week claude\n\nCheck blocked Claude weeks once, without sending a prompt.\nSchedule this separately from chat starts.\n",
     ),
+    ("run", RUN),
+    ("run check", RUN_CHECK),
+    ("run start", RUN_START),
+    ("run next", RUN_NEXT),
+    ("run record", RUN_RECORD),
+    ("run end", RUN_END),
     ("account", ACCOUNT),
     ("account add", ACCOUNT_ADD),
     ("account list", ACCOUNT_LIST),
@@ -295,6 +394,11 @@ Usage:
   <cli> [args...]                         the same, through a link named <cli>
   harness-switch status [<cli>] [--json]  usage per account, next pick
   harness-switch check-week claude        check weekly blocks once
+  harness-switch run check <cli> [opts]   dry-run a remote account pick
+  harness-switch run start <cli> <id>     start and count a remote run
+  harness-switch run next <cli> <id>      switch a remote run's account
+  harness-switch run record <cli> <id>    record CLI output for a run
+  harness-switch run end <cli> <id>       end a remote run
   harness-switch account add <cli> <name> add an account, sign it in
   harness-switch account prefer <cli> <name> [--until <RFC3339>]
   harness-switch account unprefer <cli>        clear the preference
@@ -416,6 +520,7 @@ mod tests {
     use crate::cli::Command;
     use crate::config::{AccountSection, ApiSection, CliSection};
     use crate::rank::Strategy;
+    use crate::remote::{RemoteCommand, RemoteRunId};
 
     fn expected_names<T: serde::de::DeserializeOwned + std::fmt::Debug>(toml: &str) -> Vec<String> {
         let error = toml::from_str::<T>(toml)
@@ -475,12 +580,18 @@ mod tests {
             Command::AccountRestore { .. } => "harness-switch account restore <cli> <name>",
             Command::AccountDisable { .. } => "harness-switch account disable <cli> <name>",
             Command::AccountEnable { .. } => "harness-switch account enable <cli> <name>",
+            Command::Remote(RemoteCommand::Check { .. }) => "harness-switch run check <cli> [opts]",
+            Command::Remote(RemoteCommand::Start { .. }) => "harness-switch run start <cli> <id>",
+            Command::Remote(RemoteCommand::Next { .. }) => "harness-switch run next <cli> <id>",
+            Command::Remote(RemoteCommand::Record { .. }) => "harness-switch run record <cli> <id>",
+            Command::Remote(RemoteCommand::End { .. }) => "harness-switch run end <cli> <id>",
         }
     }
 
     #[test]
     fn the_help_names_every_command_cli_and_variable() {
         let help = rendered();
+        let id = RemoteRunId::parse("job-1").expect("run id");
         let commands = [
             Command::Run {
                 cli: String::new(),
@@ -516,6 +627,45 @@ mod tests {
                 cli: String::new(),
                 name: String::new(),
             },
+            Command::Remote(RemoteCommand::Check {
+                cli: String::new(),
+                model: None,
+                session: None,
+                allow: Vec::new(),
+                json: false,
+            }),
+            Command::Remote(RemoteCommand::Start {
+                cli: String::new(),
+                run_id: id.clone(),
+                model: None,
+                session: None,
+                allow: Vec::new(),
+                ttl: 3600,
+                json: false,
+            }),
+            Command::Remote(RemoteCommand::Next {
+                cli: String::new(),
+                run_id: id.clone(),
+                step: None,
+                output: None,
+                model: None,
+                session: None,
+                allow: Vec::new(),
+                ttl: None,
+                json: false,
+            }),
+            Command::Remote(RemoteCommand::Record {
+                cli: String::new(),
+                run_id: id.clone(),
+                output: None,
+                json: false,
+            }),
+            Command::Remote(RemoteCommand::End {
+                cli: String::new(),
+                run_id: id,
+                output: None,
+                json: false,
+            }),
         ];
         for command in &commands {
             assert!(help.contains(usage_line(command)), "{command:?}");

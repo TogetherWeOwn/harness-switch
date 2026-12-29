@@ -72,8 +72,10 @@ pub struct AccountReport {
     pub signed_out_since: Option<String>,
     /// Taken out of rotation with `account disable`: no new or resumed session runs here.
     pub disabled: bool,
-    /// Sessions seen here within `sticky_seconds`.
+    /// Sessions seen here within `sticky_seconds` plus active remote runs.
     pub sessions: u32,
+    /// Active remote runs currently assigned to this account.
+    pub active_runs: u32,
     pub options: Options,
     pub home: String,
     pub priming: Priming,
@@ -151,6 +153,7 @@ pub fn report(
     now: i64,
 ) -> Report {
     let active = sessions.active(now, setup.sticky_seconds);
+    let active_runs = sessions.active_runs(now);
     let preference = store.preference();
     let usages = if preference.is_some() {
         launch::usages(setup, store, &sessions.pending_until(now), None)
@@ -198,6 +201,7 @@ pub fn report(
             signed_out_since: usage.signed_out_at.map(clock::rfc3339),
             disabled: usage.disabled_by_user,
             sessions: active.get(id).copied().unwrap_or(0),
+            active_runs: active_runs.get(id).copied().unwrap_or(0),
             options: options(account),
             home: account.home.display().to_string(),
             priming: Priming {
