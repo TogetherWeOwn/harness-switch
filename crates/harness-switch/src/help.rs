@@ -24,7 +24,7 @@ options (disabled, priority, cordoned, ends), and the short window's state
 (running, idle or unknown). Below it is the command that signs in each account
 whose sign-in is gone. Starts use the other accounts until then. A line there
 also names each Codex or Antigravity account whose plan lacks models that
-another account has, and so why starts pass it over.
+another account has, also one that takes no new session.
 `disabled` is your `account disable`; `provider-disabled` is the provider's.
 Claude Code reports usage in stream-json or verbose `-p` json output.
 Codex reports usage in `app-server` and limits in `exec --json`.

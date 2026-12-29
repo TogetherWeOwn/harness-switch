@@ -312,7 +312,7 @@ fn blocked_text(account: &AccountReport) -> String {
     or_dash((!blocks.is_empty()).then(|| blocks.join(", ")).as_deref())
 }
 
-/// Why starts pass the account over for the models it has, if they do. `listed` says that another account's are known.
+/// What the account's models have to do with where starts go, if anything. `listed` says that another account's are known.
 fn models_text(account: &AccountReport, listed: bool) -> Option<String> {
     let name = &account.account;
     if account.disabled || account.disabled_since.is_some() || account.signed_out_since.is_some() {
@@ -323,8 +323,7 @@ fn models_text(account: &AccountReport, listed: bool) -> Option<String> {
             "{name}: its CLI has not listed its models yet, so accounts that are known to have the model come first"
         )),
         Some(missing) if !missing.is_empty() => Some(format!(
-            "{name}: its plan lacks {} models that another account has, so while an account in rotation has more, a start that names \
-             one of those passes it over and a start that names no model takes it last: {}",
+            "{name}: its plan lacks {} models that another account has: {}",
             missing.len(),
             missing.join(", ")
         )),

@@ -452,7 +452,12 @@ fn the_table_names_missing_models_without_saying_where_a_start_goes() {
         )
     );
     assert!(agy(&sandbox, &["--model", "gemini-4-hydrogen-low"]).contains("ok from acctC"));
-    assert!(agy(&sandbox, &["--model", "gemini-4-neon-low"]).contains("ok from acctA"));
+    let neon = agy(&sandbox, &["--model", "gemini-4-neon-low"]);
+    // Its CLI refuses the name and says what `acctA` has.
+    assert!(
+        neon.contains("Gemini Helium") && !neon.contains("Hydrogen"),
+        "{neon}"
+    );
 }
 
 /// What a start can't get anyway does not put an account behind others.
