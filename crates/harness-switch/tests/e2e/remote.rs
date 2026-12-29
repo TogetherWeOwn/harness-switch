@@ -1259,6 +1259,100 @@ fn session_affinity_shares_bindings_bidirectionally_between_remote_and_local() {
     assert_eq!(json_of(&move_model)["reason"], "account-lacks-model");
 }
 
+fn start_on_b(session: &str) -> Sandbox {
+    let sandbox = prioritized_sandbox(
+        "remote-empty-output",
+        "claude",
+        &["acctA", "acctB"],
+        "strategy = 'fill-first'\nprime_idle_windows = false\n",
+    );
+    let init = run(&sandbox, &["claude", "-p", "hi", "--session-id", SESSION_A]);
+    assert!(init.status.success(), "{}", printed(&init));
+    assert!(printed(&init).contains("acct=acctA"), "{}", printed(&init));
+    let args = [
+        "run",
+        "start",
+        "claude",
+        "job",
+        "--session",
+        session,
+        "--allow",
+        "acctB",
+    ];
+    let start = run(&sandbox, &args);
+    assert!(start.status.success(), "{}", printed(&start));
+    assert_eq!(status_account(&sandbox, "acctB")["active_runs"], 1);
+    sandbox
+}
+
+fn end_with_empty_file(sandbox: &Sandbox, contents: &str) {
+    let path = sandbox.temp.join("output.jsonl");
+    fs::write(&path, contents).expect("write output");
+    let file = path.to_str().expect("path");
+    let args = ["run", "end", "claude", "job", "--output", file, "--json"];
+    for retry in [false, true] {
+        let end = run(sandbox, &args);
+        assert!(end.status.success(), "{}", printed(&end));
+        assert_eq!(json_of(&end)["already_ended"], retry);
+        assert_eq!(status_account(sandbox, "acctB")["active_runs"], 0);
+    }
+}
+
+fn check_unanswered_end(session: &str, contents: &str) {
+    let sandbox = start_on_b(session);
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    let before = sessions.get(session);
+    assert_eq!(before.is_some(), session == SESSION_A);
+    end_with_empty_file(&sandbox, contents);
+    let after = sessions.get(session);
+    let resume = run(&sandbox, &["claude", "-p", "hi", "--resume", session]);
+    let output = printed(&resume);
+    assert!(resume.status.success(), "{output}");
+    assert!(output.contains("acct=acctA"), "{output}");
+    assert_eq!(after, before);
+}
+
+#[test]
+fn empty_output_keeps_the_previous_session_home() {
+    check_unanswered_end(SESSION_A, "");
+    check_unanswered_end(SESSION_A, " \t\r\n\n");
+}
+
+#[test]
+fn empty_output_leaves_a_new_session_unbound() {
+    check_unanswered_end(SESSION_B, " \t\r\n\n");
+    check_unanswered_end(SESSION_B, "");
+}
+
+#[test]
+fn empty_output_recorded_before_end_is_still_unanswered() {
+    let sandbox = start_on_b(SESSION_B);
+    let record = run_with_stdin(&sandbox, &["run", "record", "claude", "job"], "");
+    assert!(record.status.success(), "{}", printed(&record));
+    let end = run(&sandbox, &["run", "end", "claude", "job"]);
+    assert!(end.status.success(), "{}", printed(&end));
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    assert!(sessions.get(SESSION_B).is_none());
+}
+
+#[test]
+fn empty_output_preserves_a_previously_recorded_answer() {
+    let sandbox = start_on_b(SESSION_A);
+    let answer = format!(
+        r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"done"}}]}},"session_id":"{SESSION_A}"}}"#
+    );
+    let args = ["run", "record", "claude", "job", "--json"];
+    let record = run_with_stdin(&sandbox, &args, &answer);
+    assert!(record.status.success(), "{}", printed(&record));
+    assert_eq!(json_of(&record)["served"], true);
+    end_with_empty_file(&sandbox, "");
+    let home = Sessions::new(&sandbox.state, "claude")
+        .get(SESSION_A)
+        .expect("served on B");
+    assert_eq!(home.account, AccountId::new("acctB"));
+    assert_eq!(home.moves, 1);
+}
+
 #[test]
 fn late_record_resolves_ended_run_learns_session_and_end_never_reads_stdin_unasked() {
     let sandbox = prioritized_sandbox(

@@ -419,6 +419,7 @@ harness-switch run end claude job-123 --output cli-out.jsonl --json
 - **Exit codes:** `0` when an account is picked or recorded, `75` when no eligible account has room (with `reason` and `free_at` in JSON), `2` on invalid arguments or mismatched idempotent parameters, and `1` on runtime or unknown-run errors.
 - **Idempotency and concurrency:** `.pick.lock` serializes concurrent picks so two requests never claim the same capped `--allow <account>=<places>` slot. Repeating `run start <cli> <run-id>` with matching `--model` and `--session`, `run next --step <n>`, or `run end` returns the existing outcome without double-counting.
 - **TTL expiry:** if a remote runner crashes without calling `run end`, its run stops counting once `expires_at` passes. Ended and expired records remain for 24 hours so late `run record` or `run end` calls still resolve the account.
+- The **session home** changes only when the supplied output shows an answer. An empty or whitespace-only file leaves a new session unbound and preserves any earlier answer. If you supply no output for the current account, `run end` assumes the run succeeded.
 - **Shared state:** `status --json` reports `active_runs` alongside `sessions` (deduplicated on `(account, session)`), and limits, model refusals, and session bindings recorded by remote runs apply immediately to local starts and vice versa.
 
 ## Usage API
