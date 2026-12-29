@@ -1527,3 +1527,629 @@ fn keeps_quiet(name: &str, json: Option<&str>) {
     }
     assert!(files > 2, "{files}");
 }
+
+#[test]
+fn single_account_remote_pick_checks_codex_model_availability() {
+    let sandbox = model_sandbox(
+        "remote-single-codex-model",
+        "codex",
+        &[("acctA", Some(CODEX_SMALL))],
+    );
+    let check_missing = run(
+        &sandbox,
+        &[
+            "run",
+            "check",
+            "codex",
+            "--model",
+            "gpt-6.3-astra",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        check_missing.status.code(),
+        Some(75),
+        "{}",
+        printed(&check_missing)
+    );
+    let body = json_of(&check_missing);
+    assert_eq!(body["available"], false);
+    assert_eq!(body["reason"], "no-account-has-model");
+
+    let start_missing = run(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "codex",
+            "job-single-cx-missing",
+            "--model",
+            "gpt-6.3-astra",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        start_missing.status.code(),
+        Some(75),
+        "{}",
+        printed(&start_missing)
+    );
+    assert_eq!(json_of(&start_missing)["reason"], "no-account-has-model");
+
+    let check_ok = run(
+        &sandbox,
+        &["run", "check", "codex", "--model", "gpt-6-luna", "--json"],
+    );
+    assert_eq!(check_ok.status.code(), Some(0), "{}", printed(&check_ok));
+    assert_eq!(json_of(&check_ok)["account"], "acctA");
+
+    let start_ok = run(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "codex",
+            "job-single-cx-ok",
+            "--model",
+            "gpt-6-luna",
+            "--json",
+        ],
+    );
+    assert_eq!(start_ok.status.code(), Some(0), "{}", printed(&start_ok));
+    assert_eq!(json_of(&start_ok)["account"], "acctA");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn single_account_remote_pick_checks_antigravity_model_availability() {
+    let sandbox = model_sandbox(
+        "remote-single-agy-model",
+        "antigravity",
+        &[("acctA", Some(AGY_SMALL))],
+    );
+    let check_missing = run(
+        &sandbox,
+        &[
+            "run",
+            "check",
+            "agy",
+            "--model",
+            "gemini-4-neon-low",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        check_missing.status.code(),
+        Some(75),
+        "{}",
+        printed(&check_missing)
+    );
+    let body = json_of(&check_missing);
+    assert_eq!(body["available"], false);
+    assert_eq!(body["reason"], "no-account-has-model");
+
+    let start_missing = run(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "agy",
+            "job-single-ag-missing",
+            "--model",
+            "gemini-4-neon-low",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        start_missing.status.code(),
+        Some(75),
+        "{}",
+        printed(&start_missing)
+    );
+    assert_eq!(json_of(&start_missing)["reason"], "no-account-has-model");
+
+    let check_ok = run(
+        &sandbox,
+        &[
+            "run",
+            "check",
+            "agy",
+            "--model",
+            "gemini-helium-low",
+            "--json",
+        ],
+    );
+    assert_eq!(check_ok.status.code(), Some(0), "{}", printed(&check_ok));
+    assert_eq!(json_of(&check_ok)["account"], "acctA");
+
+    let start_ok = run(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "agy",
+            "job-single-ag-ok",
+            "--model",
+            "gemini-helium-low",
+            "--json",
+        ],
+    );
+    assert_eq!(start_ok.status.code(), Some(0), "{}", printed(&start_ok));
+    assert_eq!(json_of(&start_ok)["account"], "acctA");
+}
+
+#[test]
+fn failed_unserved_outputs_preserve_bindings_and_record_doubt() {
+    // 1. Codex 401 `turn.failed` (Signal::Unauthenticated) on a moved session records doubt and preserves acctB binding.
+    let codex = prioritized_sandbox(
+        "remote-codex-unauth-binding",
+        "codex",
+        &["acctA", "acctB"],
+        "strategy = 'fill-first'\nprime_idle_windows = false\n",
+    );
+    let now = clock::now();
+    Sessions::new(&codex.state, "codex")
+        .bind(SESSION_A, &AccountId::new("acctB"), now)
+        .expect("bind");
+    codex.seed("acctB", &[], Some(now + 3_600));
+    let start_cx = run(
+        &codex,
+        &[
+            "run",
+            "start",
+            "codex",
+            "job-cx-401",
+            "--session",
+            SESSION_A,
+            "--json",
+        ],
+    );
+    assert_eq!(start_cx.status.code(), Some(0), "{}", printed(&start_cx));
+    assert_eq!(json_of(&start_cx)["account"], "acctA");
+
+    let unauth_file = codex.temp.join("codex-401.jsonl");
+    fs::write(
+        &unauth_file,
+        "{\"type\":\"turn.failed\",\"error\":{\"message\":\"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header\"}}\n",
+    )
+    .expect("write 401");
+    let end_cx = run(
+        &codex,
+        &[
+            "run",
+            "end",
+            "codex",
+            "job-cx-401",
+            "--output",
+            unauth_file.to_str().expect("path"),
+            "--json",
+        ],
+    );
+    assert_eq!(end_cx.status.code(), Some(0), "{}", printed(&end_cx));
+
+    let usage_a = codex.store().load(&AccountId::new("acctA"));
+    assert!(usage_a.doubted_at.is_some(), "401 must record doubt");
+    assert_eq!(usage_a.updated_at, 0, "doubt must expire updated_at");
+    let binding_cx = Sessions::new(&codex.state, "codex")
+        .get(SESSION_A)
+        .expect("binding preserved");
+    assert_eq!(binding_cx.account, AccountId::new("acctB"));
+    assert_eq!(binding_cx.moves, 0);
+
+    // 2. Codex ModelRefused on a brand-new session leaves it unbound.
+    let start_ref = run(
+        &codex,
+        &[
+            "run",
+            "start",
+            "codex",
+            "job-cx-ref-new",
+            "--session",
+            SESSION_B,
+            "--model",
+            "gpt-6.3-astra",
+            "--json",
+        ],
+    );
+    assert_eq!(start_ref.status.code(), Some(0), "{}", printed(&start_ref));
+    let ref_file = codex.temp.join("codex-refuse.jsonl");
+    fs::write(
+        &ref_file,
+        "{\"type\":\"turn.failed\",\"error\":{\"message\":\"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.\"}}\n",
+    )
+    .expect("write refuse");
+    let end_ref = run(
+        &codex,
+        &[
+            "run",
+            "end",
+            "codex",
+            "job-cx-ref-new",
+            "--output",
+            ref_file.to_str().expect("path"),
+            "--json",
+        ],
+    );
+    assert_eq!(end_ref.status.code(), Some(0), "{}", printed(&end_ref));
+    assert!(
+        Sessions::new(&codex.state, "codex")
+            .get(SESSION_B)
+            .is_none(),
+        "brand-new unserved session refused for model must stay unbound"
+    );
+
+    // 3. Claude result_limit.json (is_error: true, 429) on a moved session preserves prior binding;
+    // a served turn on acctA then moves it cleanly.
+    let claude = prioritized_sandbox(
+        "remote-claude-result-error-binding",
+        "claude",
+        &["acctA", "acctB"],
+        "strategy = 'fill-first'\nprime_idle_windows = false\n",
+    );
+    Sessions::new(&claude.state, "claude")
+        .bind(SESSION_A, &AccountId::new("acctB"), now)
+        .expect("bind");
+    claude.seed("acctB", &[], Some(now + 3_600));
+    let start_cl = run(
+        &claude,
+        &[
+            "run",
+            "start",
+            "claude",
+            "job-cl-err",
+            "--session",
+            SESSION_A,
+            "--json",
+        ],
+    );
+    assert_eq!(start_cl.status.code(), Some(0), "{}", printed(&start_cl));
+    assert_eq!(json_of(&start_cl)["account"], "acctA");
+
+    let err_file = claude.temp.join("claude-result-limit.json");
+    fs::write(&err_file, include_str!("../fixtures/result_limit.json")).expect("write fixture");
+    let end_cl = run(
+        &claude,
+        &[
+            "run",
+            "end",
+            "claude",
+            "job-cl-err",
+            "--output",
+            err_file.to_str().expect("path"),
+            "--json",
+        ],
+    );
+    assert_eq!(end_cl.status.code(), Some(0), "{}", printed(&end_cl));
+    let binding_cl = Sessions::new(&claude.state, "claude")
+        .get(SESSION_A)
+        .expect("binding preserved");
+    assert_eq!(binding_cl.account, AccountId::new("acctB"));
+    assert_eq!(binding_cl.moves, 0);
+
+    // Positive pair: a served output on acctA DOES move SESSION_A to acctA.
+    let start_ok = run(
+        &claude,
+        &[
+            "run",
+            "start",
+            "claude",
+            "job-cl-ok",
+            "--session",
+            SESSION_A,
+            "--json",
+        ],
+    );
+    assert_eq!(start_ok.status.code(), Some(0), "{}", printed(&start_ok));
+    let served_file = claude.temp.join("claude-served.jsonl");
+    fs::write(
+        &served_file,
+        format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"model\":\"claude-opus\",\"content\":[{{\"type\":\"text\",\"text\":\"done\"}}]}},\"session_id\":\"{SESSION_A}\"}}\n"
+        ),
+    )
+    .expect("write served");
+    let end_ok = run(
+        &claude,
+        &[
+            "run",
+            "end",
+            "claude",
+            "job-cl-ok",
+            "--output",
+            served_file.to_str().expect("path"),
+            "--json",
+        ],
+    );
+    assert_eq!(end_ok.status.code(), Some(0), "{}", printed(&end_ok));
+    let binding_moved = Sessions::new(&claude.state, "claude")
+        .get(SESSION_A)
+        .expect("binding moved");
+    assert_eq!(binding_moved.account, AccountId::new("acctA"));
+    assert_eq!(binding_moved.moves, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn antigravity_unauthenticated_output_records_doubt_and_leaves_session_unbound() {
+    let agy = prioritized_sandbox(
+        "remote-agy-unauth-binding",
+        "antigravity",
+        &["acctA", "acctB"],
+        "strategy = 'fill-first'\nprime_idle_windows = false\n",
+    );
+    let start = run(
+        &agy,
+        &[
+            "run",
+            "start",
+            "agy",
+            "job-ag-auth",
+            "--session",
+            SESSION_A,
+            "--json",
+        ],
+    );
+    assert_eq!(start.status.code(), Some(0), "{}", printed(&start));
+    assert_eq!(json_of(&start)["account"], "acctA");
+
+    let auth_file = agy.temp.join("agy-auth-fail.json");
+    fs::write(
+        &auth_file,
+        format!(
+            "{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"{SESSION_A}\",\"status\":\"ERROR\",\"error\":\"authentication failed or timed out\"}}}}\n"
+        ),
+    )
+    .expect("write auth fail");
+    let end = run(
+        &agy,
+        &[
+            "run",
+            "end",
+            "agy",
+            "job-ag-auth",
+            "--output",
+            auth_file.to_str().expect("path"),
+            "--json",
+        ],
+    );
+    assert_eq!(end.status.code(), Some(0), "{}", printed(&end));
+
+    let usage_a = agy.store().load(&AccountId::new("acctA"));
+    assert!(usage_a.doubted_at.is_some(), "auth error must record doubt");
+    assert_eq!(usage_a.updated_at, 0, "doubt must expire updated_at");
+    assert!(
+        Sessions::new(&agy.state, "antigravity")
+            .get(SESSION_A)
+            .is_none(),
+        "unauthenticated new session must stay unbound"
+    );
+}
+
+#[test]
+fn codex_remote_resume_without_model_uses_last_run_model_like_local_launch() {
+    let sandbox = prioritized_sandbox(
+        "remote-codex-resume-last-model",
+        "codex",
+        &["acctA", "acctB"],
+        "strategy = 'fill-first'\nprime_idle_windows = false\n",
+    );
+    let now = clock::now();
+    // Bind SESSION_A to acctA, then record a refusal of gpt-6.3-astra on acctA so binding.last_run.model is set.
+    Sessions::new(&sandbox.state, "codex")
+        .bind(SESSION_A, &AccountId::new("acctA"), now)
+        .expect("bind");
+    let start_ref = run(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "codex",
+            "job-refuse-model",
+            "--session",
+            SESSION_A,
+            "--model",
+            "gpt-6.3-astra",
+            "--json",
+        ],
+    );
+    assert_eq!(start_ref.status.code(), Some(0), "{}", printed(&start_ref));
+    assert_eq!(json_of(&start_ref)["account"], "acctA");
+
+    let refuse_file = sandbox.temp.join("refuse-astra.jsonl");
+    fs::write(
+        &refuse_file,
+        "{\"type\":\"turn.failed\",\"error\":{\"message\":\"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.\"}}\n",
+    )
+    .expect("write refusal");
+    let end_ref = run(
+        &sandbox,
+        &[
+            "run",
+            "end",
+            "codex",
+            "job-refuse-model",
+            "--output",
+            refuse_file.to_str().expect("path"),
+            "--json",
+        ],
+    );
+    assert_eq!(end_ref.status.code(), Some(0), "{}", printed(&end_ref));
+
+    // Confirm binding stayed on acctA with last_run.model = gpt-6.3-astra.
+    let binding = Sessions::new(&sandbox.state, "codex")
+        .get(SESSION_A)
+        .expect("binding");
+    assert_eq!(binding.account, AccountId::new("acctA"));
+    assert_eq!(binding.last_run.model.as_deref(), Some("gpt-6.3-astra"));
+
+    // Remote check WITHOUT --model must switch to acctB (account-lacks-model), matching local resume.
+    let check = run(
+        &sandbox,
+        &["run", "check", "codex", "--session", SESSION_A, "--json"],
+    );
+    assert_eq!(check.status.code(), Some(0), "{}", printed(&check));
+    let check_json = json_of(&check);
+    assert_eq!(check_json["account"], "acctB");
+    assert_eq!(check_json["reason"], "account-lacks-model");
+
+    // Remote start WITHOUT --model must also switch to acctB and remain idempotent on retry.
+    let start_resume = run(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "codex",
+            "job-resume-nomodel",
+            "--session",
+            SESSION_A,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        start_resume.status.code(),
+        Some(0),
+        "{}",
+        printed(&start_resume)
+    );
+    let start_json = json_of(&start_resume);
+    assert_eq!(start_json["account"], "acctB");
+    assert_eq!(start_json["reason"], "account-lacks-model");
+    assert_eq!(start_json["reused"], false);
+
+    let start_retry = run(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "codex",
+            "job-resume-nomodel",
+            "--session",
+            SESSION_A,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        start_retry.status.code(),
+        Some(0),
+        "{}",
+        printed(&start_retry)
+    );
+    assert_eq!(json_of(&start_retry)["account"], "acctB");
+    assert_eq!(json_of(&start_retry)["reused"], true);
+
+    // Local `codex exec --json resume SESSION_A` (without -m) picks the same account (acctB).
+    let local_resume = run(&sandbox, &["codex", "exec", "--json", "resume", SESSION_A]);
+    assert_eq!(
+        local_resume.status.code(),
+        Some(0),
+        "{}",
+        printed(&local_resume)
+    );
+    assert!(
+        printed(&local_resume).contains("ok from acctB"),
+        "{}",
+        printed(&local_resume)
+    );
+}
+
+#[test]
+fn cordoned_session_home_at_allow_cap_reports_all_busy_with_free_at() {
+    let sandbox = Sandbox::for_cli("remote-cordon-busy", "claude");
+    sandbox.write_config(&["acctA"]);
+    let mut config = fs::read_to_string(&sandbox.config).expect("config");
+    config.push_str(
+        "strategy = 'fill-first'\nprime_idle_windows = false\n[claude.accounts.acctA]\ncordon = true\n",
+    );
+    sandbox.write_raw_config(&config);
+
+    let now = clock::now();
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    sessions
+        .bind(SESSION_A, &AccountId::new("acctA"), now)
+        .expect("bind A");
+    sessions
+        .bind(SESSION_B, &AccountId::new("acctA"), now)
+        .expect("bind B");
+
+    // Hold the single allowed place on cordoned acctA with SESSION_B.
+    let hold = run(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "claude",
+            "job-cordon-hold",
+            "--session",
+            SESSION_B,
+            "--allow",
+            "acctA=1",
+            "--ttl",
+            "3600",
+            "--json",
+        ],
+    );
+    assert_eq!(hold.status.code(), Some(0), "{}", printed(&hold));
+    let hold_json = json_of(&hold);
+    assert_eq!(hold_json["account"], "acctA");
+    assert_eq!(hold_json["reason"], "stay");
+    let expected_free_at = hold_json["expires_at"].clone();
+
+    // Another bound session on cordoned acctA must see all-busy + hold's expiry, not all-disabled.
+    let check_bound = run(
+        &sandbox,
+        &[
+            "run",
+            "check",
+            "claude",
+            "--session",
+            SESSION_A,
+            "--allow",
+            "acctA=1",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        check_bound.status.code(),
+        Some(75),
+        "{}",
+        printed(&check_bound)
+    );
+    let bound_json = json_of(&check_bound);
+    assert_eq!(bound_json["available"], false);
+    assert_eq!(bound_json["reason"], "all-busy");
+    assert_eq!(bound_json["free_at"], expected_free_at);
+
+    let start_bound = run(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "claude",
+            "job-cordon-wait",
+            "--session",
+            SESSION_A,
+            "--allow",
+            "acctA=1",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        start_bound.status.code(),
+        Some(75),
+        "{}",
+        printed(&start_bound)
+    );
+    let start_json = json_of(&start_bound);
+    assert_eq!(start_json["reason"], "all-busy");
+    assert_eq!(start_json["free_at"], expected_free_at);
+
+    // Negative pair: a brand-new session still cannot use cordoned acctA (all-disabled, free_at: null).
+    let check_new = run(
+        &sandbox,
+        &["run", "check", "claude", "--allow", "acctA=1", "--json"],
+    );
+    assert_eq!(check_new.status.code(), Some(75), "{}", printed(&check_new));
+    let new_json = json_of(&check_new);
+    assert_eq!(new_json["reason"], "all-disabled");
+    assert!(new_json["free_at"].is_null());
+}

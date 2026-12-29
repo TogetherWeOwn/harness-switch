@@ -142,6 +142,8 @@ pub struct RunRecord {
     pub run_id: String,
     pub account: AccountId,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_model: Option<String>,
     pub session: Option<String>,
     pub reason: String,
     pub started_at: i64,
@@ -151,10 +153,16 @@ pub struct RunRecord {
     pub tried: Vec<AccountId>,
     pub served: bool,
     pub failed: bool,
+    #[serde(default)]
+    pub output_recorded: bool,
     pub home_before: Option<Binding>,
 }
 
 impl RunRecord {
+    pub fn effective_model(&self) -> Option<&str> {
+        self.resolved_model.as_deref().or(self.model.as_deref())
+    }
+
     pub fn is_active(&self, now: i64) -> bool {
         self.ended_at.is_none() && now < self.expires_at
     }
@@ -404,6 +412,7 @@ fn unavailable_reason(
     active_records: &[RunRecord],
     exclude_run_id: Option<&str>,
     already_tried: &[AccountId],
+    continuable_home: Option<usize>,
     model: Option<&str>,
     now: i64,
 ) -> Unavailable {
@@ -418,7 +427,7 @@ fn unavailable_reason(
     }
     let open: Vec<usize> = allowed
         .into_iter()
-        .filter(|&i| rank::takes_new_sessions(&cands[i], now))
+        .filter(|&i| rank::takes_new_sessions(&cands[i], now) || continuable_home == Some(i))
         .collect();
     if open.is_empty() {
         return Unavailable {
@@ -446,7 +455,13 @@ fn unavailable_reason(
             free_at: None,
         };
     }
-    let has_room = |i: usize| rank::headroom(cands[i].usage, model, now).is_some_and(|r| r > 0.0);
+    let has_room = |i: usize| {
+        if continuable_home == Some(i) {
+            rank::can_continue(cands[i].usage, model, now)
+        } else {
+            rank::headroom(cands[i].usage, model, now).is_some_and(|r| r > 0.0)
+        }
+    };
     if !capable.iter().any(|&i| has_room(i)) {
         let free_at = capable
             .iter()
@@ -489,6 +504,19 @@ fn unavailable_reason(
     }
 }
 
+fn effective_model_for(
+    adapter: &Adapter,
+    explicit: Option<&str>,
+    binding: Option<&Binding>,
+) -> Option<String> {
+    explicit.map(str::to_owned).or_else(|| {
+        adapter
+            .last_turn
+            .as_ref()
+            .and_then(|_| binding?.last_run.model.clone())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn choose_for_start(
     setup: &CliSetup,
@@ -514,6 +542,16 @@ fn choose_for_start(
         Access::Refused => best_eligible().is_some_and(|best| access[best] < access[index]),
         _ => false,
     };
+    let continuable_home = binding.and_then(|binding| {
+        let index = setup
+            .accounts
+            .iter()
+            .position(|a| a.id == binding.account)?;
+        let usable = is_allowed(&binding.account, allow)
+            && !cands[index].usage.disabled()
+            && !rank::ended(setup.accounts[index].ends_at, now);
+        usable.then_some(index)
+    });
     let leave_reason = match binding {
         None => "new",
         Some(binding) => match setup.accounts.iter().position(|a| a.id == binding.account) {
@@ -566,6 +604,7 @@ fn choose_for_start(
             active_records,
             None,
             &[],
+            continuable_home,
             model,
             now,
         )),
@@ -598,8 +637,8 @@ fn refresh_and_resolve(
     session: Option<&str>,
 ) -> Result<CliSetup, i32> {
     let home = session.map(|sid| sessions.home(sid));
-    refresh::stale(adapter, setup, store, home.as_ref());
-    refresh::stale(adapter, setup, store, None);
+    refresh::stale_with_models(adapter, setup, store, home.as_ref());
+    refresh::stale_with_models(adapter, setup, store, None);
     resolve_current(adapter, paths, setup, store).map_err(|error| fail(error, 1))
 }
 
@@ -650,10 +689,11 @@ pub fn check(
     let active_counts = active_run_counts(&active_records, None);
     let recent_starts = sessions.recent_starts(now);
     let pending_until = sessions.pending_until(now);
-    let usages = launch::usages(&setup, store, &pending_until, model);
-    let cands = launch::candidates(&setup, &usages, &recent_starts);
-    let access = rank::remote_access(&cands, model, now);
     let binding = session.and_then(|sid| sessions.get(sid));
+    let effective_model = effective_model_for(adapter, model, binding.as_ref());
+    let usages = launch::usages(&setup, store, &pending_until, effective_model.as_deref());
+    let cands = launch::candidates(&setup, &usages, &recent_starts);
+    let access = rank::remote_access(&cands, effective_model.as_deref(), now);
     let preference = store.preference();
     let primes = sessions.primes(now);
     match choose_for_start(
@@ -664,7 +704,7 @@ pub fn check(
         &active_records,
         &active_counts,
         binding.as_ref(),
-        model,
+        effective_model.as_deref(),
         preference.as_ref(),
         Some(&primes),
         now,
@@ -819,10 +859,16 @@ pub fn start(
 
     let active_records = active_run_records(sessions, now);
     let active_counts = active_run_counts(&active_records, None);
-    let usages = launch::usages(&setup, store, &picking.pending_until, model.as_deref());
-    let cands = launch::candidates(&setup, &usages, &picking.recent_starts);
-    let access = rank::remote_access(&cands, model.as_deref(), now);
     let binding = session.as_deref().and_then(|sid| sessions.get(sid));
+    let effective_model = effective_model_for(adapter, model.as_deref(), binding.as_ref());
+    let usages = launch::usages(
+        &setup,
+        store,
+        &picking.pending_until,
+        effective_model.as_deref(),
+    );
+    let cands = launch::candidates(&setup, &usages, &picking.recent_starts);
+    let access = rank::remote_access(&cands, effective_model.as_deref(), now);
     let preference = store.preference();
     let primes = sessions.primes(now);
 
@@ -834,17 +880,20 @@ pub fn start(
         &active_records,
         &active_counts,
         binding.as_ref(),
-        model.as_deref(),
+        effective_model.as_deref(),
         preference.as_ref(),
         Some(&primes),
         now,
     ) {
         Ok(picked) => {
             let account = &setup.accounts[picked.index];
+            let resolved_model =
+                effective_model.filter(|resolved| Some(resolved.as_str()) != model.as_deref());
             let record = RunRecord {
                 run_id: run_id.as_str().to_owned(),
                 account: account.id.clone(),
                 model,
+                resolved_model,
                 session,
                 reason: picked.reason.to_owned(),
                 started_at: now,
@@ -854,6 +903,7 @@ pub fn start(
                 tried: Vec::new(),
                 served: false,
                 failed: false,
+                output_recorded: false,
                 home_before: binding,
             };
             if let Err(error) = save_run(sessions, &record) {
@@ -964,6 +1014,16 @@ fn account_for_record(setup: &CliSetup, id: &AccountId) -> Account {
         })
 }
 
+fn is_error_event(event: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(event) else {
+        return false;
+    };
+    value["is_error"] == true
+        || matches!(value["type"].as_str(), Some("turn.failed" | "error"))
+        || value["status"] == "ERROR"
+        || value["result"]["status"] == "ERROR"
+}
+
 /// Applies already-read CLI stdout lines to `record.account` while the caller holds `.pick.lock`.
 /// Lock order matches `Picking::record_started` (`.pick.lock` -> per-account `Store` lock).
 fn apply_output_lines(
@@ -975,7 +1035,8 @@ fn apply_output_lines(
     lines: &[Vec<u8>],
 ) -> RecordJson {
     let account = account_for_record(setup, &record.account);
-    let quota = store.quota(record.model.as_deref());
+    let effective_model = record.effective_model().map(str::to_owned);
+    let quota = store.quota(effective_model.as_deref());
 
     let mut signals = 0u32;
     let mut served = false;
@@ -986,6 +1047,9 @@ fn apply_output_lines(
     let mut failed = false;
     let mut learned_session: Option<String> = None;
     let mut last_run_model: Option<String> = None;
+    let has_output = lines
+        .iter()
+        .any(|line| !line.iter().all(u8::is_ascii_whitespace));
 
     for line in lines {
         for event in observe::events(line, false) {
@@ -1000,9 +1064,12 @@ fn apply_output_lines(
             {
                 learned_session = Some(named.clone());
             }
-            if (adapter.served)(event) {
+            let event_served = (adapter.served)(event);
+            if event_served {
                 served = true;
-                observe::serve_model(store, &account.id, record.model.as_deref());
+                observe::serve_model(store, &account.id, effective_model.as_deref());
+            } else if is_error_event(event) {
+                failed = true;
             }
             match &signal {
                 Signal::Rejected(_)
@@ -1019,6 +1086,19 @@ fn apply_output_lines(
                 Signal::Disabled { .. } => {
                     disabled = true;
                     failed = true;
+                }
+                Signal::Unauthenticated => {
+                    failed = true;
+                }
+                Signal::Response {
+                    refused: true,
+                    unauthenticated,
+                    ..
+                } => {
+                    failed = true;
+                    if *unauthenticated {
+                        observe::doubt(store, &account, clock::now());
+                    }
                 }
                 Signal::ModelRefused { model } => {
                     model_refused = true;
@@ -1047,6 +1127,7 @@ fn apply_output_lines(
         record.home_before = sessions.get(&sid);
         record.session = Some(sid);
     }
+    record.output_recorded |= has_output;
     record.served |= served;
     record.failed |= failed;
     if let Some(sid) = record.session.as_deref()
@@ -1056,7 +1137,11 @@ fn apply_output_lines(
         if let Some(ref refused_model) = last_run_model {
             home.last_run.model = Some(refused_model.clone());
         }
-        home.ran_on_locked(&record.account, record.served);
+        if record.served {
+            home.ran_on_locked(&record.account, true);
+        } else {
+            home.leave_word_locked();
+        }
         record.home_before = home.known;
     }
 
@@ -1219,11 +1304,24 @@ pub fn next(
         }
     }
 
-    let effective_model = match model {
-        Some(override_model) => override_model,
-        None => record.model.clone(),
-    };
     let effective_session = session.or_else(|| record.session.clone());
+    let binding = effective_session
+        .as_deref()
+        .and_then(|sid| sessions.get(sid));
+    let (next_model, effective_model) = match model {
+        Some(override_model) => {
+            let effective =
+                effective_model_for(adapter, override_model.as_deref(), binding.as_ref());
+            (override_model, effective)
+        }
+        None => {
+            let effective = record
+                .effective_model()
+                .map(str::to_owned)
+                .or_else(|| effective_model_for(adapter, None, binding.as_ref()));
+            (record.model.clone(), effective)
+        }
+    };
 
     let active_records = active_run_records(sessions, now);
     let active_counts = active_run_counts(&active_records, Some(run_id.as_str()));
@@ -1261,12 +1359,15 @@ pub fn next(
             record.reason = "switch".to_owned();
             record.served = false;
             record.failed = false;
-            record.model = effective_model;
+            record.output_recorded = false;
+            record.resolved_model =
+                effective_model.filter(|resolved| Some(resolved.as_str()) != next_model.as_deref());
+            record.model = next_model;
             record.session = effective_session;
             if let Some(ttl) = ttl {
                 record.expires_at = now.saturating_add(ttl);
             }
-            record.home_before = record.session.as_deref().and_then(|sid| sessions.get(sid));
+            record.home_before = binding;
             if let Err(error) = save_run(sessions, &record) {
                 return fail(format!("cannot save run `{run_id}`: {error}"), 1);
             }
@@ -1311,6 +1412,7 @@ pub fn next(
                 &active_records,
                 Some(run_id.as_str()),
                 &already_tried,
+                None,
                 effective_model.as_deref(),
                 now,
             );
@@ -1419,7 +1521,7 @@ pub fn end(
     }
 
     if let Some(sid) = record.session.as_deref()
-        && (record.served || !record.failed)
+        && (record.served || (!record.failed && !record.output_recorded))
     {
         let mut home = sessions.home_from_known(sid, record.home_before.clone());
         home.ran_on_locked(&record.account, true);
@@ -1484,6 +1586,7 @@ mod tests {
             run_id: id.to_owned(),
             account: AccountId::new(acct),
             model: None,
+            resolved_model: None,
             session: None,
             reason: "new".to_owned(),
             started_at,
@@ -1493,6 +1596,7 @@ mod tests {
             tried: Vec::new(),
             served: false,
             failed: false,
+            output_recorded: false,
             home_before: None,
         }
     }
@@ -1594,7 +1698,7 @@ mod tests {
         let cands = launch::candidates(&setup, &usages, &BTreeMap::new());
         let acc = rank::remote_access(&cands, None, NOW);
         let only_zero = [AllowSpec::parse("a=0").expect("allow")];
-        let res = unavailable_reason(&cands, &acc, &only_zero, &[], None, &[], None, NOW);
+        let res = unavailable_reason(&cands, &acc, &only_zero, &[], None, &[], None, None, NOW);
         assert_eq!(res.reason, "no-eligible-account");
 
         // 2. All disabled
@@ -1606,7 +1710,7 @@ mod tests {
         ];
         let cands = launch::candidates(&setup, &usages, &BTreeMap::new());
         let acc = rank::remote_access(&cands, None, NOW);
-        let res = unavailable_reason(&cands, &acc, &[], &[], None, &[], None, NOW);
+        let res = unavailable_reason(&cands, &acc, &[], &[], None, &[], None, None, NOW);
         assert_eq!(res.reason, "all-disabled");
 
         // 3. All signed out
@@ -1624,7 +1728,7 @@ mod tests {
         ];
         let cands = launch::candidates(&setup, &usages, &BTreeMap::new());
         let acc = rank::remote_access(&cands, None, NOW);
-        let res = unavailable_reason(&cands, &acc, &[], &[], None, &[], None, NOW);
+        let res = unavailable_reason(&cands, &acc, &[], &[], None, &[], None, None, NOW);
         assert_eq!(res.reason, "all-signed-out");
 
         // 4. All full across already-tried accounts returns soonest free_at
@@ -1640,7 +1744,7 @@ mod tests {
         let cands = launch::candidates(&setup, &usages, &BTreeMap::new());
         let acc = rank::remote_access(&cands, None, NOW);
         let tried = [AccountId::new("a"), AccountId::new("b")];
-        let res = unavailable_reason(&cands, &acc, &[], &[], None, &tried, None, NOW);
+        let res = unavailable_reason(&cands, &acc, &[], &[], None, &tried, None, None, NOW);
         assert_eq!(res.reason, "all-full");
         assert_eq!(res.free_at, Some(NOW + 1_800));
 
@@ -1659,7 +1763,7 @@ mod tests {
             run_record("r1", "a", NOW - 10, NOW + 900),
             run_record("r2", "b", NOW - 10, NOW + 300),
         ];
-        let res = unavailable_reason(&cands, &acc, &allow, &runs, None, &[], None, NOW);
+        let res = unavailable_reason(&cands, &acc, &allow, &runs, None, &[], None, None, NOW);
         assert_eq!(res.reason, "all-busy");
         assert_eq!(res.free_at, Some(NOW + 300));
     }
