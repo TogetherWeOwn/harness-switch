@@ -1166,8 +1166,12 @@ fn ingest_output(
 ) -> Result<RecordJson, i32> {
     {
         let _lock = sessions.lock_picks();
-        if load_run(sessions, run_id.as_str()).is_none() {
-            return Err(fail(format!("unknown run `{run_id}`"), 1));
+        let mut record = load_run(sessions, run_id.as_str())
+            .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
+        if !record.output_recorded {
+            record.output_recorded = true;
+            save_run(sessions, &record)
+                .map_err(|error| fail(format!("cannot save run `{run_id}`: {error}"), 1))?;
         }
     }
     let lines = read_output_lines(output)?;
