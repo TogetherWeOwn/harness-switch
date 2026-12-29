@@ -57,6 +57,9 @@ To use homes that already exist, list them in the config file instead:
   [claude]
   homes = [\"/srv/claude/a\", \"/srv/claude/b\"]
 
+An added Claude Code account can use a private `setup-token` file in its
+home. Its key takes precedence over a saved sign-in.
+
 See `harness-switch account add --help` and `harness-switch --help`.
 ";
 
@@ -78,6 +81,12 @@ Claude Code keeps sessions in your own config. For Codex it also links your
 the home, and every start on the account adds any link it lacks. Run it again
 to sign the account in again, as when `status` shows it as signed out.
 harness-switch never reads what the login writes.
+
+For Claude Code on Linux or macOS you can skip the login here. Put the
+one-year key from `claude setup-token` on one line in the added account's
+home, in a regular file named `setup-token` (chmod 600). harness-switch
+reads it on each start and sets CLAUDE_CODE_OAUTH_TOKEN for that process
+alone. Remove the file to use the saved sign-in again.
 
 Antigravity: `agy` starts with no arguments. Pick Google OAuth, sign in with
 that account, then leave with /exit. harness-switch then runs `agy usage
@@ -383,7 +392,8 @@ harness-switch starts an AI harness CLI on the subscription account with the
 most usage left and keeps each session on its account. For a Claude Code
 stream-json session it moves the session to the next account when one hits
 its limit.
-It opens no network connection and never reads your sign-in. It reads the
+It opens no network connection and never reads the sign-in the CLI saves.
+It reads an added Claude Code account's setup-token if present, and the
 files you pass to Claude Code with `--settings` or `--mcp-config`, which may
 hold a key: an added account gets a private merged copy of the settings, and
 a session that moves gets private copies of both. It removes them afterwards.
@@ -422,6 +432,10 @@ Accounts:
   With no setup, the CLI's default home is the only account, `default`.
   `account add <cli> <name>` adds one under <data>/accounts/<cli>/<name>/.
   Homes that already exist go in the config file as `homes`.
+  On Linux and macOS an added Claude Code account can use the one-year key
+  from `claude setup-token`. Put it on one line in a regular file named
+  `setup-token` in that account's home (chmod 600). The file takes
+  precedence over a saved sign-in. The default account ignores it.
   `account disable` leaves an account out until `account enable`; one its
   provider disabled is left out until `account restore`.
 
@@ -476,6 +490,9 @@ Environment:
   {STATE_ENV}    the state folder (usage, sessions, logs)
   CLAUDE_CONFIG_DIR
       the default Claude Code account's home, and your config on every start
+  CLAUDE_CODE_OAUTH_TOKEN
+      dropped on each start, then set from the picked account's setup-token
+      for that process alone if the account has one
   CLAUDE_SECURESTORAGE_CONFIG_DIR
       set to an added Claude Code account's home: only the sign-in moves;
       `--settings` then turns off routes and keys your settings set, and

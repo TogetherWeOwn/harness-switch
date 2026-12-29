@@ -1089,6 +1089,7 @@ fn check_week(home: &Path, args: &[String], settings: &str) -> i32 {
         .join("fake");
     end_with(&dir);
     let name = home.file_name().expect("account").to_string_lossy();
+    note_token(&name, &dir);
     let config = claude_config().expect("private config");
     let cwd = env::current_dir().expect("private working directory");
     assert_eq!(
@@ -1450,6 +1451,41 @@ fn die() -> i32 {
     1
 }
 
+fn last_settings() -> serde_json::Value {
+    let args: Vec<String> = env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    args.iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, arg)| match arg.strip_prefix("--settings") {
+            Some("") => args.get(at + 1).cloned(),
+            Some(rest) => rest.strip_prefix('=').map(str::to_owned),
+            None => None,
+        })
+        .map(|value| fs::read_to_string(&value).unwrap_or(value))
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Record only whether the planted key arrived and survived Claude Code's settings.
+fn note_token(name: &str, dir: &Path) {
+    const KEY: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+    assert!(!env::args_os().any(|arg| arg.to_string_lossy().contains("planted-key-")));
+    let expected = format!("planted-key-{name}");
+    let token = env::var(KEY).ok();
+    let settings = last_settings();
+    let override_key = settings["env"]
+        .as_object()
+        .and_then(|env| env.iter().find(|(key, _)| key.eq_ignore_ascii_case(KEY)));
+    let result = match token {
+        None if override_key.is_none_or(|(_, value)| value == "") => "absent",
+        Some(key) if key == expected && override_key.is_none() => "matched",
+        _ => "wrong",
+    };
+    append(&dir.join(format!("{name}.token")), result);
+}
+
 /// Like Claude Code: `settings.json` in the config folder overrides the process environment, the last `--settings`
 /// (inline JSON or a file) overrides both, and an empty value is no route.
 fn routed() -> bool {
@@ -1459,26 +1495,11 @@ fn routed() -> bool {
         "ANTHROPIC_API_KEY",
         "apiKeyHelper",
     ];
-    let read = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
     let config = claude_config()
         .and_then(|config| fs::read_to_string(config.join("settings.json")).ok())
-        .map(read)
+        .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    let args: Vec<String> = env::args_os()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    let flag = args
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(at, arg)| match arg.strip_prefix("--settings") {
-            Some("") => args.get(at + 1).cloned(),
-            Some(rest) => rest.strip_prefix('=').map(str::to_owned),
-            None => None,
-        })
-        .map(|value| fs::read_to_string(&value).unwrap_or(value))
-        .map(read)
-        .unwrap_or_default();
+    let flag = last_settings();
     ROUTES.iter().any(|name| {
         let in_settings = |settings: &serde_json::Value| {
             let value = if *name == "apiKeyHelper" {
@@ -2205,6 +2226,9 @@ fn main() {
     }
     let first = command.first().map(String::as_str);
     if !is_codex && first == Some("--version") {
+        if env::var_os("FAKE_CHECK_TOKEN").is_some() {
+            note_token("version", &dir);
+        }
         if let Some(gate) = env::var_os("FAKE_VERSION_GATE").map(PathBuf::from) {
             let _ = fs::write(gate.with_extension("asked"), "");
             while !gate.with_extension("open").exists() {
@@ -2227,6 +2251,9 @@ fn main() {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     if !dir.as_os_str().is_empty() {
+        if env::var_os("FAKE_CHECK_TOKEN").is_some() {
+            note_token(&name, &dir);
+        }
         let _ = fs::write(dir.join(format!("{name}.args")), args.join("\n"));
         let config = config_dir.map_or_else(
             || "unset".to_owned(),

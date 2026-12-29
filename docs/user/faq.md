@@ -2,7 +2,9 @@
 
 ## Does Harness Switch read or send my token?
 
-It never reads your sign-in, never sends anything, and never logs a token. It only chooses which per-account CLI home folder the official CLI starts with, and the CLI does its own sign-in. There are two exceptions, both for files that may hold a key. The first is the files you pass to Claude Code with `--settings` or `--mcp-config`. On an added account it reads a `--settings` file and hands Claude Code a merged copy. A session that switches accounts gets copies of both kinds of files. Only you can read the copies, and they are removed when the CLI exits. The second is on an added Codex account: it reads your Codex config and the machine's Codex policy, to find addresses that would get the account's sign-in.
+It never reads the sign-in the CLI saves, sends a request or logs a token. On an added Claude Code account, it reads the optional [`setup-token` file](../../README.md#use-claude-code-without-a-browser). The one-year key from `claude setup-token` takes precedence over a saved sign-in. harness-switch sets `CLAUDE_CODE_OAUTH_TOKEN` for that account's process alone. It never puts the key in an argument or writes it to a file.
+
+Files you pass to Claude Code with `--settings` or `--mcp-config` may hold a key too. On an added account it reads a `--settings` file and hands Claude Code a merged copy. A session that switches accounts gets copies of both kinds of files. Only you can read the copies, and they are removed when the CLI exits. On an added Codex account, the wrapper reads your Codex config and the machine's Codex policy, to find addresses that would get the account's sign-in.
 
 ## Does it make network connections?
 
@@ -22,7 +24,7 @@ Run `harness-switch account disable <cli> <name>`, and `harness-switch account e
 
 ## What happens when an account is signed out?
 
-New sessions use your other accounts, and `harness-switch status` names the account and the command that signs it in, such as `harness-switch account add claude work`. After that sign-in it is used again, with nothing else to do. See [When an account needs a sign-in](../../README.md#when-an-account-needs-a-sign-in).
+New sessions use your other accounts, and `harness-switch status` names the account and the command that signs it in, such as `harness-switch account add claude work`. If the account has a `setup-token` file, replace the key or remove the file to use the saved sign-in. See [When an account needs a sign-in](../../README.md#when-an-account-needs-a-sign-in).
 
 ## What happens when an account hits its limit?
 

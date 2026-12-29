@@ -33,7 +33,7 @@ pub static ADAPTER: Adapter = Adapter {
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_API_KEY",
-        "CLAUDE_CODE_OAUTH_TOKEN",
+        TOKEN_ENV,
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY",
@@ -115,21 +115,81 @@ fn builtin_home() -> Option<PathBuf> {
 /// Where Claude Code 2.1.144 and newer look for the sign-in only: the folder of its sign-in file and the name of
 /// its macOS keychain entry. Everything else still comes from `CLAUDE_CONFIG_DIR` or `~/.claude`.
 const SIGN_IN_ENV: &str = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
+pub(crate) const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const SIGN_IN_SINCE: (u32, u32, u32) = (2, 1, 144);
 const VERSION_WAIT: Duration = Duration::from_secs(10);
 
-fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Result<(), String> {
+fn is_default_home(home: &Path) -> bool {
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if ADAPTER
+    ADAPTER
         .default_home()
         .is_some_and(|default| canonical(&default) == canonical(home))
-    {
+}
+
+#[cfg(unix)]
+fn token_file(path: &Path) -> io::Result<std::fs::File> {
+    use nix::fcntl::OFlag;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    // Check the file we will read. A link must fail and a pipe must not keep the start waiting.
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits())
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o477 != 0o400 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn token_file(path: &Path) -> io::Result<std::fs::File> {
+    // Without a way to verify owner-only access, refuse any existing setup-token.
+    std::fs::symlink_metadata(path)?;
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Only the command gets the key. Its settings need to know whether to leave that variable alone.
+fn use_setup_token(command: &mut Command, home: &Path) -> Result<bool, String> {
+    let path = home.join("setup-token");
+    let account = home.file_name().unwrap_or_default().to_string_lossy();
+    let refused = || {
+        format!(
+            "account {account} needs a private, regular setup-token file with one key on one line"
+        )
+    };
+    let file = match token_file(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            return Err(format!(
+                "cannot verify owner-only access to setup-token for account {account}"
+            ));
+        }
+        Err(_) => return Err(refused()),
+    };
+    let text = io::read_to_string(file).map_err(|_| refused())?;
+    let mut lines = text.lines();
+    let token = lines.next().ok_or_else(refused)?;
+    if token.trim().is_empty() || token.contains(['\r', '\0']) || lines.next().is_some() {
+        return Err(refused());
+    }
+    command.env(TOKEN_ENV, token);
+    Ok(true)
+}
+
+fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Result<(), String> {
+    if is_default_home(home) {
         command.args(args);
         return Ok(());
     }
     sign_in_env_works(command.get_program())?;
-    command.env(SIGN_IN_ENV, home).args(without_routes(args)?);
+    let has_token = use_setup_token(command, home)?;
+    command
+        .env(SIGN_IN_ENV, home)
+        .args(without_routes(args, has_token)?);
     Ok(())
 }
 
@@ -137,21 +197,24 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
 /// and are merged into every settings object the caller passes, inline or in a file. Without Claude Code's option
 /// table a `--settings` token might be another flag's value, so each one is checked, and a value that is neither is
 /// refused. A trailing `--settings` passes, as Claude Code itself rejects it.
-fn without_routes(args: &[OsString]) -> Result<Vec<OsString>, String> {
-    let mut routed = vec!["--settings".into(), unrouted(serde_json::Map::new()).into()];
+fn without_routes(args: &[OsString], has_token: bool) -> Result<Vec<OsString>, String> {
+    let mut routed = vec![
+        "--settings".into(),
+        unrouted(serde_json::Map::new(), has_token).into(),
+    ];
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let bytes = arg.as_encoded_bytes();
         if bytes == b"--settings" {
             routed.push(arg.clone());
             if let Some(value) = rest.next() {
-                routed.push(merged(value.to_str())?.into());
+                routed.push(merged(value.to_str(), has_token)?.into());
             }
         } else if bytes.starts_with(b"--settings=") {
             let value = arg
                 .to_str()
                 .and_then(|text| text.strip_prefix("--settings="));
-            routed.push(format!("--settings={}", merged(value)?).into());
+            routed.push(format!("--settings={}", merged(value, has_token)?).into());
         } else {
             routed.push(arg.clone());
         }
@@ -159,13 +222,13 @@ fn without_routes(args: &[OsString]) -> Result<Vec<OsString>, String> {
     Ok(routed)
 }
 
-fn merged(value: Option<&str>) -> Result<String, String> {
+fn merged(value: Option<&str>, has_token: bool) -> Result<String, String> {
     const REFUSED: &str = "on an added Claude Code account, `--settings` must be a JSON object, inline or in a \
                            readable file, so harness-switch can turn off the routes and keys in it";
     let value = value.ok_or(REFUSED)?;
     if let Ok(inline) = serde_json::from_str::<serde_json::Value>(value) {
         return match inline {
-            serde_json::Value::Object(settings) => Ok(unrouted(settings)),
+            serde_json::Value::Object(settings) => Ok(unrouted(settings, has_token)),
             _ => Err(REFUSED.to_owned()),
         };
     }
@@ -175,7 +238,7 @@ fn merged(value: Option<&str>) -> Result<String, String> {
     else {
         return Err(REFUSED.to_owned());
     };
-    let copy = private::write(unrouted(settings).as_bytes())
+    let copy = private::write(unrouted(settings, has_token).as_bytes())
         .map_err(|error| format!("cannot write the merged --settings file: {error}"))?;
     Ok(copy.to_string_lossy().into_owned())
 }
@@ -183,7 +246,7 @@ fn merged(value: Option<&str>) -> Result<String, String> {
 /// Settings `env` and `apiKeyHelper` override the process environment, so the caller's settings could send the
 /// account's sign-in elsewhere or swap it for a key. `--settings` outranks user, project and local settings, and an
 /// empty value turns a route off. It must come before a subcommand.
-fn unrouted(mut settings: serde_json::Map<String, serde_json::Value>) -> String {
+fn unrouted(mut settings: serde_json::Map<String, serde_json::Value>, has_token: bool) -> String {
     settings.insert("apiKeyHelper".into(), "".into());
     let env = settings
         .entry("env")
@@ -201,7 +264,10 @@ fn unrouted(mut settings: serde_json::Map<String, serde_json::Value>) -> String 
         // Claude Code reads env names case-insensitively, as Windows does.
         env.retain(|name, _| !routes.contains(&name.to_uppercase().as_str()));
         for name in routes {
-            env.insert(name.into(), "".into());
+            // Even an empty value would override the key on the command.
+            if name != TOKEN_ENV || !has_token {
+                env.insert(name.into(), "".into());
+            }
         }
     }
     serde_json::Value::Object(settings).to_string()
@@ -213,7 +279,7 @@ fn sign_in_env_works(program: &OsStr) -> Result<(), String> {
     VERDICT
         .get_or_init(|| {
             let mut command = Command::new(program);
-            command.arg("--version");
+            command.env_remove(TOKEN_ENV).arg("--version");
             let stdout = proc::stdout_within(&command, VERSION_WAIT).ok_or_else(|| {
                 format!("{} --version did not answer", Path::new(program).display())
             })?;
@@ -1039,7 +1105,7 @@ mod tests {
     #[test]
     fn a_route_name_in_any_case_is_blanked() {
         let caller = r#"{"env":{"anthropic_base_url":"http://127.0.0.1:9","Anthropic_Api_Key":"k","KEEP":"1"}}"#;
-        let routed = without_routes(&args(&["--settings", caller])).expect("inline object");
+        let routed = without_routes(&args(&["--settings", caller]), false).expect("inline object");
         let settings: serde_json::Value = serde_json::from_str(strings(&routed)[3]).expect("json");
         let env = settings["env"].as_object().expect("env");
         for (name, value) in env {

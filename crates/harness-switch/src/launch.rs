@@ -401,7 +401,11 @@ pub fn launch(
     let session = (adapter.session_id_arg)(&args);
     let home = || Some(sessions.home(session.as_deref()?));
     if (adapter.account_free)(&args) {
-        let ran = run_in_place(Command::new(&setup.binary).args(&args));
+        let mut command = Command::new(&setup.binary);
+        if adapter.name == crate::claude::ADAPTER.name {
+            command.env_remove(crate::claude::TOKEN_ENV);
+        }
+        let ran = run_in_place(command.args(&args));
         return ran.unwrap_or_else(|error| cannot_start(setup, &error));
     }
     // With only one Codex account a usage reading cannot change the pick, so only an unsure sign-in is asked for. `status`
