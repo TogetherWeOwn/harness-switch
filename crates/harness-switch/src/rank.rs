@@ -316,7 +316,7 @@ pub fn access(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> Vec<Acc
         let access = cands.iter().map(|cand| access_to(model, cand, now));
         return access.collect();
     }
-    let missing = missing_models(cands, now);
+    let missing = models_lacked(cands, |cand| in_pool(cand, now));
     let missing = missing.into_iter().map(|missing| match missing {
         None => Access::Unknown,
         Some(missing) if missing.is_empty() => Access::Has,
@@ -337,11 +337,21 @@ pub fn remote_access(cands: &[Candidate<'_>], model: Option<&str>, now: i64) -> 
     }
 }
 
-/// Per account, the ids of the models that another one in the pool has and it does not. `None` while its own are not known.
-pub fn missing_models<'a>(cands: &[Candidate<'a>], now: i64) -> Vec<Option<BTreeSet<&'a str>>> {
+/// Per account, the ids of the models that another one has and it does not, also one that is out of rotation. `None` while its
+/// own are not known.
+pub fn missing_models<'a>(cands: &[Candidate<'a>]) -> Vec<Option<BTreeSet<&'a str>>> {
+    models_lacked(cands, |_| true)
+}
+
+/// Per account, the ids of the models that one of the `others` has and it does not. `None` while its own are not known.
+fn models_lacked<'a>(
+    cands: &[Candidate<'a>],
+    others: impl Fn(&Candidate<'a>) -> bool,
+) -> Vec<Option<BTreeSet<&'a str>>> {
     let known = |cand: &Candidate<'a>| Some(cand.usage.models.known.as_ref()?.keys());
-    let pool = cands.iter().filter(|cand| in_pool(cand, now));
-    let all: BTreeSet<&str> = pool
+    let all: BTreeSet<&str> = cands
+        .iter()
+        .filter(|cand| others(cand))
         .filter_map(known)
         .flatten()
         .map(String::as_str)

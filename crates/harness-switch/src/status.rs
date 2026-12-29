@@ -79,7 +79,8 @@ pub struct AccountReport {
     pub options: Options,
     pub home: String,
     pub priming: Priming,
-    /// The models that another account has and this one does not. Nothing while its CLI has not listed its own.
+    /// The models that another account has and this one does not, also one out of rotation. Nothing while its CLI has not
+    /// listed its own.
     pub missing_models: Option<Vec<String>>,
     /// The models that the account refused, whatever its CLI lists.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -178,7 +179,7 @@ pub fn report(
         Some(&primes),
     );
     let next = next.filter(|&(_, reason)| preference.is_some() || reason != NextReason::Fallback);
-    let missing = rank::missing_models(&cands, now);
+    let missing = rank::missing_models(&cands);
     let recorded: Vec<_> = setup.accounts.iter().map(|it| store.load(&it.id)).collect();
     let until = |at: Option<i64>| at.filter(|&until| until > now).map(clock::rfc3339);
     let accounts = setup
@@ -322,8 +323,8 @@ fn models_text(account: &AccountReport, listed: bool) -> Option<String> {
             "{name}: its CLI has not listed its models yet, so accounts that are known to have the model come first"
         )),
         Some(missing) if !missing.is_empty() => Some(format!(
-            "{name}: its plan lacks {} models that another account has, so a start that names one passes it over and a start that \
-             names no model takes it last: {}",
+            "{name}: its plan lacks {} models that another account has, so while an account in rotation has more, a start that names \
+             one of those passes it over and a start that names no model takes it last: {}",
             missing.len(),
             missing.join(", ")
         )),
