@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-work-62-ctrl-c-replay-r1-a1-0d2f5023e3b1",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-work-62-ctrl-c-replay-r1",
+  "repo": "TogetherWeOwn/harness-switch",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "603660363b02eb6447e7aced1c8732872100de9b",
+  "setup": "full",
+  "start_by": 1798534022,
+  "task": "job-work-62-ctrl-c-replay-r1",
+  "timeout_seconds": 3600
+}
