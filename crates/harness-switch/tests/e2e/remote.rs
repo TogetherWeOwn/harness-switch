@@ -12,7 +12,7 @@ use harness_switch::sessions::Sessions;
 use harness_switch::usage::AccountId;
 use serde_json::Value;
 
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Host, Running, Sandbox};
 
 const SESSION_A: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
 const SESSION_B: &str = "9a2e4b71-0c3d-4f68-b5a7-2d8e1c6f4a93";
@@ -1333,6 +1333,88 @@ fn empty_output_recorded_before_end_is_still_unanswered() {
     assert!(end.status.success(), "{}", printed(&end));
     let sessions = Sessions::new(&sandbox.state, "claude");
     assert!(sessions.get(SESSION_B).is_none());
+}
+
+fn blocked_record(sandbox: &Sandbox) -> Running {
+    let child = sandbox
+        .wrapper(&[])
+        .args(["run", "record", "claude", "job"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start record");
+    let mut record = Running(child);
+    record
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(&vec![b' '; 2 * 1024 * 1024])
+        .expect("write more than the pipe holds so record has started reading");
+    record
+}
+
+fn run_json_with_timeout(sandbox: &Sandbox, args: &[&str]) -> Value {
+    let mut command = sandbox.wrapper(&[]);
+    command.args(args).arg("--json");
+    let (lines, status) = Host::start(command).finish();
+    assert!(status.success(), "{args:?}: {lines:?}");
+    serde_json::from_str(&lines.join("\n")).expect("JSON")
+}
+
+#[test]
+fn end_during_record_keeps_unanswered_sessions_in_place() {
+    for session in [SESSION_A, SESSION_B] {
+        let sandbox = start_on_b(session);
+        let sessions = Sessions::new(&sandbox.state, "claude");
+        let before = sessions.get(session);
+        let record = blocked_record(&sandbox);
+        let pick = run_json_with_timeout(&sandbox, &["run", "check", "claude", "--allow", "acctA"]);
+        assert_eq!(pick["account"], "acctA");
+        let end = ["run", "end", "claude", "job"];
+        assert_eq!(
+            run_json_with_timeout(&sandbox, &end)["already_ended"],
+            false
+        );
+        assert_eq!(sessions.get(session), before);
+        assert_eq!(status_account(&sandbox, "acctB")["active_runs"], 0);
+        assert!(record.output().status.success());
+        assert_eq!(run_json_with_timeout(&sandbox, &end)["already_ended"], true);
+        assert_eq!(sessions.get(session), before);
+        let resume = run(&sandbox, &["claude", "-p", "hi", "--resume", session]);
+        assert!(resume.status.success(), "{}", printed(&resume));
+        assert!(
+            printed(&resume).contains("acct=acctA"),
+            "{}",
+            printed(&resume)
+        );
+    }
+}
+
+#[test]
+fn end_after_interrupted_record_allows_a_late_answer() {
+    let sandbox = start_on_b(SESSION_B);
+    let mut record = blocked_record(&sandbox);
+    record.kill().expect("interrupt record");
+    assert!(!record.wait().expect("wait for record").success());
+    let sessions = Sessions::new(&sandbox.state, "claude");
+    for retry in [false, true] {
+        let end = run(&sandbox, &["run", "end", "claude", "job", "--json"]);
+        assert_eq!(json_of(&end)["already_ended"], retry);
+        assert!(sessions.get(SESSION_B).is_none());
+        assert_eq!(status_account(&sandbox, "acctB")["active_runs"], 0);
+    }
+    let answer = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}"#;
+    let retry = run_with_stdin(
+        &sandbox,
+        &["run", "record", "claude", "job", "--json"],
+        answer,
+    );
+    assert_eq!(json_of(&retry)["served"], true);
+    assert_eq!(
+        sessions.get(SESSION_B).expect("answered").account,
+        AccountId::new("acctB")
+    );
+    assert_eq!(status_account(&sandbox, "acctB")["active_runs"], 0);
 }
 
 #[test]
