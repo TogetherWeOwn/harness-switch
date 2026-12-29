@@ -428,6 +428,33 @@ fn status_names_the_models_of_an_account_that_is_out_of_rotation() {
     }
 }
 
+/// `acctC` can take Hydrogen, but nobody in rotation can take Neon, so a start on Neon still goes to `acctA`. The table may not
+/// say that it goes elsewhere.
+#[test]
+fn the_table_names_missing_models_without_saying_where_a_start_goes() {
+    let hydrogen =
+        "gemini-4-hydrogen-low\tGemini Hydrogen (Low)\ngemini-helium-low\tGemini Helium (Low)\n";
+    let plans = [
+        ("acctA", Some(SMALL)),
+        ("acctB", Some(LARGE)),
+        ("acctC", Some(hydrogen)),
+    ];
+    let sandbox = sandbox("models-status-mixed", "antigravity", &plans);
+    run(&sandbox, &["status", "antigravity"]); // reads the lists
+    run(&sandbox, &["account", "disable", "antigravity", "acctB"]);
+    run(&sandbox, &["account", "prefer", "antigravity", "acctA"]);
+    let table = printed(&run(&sandbox, &["status", "antigravity"]));
+    let line = table.lines().find(|line| line.starts_with("acctA: "));
+    assert_eq!(
+        line,
+        Some(
+            "acctA: its plan lacks 2 models that another account has: gemini-4-hydrogen-low, gemini-4-neon-low"
+        )
+    );
+    assert!(agy(&sandbox, &["--model", "gemini-4-hydrogen-low"]).contains("ok from acctC"));
+    assert!(agy(&sandbox, &["--model", "gemini-4-neon-low"]).contains("ok from acctA"));
+}
+
 /// What a start can't get anyway does not put an account behind others.
 #[test]
 fn a_start_without_a_model_ignores_the_models_of_an_account_that_is_out_of_rotation() {
