@@ -50,11 +50,15 @@ impl App {
     }
 
     fn start(&self) -> Host {
+        self.start_with(INITIALIZE)
+    }
+
+    fn start_with(&self, initialize: &str) -> Host {
         let mut command = self.sandbox.wrapper(&[]);
         let stderr = fs::File::create(self.sandbox.fake_dir.join("stderr")).expect("stderr");
         command.args(["codex", "app-server"]).stderr(stderr);
         let mut host = Host::start(command);
-        host.send(INITIALIZE);
+        host.send(initialize);
         host.send(r#"{"method":"initialized"}"#);
         host
     }
@@ -714,7 +718,23 @@ fn codex_catalog_retries_a_refused_model_after_an_hour_only_when_needed() {
     }
 }
 
-fn saved_resume(mut params: Value, restart: bool) {
+#[derive(Clone, Copy)]
+enum ResumePath {
+    Omitted,
+    Null,
+    Empty,
+    Matching,
+    Mismatch,
+}
+
+const VALID_RESUME_PATHS: [ResumePath; 4] = [
+    ResumePath::Omitted,
+    ResumePath::Null,
+    ResumePath::Empty,
+    ResumePath::Matching,
+];
+
+fn saved_resume(mut params: Value, restart: bool, path: ResumePath) {
     let app = App::new("saved-resume");
     for (account, model) in [("acctA", "n"), ("acctB", "m")] {
         fs::write(
@@ -727,7 +747,12 @@ fn saved_resume(mut params: Value, restart: bool) {
             .list_again(&AccountId::new(account))
             .expect("refresh");
     }
-    let mut host = app.start();
+    let init = request(
+        1,
+        "initialize",
+        json!({"clientInfo":{"name":"t","version":"0"},"capabilities":{"experimentalApi":true}}),
+    );
+    let mut host = app.start_with(&init);
     host.send(&request(42, "thread/start", json!({"model":"m"})));
     let started = answer_of(&mut host, 42);
     let chat = started["result"]["thread"]["id"].as_str().expect("thread");
@@ -735,17 +760,40 @@ fn saved_resume(mut params: Value, restart: bool) {
         prompt(&mut host, 43, chat, "save").as_deref(),
         Some("acctB")
     );
-    assert!(app.sandbox.fake_dir.join(format!("{chat}.jsonl")).is_file());
+    host.send(&request(
+        45,
+        "thread/read",
+        json!({"threadId":chat,"includeTurns":false}),
+    ));
+    let read = answer_of(&mut host, 45);
+    let thread = &read["result"]["thread"];
+    assert_eq!(thread["status"]["type"], "idle");
+    let rollout = thread["path"].as_str().expect("saved path");
+    assert!(std::path::Path::new(rollout).is_file());
+    match path {
+        ResumePath::Omitted => (),
+        ResumePath::Null => params["path"] = Value::Null,
+        ResumePath::Empty => params["path"] = json!(""),
+        ResumePath::Matching => params["path"] = json!(rollout),
+        ResumePath::Mismatch => params["path"] = json!(format!("{rollout}.other")),
+    }
     if restart {
         assert_eq!(host.finish().1.code(), Some(0));
-        host = app.start();
+        host = app.start_with(&init);
     }
     params["threadId"] = json!(chat);
     host.send(&request(44, "thread/resume", params.clone()));
     let reply = answer_of(&mut host, 44);
-    assert_eq!(reply["result"]["thread"]["id"], chat, "{reply}");
-    if !restart {
-        assert_eq!(reply["result"]["model"], "m");
+    if matches!(path, ResumePath::Mismatch) {
+        assert_eq!(
+            reply["error"]["message"], "rollout path mismatch",
+            "{reply}"
+        );
+    } else {
+        assert_eq!(reply["result"]["thread"]["id"], chat, "{reply}");
+        if !restart {
+            assert_eq!(reply["result"]["model"], "m");
+        }
     }
     let expected = if restart { "acctA" } else { "acctB" };
     for account in ["acctA", "acctB"] {
@@ -765,14 +813,26 @@ fn saved_resume(mut params: Value, restart: bool) {
     assert_eq!(host.finish().1.code(), Some(0));
 }
 
+fn resume_overrides(path: ResumePath, restart: bool) {
+    saved_resume(json!({"model":"n"}), restart, path);
+    saved_resume(json!({"config":{"model":"n"}}), restart, path);
+}
+
 #[test]
 fn a_subscribed_resume_ignores_model_overrides() {
-    saved_resume(json!({"model":"n"}), false);
-    saved_resume(json!({"config":{"model":"n"}}), false);
+    for path in VALID_RESUME_PATHS {
+        resume_overrides(path, false);
+    }
+}
+
+#[test]
+fn a_subscribed_resume_leaves_path_validation_to_codex() {
+    resume_overrides(ResumePath::Mismatch, false);
 }
 
 #[test]
 fn a_cold_resume_routes_by_model_override() {
-    saved_resume(json!({"model":"n"}), true);
-    saved_resume(json!({"config":{"model":"n"}}), true);
+    for path in VALID_RESUME_PATHS {
+        resume_overrides(path, true);
+    }
 }

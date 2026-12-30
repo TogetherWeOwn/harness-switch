@@ -601,6 +601,17 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
         let of_thread = opened
             .iter_mut()
             .find(|open| params["threadId"] == open.id.as_str());
+        if let Some(thread) = &of_thread
+            && request["method"] == "thread/resume"
+            && let Some(path) = params["path"].as_str()
+            && !path.is_empty()
+            && Path::new(path) != thread.file(dir)
+        {
+            let error = serde_json::json!({"code": -32602, "message": "rollout path mismatch"});
+            let answer = serde_json::json!({"id":request["id"], "error":error});
+            put_line(name, dir, &answer.to_string());
+            continue;
+        }
         if of_thread.is_some()
             && let Some(answer) = codex_goal(name, dir, &request)
         {

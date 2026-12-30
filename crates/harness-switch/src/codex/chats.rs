@@ -276,16 +276,18 @@ impl Chats {
         {
             return None;
         }
-        // Codex ignores overrides when the host rejoins a thread it is still subscribed to.
+        let params = head.params?;
+        let chat = head.chat();
+        // On a subscribed resume Codex validates the path itself and ignores model overrides.
         if method == "thread/resume"
-            && let Some((id, _)) = head.goes_on_with()
-            && self.opened(&id)
-            && !self.left(&id)
+            && let Some(id) = chat.as_deref()
+            && self.opened(id)
+            && !self.left(id)
+            && field(params, "history").is_none_or(|value| value.get() == "null")
         {
             return None;
         }
-        let params = head.params?;
-        let previous = head.chat().and_then(|id| self.selections.get(&id));
+        let previous = chat.and_then(|id| self.selections.get(&id));
         let config = field(params, "config");
         if self.custom_provider(head) {
             return None;
@@ -845,6 +847,15 @@ mod tests {
             let head = Head::of(line.as_bytes()).expect("a line");
             assert_eq!(head.is_work(), works, "{kind}");
         }
+    }
+
+    #[test]
+    fn history_resume_still_selects_its_model_even_with_an_open_id() {
+        let mut chats = Chats::default();
+        open(&mut chats, 1, "a", json!({"model":"m"}));
+        let line = br#"{"id":2,"method":"thread/resume","params":{"threadId":"a","history":[],"model":"n"}}"#;
+        let head = Head::of(line).expect("resume");
+        assert_eq!(chats.selection(&head).expect("history model").model, "n");
     }
 
     #[test]
