@@ -576,3 +576,59 @@ fn codex_catalog_routes_by_effort_and_reports_when_that_effort_is_out_of_quota()
         assert_eq!(host.finish().1.code(), Some(0));
     }
 }
+
+fn distinct_catalogs(name: &str) -> (App, Host) {
+    let app = App::new(name);
+    for (account, model) in [("acctA", "astra"), ("acctB", "luna")] {
+        let path = app.sandbox.fake_dir.join(format!("{account}.catalog"));
+        let rows = json!([{"id":model,"model":model,"hidden":false}]);
+        fs::write(path, rows.to_string()).expect("catalog");
+        app.sandbox
+            .store()
+            .list_again(&AccountId::new(account))
+            .expect("refresh");
+    }
+    let mut host = app.start();
+    host.send(&request(
+        42,
+        "model/list",
+        json!({"includeHidden":null,"modelProvider":null}),
+    ));
+    let reply = answer_of(&mut host, 42);
+    assert_eq!(reply["result"]["data"].as_array().expect("models").len(), 2);
+    assert!(app.ids_on("acctB").contains(&42));
+    (app, host)
+}
+
+#[test]
+fn codex_catalog_preserves_page_bounds_with_nullable_hidden_flag() {
+    let (_app, mut host) = distinct_catalogs("nullable-hidden");
+    for (id, params) in [
+        (43, json!({"limit":1,"includeHidden":null})),
+        (44, json!({"cursor":"page-two","includeHidden":null})),
+        (45, json!({"limit":1,"includeHidden":false})),
+        (46, json!({"limit":1})),
+    ] {
+        host.send(&request(id, "model/list", params));
+        assert_eq!(
+            answer_of(&mut host, id)["result"]["data"],
+            json!([{"id":"luna","model":"luna","hidden":false}])
+        );
+    }
+    assert_eq!(host.finish().1.code(), Some(0));
+}
+
+#[test]
+fn codex_catalog_leaves_provider_specific_results_alone() {
+    let (app, mut host) = distinct_catalogs("provider-specific");
+    let rows = json!([{"id":"custom-only","model":"custom-only"}]);
+    fs::write(app.sandbox.fake_dir.join("acctB.catalog"), rows.to_string())
+        .expect("custom catalog");
+    host.send(&request(
+        43,
+        "model/list",
+        json!({"modelProvider":"custom"}),
+    ));
+    assert_eq!(answer_of(&mut host, 43)["result"]["data"], rows);
+    assert_eq!(host.finish().1.code(), Some(0));
+}

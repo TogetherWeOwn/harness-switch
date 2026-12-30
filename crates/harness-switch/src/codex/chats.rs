@@ -326,11 +326,11 @@ impl Chats {
             _ => {}
         }
         let asked = Asked {
-            catalog: (method == "model/list").then(|| {
-                head.params
-                    .and_then(|p| serde_json::from_str(p.get()).ok())
-                    .unwrap_or_default()
-            }),
+            catalog: match (method.as_str(), head.params) {
+                ("model/list", Some(params)) => serde_json::from_str(params.get()).ok(),
+                ("model/list", None) => Some(Default::default()),
+                _ => None,
+            },
             selection,
             method: method.clone(),
             chat: head.chat(),

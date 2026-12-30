@@ -33,7 +33,8 @@ pub fn supports(usage: &Usage, model: &str, effort: Option<&str>) -> Option<bool
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Query {
-    include_hidden: bool,
+    include_hidden: Option<bool>,
+    model_provider: Option<String>,
     cursor: Option<String>,
     limit: Option<usize>,
 }
@@ -46,8 +47,11 @@ impl Query {
         store: &Store,
         own: &Account,
     ) -> Option<Vec<u8>> {
+        if self.model_provider.is_some() || self.cursor.is_some() {
+            return None;
+        }
         let mut reply: Value = serde_json::from_slice(line).ok()?;
-        if self.cursor.is_some() || !reply["result"]["nextCursor"].is_null() {
+        if !reply["result"]["nextCursor"].is_null() {
             return None;
         }
         let rows = reply["result"]["data"].as_array_mut()?;
@@ -58,7 +62,7 @@ impl Query {
                 continue;
             }
             for row in &candidate.usage.models.codex_rows {
-                if !self.include_hidden && row["hidden"] == true {
+                if self.include_hidden != Some(true) && row["hidden"] == true {
                     continue;
                 }
                 let Some(id) = row["id"].as_str() else {
