@@ -701,6 +701,10 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                 let data: Vec<_> = ids
                     .map(|(id, shown)| serde_json::json!({"id": id, "model": id, "displayName": shown}))
                     .collect();
+                let data = match fs::read(dir.join(format!("{name}.catalog"))) {
+                    Ok(bytes) => serde_json::from_slice(&bytes).expect("Codex model rows"),
+                    Err(_) => data,
+                };
                 let answer = serde_json::json!({"id": request["id"], "result": {"data": data}});
                 put_line(name, dir, &answer.to_string());
             }

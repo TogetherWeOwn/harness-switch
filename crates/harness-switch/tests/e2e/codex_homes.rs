@@ -441,3 +441,91 @@ fn a_signal_while_the_accounts_change_ends_both() {
         assert_eq!(app.home_of(X).as_deref(), Some("acctA"));
     }
 }
+
+#[test]
+fn codex_catalog_keeps_models_and_efforts_when_their_account_hits_a_limit() {
+    let app = App::new("catalog-limit");
+    let astra = json!({
+        "id": "astra", "model": "astra", "displayName": "Astra", "hidden": false,
+        "supportedReasoningEfforts": [{"reasoningEffort": "ultra", "description": "Ultra"}]
+    });
+    let luna = json!({"id": "luna", "model": "luna", "displayName": "Luna", "hidden": false});
+    for (name, rows) in [("acctA", json!([astra, luna])), ("acctB", json!([luna]))] {
+        let path = app.sandbox.fake_dir.join(format!("{name}.catalog"));
+        fs::write(path, rows.to_string()).expect("catalog");
+    }
+    app.sandbox
+        .seed("acctA", &[("primary", 1.0, FAR_RESET)], Some(FAR_RESET));
+    let mut host = app.start();
+    host.send(&request(
+        42,
+        "model/list",
+        json!({"cursor": null, "limit": 100}),
+    ));
+    let answer = answer_of(&mut host, 42);
+    assert!(app.ids_on("acctB").contains(&42));
+    let rows = answer["result"]["data"].as_array().expect("models");
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|row| row["id"].as_str().expect("model id"))
+        .collect();
+    assert!(ids.contains(&"astra"), "models during quota limit: {ids:?}");
+    assert!(ids.contains(&"luna"));
+    let row = rows.iter().find(|row| row["id"] == "astra").expect("Astra");
+    assert_eq!(
+        row["supportedReasoningEfforts"],
+        astra["supportedReasoningEfforts"]
+    );
+    assert_eq!(host.finish().1.code(), Some(0));
+}
+
+#[test]
+fn codex_catalog_routes_by_effort_and_reports_when_that_effort_is_out_of_quota() {
+    for full in [false, true] {
+        let app = App::new("catalog-effort");
+        for (name, effort) in [("acctA", "ultra"), ("acctB", "high")] {
+            let path = app.sandbox.fake_dir.join(format!("{name}.catalog"));
+            let rows = json!([{
+                "id": "m", "model": "m", "displayName": "M", "hidden": false,
+                "supportedReasoningEfforts": [{"reasoningEffort": effort, "description": effort}]
+            }]);
+            fs::write(path, rows.to_string()).expect("catalog");
+        }
+        if full {
+            app.sandbox
+                .seed("acctA", &[("primary", 1.0, FAR_RESET)], Some(FAR_RESET));
+        }
+        let mut host = app.start();
+        host.send(&request(42, "model/list", json!({})));
+        let answer = answer_of(&mut host, 42);
+        let rows = answer["result"]["data"].as_array().expect("models");
+        assert_eq!(rows.len(), 1);
+        let efforts = rows[0]["supportedReasoningEfforts"]
+            .as_array()
+            .expect("efforts");
+        for level in ["high", "ultra"] {
+            assert!(
+                efforts
+                    .iter()
+                    .any(|entry| entry["reasoningEffort"] == level),
+                "{answer}"
+            );
+        }
+        let params = json!({"model": "m", "config": {"model_reasoning_effort": "ultra"}});
+        host.send(&request(43, "thread/start", params));
+        let reply = answer_of(&mut host, 43);
+        assert!(!app.ids_on("acctB").contains(&43), "{reply}");
+        if full {
+            let message = reply["error"]["message"].as_str().expect("limit");
+            assert!(
+                message.contains("usage limit") && message.contains("2100-01-01"),
+                "{message}"
+            );
+            assert!(!app.ids_on("acctA").contains(&43));
+        } else {
+            assert_eq!(reply["result"]["thread"]["id"], NEW);
+            assert_eq!(prompt(&mut host, 44, NEW, "hi").as_deref(), Some("acctA"));
+        }
+        assert_eq!(host.finish().1.code(), Some(0));
+    }
+}
