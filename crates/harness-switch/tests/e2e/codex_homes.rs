@@ -450,12 +450,22 @@ fn codex_catalog_keeps_models_and_efforts_when_their_account_hits_a_limit() {
         "supportedReasoningEfforts": [{"reasoningEffort": "ultra", "description": "Ultra"}]
     });
     let luna = json!({"id": "luna", "model": "luna", "displayName": "Luna", "hidden": false});
-    for (name, rows) in [("acctA", json!([astra, luna])), ("acctB", json!([luna]))] {
+    let hidden = json!({"id":"internal","model":"internal","hidden":true});
+    for (name, rows) in [
+        ("acctA", json!([astra, luna, hidden])),
+        ("acctB", json!([luna])),
+    ] {
         let path = app.sandbox.fake_dir.join(format!("{name}.catalog"));
         fs::write(path, rows.to_string()).expect("catalog");
     }
     app.sandbox
         .seed("acctA", &[("primary", 1.0, FAR_RESET)], Some(FAR_RESET));
+    for name in ["acctA", "acctB"] {
+        app.sandbox
+            .store()
+            .list_again(&AccountId::new(name))
+            .expect("refresh");
+    }
     let mut host = app.start();
     host.send(&request(
         42,
@@ -476,6 +486,22 @@ fn codex_catalog_keeps_models_and_efforts_when_their_account_hits_a_limit() {
         row["supportedReasoningEfforts"],
         astra["supportedReasoningEfforts"]
     );
+    assert!(!ids.contains(&"internal"));
+    host.send(&request(43, "model/list", json!({"includeHidden":true})));
+    let all = answer_of(&mut host, 43);
+    assert!(
+        all["result"]["data"]
+            .as_array()
+            .expect("all models")
+            .iter()
+            .any(|r| r["id"] == "internal")
+    );
+    app.sandbox
+        .store()
+        .set_disabled_by_user(&AccountId::new("acctA"), true)
+        .expect("disable");
+    host.send(&request(44, "model/list", json!({})));
+    assert_eq!(answer_of(&mut host, 44)["result"]["data"], json!([luna]));
     assert_eq!(host.finish().1.code(), Some(0));
 }
 
@@ -494,6 +520,12 @@ fn codex_catalog_routes_by_effort_and_reports_when_that_effort_is_out_of_quota()
         if full {
             app.sandbox
                 .seed("acctA", &[("primary", 1.0, FAR_RESET)], Some(FAR_RESET));
+        }
+        for name in ["acctA", "acctB"] {
+            app.sandbox
+                .store()
+                .list_again(&AccountId::new(name))
+                .expect("refresh");
         }
         let mut host = app.start();
         host.send(&request(42, "model/list", json!({})));
@@ -522,6 +554,21 @@ fn codex_catalog_routes_by_effort_and_reports_when_that_effort_is_out_of_quota()
                 "{message}"
             );
             assert!(!app.ids_on("acctA").contains(&43));
+            app.sandbox.seed(
+                "acctA",
+                &[("primary", 0.0, FAR_RESET)],
+                Some(clock::now() - 1),
+            );
+            host.send(&request(
+                45,
+                "thread/start",
+                json!({"model":"m","config":{"model_reasoning_effort":"ultra"}}),
+            ));
+            assert_eq!(answer_of(&mut host, 45)["result"]["thread"]["id"], NEW);
+            assert_eq!(
+                prompt(&mut host, 46, NEW, "after reset").as_deref(),
+                Some("acctA")
+            );
         } else {
             assert_eq!(reply["result"]["thread"]["id"], NEW);
             assert_eq!(prompt(&mut host, 44, NEW, "hi").as_deref(), Some("acctA"));

@@ -133,7 +133,7 @@ impl<'a> Head<'a> {
     }
 
     /// The id as one text, however its line spells it.
-    fn id(&self) -> Option<String> {
+    pub fn id(&self) -> Option<String> {
         let id: Value = serde_json::from_str(self.id?.get()).ok()?;
         Some(id.to_string())
     }
@@ -184,8 +184,23 @@ impl<'a> Head<'a> {
     }
 }
 
+/// A chat's model and effort, after applying any overrides on the request.
+#[derive(Clone)]
+pub struct Selection {
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+impl Selection {
+    pub fn supported(&self, usage: &crate::usage::Usage) -> Option<bool> {
+        super::catalog::supports(usage, &self.model, self.effort.as_deref())
+    }
+}
+
 /// A request of the host's that Codex has yet to answer.
 struct Asked {
+    catalog: Option<super::catalog::Query>,
+    selection: Option<Selection>,
     method: String,
     chat: Option<String>,
     repeated: Map<String, Value>,
@@ -215,6 +230,7 @@ pub struct Chats {
     pub initialize: Option<Value>,
     pub initialized: bool,
     asked: HashMap<String, Asked>,
+    pub selections: HashMap<String, Selection>,
     /// Codex's own requests that the host has yet to answer.
     asking: HashSet<String>,
     /// The chats the host opened, with what it opened each with that Codex does not save.
@@ -228,7 +244,43 @@ pub struct Chats {
 }
 
 impl Chats {
-    pub fn host_said(&mut self, line: &[u8]) {
+    pub fn selection(&self, head: &Head) -> Option<Selection> {
+        let method = head.method.as_deref()?;
+        if !matches!(
+            method,
+            "thread/start"
+                | "thread/resume"
+                | "thread/fork"
+                | "turn/start"
+                | "thread/settings/update"
+        ) || !head.asks()
+        {
+            return None;
+        }
+        let params = head.params?;
+        let previous = head.chat().and_then(|id| self.selections.get(&id));
+        let config = field(params, "config");
+        let provider = string_field(params, "modelProvider")
+            .or_else(|| config.and_then(|c| string_field(c, "model_provider")));
+        if provider.is_some_and(|id| id != "openai") {
+            return None;
+        }
+        let settings = field(params, "collaborationMode").and_then(|mode| field(mode, "settings"));
+        let model = settings
+            .and_then(|s| string_field(s, "model"))
+            .or_else(|| string_field(params, "model"))
+            .or_else(|| config.and_then(|c| string_field(c, "model")))
+            .or_else(|| previous.map(|old| old.model.clone()))?;
+        let effort = settings
+            .and_then(|s| string_field(s, "reasoning_effort"))
+            .or_else(|| string_field(params, "effort"))
+            .or_else(|| string_field(params, "reasoningEffort"))
+            .or_else(|| config.and_then(|c| string_field(c, "model_reasoning_effort")))
+            .or_else(|| previous.filter(|old| old.model == model)?.effort.clone());
+        Some(Selection { model, effort })
+    }
+
+    pub fn host_said(&mut self, line: &[u8], selection: Option<Selection>) {
         if line.trim_ascii().is_empty() {
             return;
         }
@@ -274,11 +326,24 @@ impl Chats {
             _ => {}
         }
         let asked = Asked {
+            catalog: (method == "model/list").then(|| {
+                head.params
+                    .and_then(|p| serde_json::from_str(p.get()).ok())
+                    .unwrap_or_default()
+            }),
+            selection,
             method: method.clone(),
             chat: head.chat(),
             repeated,
         };
         self.asked.insert(id, asked);
+    }
+
+    pub fn catalog_query(&self, head: &Head) -> Option<&super::catalog::Query> {
+        if head.method.is_some() || head.result.is_none() {
+            return None;
+        }
+        self.asked.get(&head.id()?)?.catalog.as_ref()
     }
 
     /// Returns the chat that this line opens, unless it is one that the host cannot open by itself later: a subagent, or one
@@ -303,6 +368,7 @@ impl Chats {
                 self.running.remove(&chat);
                 self.left.remove(&chat);
                 self.opened.remove(&chat);
+                self.selections.remove(&chat);
             }
             ("serverRequest/resolved", _) => {
                 let params: Value = head
@@ -317,12 +383,38 @@ impl Chats {
     }
 
     fn answered(&mut self, asked: Asked, result: &RawValue) -> Option<String> {
+        if matches!(
+            asked.method.as_str(),
+            "turn/start" | "thread/settings/update"
+        ) && let (Some(chat), Some(selection)) = (&asked.chat, &asked.selection)
+            && self.opened(chat)
+        {
+            self.selections.insert(chat.clone(), selection.clone());
+        }
         match (asked.method.as_str(), asked.chat) {
             ("thread/start" | "thread/resume" | "thread/fork", _) => {
                 let result: Value = serde_json::from_str(result.get()).unwrap_or_default();
                 let thread = &result["thread"];
                 let chat = thread["id"].as_str()?;
                 self.left.remove(chat);
+                let live = result["model"].as_str().map(|model| Selection {
+                    model: model.to_owned(),
+                    effort: match result.get("reasoningEffort") {
+                        Some(value) => value.as_str().map(str::to_owned),
+                        None => asked
+                            .selection
+                            .as_ref()
+                            .filter(|s| s.model == model)
+                            .and_then(|s| s.effort.clone()),
+                    },
+                });
+                if result["modelProvider"]
+                    .as_str()
+                    .is_none_or(|id| id == "openai")
+                    && let Some(selected) = live.or(asked.selection)
+                {
+                    self.selections.insert(chat.to_owned(), selected);
+                }
                 // Codex ignores what a loaded chat is opened with again.
                 self.opened.entry(chat.to_owned()).or_insert(asked.repeated);
                 let own = thread["parentThreadId"].is_null() && thread["ephemeral"] != true;
@@ -592,7 +684,9 @@ mod tests {
 
     fn ask(chats: &mut Chats, id: u32, method: &str, params: Value) {
         let line = json!({"id": id, "method": method, "params": params});
-        chats.host_said(line.to_string().as_bytes());
+        let line = line.to_string();
+        let selection = chats.selection(&Head::of(line.as_bytes()).expect("a request"));
+        chats.host_said(line.as_bytes(), selection);
     }
 
     fn say(chats: &mut Chats, line: Value) {
@@ -606,6 +700,34 @@ mod tests {
 
     fn live(sandbox: Value) -> Value {
         json!({"sandbox": sandbox, "approvalPolicy": "never", "model": "m", "thread": {"id": "a", "name": "n"}})
+    }
+
+    #[test]
+    fn only_a_successful_change_affects_what_the_next_turn_needs() {
+        let mut chats = Chats::default();
+        open(
+            &mut chats,
+            1,
+            "a",
+            json!({"model":"m","config":{"model_reasoning_effort":"ultra"}}),
+        );
+        let next = |chats: &Chats| {
+            let line = br#"{"id":4,"method":"turn/start","params":{"threadId":"a"}}"#;
+            let turn = chats
+                .selection(&Head::of(line).expect("a turn"))
+                .expect("a model");
+            (turn.model, turn.effort)
+        };
+        let change = json!({"threadId":"a","model":"n","effort":"high"});
+        ask(&mut chats, 2, "thread/settings/update", change.clone());
+        say(
+            &mut chats,
+            json!({"id":2,"error":{"code":-1,"message":"invalid"}}),
+        );
+        assert_eq!(next(&chats), ("m".into(), Some("ultra".into())));
+        ask(&mut chats, 3, "thread/settings/update", change);
+        say(&mut chats, json!({"id":3,"result":{}}));
+        assert_eq!(next(&chats), ("n".into(), Some("high".into())));
     }
 
     #[test]
@@ -623,7 +745,7 @@ mod tests {
         say(&mut chats, question.clone());
         say(&mut chats, turn("turn/completed"));
         assert_eq!(chats.at_work(), Some("question"));
-        chats.host_said(br#"{"id":0,"result":{}}"#);
+        chats.host_said(br#"{"id":0,"result":{}}"#, None);
         assert_eq!(chats.at_work(), None);
         say(&mut chats, question);
         say(
@@ -694,7 +816,7 @@ mod tests {
     #[test]
     fn an_id_is_the_same_however_a_line_spells_it() {
         let mut chats = Chats::default();
-        chats.host_said(br#"{"id":"\u0061","method":"model/list"}"#);
+        chats.host_said(br#"{"id":"\u0061","method":"model/list"}"#, None);
         say(&mut chats, json!({"id": "a", "result": {}}));
         assert_eq!(chats.at_work(), None);
     }
@@ -723,7 +845,7 @@ mod tests {
             (json!([1]), Some("a line that is no request")),
         ] {
             let mut chats = Chats::default();
-            chats.host_said(line.to_string().as_bytes());
+            chats.host_said(line.to_string().as_bytes(), None);
             assert_eq!(chats.kept_by(), by, "{line}");
         }
     }

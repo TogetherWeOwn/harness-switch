@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::chats::{Chat, Chats, Head, OWN_ID, Stay, in_order};
+use super::chats::{Chat, Chats, Head, OWN_ID, Selection, Stay, in_order};
 use crate::adapter::{Adapter, Signal};
 use crate::clock;
 use crate::config::{Account, CliSetup};
@@ -159,6 +159,12 @@ fn overdue(held: &mut Vec<Held>, now: Instant) -> Vec<Held> {
     let (late, rest) = std::mem::take(held).into_iter().partition(late);
     *held = rest;
     late
+}
+
+#[derive(Clone, Copy)]
+struct Request<'a> {
+    changing: Option<&'a str>,
+    wanted: &'a Selection,
 }
 
 struct Drain<'a> {
@@ -377,18 +383,28 @@ impl<'a> Drain<'a> {
             self.codex.lines = None;
             return;
         };
+        let head = Head::of(&line);
         if self.chats.is_empty()
-            && let Some((chat, model)) = Head::of(&line).and_then(|head| head.goes_on_with())
+            && let Some((chat, model)) = head.as_ref().and_then(Head::goes_on_with)
         {
             self.go_home(&chat, model);
         }
-        self.chats.host_said(&line);
+        let selection = head.as_ref().and_then(|head| self.chats.selection(head));
+        if let (Some(head), Some(wanted)) = (&head, &selection)
+            && let Some(id) = head.id()
+            && let Err(message) = self.route(head, wanted)
+        {
+            let error = json!({"code": -32000, "message": message});
+            self.write(format!("{{\"id\":{id},\"error\":{error}}}\n").as_bytes());
+            return;
+        }
+        self.chats.host_said(&line, selection);
         if let Some(why) = self.chats.kept_by().map(str::to_owned) {
             self.stay(&why);
         }
         // Whatever the host wants of a chat, it wants to know first that its turn is over.
         if !self.held.is_empty()
-            && let Some(chat) = Head::of(&line).and_then(|head| head.chat())
+            && let Some(chat) = head.as_ref().and_then(Head::chat)
         {
             self.show_held(Some(&chat));
         }
@@ -424,6 +440,12 @@ impl<'a> Drain<'a> {
             if head.asks() {
                 self.questions.push(line);
             }
+            return;
+        }
+        if let Some(query) = self.chats.catalog_query(&head) {
+            let pooled = query.merge(&line, self.setup, self.store, self.account);
+            self.chats.codex_said(&head);
+            self.write(pooled.as_deref().unwrap_or(&line));
             return;
         }
         if let Some(chat) = self.chats.codex_said(&head) {
@@ -558,6 +580,74 @@ impl<'a> Drain<'a> {
         }
     }
 
+    /// Codex signs in before the host names a model. Move before forwarding that request, never by retrying a turn.
+    fn route(&mut self, head: &Head, wanted: &Selection) -> Result<(), String> {
+        if matches!(
+            head.method.as_deref(),
+            Some("turn/start" | "thread/settings/update")
+        ) && !head.chat().is_some_and(|id| self.chats.opened(&id))
+        {
+            return Ok(());
+        }
+        let own = self.store.load(&self.account.id);
+        let now = clock::now();
+        let model = Some(wanted.model.as_str());
+        if wanted.supported(&own) == Some(true)
+            && own.models.refused_at(&wanted.model).is_none()
+            && rank::can_continue(&own, model, now)
+        {
+            return Ok(());
+        }
+        let usages = self.store.load_all(&self.setup.accounts, self.quota);
+        let mut available = launch::candidates(self.setup, &usages, &Default::default());
+        available.retain(|candidate| {
+            rank::may_have(candidate, model, now) && wanted.supported(candidate.usage) == Some(true)
+        });
+        if available.is_empty() {
+            return Ok(());
+        }
+        if let Some((_, reset)) = rank::soonest_free(&available, model, now)
+            && reset > now
+        {
+            return Err(format!(
+                "You’ve hit your usage limit for this model and effort. Try again at {}.",
+                clock::rfc3339(reset)
+            ));
+        }
+        let busy = || {
+            "This model and effort require another Codex account. Retry when the app server is idle or open a new session.".to_owned()
+        };
+        if self.leaving || self.codex_ended || self.chats.kept_by().is_some() {
+            return Err(busy());
+        }
+        let chats = if self.chats.is_empty() {
+            self.is_free().map_err(|_| busy())?;
+            Vec::new()
+        } else {
+            if self.chats.at_work().is_some() {
+                return Err(busy());
+            }
+            self.idle_chats().map_err(|_| busy())?
+        };
+        let chat = head.chat();
+        let changing = match head.method.as_deref() {
+            Some("turn/start" | "thread/settings/update") => chat.as_deref(),
+            _ => None,
+        };
+        let request = Request { changing, wanted };
+        let Some((picked, command)) = self.prepare(Some(request)) else {
+            self.tried.clear();
+            return Err(busy());
+        };
+        let target = picked.account;
+        self.change(picked, &command, &chats);
+        if self.account.id != target.id || self.codex_ended {
+            self.tried.clear();
+            return Err(busy());
+        }
+        Ok(())
+    }
+
     /// Whether `chat`, at its limit, can go on on another account.
     fn can_leave(&mut self, chat: &str) -> bool {
         if self.host_ended || self.chats.kept_by().is_some() || !self.chats.opened(chat) {
@@ -565,22 +655,41 @@ impl<'a> Drain<'a> {
         }
         let now = clock::now();
         let picking = self.sessions.pick(now);
-        self.next_account(&picking, now).is_some()
+        self.next_account(&picking, now, None).is_some()
     }
 
-    fn next_account(&mut self, picking: &Picking<'_>, now: i64) -> Option<&'a Account> {
+    fn next_account(
+        &mut self,
+        picking: &Picking<'_>,
+        now: i64,
+        request: Option<Request<'_>>,
+    ) -> Option<&'a Account> {
         let mut out = self.tried.clone();
         out.push(self.account.id.clone());
-        let model = self.model.as_deref();
-        launch::next_account(
-            self.adapter,
-            &mut self.setup,
-            self.store,
-            picking,
-            model,
-            &out,
-            now,
-        )
+        let model = request
+            .map(|r| r.wanted.model.as_str())
+            .or(self.model.as_deref());
+        loop {
+            let account = launch::next_account(
+                self.adapter,
+                &mut self.setup,
+                self.store,
+                picking,
+                model,
+                &out,
+                now,
+            )?;
+            let usage = self.store.load(&account.id);
+            let takes_request = request.is_none_or(|r| r.wanted.supported(&usage) == Some(true));
+            let keeps_chats = self.chats.selections.iter().all(|(id, selection)| {
+                request.is_some_and(|r| r.changing == Some(id.as_str()))
+                    || selection.supported(&usage) != Some(false)
+            });
+            if takes_request && keeps_chats {
+                return Some(account);
+            }
+            out.push(account.id.clone());
+        }
     }
 
     fn show(&mut self, line: &[u8]) {
@@ -755,11 +864,11 @@ impl<'a> Drain<'a> {
 
     /// The next account that can take the chats, with its start recorded and the command for it. It comes before the old process
     /// stops, so an account Codex cannot start on costs nothing.
-    fn prepare(&mut self) -> Option<(Picked<'a>, Command)> {
+    fn prepare(&mut self, request: Option<Request<'_>>) -> Option<(Picked<'a>, Command)> {
         loop {
             let now = clock::now();
             let picking = self.sessions.pick(now);
-            let account = self.next_account(&picking, now)?;
+            let account = self.next_account(&picking, now, request)?;
             accounts::prepare(self.adapter, account);
             match self.adapter.command(&self.setup.binary, account, self.args) {
                 Ok(command) => {
@@ -781,7 +890,7 @@ impl<'a> Drain<'a> {
 
     /// Puts a process on the next account in place of this one, which has nothing left to do.
     fn leave(&mut self, chats: &[Chat]) {
-        let Some((next, command)) = self.prepare() else {
+        let Some((next, command)) = self.prepare(None) else {
             self.stay("no-account-left");
             return;
         };

@@ -156,6 +156,8 @@ pub struct Usage {
 pub struct Models {
     /// Each id with the name the CLI shows for it. `None` until the CLI has listed some.
     pub known: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub codex_rows: Vec<serde_json::Value>,
     /// 0 makes the next start ask, as after a sign-in.
     pub ask_again_at: i64,
     /// The CLI could list none when it was last asked, so the known ones can be from before a change of plan.
