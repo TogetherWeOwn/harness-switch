@@ -603,7 +603,9 @@ impl<'a> Drain<'a> {
         available.retain(|candidate| {
             rank::may_have(candidate, model, now) && wanted.supported(candidate.usage) == Some(true)
         });
-        if available.is_empty() {
+        if available.is_empty()
+            || rank::pick(&available, &self.setup.rules, model, now, &[]) == Some(&self.account.id)
+        {
             return Ok(());
         }
         if let Some((_, reset)) = rank::soonest_free(&available, model, now)

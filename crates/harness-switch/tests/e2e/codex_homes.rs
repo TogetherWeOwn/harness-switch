@@ -672,3 +672,44 @@ fn codex_catalog_leaves_a_custom_providers_settings_on_its_account() {
     assert!(app.ids_on("acctB").contains(&44));
     assert_eq!(host.finish().1.code(), Some(0));
 }
+
+#[test]
+fn codex_catalog_retries_a_refused_model_after_an_hour_only_when_needed() {
+    for (age, other, full, expected) in [
+        (3500, "astra", false, "acctB"),
+        (3700, "astra", false, "acctB"),
+        (3700, "luna", true, "acctB"),
+        (3700, "luna", false, "acctA"),
+        (3500, "luna", false, "acctA"),
+    ] {
+        let (app, host) = distinct_catalogs("refusal-fallback");
+        assert_eq!(host.finish().1.code(), Some(0));
+        let store = app.sandbox.store();
+        let own = AccountId::new("acctB");
+        let refused = clock::now() - age;
+        store.refuse_model(&own, "luna", refused).expect("refusal");
+        let rows = json!([{"id":other,"model":other,"hidden":false}]);
+        fs::write(app.sandbox.fake_dir.join("acctA.catalog"), rows.to_string()).expect("catalog");
+        for name in ["acctA", "acctB"] {
+            store.list_again(&AccountId::new(name)).expect("refresh");
+        }
+        if full {
+            app.sandbox
+                .seed("acctA", &[("primary", 1.0, FAR_RESET)], Some(FAR_RESET));
+        }
+        let mut host = app.start();
+        host.send(&request(50, "model/list", json!({})));
+        answer_of(&mut host, 50);
+        assert!(app.ids_on("acctB").contains(&50));
+        assert_eq!(store.load(&own).models.refused_at("luna"), Some(refused));
+        host.send(&request(51, "thread/start", json!({"model":"luna"})));
+        let reply = answer_of(&mut host, 51);
+        assert_eq!(reply["result"]["thread"]["id"], NEW, "{reply}");
+        assert!(app.ids_on(expected).contains(&51));
+        assert_eq!(
+            prompt(&mut host, 52, NEW, "hello").as_deref(),
+            Some(expected)
+        );
+        assert_eq!(host.finish().1.code(), Some(0));
+    }
+}
