@@ -326,9 +326,22 @@ impl Store {
         listed: BTreeMap<String, String>,
         now: i64,
     ) -> io::Result<()> {
-        self.change(id, |usage| Usage {
-            models: usage.models.replaced(listed, now),
-            ..usage
+        self.record_catalog(id, listed, Vec::new(), now)
+    }
+
+    pub(crate) fn record_catalog(
+        &self,
+        id: &AccountId,
+        listed: BTreeMap<String, String>,
+        rows: Vec<serde_json::Value>,
+        now: i64,
+    ) -> io::Result<()> {
+        self.change(id, |mut usage| {
+            usage.models = usage.models.replaced(listed, now);
+            if !rows.is_empty() {
+                usage.models.codex_rows = rows;
+            }
+            usage
         })
     }
 

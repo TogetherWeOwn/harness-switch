@@ -401,6 +401,10 @@ impl CodexThread {
         Some(match method {
             "thread/start" | "thread/resume" => {
                 let mut answer = self.live.clone();
+                if let Some(provider) = params["modelProvider"].as_str() {
+                    answer["modelProvider"] = provider.into();
+                    answer["model"] = params["model"].clone();
+                }
                 answer["thread"] = self.shown(dir);
                 answer
             }
@@ -597,6 +601,17 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
         let of_thread = opened
             .iter_mut()
             .find(|open| params["threadId"] == open.id.as_str());
+        if let Some(thread) = &of_thread
+            && request["method"] == "thread/resume"
+            && let Some(path) = params["path"].as_str()
+            && !path.is_empty()
+            && Path::new(path) != thread.file(dir)
+        {
+            let error = serde_json::json!({"code": -32602, "message": "rollout path mismatch"});
+            let answer = serde_json::json!({"id":request["id"], "error":error});
+            put_line(name, dir, &answer.to_string());
+            continue;
+        }
         if of_thread.is_some()
             && let Some(answer) = codex_goal(name, dir, &request)
         {
@@ -701,6 +716,10 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                 let data: Vec<_> = ids
                     .map(|(id, shown)| serde_json::json!({"id": id, "model": id, "displayName": shown}))
                     .collect();
+                let data = match fs::read(dir.join(format!("{name}.catalog"))) {
+                    Ok(bytes) => serde_json::from_slice(&bytes).expect("Codex model rows"),
+                    Err(_) => data,
+                };
                 let answer = serde_json::json!({"id": request["id"], "result": {"data": data}});
                 put_line(name, dir, &answer.to_string());
             }

@@ -194,8 +194,12 @@ fn due_models(
         return;
     };
     let before = store.load(&account.id);
+    let needs_rows = adapter.name == codex::ADAPTER.name
+        && before.models.known.is_some()
+        && !before.models.unlisted
+        && before.models.codex_rows.is_empty();
     if (!list_single_account && setup.accounts.len() < 2)
-        || before.models.ask_again_at > clock::now()
+        || (!needs_rows && before.models.ask_again_at > clock::now())
         || before.signed_out_at.is_some()
     {
         return;
@@ -207,7 +211,12 @@ fn due_models(
         return;
     }
     let listed = (list.listed)(&output).unwrap_or_default();
-    if let Err(error) = store.record_models(&account.id, listed, clock::now()) {
+    let rows = if adapter.name == codex::ADAPTER.name && !listed.is_empty() {
+        codex::catalog_rows(&output)
+    } else {
+        Vec::new()
+    };
+    if let Err(error) = store.record_catalog(&account.id, listed, rows, clock::now()) {
         eprintln!("harness-switch: cannot record the models: {error}");
     }
 }
