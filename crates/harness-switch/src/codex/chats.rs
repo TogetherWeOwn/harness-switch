@@ -199,6 +199,7 @@ impl Selection {
 
 /// A request of the host's that Codex has yet to answer.
 struct Asked {
+    custom_provider: bool,
     catalog: Option<super::catalog::Query>,
     selection: Option<Selection>,
     method: String,
@@ -224,6 +225,11 @@ impl Stay {
     }
 }
 
+struct Opened {
+    custom_provider: bool,
+    repeated: Map<String, Value>,
+}
+
 #[derive(Default)]
 pub struct Chats {
     /// The parameters of the host's `initialize`.
@@ -234,7 +240,7 @@ pub struct Chats {
     /// Codex's own requests that the host has yet to answer.
     asking: HashSet<String>,
     /// The chats the host opened, with what it opened each with that Codex does not save.
-    opened: HashMap<String, Map<String, Value>>,
+    opened: HashMap<String, Opened>,
     /// The chats the host has left. Codex closes each a while later, which some hosts wait for.
     left: HashSet<String>,
     /// The chats in a turn. Codex can answer the request for a turn before it says that the chat is active.
@@ -244,6 +250,19 @@ pub struct Chats {
 }
 
 impl Chats {
+    fn custom_provider(&self, head: &Head) -> bool {
+        let provider = head.params.and_then(|params| {
+            string_field(params, "modelProvider")
+                .or_else(|| string_field(field(params, "config")?, "model_provider"))
+        });
+        if let Some(id) = provider {
+            return id != "openai";
+        }
+        head.chat()
+            .and_then(|id| self.opened.get(&id))
+            .is_some_and(|chat| chat.custom_provider)
+    }
+
     pub fn selection(&self, head: &Head) -> Option<Selection> {
         let method = head.method.as_deref()?;
         if !matches!(
@@ -260,9 +279,7 @@ impl Chats {
         let params = head.params?;
         let previous = head.chat().and_then(|id| self.selections.get(&id));
         let config = field(params, "config");
-        let provider = string_field(params, "modelProvider")
-            .or_else(|| config.and_then(|c| string_field(c, "model_provider")));
-        if provider.is_some_and(|id| id != "openai") {
+        if self.custom_provider(head) {
             return None;
         }
         let settings = field(params, "collaborationMode").and_then(|mode| field(mode, "settings"));
@@ -305,12 +322,14 @@ impl Chats {
             self.keep(method);
         }
         let mut repeated = Map::new();
+        let mut custom_provider = false;
         match method.as_str() {
             "initialize" => {
                 let params = head.params.map(|raw| serde_json::from_str(raw.get()));
                 self.initialize = params.and_then(Result::ok);
             }
             "thread/start" | "thread/resume" | "thread/fork" => {
+                custom_provider = self.custom_provider(&head);
                 let params = head.params.map(|raw| serde_json::from_str(raw.get()));
                 let params: Map<String, Value> = params.and_then(Result::ok).unwrap_or_default();
                 for (name, value) in params {
@@ -326,6 +345,7 @@ impl Chats {
             _ => {}
         }
         let asked = Asked {
+            custom_provider,
             catalog: match (method.as_str(), head.params) {
                 ("model/list", Some(params)) => serde_json::from_str(params.get()).ok(),
                 ("model/list", None) => Some(Default::default()),
@@ -408,15 +428,20 @@ impl Chats {
                             .and_then(|s| s.effort.clone()),
                     },
                 });
-                if result["modelProvider"]
+                let custom_provider = result["modelProvider"]
                     .as_str()
-                    .is_none_or(|id| id == "openai")
+                    .or_else(|| thread["modelProvider"].as_str())
+                    .map_or(asked.custom_provider, |id| id != "openai");
+                // Codex ignores what a loaded chat is opened with again.
+                let opened = self.opened.entry(chat.to_owned()).or_insert(Opened {
+                    custom_provider,
+                    repeated: asked.repeated,
+                });
+                if !opened.custom_provider
                     && let Some(selected) = live.or(asked.selection)
                 {
                     self.selections.insert(chat.to_owned(), selected);
                 }
-                // Codex ignores what a loaded chat is opened with again.
-                self.opened.entry(chat.to_owned()).or_insert(asked.repeated);
                 let own = thread["parentThreadId"].is_null() && thread["ephemeral"] != true;
                 return own.then(|| chat.to_owned());
             }
@@ -480,12 +505,12 @@ impl Chats {
         parents: &HashMap<String, String>,
     ) -> Option<Map<String, Value>> {
         if let Some(own) = self.opened.get(chat) {
-            return Some(own.clone());
+            return Some(own.repeated.clone());
         }
         let mut from = parents.get(chat)?;
         for _ in 0..parents.len() {
             if let Some(own) = self.opened.get(from) {
-                let config = own.get_key_value("config");
+                let config = own.repeated.get_key_value("config");
                 return Some(
                     config
                         .map(|(key, value)| (key.clone(), value.clone()))
@@ -700,6 +725,33 @@ mod tests {
 
     fn live(sandbox: Value) -> Value {
         json!({"sandbox": sandbox, "approvalPolicy": "never", "model": "m", "thread": {"id": "a", "name": "n"}})
+    }
+
+    #[test]
+    fn provider_scope_ends_when_the_chat_closes() {
+        let mut chats = Chats::default();
+        let routes = |chats: &Chats, id: &str| {
+            let line = json!({"id": 9, "method":"turn/start","params":{"threadId":id,"model":"m"}})
+                .to_string();
+            chats
+                .selection(&Head::of(line.as_bytes()).expect("turn"))
+                .is_some()
+        };
+        open(
+            &mut chats,
+            1,
+            "a",
+            json!({"config":{"model_provider":"custom"}}),
+        );
+        open(&mut chats, 2, "b", json!({"model":"m"}));
+        assert!(!routes(&chats, "a"));
+        assert!(routes(&chats, "b"));
+        say(
+            &mut chats,
+            json!({"method":"thread/closed","params":{"threadId":"a"}}),
+        );
+        open(&mut chats, 3, "a", json!({"model":"m"}));
+        assert!(routes(&chats, "a"));
     }
 
     #[test]

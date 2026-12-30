@@ -401,6 +401,10 @@ impl CodexThread {
         Some(match method {
             "thread/start" | "thread/resume" => {
                 let mut answer = self.live.clone();
+                if let Some(provider) = params["modelProvider"].as_str() {
+                    answer["modelProvider"] = provider.into();
+                    answer["model"] = params["model"].clone();
+                }
                 answer["thread"] = self.shown(dir);
                 answer
             }

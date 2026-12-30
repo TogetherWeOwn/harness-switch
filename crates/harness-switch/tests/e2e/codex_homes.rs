@@ -632,3 +632,43 @@ fn codex_catalog_leaves_provider_specific_results_alone() {
     assert_eq!(answer_of(&mut host, 43)["result"]["data"], rows);
     assert_eq!(host.finish().1.code(), Some(0));
 }
+
+fn custom_chat(name: &str) -> (App, Host) {
+    let (app, mut host) = distinct_catalogs(name);
+    host.send(&request(
+        43,
+        "thread/start",
+        json!({"modelProvider":"custom","model":"astra"}),
+    ));
+    let reply = answer_of(&mut host, 43);
+    assert_eq!(reply["result"]["modelProvider"], "custom");
+    assert_eq!(reply["result"]["thread"]["id"], NEW);
+    (app, host)
+}
+
+#[test]
+fn codex_catalog_leaves_a_custom_providers_turn_on_its_account() {
+    let (app, mut host) = custom_chat("custom-turn");
+    let mut request: Value = serde_json::from_str(&turn(44, NEW, "hello")).expect("turn");
+    request["params"]["model"] = "astra".into();
+    host.send(&request.to_string());
+    let reply = answer_of(&mut host, 44);
+    assert!(reply["result"]["turn"].is_object(), "{reply}");
+    host.read_until("turn completed", |line| line.contains("turn/completed"));
+    assert!(app.ids_on("acctB").contains(&44));
+    assert_eq!(host.finish().1.code(), Some(0));
+}
+
+#[test]
+fn codex_catalog_leaves_a_custom_providers_settings_on_its_account() {
+    let (app, mut host) = custom_chat("custom-settings");
+    host.send(&request(
+        44,
+        "thread/settings/update",
+        json!({"threadId":NEW,"model":"astra"}),
+    ));
+    let reply = answer_of(&mut host, 44);
+    assert_eq!(reply["result"], json!({}), "{reply}");
+    assert!(app.ids_on("acctB").contains(&44));
+    assert_eq!(host.finish().1.code(), Some(0));
+}
