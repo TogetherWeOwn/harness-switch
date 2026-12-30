@@ -713,3 +713,66 @@ fn codex_catalog_retries_a_refused_model_after_an_hour_only_when_needed() {
         assert_eq!(host.finish().1.code(), Some(0));
     }
 }
+
+fn saved_resume(mut params: Value, restart: bool) {
+    let app = App::new("saved-resume");
+    for (account, model) in [("acctA", "n"), ("acctB", "m")] {
+        fs::write(
+            app.sandbox.fake_dir.join(format!("{account}.models")),
+            format!("{model}\t{model}"),
+        )
+        .expect("models");
+        app.sandbox
+            .store()
+            .list_again(&AccountId::new(account))
+            .expect("refresh");
+    }
+    let mut host = app.start();
+    host.send(&request(42, "thread/start", json!({"model":"m"})));
+    let started = answer_of(&mut host, 42);
+    let chat = started["result"]["thread"]["id"].as_str().expect("thread");
+    assert_eq!(
+        prompt(&mut host, 43, chat, "save").as_deref(),
+        Some("acctB")
+    );
+    assert!(app.sandbox.fake_dir.join(format!("{chat}.jsonl")).is_file());
+    if restart {
+        assert_eq!(host.finish().1.code(), Some(0));
+        host = app.start();
+    }
+    params["threadId"] = json!(chat);
+    host.send(&request(44, "thread/resume", params.clone()));
+    let reply = answer_of(&mut host, 44);
+    assert_eq!(reply["result"]["thread"]["id"], chat, "{reply}");
+    if !restart {
+        assert_eq!(reply["result"]["model"], "m");
+    }
+    let expected = if restart { "acctA" } else { "acctB" };
+    for account in ["acctA", "acctB"] {
+        let received: Vec<_> = requests_to(&app.sandbox, account)
+            .into_iter()
+            .filter(|line| line["id"] == 44)
+            .collect();
+        if account == expected {
+            assert_eq!(
+                received,
+                [json!({"id":44,"method":"thread/resume","params":params})]
+            );
+        } else {
+            assert!(received.is_empty(), "{received:?}");
+        }
+    }
+    assert_eq!(host.finish().1.code(), Some(0));
+}
+
+#[test]
+fn a_subscribed_resume_ignores_model_overrides() {
+    saved_resume(json!({"model":"n"}), false);
+    saved_resume(json!({"config":{"model":"n"}}), false);
+}
+
+#[test]
+fn a_cold_resume_routes_by_model_override() {
+    saved_resume(json!({"model":"n"}), true);
+    saved_resume(json!({"config":{"model":"n"}}), true);
+}

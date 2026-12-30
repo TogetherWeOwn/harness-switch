@@ -276,6 +276,14 @@ impl Chats {
         {
             return None;
         }
+        // Codex ignores overrides when the host rejoins a thread it is still subscribed to.
+        if method == "thread/resume"
+            && let Some((id, _)) = head.goes_on_with()
+            && self.opened(&id)
+            && !self.left(&id)
+        {
+            return None;
+        }
         let params = head.params?;
         let previous = head.chat().and_then(|id| self.selections.get(&id));
         let config = field(params, "config");
