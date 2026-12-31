@@ -127,6 +127,7 @@ const AGY_RESULT_LIMIT: &str = include_str!("../fixtures/antigravity_result_limi
 const AGY_RESULT_DISABLED: &str = include_str!("../fixtures/antigravity_result_disabled.json");
 const AGY_RESULT_NO_LOGIN: &str = r#"{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out","num_turns":0}"#;
 const AGY_LIMIT: &str = "You have exhausted your quota on this model.";
+const AGY_INDIVIDUAL_QUOTA: &str = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 162h18m42s.";
 const AGY_FLAG: &str = "--app_data_dir=";
 const AGY_CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
 const AGY_LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
@@ -2013,6 +2014,16 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                 }
             }
             Some("session/prompt") => {
+                if behavior_of(name, dir) == "individual-quota" {
+                    let session = &request["params"]["sessionId"];
+                    emit(&serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": session,
+                        "update": {"sessionUpdate": "agent_message_chunk",
+                                   "content": {"type": "text", "text": format!("\n⚠ {AGY_INDIVIDUAL_QUOTA}\n")}}
+                    }}).to_string());
+                    reply(serde_json::json!({"stopReason": "end_turn"}));
+                    continue;
+                }
                 let error = match behavior_of(name, dir).as_str() {
                     "limited" | "partway" => Some(AGY_LIMIT),
                     "disabled" => Some(
@@ -2152,6 +2163,10 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             }
             if ["acting", "partway"].contains(&behavior.as_str()) {
                 append(&dir.join(format!("{name}.acts")), "the prompt");
+            }
+            if behavior == "individual-quota" {
+                emit(&AGY_RESULT_LIMIT.replace(AGY_LIMIT, AGY_INDIVIDUAL_QUOTA));
+                return 1;
             }
             if ["limited", "acting"].contains(&behavior.as_str()) {
                 emit(AGY_RESULT_LIMIT);
