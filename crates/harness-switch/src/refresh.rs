@@ -6,8 +6,10 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::adapter::{Adapter, SignIn, Signal};
 use crate::config::{Account, CliSetup};
@@ -31,13 +33,105 @@ pub fn unsure(adapter: &Adapter, account: &Account, usage: &Usage) -> bool {
 /// [`STALE_AFTER`], and lists the models of those whose list is due, all in parallel. Also asks what the last run of the
 /// session at `home` left open.
 pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store, home: Option<&Home>) {
-    stale_inner(adapter, setup, store, home, false);
+    stale_inner(adapter, setup, store, home, Caller::Start);
+}
+
+pub(crate) fn stale_for_status(adapter: &Adapter, setup: &CliSetup, store: &Store) {
+    stale_inner(adapter, setup, store, None, Caller::Status);
+}
+
+fn try_lock_codex_usage(store: &Store, account: &Account) -> io::Result<Option<fs::File>> {
+    let path = store
+        .file(&account.id)
+        .with_file_name("usage-refresh")
+        .join(account.id.as_str());
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+pub(crate) fn stale_codex_windows(
+    setup: &CliSetup,
+    store: &Store,
+    account: &Account,
+) -> io::Result<()> {
+    let Some(attempt) = try_lock_codex_usage(store, account)? else {
+        return Ok(());
+    };
+    let last = attempt.metadata()?;
+    if last.len() != 0
+        && last
+            .modified()?
+            .elapsed()
+            .is_ok_and(|age| age.as_secs() < STALE_AFTER as u64)
+    {
+        return Ok(());
+    }
+
+    let now = clock::now();
+    let usage = store.load(&account.id);
+    if usage.disabled()
+        || (usage.updated_at == 0 && usage.signed_in_at.is_none())
+        || unsure(&codex::ADAPTER, account, &usage)
+        || account.cordon
+        || account.ends_at.is_some_and(|end| end <= now)
+        || usage.unpaid.is_some()
+        || rank::free_at(&usage, None, now).is_some()
+        || !usage.windows.values().any(|window| {
+            window
+                .observed_at
+                .is_none_or(|at| !(0..STALE_AFTER).contains(&now.saturating_sub(at)))
+                || (!window.is_unused() && window.resets_at <= now)
+        })
+    {
+        return Ok(());
+    }
+
+    // The marker paces attempts even when the CLI gives no sample or an older wrapper replaces the usage file.
+    attempt.set_len(1)?;
+    attempt.set_modified(SystemTime::now())?;
+    account_now(&codex::ADAPTER, setup, store, account);
+    Ok(())
+}
+
+fn stale_codex_for_status(setup: &CliSetup, store: &Store, account: &Account) -> io::Result<()> {
+    let Some(_lock) = try_lock_codex_usage(store, account)? else {
+        return Ok(());
+    };
+    // Another status may have finished its check since the first cache read.
+    let usage = store.load(&account.id);
+    if !usage.disabled() && stale_at(&usage, clock::now()) {
+        account_now(&codex::ADAPTER, setup, store, account);
+    }
+    Ok(())
+}
+
+fn stale_at(usage: &Usage, now: i64) -> bool {
+    // One from later than now is from a clock that was ahead, so nobody knows how old it is.
+    !(0..STALE_AFTER).contains(&(now - usage.updated_at))
 }
 
 /// Like [`stale`], but also lists models and checks unread session state when the pool has only one account, because a
 /// remote caller can refuse to start when that sole account lacks the requested model.
 pub fn stale_with_models(adapter: &Adapter, setup: &CliSetup, store: &Store, home: Option<&Home>) {
-    stale_inner(adapter, setup, store, home, true);
+    stale_inner(adapter, setup, store, home, Caller::Remote);
+}
+
+#[derive(PartialEq, Eq)]
+enum Caller {
+    Start,
+    Remote,
+    Status,
 }
 
 fn stale_inner(
@@ -45,8 +139,10 @@ fn stale_inner(
     setup: &CliSetup,
     store: &Store,
     home: Option<&Home>,
-    list_single_account: bool,
+    caller: Caller,
 ) {
+    let list_single_account = caller == Caller::Remote;
+    let lock_usage = caller == Caller::Status && adapter.name == codex::ADAPTER.name;
     let now = clock::now();
     thread::scope(|scope| {
         for account in &setup.accounts {
@@ -81,19 +177,26 @@ fn stale_inner(
                 due_models(adapter, setup, store, account, list_single_account);
             };
             let unsure = unsure(adapter, account, &usage);
-            // One from later than now is from a clock that was ahead, so nobody knows how old it is.
-            let due = !(0..STALE_AFTER).contains(&(now - usage.updated_at));
-            let checks = due && (adapter.check.reports_usage || unsure);
+            let checks = stale_at(&usage, now) && (adapter.check.reports_usage || unsure);
+            let check = move || {
+                if lock_usage {
+                    if let Err(error) = stale_codex_for_status(setup, store, account) {
+                        eprintln!("harness-switch: cannot refresh Codex usage: {error}");
+                    }
+                } else {
+                    account_now(adapter, setup, store, account);
+                }
+            };
             if checks && unsure {
                 scope.spawn(move || {
-                    account_now(adapter, setup, store, account);
+                    check();
                     // Only now can it be known that the account has no sign-in to list models with.
                     models();
                 });
                 continue;
             }
             if checks {
-                scope.spawn(move || account_now(adapter, setup, store, account));
+                scope.spawn(check);
             }
             scope.spawn(models);
         }

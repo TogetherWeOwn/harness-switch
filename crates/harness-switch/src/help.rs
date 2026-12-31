@@ -8,10 +8,13 @@ const STATUS: &str = "\
 Show each account's last known usage and which account the next start uses.
 
 Usage: harness-switch status [<cli>] [--json]
+       harness-switch status codex --refresh-usage <account> [--json]
 
   <cli>     only this CLI (default: every CLI)
   --json    the same report as JSON (fields may be added; a renamed or
             removed field raises `version`)
+  --refresh-usage <account>
+            check only this Codex account for stale or undated windows
 
 Above the table is what is left in total per window, 100% for each account that
 has a reading and takes new sessions. What an account cannot use counts as gone.
@@ -32,6 +35,13 @@ Before a start and for status, harness-switch asks each account whose last
 reading or check is at least 10 minutes old for `account/rateLimits/read`
 in `codex app-server` or runs `agy usage --json` for Antigravity.
 With only one Codex account, a start asks only to find its sign-in again.
+With --refresh-usage, status asks once if the named account can take work
+and has an undated, rolled-over or stale window. It skips other accounts'
+checks and all model lists. Explicit attempts for the same account and
+state directory are at least 10 minutes apart, even without a reading.
+Use --refresh-usage=<account> when the account name matches an option.
+When either form of status is already checking a Codex account, another
+status using the same state directory skips that account's usage check.
 
 Examples:
   harness-switch status
@@ -600,6 +610,7 @@ mod tests {
             Command::Status {
                 cli: None,
                 json: false,
+                refresh_usage: None,
             },
             Command::Help(None),
             Command::Version,
