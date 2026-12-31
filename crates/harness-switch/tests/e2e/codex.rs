@@ -1721,6 +1721,173 @@ fn with_one_account_only_status_asks_codex_for_usage() {
     assert_eq!(account["windows"][0]["used_percent"], 0.0);
 }
 
+const REFRESH_USAGE: [&str; 5] = ["status", "codex", "--json", "--refresh-usage", "acctA"];
+
+fn reported_codex_window(stdout: &[u8]) -> serde_json::Value {
+    let json: serde_json::Value = serde_json::from_slice(stdout).expect("status JSON");
+    json["clis"][0]["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .find(|account| account["account"] == "acctA")
+        .expect("account")["windows"][0]
+        .clone()
+}
+
+fn status_window(sandbox: &Sandbox, args: &[&str]) -> serde_json::Value {
+    let output = sandbox.wrapper(&[]).args(args).output().expect("status");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    reported_codex_window(&output.stdout)
+}
+
+fn legacy_codex_usage(now: i64) -> serde_json::Value {
+    serde_json::json!({
+        "updated_at": now,
+        "windows": {"primary": {"used": 0.96, "resets_at": now + 3 * DAY, "minutes": WEEK}}
+    })
+}
+
+#[test]
+fn status_can_refresh_a_legacy_codex_window_despite_recent_account_activity() {
+    let sandbox = sandbox("refresh-legacy-window");
+    let now = harness_switch::clock::now();
+    let file = sandbox.store().file(&AccountId::new("acctA"));
+    let legacy = legacy_codex_usage(now).to_string();
+    fs::write(&file, &legacy).expect("legacy fake cache");
+    fs::write(
+        sandbox.fake_dir.join("acctA.limits"),
+        answer((25, WEEK, 4 * DAY), None),
+    )
+    .expect("fake usage answer");
+    let probes = || {
+        sandbox
+            .fake_note("acctA.stdin")
+            .matches("account/rateLimits/read")
+            .count()
+    };
+
+    let ordinary = status_window(&sandbox, &["status", "codex", "--json"]);
+    assert_eq!(ordinary["used_percent"], 96.0);
+    assert!(ordinary.get("observed_at").is_none());
+    assert_eq!(probes(), 0);
+
+    let checked = with_a_slow_answer(&sandbox, &REFRESH_USAGE, || {
+        let concurrent = status_window(&sandbox, &REFRESH_USAGE);
+        assert_eq!(concurrent, ordinary);
+        assert_eq!(sandbox.fake_note("acctA.checks").lines().count(), 1);
+    });
+    let refreshed = reported_codex_window(checked.as_bytes());
+    assert_eq!(refreshed["used_percent"], 25.0);
+    let at = refreshed["observed_at"].as_i64().expect("observed window");
+    assert!((now..=harness_switch::clock::now()).contains(&at));
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&file).expect("cache")).expect("usage JSON");
+    assert_eq!(saved["windows"]["primary"]["observed_at"], at);
+    fs::write(&file, legacy).expect("simulated legacy writer");
+    assert_eq!(status_window(&sandbox, &REFRESH_USAGE), ordinary);
+    assert_eq!(probes(), 1);
+    assert!(sandbox.fake_note("acctB.stdin").is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interrupted_codex_window_refresh_still_paces_the_next_status() {
+    let sandbox = sandbox("refresh-interrupted");
+    let now = harness_switch::clock::now();
+    let file = sandbox.store().file(&AccountId::new("acctA"));
+    fs::write(file, legacy_codex_usage(now).to_string()).expect("legacy fake cache");
+    fs::write(sandbox.fake_dir.join("acctA.hold"), "").expect("hold the check");
+    let mut refresh = Running(
+        sandbox
+            .wrapper(&[])
+            .args(REFRESH_USAGE)
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("status"),
+    );
+    crate::home_account::wait_until("the check", || !sandbox.fake_note("acctA.held").is_empty());
+    refresh.0.kill().expect("interrupt status");
+    assert!(!refresh.0.wait().expect("wait for status").success());
+    assert!(sandbox.stops_working("acctA"));
+
+    let reported = status_window(&sandbox, &REFRESH_USAGE);
+    assert!(reported.get("observed_at").is_none());
+    assert_eq!(reported["used_percent"], 96.0);
+    assert_eq!(sandbox.fake_note("acctA.checks").lines().count(), 1);
+}
+
+#[test]
+fn a_codex_window_refresh_obeys_window_age_and_account_holds() {
+    use serde_json::json;
+
+    for (field, value) in [
+        ("updated_at", json!(0)),
+        ("disabled_by_user", json!(true)),
+        ("disabled_at", json!(1)),
+        ("signed_out_at", json!(1)),
+        ("blocked_until", json!(FAR_RESET)),
+        ("unpaid", json!({"wait": 3600, "until": FAR_RESET})),
+    ] {
+        let sandbox = sandbox("refresh-held-account");
+        let mut usage = legacy_codex_usage(harness_switch::clock::now());
+        usage[field] = value;
+        fs::write(
+            sandbox.store().file(&AccountId::new("acctA")),
+            usage.to_string(),
+        )
+        .expect("usage");
+        assert_eq!(
+            status_window(&sandbox, &REFRESH_USAGE)["used_percent"],
+            96.0,
+            "{field}"
+        );
+        assert!(sandbox.fake_note("acctA.stdin").is_empty(), "{field}");
+    }
+
+    for option in ["cordon = true", "ends_at = 2000-01-01"] {
+        let sandbox = sandbox("refresh-account-option");
+        let config = fs::read_to_string(&sandbox.config).expect("config");
+        sandbox.write_raw_config(&format!("{config}\n[codex.accounts.acctA]\n{option}\n"));
+        let file = sandbox.store().file(&AccountId::new("acctA"));
+        let usage = legacy_codex_usage(harness_switch::clock::now());
+        fs::write(file, usage.to_string()).expect("usage");
+        assert_eq!(
+            status_window(&sandbox, &REFRESH_USAGE)["used_percent"],
+            96.0,
+            "{option}"
+        );
+        assert!(sandbox.fake_note("acctA.stdin").is_empty(), "{option}");
+    }
+
+    let sandbox = sandbox("refresh-by-window-age");
+    let now = harness_switch::clock::now();
+    let mut usage = legacy_codex_usage(now);
+    let file = sandbox.store().file(&AccountId::new("acctA"));
+    usage["windows"]["primary"]["observed_at"] = json!(now);
+    fs::write(&file, usage.to_string()).expect("fresh window");
+    assert_eq!(status_window(&sandbox, &REFRESH_USAGE)["observed_at"], now);
+    assert!(sandbox.fake_note("acctA.stdin").is_empty());
+
+    usage["windows"]["primary"]["observed_at"] = json!(now - 700);
+    fs::write(&file, usage.to_string()).expect("stale window");
+    fs::write(sandbox.fake_dir.join("acctA.api-key"), "").expect("non-chatgpt answer");
+    assert_eq!(
+        status_window(&sandbox, &REFRESH_USAGE)["observed_at"],
+        now - 700
+    );
+    let asked = sandbox.fake_note("acctA.stdin");
+    assert!(asked.contains("account/rateLimits/read"));
+    assert_eq!(
+        status_window(&sandbox, &REFRESH_USAGE)["observed_at"],
+        now - 700
+    );
+    assert_eq!(sandbox.fake_note("acctA.stdin"), asked);
+}
+
 #[test]
 fn a_start_on_the_only_account_notices_that_it_signed_in_again() {
     let sandbox = early_reset(0.96, 700);

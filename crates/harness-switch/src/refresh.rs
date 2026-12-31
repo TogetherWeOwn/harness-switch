@@ -6,8 +6,10 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::adapter::{Adapter, SignIn, Signal};
 use crate::config::{Account, CliSetup};
@@ -32,6 +34,58 @@ pub fn unsure(adapter: &Adapter, account: &Account, usage: &Usage) -> bool {
 /// session at `home` left open.
 pub fn stale(adapter: &Adapter, setup: &CliSetup, store: &Store, home: Option<&Home>) {
     stale_inner(adapter, setup, store, home, false);
+}
+
+pub(crate) fn stale_codex_windows(
+    setup: &CliSetup,
+    store: &Store,
+    account: &Account,
+) -> io::Result<()> {
+    let path = store.file(&account.id).with_extension("usage-refresh.lock");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let attempt = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    match attempt.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(fs::TryLockError::Error(error)) => return Err(error),
+    }
+    let last = attempt.metadata()?;
+    if last.len() != 0
+        && last.modified()?.elapsed().unwrap_or_default().as_secs() < STALE_AFTER as u64
+    {
+        return Ok(());
+    }
+
+    let now = clock::now();
+    let usage = store.load(&account.id);
+    if usage.disabled()
+        || usage.updated_at == 0
+        || unsure(&codex::ADAPTER, account, &usage)
+        || account.cordon
+        || account.ends_at.is_some_and(|end| end <= now)
+        || usage.unpaid.is_some()
+        || rank::free_at(&usage, None, now).is_some()
+        || !usage.windows.values().any(|window| {
+            window
+                .observed_at
+                .is_none_or(|at| !(0..STALE_AFTER).contains(&now.saturating_sub(at)))
+                || (!window.is_unused() && window.resets_at <= now)
+        })
+    {
+        return Ok(());
+    }
+
+    // The marker paces attempts even when the CLI gives no sample or an older wrapper replaces the usage file.
+    attempt.set_len(1)?;
+    attempt.set_modified(SystemTime::now())?;
+    account_now(&codex::ADAPTER, setup, store, account);
+    Ok(())
 }
 
 /// Like [`stale`], but also lists models and checks unread session state when the pool has only one account, because a

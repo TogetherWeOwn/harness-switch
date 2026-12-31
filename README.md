@@ -271,6 +271,8 @@ Above the accounts, `harness-switch status` adds up what is left per window, suc
 
 Each account window has an `observed_at` in Unix seconds when the time of its reading is known. The time comes from the start of the observation when available, or from when harness-switch received it. A partial reading leaves the times of carried windows intact. Older cache entries omit the field until that window is observed again. The same field is stored in the account's usage file under `windows.<name>.observed_at`.
 
+Use `harness-switch status codex --refresh-usage <account> --json` to check one eligible Codex account whose cached window is undated, rolled over, or at least 10 minutes old. The check uses the configured Codex CLI's `account/rateLimits/read` request and sends no prompt. This mode skips other accounts' checks and model lists. It makes at most one attempt per account every 10 minutes, even if Codex gives no reading. A concurrent request for the same account returns the current report. Read the resulting `observed_at` to tell whether a new sample was recorded.
+
 ```json
 {
   "version": 1,
