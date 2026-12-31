@@ -338,6 +338,35 @@ fn a_chat_whose_model_its_account_refused_opens_on_an_account_that_may_have_it()
 }
 
 #[test]
+fn a_chat_on_its_running_account_moves_only_after_that_account_refuses_its_model() {
+    let app = App::new("homes-running-refused").with(X, "acctB");
+    fs::write(app.sandbox.fake_dir.join("acctB.models"), "other\tOther").expect("models");
+
+    let mut host = app.start();
+    resume(&mut host, 2, X);
+    assert_eq!(app.changes(), 0, "a healthy resume keeps the process");
+    let mut on_m: Value = serde_json::from_str(&turn(3, X, "hi")).expect("json");
+    on_m["params"]["model"] = json!("m");
+    assert_eq!(
+        end_of(&mut host, X, |host| host.send(&on_m.to_string())),
+        None
+    );
+    assert_eq!(app.home_of(X).as_deref(), Some("acctB"));
+    assert_eq!(host.finish().1.code(), Some(0));
+
+    let mut host = app.start();
+    resume(&mut host, 4, X);
+    let log = app.log();
+    assert!(
+        log.contains("pick account=acctA reason=account-lacks-model"),
+        "{log}"
+    );
+    assert_eq!(app.changes(), 1, "{log}");
+    assert_eq!(prompt(&mut host, 5, X, "go on").as_deref(), Some("acctA"));
+    assert_eq!(host.finish().1.code(), Some(0));
+}
+
+#[test]
 fn after_a_move_at_a_limit_the_home_follows_once_the_new_account_has_served_the_chat() {
     let app = App::new("homes-limit").with(X, "acctB");
     app.sandbox.set_behavior("acctB", "limited");
@@ -359,6 +388,38 @@ fn after_a_move_at_a_limit_the_home_follows_once_the_new_account_has_served_the_
     resume(&mut host, 5, X);
     assert_eq!(prompt(&mut host, 6, X, "hi").as_deref(), Some("acctA"));
     assert_eq!(app.changes(), 2, "back from acctB");
+}
+
+#[test]
+fn an_empty_resume_path_does_not_prevent_a_move_at_the_limit() {
+    for path in [None, Some(Value::Null), Some(json!(""))] {
+        let app = App::new("resume-path-limit");
+        let mut host = app.start();
+        host.send(&request(2, "thread/start", json!({})));
+        assert_eq!(answer_of(&mut host, 2)["result"]["thread"]["id"], NEW);
+        assert_eq!(prompt(&mut host, 3, NEW, "save").as_deref(), Some("acctB"));
+        assert_eq!(host.finish().1.code(), Some(0));
+        app.sandbox.set_behavior("acctB", "limited");
+        let mut host = app.start();
+        assert_eq!(resume(&mut host, 2, NEW)["result"]["thread"]["id"], NEW);
+
+        let mut params = json!({"threadId": NEW});
+        if let Some(path) = &path {
+            params["path"] = path.clone();
+        }
+        host.send(&request(4, "thread/resume", params));
+        assert_eq!(answer_of(&mut host, 4)["result"]["thread"]["id"], NEW);
+        assert_eq!(prompt(&mut host, 5, NEW, "hit quota"), None);
+        assert_eq!(app.changes(), 1, "{path:?}: {}", app.log());
+        assert!(app.ids_on("acctB").contains(&5));
+        assert!(
+            !app.ids_on("acctA").contains(&5),
+            "the failed turn replayed"
+        );
+        assert_eq!(prompt(&mut host, 6, NEW, "go on").as_deref(), Some("acctA"));
+        app.assert_answered_once(&host, [2, 4, 5, 6]);
+        assert_eq!(host.finish().1.code(), Some(0));
+    }
 }
 
 #[test]
