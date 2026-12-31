@@ -1916,6 +1916,27 @@ fn status_retries_when_the_usage_attempt_marker_is_in_the_future() {
 }
 
 #[test]
+fn status_refreshes_an_undated_window_after_codex_signs_in_again() {
+    let sandbox = sandbox("refresh-signed-in-again");
+    let store = sandbox.store();
+    let account = AccountId::new("acctA");
+    let now = harness_switch::clock::now();
+    fs::write(store.file(&account), legacy_codex_usage(now).to_string())
+        .expect("legacy fake cache");
+    store.sign_in(&account, now).expect("record the sign-in");
+    assert_eq!(store.load(&account).updated_at, 0);
+    fs::write(
+        sandbox.fake_dir.join("acctA.limits"),
+        answer((25, WEEK, 4 * DAY), None),
+    )
+    .expect("fake usage answer");
+    assert_eq!(
+        status_window(&sandbox, &REFRESH_USAGE)["used_percent"],
+        25.0
+    );
+}
+
+#[test]
 fn status_can_refresh_a_legacy_codex_window_despite_recent_account_activity() {
     let sandbox = sandbox("refresh-legacy-window");
     let now = harness_switch::clock::now();

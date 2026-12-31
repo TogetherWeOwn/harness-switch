@@ -81,7 +81,7 @@ pub(crate) fn stale_codex_windows(
     let now = clock::now();
     let usage = store.load(&account.id);
     if usage.disabled()
-        || usage.updated_at == 0
+        || (usage.updated_at == 0 && usage.signed_in_at.is_none())
         || unsure(&codex::ADAPTER, account, &usage)
         || account.cordon
         || account.ends_at.is_some_and(|end| end <= now)
