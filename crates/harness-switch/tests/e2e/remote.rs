@@ -1324,6 +1324,93 @@ fn check_unanswered_end(session: &str, contents: &str) {
 }
 
 #[test]
+#[cfg(unix)]
+fn an_unsaved_end_does_not_change_the_session_home() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for session in [SESSION_A, SESSION_B] {
+        for supplied_output in [false, true] {
+            let sandbox = start_on_b(session);
+            let sessions = Sessions::new(&sandbox.state, "claude");
+            let old = sessions.get(session);
+            let path = sandbox.temp.join("failed-end-output");
+            fs::write(
+                &path,
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}"#,
+            )
+            .expect("answer");
+            let mut args = vec!["run", "end", "claude", "job", "--json"];
+            if supplied_output {
+                args.extend(["--output", path.to_str().expect("path")]);
+            }
+            let dir = sessions.runs_dir();
+            let permissions = fs::metadata(&dir).expect("run storage").permissions();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).expect("read-only runs");
+            let failed = run(&sandbox, &args);
+            fs::set_permissions(&dir, permissions).expect("restore run storage");
+
+            assert_eq!(failed.status.code(), Some(1), "{}", printed(&failed));
+            assert_eq!(
+                sessions.get(session),
+                old,
+                "output supplied: {supplied_output}"
+            );
+            assert_eq!(status_account(&sandbox, "acctB")["active_runs"], 1);
+            assert_eq!(json_of(&run(&sandbox, &args))["already_ended"], false);
+            assert_eq!(json_of(&run(&sandbox, &args))["already_ended"], true);
+            assert_eq!(
+                sessions
+                    .get(session)
+                    .expect("ended session")
+                    .account
+                    .as_str(),
+                "acctB"
+            );
+            assert_eq!(status_account(&sandbox, "acctB")["active_runs"], 0);
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn an_ended_run_retries_the_home_write_without_overwriting_a_newer_binding() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for intervening_binding in [false, true] {
+        let sandbox = start_on_b(SESSION_A);
+        let sessions = Sessions::new(&sandbox.state, "claude");
+        let runs = sessions.runs_dir();
+        let dir = runs.parent().expect("session storage");
+        let permissions = fs::metadata(dir).expect("session storage").permissions();
+        let old = sessions.get(SESSION_A);
+        let args = ["run", "end", "claude", "job", "--json"];
+
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).expect("read-only sessions");
+        let ended = run(&sandbox, &args);
+        fs::set_permissions(dir, permissions).expect("restore session storage");
+        assert_eq!(json_of(&ended)["already_ended"], false);
+        assert_eq!(sessions.get(SESSION_A), old);
+        assert_eq!(status_account(&sandbox, "acctB")["active_runs"], 0);
+
+        if intervening_binding {
+            sessions
+                .bind(SESSION_A, &AccountId::new("acctA"), clock::now())
+                .expect("later run");
+        }
+        assert_eq!(json_of(&run(&sandbox, &args))["already_ended"], true);
+        let saved = sessions.get(SESSION_A).expect("session home");
+        let expected = if intervening_binding {
+            "acctA"
+        } else {
+            "acctB"
+        };
+        assert_eq!(saved.account.as_str(), expected);
+        assert_eq!(json_of(&run(&sandbox, &args))["already_ended"], true);
+        assert_eq!(sessions.get(SESSION_A), Some(saved));
+    }
+}
+
+#[test]
 fn empty_output_keeps_the_previous_session_home() {
     check_unanswered_end(SESSION_A, "");
     check_unanswered_end(SESSION_A, " \t\r\n\n");

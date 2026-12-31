@@ -156,6 +156,14 @@ pub struct RunRecord {
     #[serde(default)]
     pub output_recorded: bool,
     pub home_before: Option<Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_home: Option<EndHome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct EndHome {
+    before: Option<Binding>,
+    refused_model: Option<String>,
 }
 
 impl RunRecord {
@@ -905,6 +913,7 @@ pub fn start(
                 failed: false,
                 output_recorded: false,
                 home_before: binding,
+                end_home: None,
             };
             if let Err(error) = save_run(sessions, &record) {
                 return fail(format!("cannot save run `{run_id}`: {error}"), 1);
@@ -1033,7 +1042,8 @@ fn apply_output_lines(
     sessions: &Sessions,
     record: &mut RunRecord,
     lines: &[Vec<u8>],
-) -> RecordJson {
+    update_home: bool,
+) -> (RecordJson, Option<String>) {
     let account = account_for_record(setup, &record.account);
     let effective_model = record.effective_model().map(str::to_owned);
     let quota = store.quota(effective_model.as_deref());
@@ -1129,7 +1139,8 @@ fn apply_output_lines(
     record.output_recorded = true;
     record.served |= served;
     record.failed |= failed;
-    if let Some(sid) = record.session.as_deref()
+    if update_home
+        && let Some(sid) = record.session.as_deref()
         && (served || last_run_model.is_some())
     {
         let mut home = sessions.home_from_known(sid, record.home_before.clone());
@@ -1144,18 +1155,21 @@ fn apply_output_lines(
         record.home_before = home.known;
     }
 
-    RecordJson {
-        cli: adapter.name,
-        run_id: record.run_id.clone(),
-        account: record.account.to_string(),
-        session: record.session.clone(),
-        signals,
-        served,
-        limited,
-        signed_out,
-        disabled,
-        model_refused,
-    }
+    (
+        RecordJson {
+            cli: adapter.name,
+            run_id: record.run_id.clone(),
+            account: record.account.to_string(),
+            session: record.session.clone(),
+            signals,
+            served,
+            limited,
+            signed_out,
+            disabled,
+            model_refused,
+        },
+        last_run_model,
+    )
 }
 
 fn ingest_output(
@@ -1180,7 +1194,8 @@ fn ingest_output(
     let _lock = sessions.lock_picks();
     let mut record = load_run(sessions, run_id.as_str())
         .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
-    let summary = apply_output_lines(adapter, setup, store, sessions, &mut record, &lines);
+    let (summary, _) =
+        apply_output_lines(adapter, setup, store, sessions, &mut record, &lines, true);
     save_run(sessions, &record)
         .map_err(|error| fail(format!("cannot save run `{run_id}`: {error}"), 1))?;
     Ok(summary)
@@ -1301,7 +1316,7 @@ pub fn next(
     }
 
     if let Some(lines) = &lines {
-        apply_output_lines(adapter, &setup, store, sessions, &mut record, lines);
+        apply_output_lines(adapter, &setup, store, sessions, &mut record, lines, true);
         if let Err(error) = save_run(sessions, &record) {
             return fail(format!("cannot save run `{run_id}`: {error}"), 1);
         }
@@ -1470,6 +1485,23 @@ pub fn record(
     }
 }
 
+fn finish_end_home(sessions: &Sessions, record: &RunRecord) {
+    let (Some(sid), Some(end)) = (record.session.as_deref(), &record.end_home) else {
+        return;
+    };
+    // A previous attempt may already have written the home. A later binding always wins.
+    if sessions.get(sid) != end.before {
+        return;
+    }
+    let mut home = sessions.home_from_known(sid, record.home_before.clone());
+    if let Some(model) = &end.refused_model {
+        home.last_run.model = Some(model.clone());
+        home.leave_word_locked();
+    } else {
+        home.ran_on_locked(&record.account, true);
+    }
+}
+
 /// Ends a remote run (idempotent). Never reads stdin unless `--output -` is explicitly passed.
 pub fn end(
     adapter: &Adapter,
@@ -1501,6 +1533,7 @@ pub fn end(
         return fail(format!("unknown run `{run_id}`"), 1);
     };
     if let Some(ended_at) = record.ended_at {
+        finish_end_home(sessions, &record);
         if json {
             print_json(&EndJson {
                 cli: adapter.name,
@@ -1519,21 +1552,23 @@ pub fn end(
         return 0;
     }
 
-    if let Some(lines) = &lines {
-        apply_output_lines(adapter, setup, store, sessions, &mut record, lines);
-    }
-
+    let refused_model = lines.as_ref().and_then(|lines| {
+        apply_output_lines(adapter, setup, store, sessions, &mut record, lines, false).1
+    });
+    let bind = record.served || (!record.failed && !record.output_recorded);
     if let Some(sid) = record.session.as_deref()
-        && (record.served || (!record.failed && !record.output_recorded))
+        && (bind || refused_model.is_some())
     {
-        let mut home = sessions.home_from_known(sid, record.home_before.clone());
-        home.ran_on_locked(&record.account, true);
-        record.home_before = home.known;
+        record.end_home = Some(EndHome {
+            before: sessions.get(sid),
+            refused_model: if bind { None } else { refused_model },
+        });
     }
     record.ended_at = Some(now);
     if let Err(error) = save_run(sessions, &record) {
         return fail(format!("cannot save run `{run_id}`: {error}"), 1);
     }
+    finish_end_home(sessions, &record);
     store.log(
         now,
         &format!(
@@ -1601,6 +1636,7 @@ mod tests {
             failed: false,
             output_recorded: false,
             home_before: None,
+            end_home: None,
         }
     }
 
