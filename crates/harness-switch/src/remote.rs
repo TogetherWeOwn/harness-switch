@@ -1144,6 +1144,18 @@ fn apply_output_lines(
     record.served |= served;
     record.failed |= failed;
     if update_home
+        && record.ended_at.is_some()
+        && record.session.is_some()
+        && last_run_model.is_some()
+    {
+        // Save a late refusal before trying the session file, just as end saves its binding.
+        record.end_home = Some(EndHome {
+            before: record.home_before.clone(),
+            refused_model: last_run_model.clone(),
+            bind: Some(served),
+            run: RunId::new(),
+        });
+    } else if update_home
         && let Some(sid) = record.session.as_deref()
         && (served || last_run_model.is_some())
     {
@@ -1217,6 +1229,9 @@ fn ingest_output(
     }
     save_run(sessions, &record)
         .map_err(|error| fail(format!("cannot save run `{run_id}`: {error}"), 1))?;
+    if !pending {
+        finish_end_home(sessions, &mut record);
+    }
     Ok(summary)
 }
 
@@ -1505,11 +1520,25 @@ pub fn record(
 }
 
 fn finish_end_home(sessions: &Sessions, record: &mut RunRecord) -> bool {
-    let (Some(sid), Some(end)) = (record.session.as_deref(), &record.end_home) else {
+    let (Some(sid), Some(end)) = (record.session.as_deref(), &mut record.end_home) else {
         return false;
     };
     // A previous attempt may already have written the home. A later binding always wins.
-    if sessions.get(sid) == end.before {
+    let Ok(before) = sessions.try_get(sid) else {
+        return true;
+    };
+    // A refusal may have arrived while we couldn't read back our own binding.
+    if let Some(binding) = &before
+        && end.run != RunId::default()
+        && binding.last_run_by == end.run
+        && end.refused_model.is_some()
+        && binding.last_run.model != end.refused_model
+    {
+        record.home_before = before.clone();
+        end.before = before.clone();
+        end.bind = Some(false);
+    }
+    if before == end.before {
         let mut home = sessions.home_from_known(sid, record.home_before.clone());
         if end.run != RunId::default() {
             home.run = end.run;
@@ -1522,7 +1551,9 @@ fn finish_end_home(sessions: &Sessions, record: &mut RunRecord) -> bool {
         }
     }
     // A later record must recognize the binding this end wrote, even after an interrupted end.
-    let current = sessions.get(sid);
+    let Ok(current) = sessions.try_get(sid) else {
+        return true;
+    };
     if let Some(binding) = current
         .as_ref()
         .filter(|binding| binding.last_run_by == end.run)
@@ -1674,6 +1705,91 @@ mod tests {
             home_before: None,
             end_home: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_refusal_after_recovered_end_survives_read_only_sessions() {
+        check_late_refusal(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_refusal_survives_an_unreadable_binding() {
+        check_late_refusal(true);
+    }
+
+    #[cfg(unix)]
+    fn check_late_refusal(unreadable: bool) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = Scratch::new("late-refusal");
+        let sessions = Sessions::new(&dir, "codex");
+        let store = Store::new(&dir, "codex");
+        let setup = setup_of(vec![]);
+        let adapter = &crate::codex::ADAPTER;
+        let id = RemoteRunId::parse("job").expect("run id");
+        let sid = "11111111-1111-1111-1111-111111111111";
+        let mut job = run_record("job", "a", NOW, NOW + 60);
+        job.session = Some(sid.to_owned());
+        save_run(&sessions, &job).expect("fake run");
+        let runs = sessions.runs_dir();
+        let homes = runs.parent().expect("sessions");
+        let finish = || end(adapter, &setup, &store, &sessions, &id, None, true);
+        let output = dir.join("output.json");
+        let refusal = r#"{"type":"turn.failed","error":{"message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}}"#;
+        fs::write(&output, refusal).expect("refusal");
+        let ingest = || ingest_output(adapter, &setup, &store, &sessions, &id, output.to_str());
+
+        let permissions = fs::metadata(homes).expect("sessions").permissions();
+        fs::set_permissions(homes, fs::Permissions::from_mode(0o500)).expect("block end");
+        let ended = finish();
+        fs::set_permissions(homes, permissions).expect("restore");
+        assert_eq!(ended, 0);
+        assert!(sessions.get(sid).is_none());
+        assert_eq!(finish(), 0);
+        let bound = sessions.get(sid).expect("recovered binding");
+        assert_eq!(bound.runs, 1);
+
+        let binding = homes.join(format!("{sid}.json"));
+        let (blocked, mode) = if unreadable {
+            (binding.as_path(), 0)
+        } else {
+            (homes, 0o500)
+        };
+        let original = fs::metadata(blocked).expect("storage").permissions();
+        fs::set_permissions(blocked, fs::Permissions::from_mode(mode)).expect("block note");
+        let recorded = ingest();
+        fs::set_permissions(blocked, original).expect("restore");
+        assert!(recorded.expect("record").model_refused);
+        assert_eq!(sessions.get(sid).as_ref(), Some(&bound));
+        let pending = load_run(&sessions, "job")
+            .expect("run")
+            .end_home
+            .expect("pending note");
+        assert_eq!(pending.refused_model.as_deref(), Some("gpt-6.3-astra"));
+
+        assert_eq!(finish(), 0);
+        let saved = sessions.get(sid).expect("recovered note");
+        assert_eq!(saved.last_run.model, pending.refused_model);
+        assert_eq!(saved.last_run_by, pending.run);
+        assert_eq!(saved.runs, bound.runs);
+        let inode = || fs::metadata(&binding).expect("binding").ino();
+        let recovered = inode();
+        assert_eq!(finish(), 0);
+        assert_eq!(inode(), recovered);
+        assert_eq!(sessions.get(sid).as_ref(), Some(&saved));
+
+        // The output marker already exists, so this blocks the final run save.
+        let ended_job = load_run(&sessions, "job").expect("ended job");
+        fs::write(&output, refusal.replace("gpt-6.3-astra", "gpt-5")).expect("another refusal");
+        let writable = fs::metadata(&runs).expect("runs").permissions();
+        fs::set_permissions(&runs, fs::Permissions::from_mode(0o500)).expect("block run");
+        let failed = ingest();
+        fs::set_permissions(&runs, writable).expect("restore runs");
+        assert_eq!(failed.err(), Some(1));
+        assert_eq!(sessions.get(sid), Some(saved));
+        assert_eq!(load_run(&sessions, "job"), Some(ended_job));
     }
 
     #[test]

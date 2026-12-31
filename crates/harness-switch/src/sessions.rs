@@ -218,8 +218,20 @@ impl Sessions {
     }
 
     pub fn get(&self, session: &str) -> Option<Binding> {
-        let bytes = fs::read(self.file(session)?).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.try_get(session).ok().flatten()
+    }
+
+    pub(crate) fn try_get(&self, session: &str) -> io::Result<Option<Binding>> {
+        let Some(path) = self.file(session) else {
+            return Ok(None);
+        };
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Records that `session` now runs on `account`. Re-binding to the same account keeps its start time.
