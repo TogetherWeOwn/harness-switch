@@ -317,18 +317,21 @@ fn status(args: &[OsString]) -> Result<Command, String> {
     let mut refresh_usage = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        match text(Some(arg))?.as_deref() {
-            Some("--json") => json = true,
-            Some("--refresh-usage") if refresh_usage.is_none() => {
-                refresh_usage = Some(
-                    text(args.next())?
-                        .filter(|name| !name.is_empty() && !name.starts_with('-'))
-                        .ok_or_else(|| {
-                            "--refresh-usage requires a Codex account name".to_owned()
-                        })?,
-                );
+        let arg = required(Some(arg))?;
+        match split_flag(&arg) {
+            ("--json", None) => json = true,
+            ("--refresh-usage", value) if refresh_usage.is_none() => {
+                let name = match value {
+                    Some(value) => Some(value.to_owned()),
+                    None => text(args.next())?
+                        .filter(|name| !matches!(split_flag(name).0, "--json" | "--refresh-usage")),
+                };
+                refresh_usage =
+                    Some(name.filter(|name| !name.is_empty()).ok_or_else(|| {
+                        "--refresh-usage requires a Codex account name".to_owned()
+                    })?);
             }
-            Some(name) if cli.is_none() && !name.starts_with('-') => cli = Some(name.to_owned()),
+            _ if cli.is_none() && !arg.starts_with('-') => cli = Some(arg),
             _ => return Err(USAGE.to_owned()),
         }
     }
@@ -597,6 +600,8 @@ mod tests {
             &["claude", "--refresh-usage", "work"],
             &["codex", "--refresh-usage"],
             &["codex", "--refresh-usage", "--json"],
+            &["codex", "--refresh-usage="],
+            &["codex", "--refresh-usage", "--refresh-usage=work"],
             &[
                 "codex",
                 "--refresh-usage",

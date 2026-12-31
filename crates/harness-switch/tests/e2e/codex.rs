@@ -1815,6 +1815,43 @@ fn legacy_codex_usage(now: i64) -> serde_json::Value {
 }
 
 #[test]
+fn status_can_refresh_a_codex_account_with_a_dash_prefixed_name() {
+    for (name, args) in [
+        ("-work", &["--refresh-usage", "-work"][..]),
+        ("--json", &["--refresh-usage=--json"][..]),
+        ("--help", &["--refresh-usage=--help"][..]),
+    ] {
+        let sandbox = Sandbox::for_cli("refresh-dash-account", "codex");
+        sandbox.write_config(&[name]);
+        let now = harness_switch::clock::now();
+        fs::write(
+            sandbox.store().file(&AccountId::new(name)),
+            legacy_codex_usage(now).to_string(),
+        )
+        .expect("legacy fake cache");
+        fs::write(
+            sandbox.fake_dir.join(format!("{name}.limits")),
+            answer((25, WEEK, 4 * DAY), None),
+        )
+        .expect("fake usage answer");
+
+        let output = sandbox
+            .wrapper(&[])
+            .args(STATUS)
+            .args(args)
+            .output()
+            .expect("refresh usage status");
+        assert!(output.status.success(), "{name}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("status JSON");
+        let account = &report["clis"][0]["accounts"][0];
+        assert_eq!(account["account"], name);
+        assert_eq!(account["windows"][0]["used_percent"], 25.0);
+        assert!(account["windows"][0]["observed_at"].is_number());
+    }
+}
+
+#[test]
 fn status_can_refresh_a_legacy_codex_window_despite_recent_account_activity() {
     let sandbox = sandbox("refresh-legacy-window");
     let now = harness_switch::clock::now();

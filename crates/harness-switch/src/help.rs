@@ -39,6 +39,7 @@ With --refresh-usage, status asks once if the named account can take work
 and has an undated, rolled-over or stale window. It skips other accounts'
 checks and all model lists. Explicit attempts for the same account and
 state directory are at least 10 minutes apart, even without a reading.
+Use --refresh-usage=<account> when the account name matches an option.
 When either form of status is already checking a Codex account, another
 status using the same state directory skips that account's usage check.
 

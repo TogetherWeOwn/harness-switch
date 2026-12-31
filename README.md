@@ -273,6 +273,8 @@ Each account window has an `observed_at` in Unix seconds when the time of its re
 
 Use `harness-switch status codex --refresh-usage <account> --json` to check one eligible Codex account whose cached window is undated, rolled over, or at least 10 minutes old. The check uses the configured Codex CLI's `account/rateLimits/read` request and sends no prompt. This mode skips other accounts' checks and all model lists. Explicit refreshes make at most one attempt per account in a given state directory every 10 minutes, even if Codex gives no reading. Ordinary status uses the age of the account's last reading or check to decide when to ask.
 
+Use `--refresh-usage=<account>` when the account name matches an option.
+
 If either form of `status` is already checking usage for a Codex account, another `status` using the same state directory skips that account's usage check and reports the reading available when it builds the report. Ordinary status continues its other due checks and model lists. Read `observed_at` to tell whether a new sample was recorded.
 
 ```json
