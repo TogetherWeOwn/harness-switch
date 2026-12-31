@@ -1033,6 +1033,7 @@ fn apply_output_lines(
     sessions: &Sessions,
     record: &mut RunRecord,
     lines: &[Vec<u8>],
+    update_home: bool,
 ) -> RecordJson {
     let account = account_for_record(setup, &record.account);
     let effective_model = record.effective_model().map(str::to_owned);
@@ -1129,7 +1130,8 @@ fn apply_output_lines(
     record.output_recorded = true;
     record.served |= served;
     record.failed |= failed;
-    if let Some(sid) = record.session.as_deref()
+    if update_home
+        && let Some(sid) = record.session.as_deref()
         && (served || last_run_model.is_some())
     {
         let mut home = sessions.home_from_known(sid, record.home_before.clone());
@@ -1166,7 +1168,7 @@ fn ingest_output(
     run_id: &RemoteRunId,
     output: Option<&str>,
 ) -> Result<RecordJson, i32> {
-    {
+    let mut reading = {
         let _lock = sessions.lock_picks();
         let mut record = load_run(sessions, run_id.as_str())
             .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
@@ -1175,12 +1177,27 @@ fn ingest_output(
             save_run(sessions, &record)
                 .map_err(|error| fail(format!("cannot save run `{run_id}`: {error}"), 1))?;
         }
-    }
+        record
+    };
     let lines = read_output_lines(output)?;
     let _lock = sessions.lock_picks();
     let mut record = load_run(sessions, run_id.as_str())
         .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
-    let summary = apply_output_lines(adapter, setup, store, sessions, &mut record, &lines);
+    if record.moves != reading.moves
+        || record.account != reading.account
+        || record.started_at != reading.started_at
+    {
+        return Ok(apply_output_lines(
+            adapter,
+            setup,
+            store,
+            sessions,
+            &mut reading,
+            &lines,
+            false,
+        ));
+    }
+    let summary = apply_output_lines(adapter, setup, store, sessions, &mut record, &lines, true);
     save_run(sessions, &record)
         .map_err(|error| fail(format!("cannot save run `{run_id}`: {error}"), 1))?;
     Ok(summary)
@@ -1301,7 +1318,7 @@ pub fn next(
     }
 
     if let Some(lines) = &lines {
-        apply_output_lines(adapter, &setup, store, sessions, &mut record, lines);
+        apply_output_lines(adapter, &setup, store, sessions, &mut record, lines, true);
         if let Err(error) = save_run(sessions, &record) {
             return fail(format!("cannot save run `{run_id}`: {error}"), 1);
         }
@@ -1520,7 +1537,7 @@ pub fn end(
     }
 
     if let Some(lines) = &lines {
-        apply_output_lines(adapter, setup, store, sessions, &mut record, lines);
+        apply_output_lines(adapter, setup, store, sessions, &mut record, lines, true);
     }
 
     if let Some(sid) = record.session.as_deref()
