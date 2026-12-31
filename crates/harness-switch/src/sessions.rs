@@ -103,7 +103,7 @@ pub struct Unread {
 }
 
 impl RunId {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static LAST: AtomicI64 = AtomicI64::new(0);
         let now = clock::now_us();
         let after = |last: i64| now.max(last + 1);
@@ -175,7 +175,7 @@ struct Pending {
 pub struct Home {
     sessions: Sessions,
     session: String,
-    run: RunId,
+    pub(crate) run: RunId,
     /// What the file said when the run began, or what the run has written since.
     pub known: Option<Binding>,
     /// What this run leaves for the next start. [`Home::ran_on`] writes it, unless a run that began later has left something.

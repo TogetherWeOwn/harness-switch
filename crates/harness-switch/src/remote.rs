@@ -21,7 +21,7 @@ use crate::observe;
 use crate::paths::Paths;
 use crate::rank::{self, Access, Candidate, NextReason};
 use crate::refresh;
-use crate::sessions::{self, Binding, Sessions};
+use crate::sessions::{self, Binding, RunId, Sessions};
 use crate::store::{Store, WeekSource};
 use crate::usage::AccountId;
 
@@ -164,6 +164,8 @@ pub struct RunRecord {
 struct EndHome {
     before: Option<Binding>,
     refused_model: Option<String>,
+    #[serde(default)]
+    run: RunId,
 }
 
 impl RunRecord {
@@ -1194,6 +1196,7 @@ fn ingest_output(
     let _lock = sessions.lock_picks();
     let mut record = load_run(sessions, run_id.as_str())
         .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
+    finish_end_home(sessions, &mut record);
     let (summary, _) =
         apply_output_lines(adapter, setup, store, sessions, &mut record, &lines, true);
     save_run(sessions, &record)
@@ -1485,20 +1488,31 @@ pub fn record(
     }
 }
 
-fn finish_end_home(sessions: &Sessions, record: &RunRecord) {
+fn finish_end_home(sessions: &Sessions, record: &mut RunRecord) {
     let (Some(sid), Some(end)) = (record.session.as_deref(), &record.end_home) else {
         return;
     };
     // A previous attempt may already have written the home. A later binding always wins.
-    if sessions.get(sid) != end.before {
-        return;
+    if sessions.get(sid) == end.before {
+        let mut home = sessions.home_from_known(sid, record.home_before.clone());
+        if end.run != RunId::default() {
+            home.run = end.run;
+        }
+        if let Some(model) = &end.refused_model {
+            home.last_run.model = Some(model.clone());
+            home.leave_word_locked();
+        } else {
+            home.ran_on_locked(&record.account, true);
+        }
     }
-    let mut home = sessions.home_from_known(sid, record.home_before.clone());
-    if let Some(model) = &end.refused_model {
-        home.last_run.model = Some(model.clone());
-        home.leave_word_locked();
-    } else {
-        home.ran_on_locked(&record.account, true);
+    // A later record must recognize the binding this end wrote, even after an interrupted end.
+    if let Some(binding) = sessions
+        .get(sid)
+        .filter(|binding| binding.last_run_by == end.run)
+        && end.run != RunId::default()
+    {
+        record.home_before = Some(binding);
+        record.end_home = None;
     }
 }
 
@@ -1533,7 +1547,7 @@ pub fn end(
         return fail(format!("unknown run `{run_id}`"), 1);
     };
     if let Some(ended_at) = record.ended_at {
-        finish_end_home(sessions, &record);
+        finish_end_home(sessions, &mut record);
         if json {
             print_json(&EndJson {
                 cli: adapter.name,
@@ -1562,13 +1576,14 @@ pub fn end(
         record.end_home = Some(EndHome {
             before: sessions.get(sid),
             refused_model: if bind { None } else { refused_model },
+            run: RunId::new(),
         });
     }
     record.ended_at = Some(now);
     if let Err(error) = save_run(sessions, &record) {
         return fail(format!("cannot save run `{run_id}`: {error}"), 1);
     }
-    finish_end_home(sessions, &record);
+    finish_end_home(sessions, &mut record);
     store.log(
         now,
         &format!(
