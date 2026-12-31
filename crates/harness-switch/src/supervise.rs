@@ -970,11 +970,11 @@ impl<'a> Supervisor<'a> {
             let turn = turn.unwrap_or_default();
             // Also when the quota ended it, after a part of the answer.
             let ended_well = signal.ends_turn_well();
-            if let (Signal::Response { id, .. }, Some(Shown::Failure { limit: true })) =
+            if let (Signal::Response { id, .. }, Some(Shown::Quota { resets_at })) =
                 (&signal, turn.last)
             {
                 signal = Signal::LimitReached {
-                    resets_at: None,
+                    resets_at,
                     session: None,
                     request_id: Some(id.clone()),
                 };
