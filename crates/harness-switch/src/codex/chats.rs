@@ -13,6 +13,11 @@ use crate::rewrite::{field, string_field};
 /// The start of every request id that is the wrapper's own.
 pub const OWN_ID: &str = "harness-switch/";
 
+fn has_rollout_path(method: &str, path: &Value) -> bool {
+    // Codex treats an empty resume path as omitted.
+    !path.is_null() && (method != "thread/resume" || path.as_str() != Some(""))
+}
+
 /// The requests that leave nothing in the app server but what goes along with its chats. After any other one, such as a
 /// sign-in, a process of the host's or a watched folder, the chats stay where they are.
 const CARRIED: [&str; 38] = [
@@ -158,14 +163,12 @@ impl<'a> Head<'a> {
 
     /// The saved chat that this request opens or copies, and the model it names for that.
     pub fn goes_on_with(&self) -> Option<(String, Option<String>)> {
-        let opens = matches!(
-            self.method.as_deref(),
-            Some("thread/resume" | "thread/fork")
-        );
+        let method = self.method.as_deref()?;
+        let opens = matches!(method, "thread/resume" | "thread/fork");
         let params = self.params.filter(|_| opens && self.id.is_some())?;
         let params: Value = serde_json::from_str(params.get()).ok()?;
         // Codex goes by these before the id.
-        if !params["path"].is_null() || !params["history"].is_null() {
+        if has_rollout_path(method, &params["path"]) || !params["history"].is_null() {
             return None;
         }
         let text = |name: &str| params[name].as_str().map(str::to_owned);
@@ -343,7 +346,10 @@ impl Chats {
                 let params = head.params.map(|raw| serde_json::from_str(raw.get()));
                 let params: Map<String, Value> = params.and_then(Result::ok).unwrap_or_default();
                 for (name, value) in params {
-                    if value.is_null() || value == false {
+                    if value.is_null()
+                        || value == false
+                        || (name == "path" && !has_rollout_path(method.as_str(), &value))
+                    {
                         continue;
                     } else if REPEATED.contains(&name.as_str()) {
                         repeated.insert(name, value);
