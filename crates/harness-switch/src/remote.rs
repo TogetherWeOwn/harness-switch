@@ -1214,7 +1214,7 @@ fn ingest_output(
     run_id: &RemoteRunId,
     output: Option<&str>,
 ) -> Result<RecordJson, i32> {
-    {
+    let mut reading = {
         let _lock = sessions.lock_picks();
         let mut record = load_run(sessions, run_id.as_str())
             .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
@@ -1223,11 +1223,27 @@ fn ingest_output(
             save_run(sessions, &record)
                 .map_err(|error| fail(format!("cannot save run `{run_id}`: {error}"), 1))?;
         }
-    }
+        record
+    };
     let lines = read_output_lines(output)?;
     let _lock = sessions.lock_picks();
     let mut record = load_run(sessions, run_id.as_str())
         .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
+    if record.moves != reading.moves
+        || record.account != reading.account
+        || record.started_at != reading.started_at
+    {
+        return Ok(apply_output_lines(
+            adapter,
+            setup,
+            store,
+            sessions,
+            &mut reading,
+            &lines,
+            false,
+        )
+        .0);
+    }
     let ended = record.ended_at.is_some();
     let (summary, refused_model) =
         apply_output_lines(adapter, setup, store, sessions, &mut record, &lines, !ended);

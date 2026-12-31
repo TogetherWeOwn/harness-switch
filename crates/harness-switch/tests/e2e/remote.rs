@@ -1541,7 +1541,7 @@ fn empty_output_recorded_before_end_is_still_unanswered() {
 fn blocked_record(sandbox: &Sandbox) -> Running {
     let child = sandbox
         .wrapper(&[])
-        .args(["run", "record", "claude", "job"])
+        .args(["run", "record", "claude", "job", "--json"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1589,6 +1589,46 @@ fn end_during_record_keeps_unanswered_sessions_in_place() {
             printed(&resume).contains("acct=acctA"),
             "{}",
             printed(&resume)
+        );
+    }
+}
+
+#[test]
+fn recording_after_a_switch_credits_only_the_account_that_produced_the_answer() {
+    let answer = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}"#;
+    for overlapping in [false, true] {
+        let sandbox = start_on_b(SESSION_B);
+        let mut old = blocked_record(&sandbox);
+        let next = run_json_with_timeout(
+            &sandbox,
+            &[
+                "run", "next", "claude", "job", "--step", "1", "--allow", "acctA",
+            ],
+        );
+        assert_eq!(next["account"], "acctA");
+        let new = overlapping.then(|| blocked_record(&sandbox));
+        writeln!(old.stdin.as_mut().expect("old stdin"), "\n{answer}").expect("old answer");
+        let old = old.output();
+        assert!(old.status.success(), "{}", printed(&old));
+        let old = json_of(&old);
+        assert_eq!(old["account"], "acctB");
+        assert_eq!(old["served"], true);
+
+        let sessions = Sessions::new(&sandbox.state, "claude");
+        assert!(sessions.get(SESSION_B).is_none());
+        if let Some(mut new) = new {
+            writeln!(new.stdin.as_mut().expect("new stdin"), "\n{answer}").expect("new answer");
+            let new = new.output();
+            assert!(new.status.success(), "{}", printed(&new));
+            let new = json_of(&new);
+            assert_eq!(new["account"], "acctA");
+            assert_eq!(new["served"], true);
+        }
+        let end = run_json_with_timeout(&sandbox, &["run", "end", "claude", "job"]);
+        assert_eq!(end["already_ended"], false);
+        assert_eq!(
+            sessions.get(SESSION_B).expect("account A").account.as_str(),
+            "acctA"
         );
     }
 }
