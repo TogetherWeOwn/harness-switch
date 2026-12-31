@@ -1,6 +1,90 @@
-use harness_switch::usage::{UsageUpdate, Window};
+use harness_switch::usage::{AccountId, UsageUpdate, Window};
+use serde_json::{Value, json};
 
 use crate::sandbox::{Sandbox, link_or_copy, wrapper_exe};
+
+#[test]
+fn status_dates_each_usage_window_independently() {
+    let mut pools = vec![
+        ("claude", "five_hour", "seven_day"),
+        ("codex", "primary", "secondary"),
+    ];
+    if cfg!(target_os = "linux") {
+        pools.push(("antigravity", "five_hour", "seven_day_3p"));
+    }
+
+    for (cli, short, long) in pools {
+        let sandbox = Sandbox::for_cli("window-observations", cli);
+        sandbox.write_config(&["acctA"]);
+        let store = sandbox.store();
+        let id = AccountId::new("acctA");
+        let file = store.file(&id);
+        let cached = || -> Value {
+            serde_json::from_slice(&std::fs::read(&file).expect("usage file")).expect("usage JSON")
+        };
+        let now = harness_switch::clock::now();
+        let mut legacy = cached();
+        legacy["windows"][long] = json!({"used": 0.6, "resets_at": now + 86_400});
+        legacy["updated_at"] = json!(now - 100);
+        std::fs::write(&file, legacy.to_string()).expect("legacy usage");
+
+        let update = |name: &str, resets_at, at| {
+            let update = UsageUpdate {
+                windows: [(name.to_owned(), Window::new(0.2, resets_at))].into(),
+                blocked_until: None,
+            };
+            store.update(&id, update, at).expect("record window");
+        };
+        let status = || -> Value {
+            let output = sandbox
+                .wrapper(&[])
+                .args(["status", cli, "--json"])
+                .output()
+                .expect("run status");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report: Value = serde_json::from_slice(&output.stdout).expect("status JSON");
+            assert_eq!(report["version"], 1);
+            report["clis"][0]["accounts"][0]["windows"].clone()
+        };
+        let observed = |windows: &Value, name: &str| {
+            let window = windows
+                .as_array()
+                .expect("windows array")
+                .iter()
+                .find(|w| w["name"] == name)
+                .expect("reported window");
+            window.get("observed_at").cloned()
+        };
+
+        update(short, now + 3600, now - 60);
+        let after_partial = cached();
+        assert_eq!(after_partial["updated_at"], now - 60);
+        assert_eq!(after_partial["windows"][long]["used"], 0.6);
+        assert_eq!(after_partial["windows"][long]["resets_at"], now + 86_400);
+        assert!(after_partial["windows"][long].get("observed_at").is_none());
+        let windows = status();
+        assert_eq!(observed(&windows, long), None, "{cli} legacy window");
+        assert_eq!(
+            observed(&windows, short),
+            Some(json!(now - 60)),
+            "{cli} short window"
+        );
+
+        update(long, now + 86_400, now - 30);
+        store.checked(&id, now).expect("check without usage");
+        let cache = cached();
+        assert_eq!(cache["updated_at"], now);
+        assert_eq!(cache["windows"][short]["observed_at"], now - 60, "{cache}");
+        assert_eq!(cache["windows"][long]["observed_at"], now - 30, "{cache}");
+        let windows = status();
+        assert_eq!(observed(&windows, short), Some(json!(now - 60)));
+        assert_eq!(observed(&windows, long), Some(json!(now - 30)));
+    }
+}
 
 #[test]
 fn passthrough_keeps_stdout_bytes_stderr_and_exit_code() {

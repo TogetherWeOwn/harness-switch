@@ -22,6 +22,18 @@ fn parsed(line: &str) -> Value {
     serde_json::from_str(line).expect("host output is json")
 }
 
+#[track_caller]
+fn assert_observed_window(window: Window, used: f64, resets_at: i64) {
+    assert!(window.observed_at.is_some(), "{window:?}");
+    assert_eq!(
+        Window {
+            observed_at: None,
+            ..window
+        },
+        Window::new(used, resets_at)
+    );
+}
+
 fn count_type(lines: &[String], kind: &str) -> usize {
     lines.iter().filter(|line| type_of(line) == kind).count()
 }
@@ -1956,8 +1968,9 @@ fn a_usage_answer_behind_the_limit_reaches_the_host_once_and_is_no_reading() {
     let limits = rate_limits(answers[0]);
     assert_eq!(windows_of(&limits)[1], serde_json::json!([]), "no reading");
     assert_eq!(result_text(&lines), "ok from acctB");
-    let limit = [("seven_day".to_owned(), Window::new(1.0, 1_796_968_800))];
-    assert_eq!(sandbox.usage_of("acctA").windows, limit.into());
+    let windows = sandbox.usage_of("acctA").windows;
+    assert_eq!(windows.len(), 1);
+    assert_observed_window(windows["seven_day"], 1.0, 1_796_968_800);
     assert_eq!(sandbox.usage_of("acctB").windows, [].into());
 }
 
@@ -2026,11 +2039,9 @@ fn cached_usage_of_another_account_is_neither_recorded_nor_shown() {
     host.read_until_type("rate_limit_event");
     let after = ask_usage(&mut host, "after");
     host.finish();
-    let week = Window::new(0.17, FAR + 86_400);
-    assert_eq!(
-        sandbox.usage_of("acctB").windows,
-        [("seven_day".to_owned(), week)].into()
-    );
+    let windows = sandbox.usage_of("acctB").windows;
+    assert_eq!(windows.len(), 1);
+    assert_observed_window(windows["seven_day"], 0.17, FAR + 86_400);
     assert_eq!(sandbox.usage_of("acctA").windows, [].into());
 
     let none = Value::Null;
@@ -2193,10 +2204,7 @@ fn an_open_week_in_a_print_run_lifts_only_its_weekly_block() {
     print_run(&sandbox);
     let after = sandbox.usage_of("acctA");
     assert_eq!(after.blocked_until, None);
-    assert_eq!(
-        after.windows["seven_day"],
-        Window::new(0.31, now + 5 * 86400)
-    );
+    assert_observed_window(after.windows["seven_day"], 0.31, now + 5 * 86400);
     assert_eq!(after.windows["seven_day_sonnet"], Window::new(1.0, until));
 }
 
@@ -2559,10 +2567,7 @@ fn an_open_week_in_a_running_turn_lifts_only_its_weekly_block() {
         );
         let after = sandbox.usage_of("acctA");
         assert_eq!(after.blocked_until, None);
-        assert_eq!(
-            after.windows["seven_day"],
-            Window::new(0.31, now + 5 * 86400)
-        );
+        assert_observed_window(after.windows["seven_day"], 0.31, now + 5 * 86400);
         assert_eq!(after.windows["seven_day_sonnet"], Window::new(1.0, until));
     }
 }
@@ -2588,20 +2593,18 @@ fn a_weekly_reading_updates_usage_during_an_unrelated_five_hour_block() {
         ],
         Some(until),
     );
+    let before = sandbox.usage_of("acctA");
     sandbox.set_script("acctA", &[open_week(now).to_string()]);
     host.send(&user_message("once"));
     let (_, status) = host.finish();
     assert!(status.success());
     let after = sandbox.usage_of("acctA");
-    assert_eq!(
-        after.windows["seven_day"],
-        Window::new(0.31, now + 5 * 86400)
-    );
+    assert_observed_window(after.windows["seven_day"], 0.31, now + 5 * 86400);
     assert_eq!(after.blocked_until, Some(until));
-    assert_eq!(after.windows["five_hour"], Window::new(1.0, until));
+    assert_eq!(after.windows["five_hour"], before.windows["five_hour"]);
     assert_eq!(
         after.windows["seven_day_sonnet"],
-        Window::new(1.0, old_week)
+        before.windows["seven_day_sonnet"]
     );
 }
 
@@ -2703,6 +2706,7 @@ fn the_scheduled_check_uses_a_fresh_config_and_only_the_blocked_account() {
     assert_eq!(after.blocked_until, None);
     assert_eq!(after.windows["seven_day"].resets_at, now + 6 * 86400);
     assert!((after.windows["seven_day"].used - 0.803).abs() < 1e-10);
+    assert!(after.windows["seven_day"].observed_at.is_some());
     assert_eq!(after.windows["seven_day_sonnet"], Window::new(1.0, until));
     assert!(sandbox.fake_note("acctB.checks").is_empty());
     assert!(!sandbox.state.join("claude-sessions").exists());
@@ -2915,8 +2919,8 @@ fn a_refused_weekly_recovery_still_records_an_independent_model_limit() {
         let after = sandbox.usage_of("acctA");
         assert_eq!(after.blocked_until, Some(until));
         assert_eq!(after.windows["seven_day"], Window::new(1.0, until));
-        assert_eq!(after.windows["seven_day_opus"], Window::new(1.0, until));
-        assert_eq!(after.windows["five_hour"], Window::new(0.02, now + 3600));
+        assert_observed_window(after.windows["seven_day_opus"], 1.0, until);
+        assert_observed_window(after.windows["five_hour"], 0.02, now + 3600);
     }
 }
 
