@@ -1721,6 +1721,7 @@ fn with_one_account_only_status_asks_codex_for_usage() {
     assert_eq!(account["windows"][0]["used_percent"], 0.0);
 }
 
+const STATUS: [&str; 3] = ["status", "codex", "--json"];
 const REFRESH_USAGE: [&str; 5] = ["status", "codex", "--json", "--refresh-usage", "acctA"];
 
 fn reported_codex_window(stdout: &[u8]) -> serde_json::Value {
@@ -1742,6 +1743,68 @@ fn status_window(sandbox: &Sandbox, args: &[&str]) -> serde_json::Value {
         String::from_utf8_lossy(&output.stderr)
     );
     reported_codex_window(&output.stdout)
+}
+
+fn overlapping_status_checks(first: &[&str], second: &[&str]) {
+    let sandbox = sandbox("overlapping-status");
+    let store = sandbox.store();
+    let then = harness_switch::clock::now() - 700;
+    fs::write(
+        store.file(&AccountId::new("acctA")),
+        legacy_codex_usage(then).to_string(),
+    )
+    .expect("stale account with an undated window");
+    fs::write(
+        sandbox.fake_dir.join("acctA.limits"),
+        answer((0, WEEK, 4 * DAY), None),
+    )
+    .expect("fake usage answer");
+    store
+        .list_again(&AccountId::new("acctB"))
+        .expect("due model list");
+    let hold = sandbox.fake_dir.join("acctA.limits.hold");
+    fs::write(&hold, "").expect("hold the usage reply");
+    let run = Running(
+        sandbox
+            .wrapper(&[])
+            .args(first)
+            .env("FAKE_HOLD_RATE_LIMITS", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("first status"),
+    );
+    wait_for_note(&sandbox, "acctA.limits.held");
+
+    let cached = status_window(&sandbox, second);
+    let requests = sandbox.fake_note("acctA.stdin");
+    fs::remove_file(hold).expect("release the usage reply");
+    let output = run.output();
+    assert!(output.status.success());
+
+    assert_eq!(requests.matches("account/rateLimits/read").count(), 1);
+    assert_eq!(cached["used_percent"], 96.0);
+    let refreshed = reported_codex_window(&output.stdout);
+    assert_eq!(refreshed["used_percent"], 0.0);
+    assert!(refreshed["observed_at"].is_number());
+    for account in ["acctA", "acctB"] {
+        assert_eq!(
+            sandbox
+                .fake_note(&format!("{account}.lists"))
+                .lines()
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn ordinary_status_skips_a_codex_usage_read_held_by_explicit_status() {
+    overlapping_status_checks(&REFRESH_USAGE, &STATUS);
+}
+
+#[test]
+fn explicit_status_skips_a_codex_usage_read_held_by_ordinary_status() {
+    overlapping_status_checks(&STATUS, &REFRESH_USAGE);
 }
 
 fn legacy_codex_usage(now: i64) -> serde_json::Value {

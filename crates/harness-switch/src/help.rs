@@ -37,8 +37,10 @@ in `codex app-server` or runs `agy usage --json` for Antigravity.
 With only one Codex account, a start asks only to find its sign-in again.
 With --refresh-usage, status asks once if the named account can take work
 and has an undated, rolled-over or stale window. It skips other accounts'
-checks and model lists. Attempts on that account are at least 10 minutes
-apart and a concurrent request returns the current report.
+checks and all model lists. Explicit attempts for the same account and
+state directory are at least 10 minutes apart, even without a reading.
+When either form of status is already checking a Codex account, another
+status using the same state directory skips that account's usage check.
 
 Examples:
   harness-switch status

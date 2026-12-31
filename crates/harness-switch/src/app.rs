@@ -288,7 +288,7 @@ fn dispatch(command: Command) -> Result<i32, i32> {
                                 |error| fail(format!("cannot refresh Codex usage: {error}"), 1),
                             )?;
                         } else {
-                            refresh::stale(adapter, &setup, &store, None);
+                            refresh::stale_for_status(adapter, &setup, &store);
                         }
                         let sessions = Sessions::new(&paths.state_dir, adapter.name);
                         reports.push(status::report(
