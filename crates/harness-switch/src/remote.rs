@@ -158,6 +158,9 @@ pub struct RunRecord {
     pub home_before: Option<Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     end_home: Option<EndHome>,
+    /// Once the ended run has been counted, late output can still change its refusal note.
+    #[serde(default)]
+    home_counted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,7 +173,33 @@ struct EndHome {
     run: RunId,
 }
 
+impl EndHome {
+    fn should_bind(&self) -> bool {
+        self.bind.unwrap_or(self.refused_model.is_none())
+    }
+}
+
 impl RunRecord {
+    fn queue_late_home(&mut self, served: bool, refused_model: Option<String>) {
+        let bind = served && !self.home_counted;
+        if !bind && refused_model.is_none() {
+            return;
+        }
+        // Keep the original snapshot and run id across retries, even if the previous
+        // write succeeded and only its acknowledgement failed.
+        if let Some(end) = &mut self.end_home {
+            end.bind = Some(end.should_bind() || bind);
+            end.refused_model = refused_model;
+        } else {
+            self.end_home = Some(EndHome {
+                before: self.home_before.clone(),
+                refused_model,
+                bind: Some(bind),
+                run: RunId::new(),
+            });
+        }
+    }
+
     pub fn effective_model(&self) -> Option<&str> {
         self.resolved_model.as_deref().or(self.model.as_deref())
     }
@@ -918,6 +947,7 @@ pub fn start(
                 output_recorded: false,
                 home_before: binding,
                 end_home: None,
+                home_counted: false,
             };
             if let Err(error) = save_run(sessions, &record) {
                 return fail(format!("cannot save run `{run_id}`: {error}"), 1);
@@ -1144,18 +1174,6 @@ fn apply_output_lines(
     record.served |= served;
     record.failed |= failed;
     if update_home
-        && record.ended_at.is_some()
-        && record.session.is_some()
-        && last_run_model.is_some()
-    {
-        // Save a late refusal before trying the session file, just as end saves its binding.
-        record.end_home = Some(EndHome {
-            before: record.home_before.clone(),
-            refused_model: last_run_model.clone(),
-            bind: Some(served),
-            run: RunId::new(),
-        });
-    } else if update_home
         && let Some(sid) = record.session.as_deref()
         && (served || last_run_model.is_some())
     {
@@ -1210,28 +1228,15 @@ fn ingest_output(
     let _lock = sessions.lock_picks();
     let mut record = load_run(sessions, run_id.as_str())
         .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
-    let pending = finish_end_home(sessions, &mut record);
-    let (summary, refused_model) = apply_output_lines(
-        adapter,
-        setup,
-        store,
-        sessions,
-        &mut record,
-        &lines,
-        !pending,
-    );
-    if pending
-        && (summary.served || refused_model.is_some())
-        && let Some(end) = &mut record.end_home
-    {
-        end.bind = Some(end.bind.unwrap_or(end.refused_model.is_none()) || record.served);
-        end.refused_model = refused_model;
+    let ended = record.ended_at.is_some();
+    let (summary, refused_model) =
+        apply_output_lines(adapter, setup, store, sessions, &mut record, &lines, !ended);
+    if ended && record.session.is_some() {
+        record.queue_late_home(summary.served, refused_model);
     }
     save_run(sessions, &record)
         .map_err(|error| fail(format!("cannot save run `{run_id}`: {error}"), 1))?;
-    if !pending {
-        finish_end_home(sessions, &mut record);
-    }
+    finish_end_home(sessions, &mut record);
     Ok(summary)
 }
 
@@ -1519,52 +1524,64 @@ pub fn record(
     }
 }
 
-fn finish_end_home(sessions: &Sessions, record: &mut RunRecord) -> bool {
-    let (Some(sid), Some(end)) = (record.session.as_deref(), &mut record.end_home) else {
-        return false;
+fn finish_end_home(sessions: &Sessions, record: &mut RunRecord) {
+    let (Some(sid), Some(end)) = (record.session.as_deref(), &record.end_home) else {
+        return;
     };
     // A previous attempt may already have written the home. A later binding always wins.
-    let Ok(before) = sessions.try_get(sid) else {
-        return true;
+    let Ok(mut current) = sessions.try_get(sid) else {
+        return;
     };
-    // A refusal may have arrived while we couldn't read back our own binding.
-    if let Some(binding) = &before
-        && end.run != RunId::default()
-        && binding.last_run_by == end.run
-        && end.refused_model.is_some()
-        && binding.last_run.model != end.refused_model
+    let mut bind = end.should_bind();
+    let mut write = current == end.before;
+    if let Some(binding) = current
+        .as_ref()
+        .filter(|binding| binding.written_by(end.run))
     {
-        record.home_before = before.clone();
-        end.before = before.clone();
-        end.bind = Some(false);
+        // More output may have arrived before we could acknowledge our write. A
+        // refusal note alone leaves the run count unchanged, so an answer can still bind.
+        bind &= end
+            .before
+            .as_ref()
+            .is_some_and(|old| old.runs == binding.runs);
+        write =
+            bind || (end.refused_model.is_some() && binding.last_run.model != end.refused_model);
+        record.home_before = current.clone();
     }
-    if before == end.before {
+    if write {
         let mut home = sessions.home_from_known(sid, record.home_before.clone());
         if end.run != RunId::default() {
             home.run = end.run;
         }
         home.last_run.model = end.refused_model.clone();
-        if end.bind.unwrap_or(end.refused_model.is_none()) {
+        if bind {
             home.ran_on_locked(&record.account, true);
         } else {
             home.leave_word_locked();
         }
+        let Ok(after) = sessions.try_get(sid) else {
+            return;
+        };
+        if after == current {
+            return;
+        }
+        current = after;
     }
-    // A later record must recognize the binding this end wrote, even after an interrupted end.
-    let Ok(current) = sessions.try_get(sid) else {
-        return true;
-    };
-    if let Some(binding) = current
+    if current
         .as_ref()
-        .filter(|binding| binding.last_run_by == end.run)
-        && end.run != RunId::default()
+        .is_some_and(|binding| binding.written_by(end.run))
     {
-        record.home_before = Some(binding.clone());
+        record.home_before = current;
+        record.home_counted |= end.should_bind();
     }
-    if current != end.before {
-        record.end_home = None;
+    record.end_home = None;
+    // The saved intent is safe to replay if this final save fails.
+    if let Err(error) = save_run(sessions, record) {
+        eprintln!(
+            "harness-switch: cannot clear session update for run `{}`: {error}",
+            record.run_id
+        );
     }
-    record.end_home.is_some()
 }
 
 /// Ends a remote run (idempotent). Never reads stdin unless `--output -` is explicitly passed.
@@ -1704,6 +1721,7 @@ mod tests {
             output_recorded: false,
             home_before: None,
             end_home: None,
+            home_counted: false,
         }
     }
 

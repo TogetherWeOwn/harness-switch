@@ -123,6 +123,11 @@ impl LastRun {
 }
 
 impl Binding {
+    /// Older files without a run id cannot identify a previous write.
+    pub(crate) fn written_by(&self, run: RunId) -> bool {
+        run != RunId::default() && self.last_run_by == run
+    }
+
     /// Whether the session has stayed on its account from `earlier` to this binding.
     fn continues(&self, earlier: &Self) -> bool {
         self.account == earlier.account
