@@ -1852,6 +1852,70 @@ fn status_can_refresh_a_codex_account_with_a_dash_prefixed_name() {
 }
 
 #[test]
+fn status_refreshes_a_long_codex_account_name() {
+    let name = "a".repeat(240);
+    let sandbox = Sandbox::for_cli("refresh-long-account", "codex");
+    sandbox.write_config(&[&name]);
+    let cache = sandbox.store().file(&AccountId::new(&name));
+    fs::write(
+        sandbox.fake_dir.join(format!("{name}.limits")),
+        answer((25, WEEK, 4 * DAY), None),
+    )
+    .expect("fake usage answer");
+
+    for args in [
+        STATUS.as_slice(),
+        &["status", "codex", "--json", "--refresh-usage", &name],
+    ] {
+        fs::write(
+            &cache,
+            legacy_codex_usage(harness_switch::clock::now() - 700).to_string(),
+        )
+        .expect("stale fake cache");
+        let output = sandbox.wrapper(&[]).args(args).output().expect("status");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("status JSON");
+        let account = &report["clis"][0]["accounts"][0];
+        assert_eq!(account["account"], name);
+        assert_eq!(account["windows"][0]["used_percent"], 25.0);
+    }
+}
+
+#[test]
+fn status_retries_when_the_usage_attempt_marker_is_in_the_future() {
+    let sandbox = sandbox("refresh-clock-correction");
+    let file = sandbox.store().file(&AccountId::new("acctA"));
+    let legacy = legacy_codex_usage(harness_switch::clock::now()).to_string();
+    fs::write(&file, &legacy).expect("legacy fake cache");
+    fs::write(
+        sandbox.fake_dir.join("acctA.limits"),
+        answer((25, WEEK, 4 * DAY), None),
+    )
+    .expect("fake usage answer");
+    assert_eq!(
+        status_window(&sandbox, &REFRESH_USAGE)["used_percent"],
+        25.0
+    );
+    fs::write(&file, &legacy).expect("new stale window after the clock correction");
+    let marker = file.with_file_name("usage-refresh").join("acctA");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(marker)
+        .expect("attempt marker")
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+        .expect("future timestamp");
+    assert_eq!(
+        status_window(&sandbox, &REFRESH_USAGE)["used_percent"],
+        25.0
+    );
+}
+
+#[test]
 fn status_can_refresh_a_legacy_codex_window_despite_recent_account_activity() {
     let sandbox = sandbox("refresh-legacy-window");
     let now = harness_switch::clock::now();

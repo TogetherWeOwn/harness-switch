@@ -41,7 +41,10 @@ pub(crate) fn stale_for_status(adapter: &Adapter, setup: &CliSetup, store: &Stor
 }
 
 fn try_lock_codex_usage(store: &Store, account: &Account) -> io::Result<Option<fs::File>> {
-    let path = store.file(&account.id).with_extension("usage-refresh.lock");
+    let path = store
+        .file(&account.id)
+        .with_file_name("usage-refresh")
+        .join(account.id.as_str());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -67,7 +70,10 @@ pub(crate) fn stale_codex_windows(
     };
     let last = attempt.metadata()?;
     if last.len() != 0
-        && last.modified()?.elapsed().unwrap_or_default().as_secs() < STALE_AFTER as u64
+        && last
+            .modified()?
+            .elapsed()
+            .is_ok_and(|age| age.as_secs() < STALE_AFTER as u64)
     {
         return Ok(());
     }
