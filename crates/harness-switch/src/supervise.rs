@@ -1376,16 +1376,22 @@ impl<'a> Supervisor<'a> {
                 None
             }
             Signal::Usage(update) => {
-                self.update_usage(&self.account, update.clone());
+                self.update_usage(&self.account, update.clone(), started);
                 None
             }
             Signal::Rejected(update) => {
-                self.update_usage(&self.account, update.clone());
+                self.update_usage(&self.account, update.clone(), started);
                 return;
             }
             Signal::FullUsage { .. } => {
                 if let Some(current) = self.current() {
-                    observe::record(self.store, current, signal.clone(), Quota::Main);
+                    observe::record_since(
+                        self.store,
+                        current,
+                        signal.clone(),
+                        Quota::Main,
+                        started,
+                    );
                 }
                 return;
             }
@@ -1511,8 +1517,12 @@ impl<'a> Supervisor<'a> {
         !self.served.contains(session) && home.is_none_or(|home| home.is_not(&self.account))
     }
 
-    fn update_usage(&self, account: &AccountId, update: UsageUpdate) {
-        if let Err(error) = self.store.update(account, update, clock::now()) {
+    fn update_usage(&self, account: &AccountId, update: UsageUpdate, started: Option<i64>) {
+        let now = clock::now();
+        if let Err(error) = self
+            .store
+            .update(account, update.observed(started.unwrap_or(now)), now)
+        {
             eprintln!("harness-switch: cannot record usage: {error}");
         }
     }
@@ -1553,7 +1563,7 @@ impl<'a> Supervisor<'a> {
             && let Some(current) = self.current()
         {
             let quota = self.store.quota(model.as_deref());
-            observe::record(self.store, current, cause, quota);
+            observe::record_since(self.store, current, cause, quota, link.turn_started);
         }
         let at_work = link.at_work();
         self.leaving = at_work;

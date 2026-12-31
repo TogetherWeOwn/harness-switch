@@ -1113,7 +1113,9 @@ fn apply_output_lines(
                         eprintln!("harness-switch: cannot record usage: {error}");
                     }
                 }
-                signal => observe::record(store, &account, signal, quota),
+                signal => {
+                    observe::record_since(store, &account, signal, quota, Some(record.started_at));
+                }
             }
         }
     }

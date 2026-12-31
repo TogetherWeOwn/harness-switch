@@ -690,6 +690,15 @@ fn full_account_and_model_refusal_reported_by_remote_run_are_avoided_locally() {
     assert_eq!(start.status.code(), Some(0), "{}", printed(&start));
     assert_eq!(json_of(&start)["account"], "acctA");
 
+    let path = Sessions::new(&claude.state, "claude")
+        .runs_dir()
+        .join("job-cl.json");
+    let mut record: Value =
+        serde_json::from_slice(&fs::read(&path).expect("run record")).expect("run JSON");
+    let started = clock::now() - 60;
+    record["started_at"] = started.into();
+    fs::write(&path, record.to_string()).expect("earlier run start");
+
     let limit_line = claude_rejected_line(clock::now() + 3_600, None);
     let rec = run_with_stdin(
         &claude,
@@ -700,6 +709,8 @@ fn full_account_and_model_refusal_reported_by_remote_run_are_avoided_locally() {
     let rec_json = json_of(&rec);
     assert_eq!(rec_json["limited"], true);
     assert_eq!(rec_json["signals"], 1);
+    let account = status_account(&claude, "acctA");
+    assert_eq!(account["windows"][0]["observed_at"], started);
 
     let end = run(&claude, &["run", "end", "claude", "job-cl", "--json"]);
     assert_eq!(end.status.code(), Some(0), "{}", printed(&end));

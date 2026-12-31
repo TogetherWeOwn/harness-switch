@@ -68,6 +68,16 @@ fn update_for(signal: Signal, current: &Usage, now: i64) -> Option<UsageUpdate> 
 
 /// Records what `signal` says of `account`. A limit that names no window holds back the models that count against `quota`.
 pub fn record(store: &Store, account: &Account, signal: Signal, quota: Quota) {
+    record_since(store, account, signal, quota, None);
+}
+
+pub(crate) fn record_since(
+    store: &Store,
+    account: &Account,
+    signal: Signal,
+    quota: Quota,
+    started: Option<i64>,
+) {
     let now = clock::now();
     match signal {
         Signal::Disabled { .. } => return disable(store, account, now),
@@ -86,6 +96,10 @@ pub fn record(store: &Store, account: &Account, signal: Signal, quota: Quota) {
     let current = store.load(&account.id).of(quota);
     let Some(update) = update_for(signal, &current, now) else {
         return;
+    };
+    let update = match started.filter(|&at| at > 0) {
+        Some(at) => update.observed(at),
+        None => update,
     };
     if let Some(until) = update.blocked_until {
         let of = match quota {
@@ -340,7 +354,11 @@ pub fn run(
                         eprintln!("harness-switch: cannot record usage: {error}");
                     }
                 }
-                signal => record(store, account, signal, quota),
+                signal => {
+                    let started = (settings_decide || line.trim_ascii_start().starts_with(b"["))
+                        .then_some(began);
+                    record_since(store, account, signal, quota, started);
+                }
             }
         }
         let view = || store.view(setup, &account.id, model.as_deref());

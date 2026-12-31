@@ -267,7 +267,9 @@ Each pick, stay, priming pick and switch is one line in `<state folder>/claude.l
 
 Above the accounts, `harness-switch status` adds up what is left per window, such as `week: 79% left of 200%, 2 accounts`. Each account that has a reading for the window adds up to 100%. Disabled, signed-out and cordoned accounts and those past their `ends_at` do not count, because no new work goes to them. What an account cannot use counts as gone: the rest of its 5 hours while its week is full, and the rest of its shortest window while it is blocked. An account that reports only a week therefore has 0% of that week left while it is blocked. The text shows whole percents, so a week with 0.3% left reads `0% left`, although the account can still take work. `--json` keeps one decimal, here `0.3`. Antigravity's Claude and GPT limits have lines of their own, such as `week (3p)`. Only accounts that have the limit are in its line, so the 5 hours can read `0% left of 100%, 1 account` while an account without that limit has room. Your tool does not see this total. It still gets [one percentage per window](#what-your-tool-sees).
 
-`harness-switch status [<cli>] --json` prints the same report as JSON. Times are UTC RFC 3339 strings, shares are percent from 0 to 100, and a missing value is `null`. A window that nothing has used yet has no reset, so its `resets_at` is `null`. For Antigravity the rank, headroom, deadline and `blocked_until` are those for a Gemini model, and an account also has `blocked_until_3p` while its Claude and GPT models are blocked. Fields may be added; a renamed or removed field raises `version`.
+`harness-switch status [<cli>] --json` prints the same report as JSON. Times are UTC RFC 3339 strings except for `observed_at`. Shares are percent from 0 to 100. A window that nothing has used yet has no reset, so its `resets_at` is `null`. For Antigravity the rank, headroom, deadline and `blocked_until` are those for a Gemini model, and an account also has `blocked_until_3p` while its Claude and GPT models are blocked. Fields may be added. A renamed or removed field raises `version`.
+
+Each account window has an `observed_at` in Unix seconds when the time of its reading is known. The time comes from the start of the observation when available, or from when harness-switch received it. A partial reading leaves the times of carried windows intact. Older cache entries omit the field until that window is observed again. The same field is stored in the account's usage file under `windows.<name>.observed_at`.
 
 ```json
 {
@@ -281,7 +283,7 @@ Above the accounts, `harness-switch status` adds up what is left per window, suc
     "total_left": [{"window": "five_hour", "left_percent": 100.0, "of_percent": 100, "accounts": 1}],
     "accounts": [{
       "account": "work", "rank": 2, "headroom_percent": 80.0,
-      "windows": [{"name": "five_hour", "used_percent": 20.0, "resets_at": "2026-12-08T10:00:00Z", "rolled_over": true}],
+      "windows": [{"name": "five_hour", "used_percent": 20.0, "resets_at": "2026-12-08T10:00:00Z", "rolled_over": true, "observed_at": 1796720400}],
       "deadline": "2026-12-12T10:00:00Z", "blocked_until": null, "disabled_since": null, "signed_out_since": null, "disabled": false, "sessions": 1,
       "options": {"priority": 0, "cordon": false, "ends_at": null},
       "home": "/srv/claude/work",

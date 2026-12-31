@@ -64,6 +64,12 @@ impl Store {
             .map_or_else(clock::now_us, |(at, _)| *at)
     }
 
+    fn observation_start(&self, fallback: i64) -> i64 {
+        self.asked
+            .as_ref()
+            .map_or(fallback, |(at, _)| at / 1_000_000)
+    }
+
     pub fn cli(&self) -> &str {
         &self.cli
     }
@@ -153,6 +159,7 @@ impl Store {
     }
 
     pub fn update(&self, id: &AccountId, update: UsageUpdate, now: i64) -> io::Result<()> {
+        let update = update.observed(self.observation_start(now));
         self.change_signed_in(id, now, |mut usage| {
             if self.cli == "claude" && update.blocked_until.is_none() && usage.keeps_block(now) {
                 usage.update_unblocked_windows(update, now);
@@ -189,16 +196,19 @@ impl Store {
         }
         let mut usage = self.load(id);
         let now = clock::now();
+        let observed_at = self.observation_start(if started > 0 { started } else { now });
         let recovered = match source {
             WeekSource::Check(week, before) => {
-                if before != &usage || !usage.recover_week(week, started, now) {
+                if before != &usage || !usage.recover_week(week.observed(observed_at), started, now)
+                {
                     return Ok(());
                 }
                 true
             }
             WeekSource::Turn(_, update) if !usage.keeps_block(now) => {
                 let signed_out = usage.signed_out_at.is_some();
-                let usage = usage::apply(usage, update, now).dated(self.as_of());
+                let usage =
+                    usage::apply(usage, update.observed(observed_at), now).dated(self.as_of());
                 write_json(&self.file(id), &usage)?;
                 if signed_out {
                     self.log(now, &format!("signed-in account={id}"));
@@ -207,8 +217,11 @@ impl Store {
             }
             WeekSource::Turn(week, update) => {
                 let current = update.windows.values().all(|w| w.resets_at > now);
-                usage.update_unblocked_windows(update, now);
-                current && week.is_some_and(|week| usage.recover_week(week, started, now))
+                usage.update_unblocked_windows(update.observed(observed_at), now);
+                current
+                    && week.is_some_and(|week| {
+                        usage.recover_week(week.observed(observed_at), started, now)
+                    })
             }
         };
         write_json(&self.file(id), &usage.dated(self.as_of()))?;
@@ -239,6 +252,7 @@ impl Store {
         confirmed_usable: bool,
         now: i64,
     ) -> io::Result<()> {
+        let full = full.observed(self.observation_start(now));
         self.change_signed_in(id, now, |usage| {
             usage::replace(usage, full, confirmed_usable, now)
         })
@@ -577,7 +591,14 @@ mod tests {
         assert_eq!(
             after,
             Usage {
-                windows: limit.windows,
+                windows: [(
+                    "five_hour".to_owned(),
+                    Window {
+                        observed_at: Some(10),
+                        ..Window::new(0.5, 99)
+                    },
+                )]
+                .into(),
                 blocked_until: limit.blocked_until,
                 blocked_until_3p: None,
                 weekly_blocked_at: None,
@@ -631,7 +652,44 @@ mod tests {
             .expect("reading");
         let after = store.load(&id);
         assert_eq!(after.blocked_until, Some(until));
-        assert_eq!(after.windows["seven_day"], Window::new(1.0, until));
+        assert_eq!(
+            after.windows["seven_day"],
+            Window {
+                observed_at: Some(started + 1),
+                ..Window::new(1.0, until)
+            }
+        );
+        assert_eq!(after.windows["five_hour"].observed_at, Some(started + 2));
+    }
+
+    #[test]
+    fn a_full_check_dates_both_quotas_from_its_start_even_after_a_block() {
+        let dir = Scratch::new("store-check-windows");
+        let store = Store::new(&dir, "antigravity");
+        let id = AccountId::new("a");
+        let check = Store {
+            asked: Some((20_900_000, store.load(&id))),
+            ..store.clone()
+        };
+        let full = UsageUpdate {
+            windows: [
+                ("five_hour".into(), Window::new(0.3, 500)),
+                ("five_hour_3p".into(), Window::new(0.4, 600)),
+            ]
+            .into(),
+            blocked_until: None,
+        };
+        check.replace(&id, full, true, 30).expect("full reading");
+        store
+            .block_3p(&id, 600, 40)
+            .expect("block without a reading");
+        let cache: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.file(&id)).expect("usage file"))
+                .expect("usage JSON");
+        assert_eq!(cache["updated_at"], 40);
+        assert_eq!(cache["blocked_until_3p"], 600);
+        assert_eq!(cache["windows"]["five_hour"]["observed_at"], 20);
+        assert_eq!(cache["windows"]["five_hour_3p"]["observed_at"], 20);
     }
 
     #[test]
@@ -777,6 +835,10 @@ mod tests {
             store.load(&a).blocked_until.is_none()
         });
         assert!(is_lifted);
+        assert_eq!(
+            store.load(&a).windows["seven_day"].observed_at,
+            Some(weekly.observation_start(now))
+        );
         assert!(!older.sign_out(&a, now).expect("older answer"));
         assert_eq!(store.load(&a).signed_out_at, None);
         assert!(newer.sign_out(&a, now).expect("newer answer"));

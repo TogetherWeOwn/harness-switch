@@ -94,6 +94,8 @@ pub struct WindowReport {
     /// Nothing while nothing has used the window.
     pub resets_at: Option<String>,
     pub rolled_over: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,6 +124,7 @@ fn windows(usage: &Usage, now: i64) -> Vec<WindowReport> {
             used_percent: percent(window.used),
             resets_at: (!window.is_unused()).then(|| clock::rfc3339(window.resets_at)),
             rolled_over: !window.is_unused() && window.resets_at <= now,
+            observed_at: window.observed_at,
         })
         .collect()
 }

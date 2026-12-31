@@ -2,9 +2,9 @@
 //!
 //! One JSON file per account holds a serialized [`Usage`]:
 //! `{"windows":{"five_hour":{"used":0.4,"resets_at":1796706000}},"blocked_until":null,"updated_at":1796700000}`.
-//! `used` is 0..=1, every time is unix seconds. Missing fields read as empty. A window whose CLI reports its length also
-//! has `"minutes"`; [`Usage::with_codex_lengths`] adds it to Codex records from before it was kept. An account its
-//! provider disabled also has `"disabled_at":<when it was seen>`, which only `harness-switch account restore` clears. An
+//! `used` is 0..=1, every window time is in Unix seconds. `observed_at` is absent if the time of the reading is unknown.
+//! A window whose CLI reports its length also has `"minutes"`. [`Usage::with_codex_lengths`] adds it to older Codex records.
+//! An account its provider disabled has `"disabled_at":<when it was seen>`, which only `harness-switch account restore` clears. An
 //! account the user took out of rotation has `"disabled_by_user":true`, which only `harness-switch account enable`
 //! clears. No reading or reset clears either. An account whose sign-in is gone has `"signed_out_at":<when it was seen>`,
 //! which a reading, a check that finds it signed in and `harness-switch account add` clear. `"doubted_at"` is when a
@@ -54,6 +54,9 @@ pub struct Window {
     /// The window's length, from a CLI that reports it. [`rank::kind`] reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minutes: Option<i64>,
+    /// The time of this window's reading in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<i64>,
 }
 
 impl Window {
@@ -63,6 +66,7 @@ impl Window {
             used,
             resets_at,
             minutes: None,
+            observed_at: None,
         }
     }
 
@@ -366,6 +370,14 @@ pub struct UsageUpdate {
 }
 
 impl UsageUpdate {
+    #[must_use]
+    pub(crate) fn observed(mut self, at: i64) -> Self {
+        for window in self.windows.values_mut() {
+            window.observed_at.get_or_insert(at);
+        }
+        self
+    }
+
     /// Claude Code reports a window, and when a limit resets, only for an account that is paid for. A 429 that can pass
     /// has neither.
     pub(crate) fn shows_paid(&self) -> bool {
@@ -381,6 +393,12 @@ impl OpenWeek {
         (0.0..1.0)
             .contains(&used)
             .then_some(Self(Window::new(used, resets_at)))
+    }
+
+    #[must_use]
+    pub(crate) fn observed(mut self, at: i64) -> Self {
+        self.0.observed_at.get_or_insert(at);
+        self
     }
 }
 

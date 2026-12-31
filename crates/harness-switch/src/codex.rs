@@ -817,9 +817,11 @@ struct WindowInfo {
 impl WindowInfo {
     fn window(&self) -> Option<Window> {
         Some(Window {
-            used: (self.used_percent? / 100.0).clamp(0.0, 1.0),
-            resets_at: self.resets_at?,
             minutes: self.window_duration_mins,
+            ..Window::new(
+                (self.used_percent? / 100.0).clamp(0.0, 1.0),
+                self.resets_at?,
+            )
         })
     }
 }

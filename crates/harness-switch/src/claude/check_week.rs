@@ -280,5 +280,5 @@ fn reading(body: &Value, started: i64, now: i64) -> Option<OpenWeek> {
     {
         return None;
     }
-    OpenWeek::new(percent / 100.0, reset)
+    OpenWeek::new(percent / 100.0, reset).map(|week| week.observed(started))
 }
