@@ -517,7 +517,9 @@ impl<'a> Drain<'a> {
     /// chat, that is its home, or the next account when its home cannot serve it.
     fn go_home(&mut self, chat: &str, model: Option<String>) {
         let home = self.sessions.get(chat);
-        let Some(home) = home.filter(|home| home.account != self.account.id) else {
+        let Some(home) =
+            home.filter(|home| home.account != self.account.id || home.last_run.model.is_some())
+        else {
             return;
         };
         if self.homes_fail || self.leaving || self.codex_ended {
