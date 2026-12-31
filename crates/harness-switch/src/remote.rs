@@ -165,6 +165,8 @@ struct EndHome {
     before: Option<Binding>,
     refused_model: Option<String>,
     #[serde(default)]
+    bind: Option<bool>,
+    #[serde(default)]
     run: RunId,
 }
 
@@ -1196,9 +1198,23 @@ fn ingest_output(
     let _lock = sessions.lock_picks();
     let mut record = load_run(sessions, run_id.as_str())
         .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
-    finish_end_home(sessions, &mut record);
-    let (summary, _) =
-        apply_output_lines(adapter, setup, store, sessions, &mut record, &lines, true);
+    let pending = finish_end_home(sessions, &mut record);
+    let (summary, refused_model) = apply_output_lines(
+        adapter,
+        setup,
+        store,
+        sessions,
+        &mut record,
+        &lines,
+        !pending,
+    );
+    if pending
+        && (summary.served || refused_model.is_some())
+        && let Some(end) = &mut record.end_home
+    {
+        end.bind = Some(end.bind.unwrap_or(end.refused_model.is_none()) || record.served);
+        end.refused_model = refused_model;
+    }
     save_run(sessions, &record)
         .map_err(|error| fail(format!("cannot save run `{run_id}`: {error}"), 1))?;
     Ok(summary)
@@ -1488,9 +1504,9 @@ pub fn record(
     }
 }
 
-fn finish_end_home(sessions: &Sessions, record: &mut RunRecord) {
+fn finish_end_home(sessions: &Sessions, record: &mut RunRecord) -> bool {
     let (Some(sid), Some(end)) = (record.session.as_deref(), &record.end_home) else {
-        return;
+        return false;
     };
     // A previous attempt may already have written the home. A later binding always wins.
     if sessions.get(sid) == end.before {
@@ -1498,22 +1514,26 @@ fn finish_end_home(sessions: &Sessions, record: &mut RunRecord) {
         if end.run != RunId::default() {
             home.run = end.run;
         }
-        if let Some(model) = &end.refused_model {
-            home.last_run.model = Some(model.clone());
-            home.leave_word_locked();
-        } else {
+        home.last_run.model = end.refused_model.clone();
+        if end.bind.unwrap_or(end.refused_model.is_none()) {
             home.ran_on_locked(&record.account, true);
+        } else {
+            home.leave_word_locked();
         }
     }
     // A later record must recognize the binding this end wrote, even after an interrupted end.
-    if let Some(binding) = sessions
-        .get(sid)
+    let current = sessions.get(sid);
+    if let Some(binding) = current
+        .as_ref()
         .filter(|binding| binding.last_run_by == end.run)
         && end.run != RunId::default()
     {
-        record.home_before = Some(binding);
+        record.home_before = Some(binding.clone());
+    }
+    if current != end.before {
         record.end_home = None;
     }
+    record.end_home.is_some()
 }
 
 /// Ends a remote run (idempotent). Never reads stdin unless `--output -` is explicitly passed.
@@ -1576,6 +1596,7 @@ pub fn end(
         record.end_home = Some(EndHome {
             before: sessions.get(sid),
             refused_model: if bind { None } else { refused_model },
+            bind: Some(bind),
             run: RunId::new(),
         });
     }

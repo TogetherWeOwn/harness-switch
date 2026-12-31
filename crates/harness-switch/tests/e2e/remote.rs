@@ -1453,6 +1453,69 @@ fn a_late_model_refusal_updates_the_home_written_by_run_end() {
 }
 
 #[test]
+#[cfg(unix)]
+fn a_late_model_refusal_is_kept_until_the_home_can_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = prioritized_sandbox(
+        "remote-end-blocked-model",
+        "codex",
+        &["acctA", "acctB"],
+        "strategy = 'fill-first'\nprime_idle_windows = false\n",
+    );
+    let sessions = Sessions::new(&sandbox.state, "codex");
+    sessions
+        .bind(SESSION_A, &AccountId::new("acctA"), clock::now())
+        .expect("original home");
+    let start = run_json_with_timeout(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "codex",
+            "job",
+            "--session",
+            SESSION_A,
+            "--allow",
+            "acctB",
+        ],
+    );
+    assert_eq!(start["account"], "acctB");
+    let old = sessions.get(SESSION_A);
+    let runs = sessions.runs_dir();
+    let dir = runs.parent().expect("session storage");
+    let permissions = fs::metadata(dir).expect("session storage").permissions();
+    let args = ["run", "end", "codex", "job"];
+    let refusal = r#"{"type":"turn.failed","error":{"message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}}"#;
+
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).expect("read-only sessions");
+    let ended = run_json_with_timeout(&sandbox, &args);
+    let record = run_with_stdin(
+        &sandbox,
+        &["run", "record", "codex", "job", "--json"],
+        refusal,
+    );
+    let blocked = sessions.get(SESSION_A);
+    fs::set_permissions(dir, permissions).expect("restore session storage");
+    assert_eq!(ended["already_ended"], false);
+    assert_eq!(blocked, old);
+    assert_eq!(json_of(&record)["model_refused"], true);
+
+    assert_eq!(
+        run_json_with_timeout(&sandbox, &args)["already_ended"],
+        true
+    );
+    let saved = sessions.get(SESSION_A).expect("recovered home");
+    assert_eq!(saved.account.as_str(), "acctB");
+    assert_eq!(saved.last_run.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(
+        run_json_with_timeout(&sandbox, &args)["already_ended"],
+        true
+    );
+    assert_eq!(sessions.get(SESSION_A), Some(saved));
+}
+
+#[test]
 fn empty_output_keeps_the_previous_session_home() {
     check_unanswered_end(SESSION_A, "");
     check_unanswered_end(SESSION_A, " \t\r\n\n");
