@@ -48,6 +48,7 @@
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
 //! `exec --json` has named its session and does not end. Both honor `working`. `<name>.limits` holds the answer to
 //! `account/rateLimits/read`, with the id supplied by the request, and while `<name>.no-limits` exists none comes.
+//! `FAKE_HOLD_RATE_LIMITS` makes this reply wait while `<name>.limits.hold` exists, marking `<name>.limits.held`.
 //! `app-server` opens a thread per
 //! `thread/start`, `thread/fork` and `thread/resume` ([`CodexThread`]), and none for a thread that
 //! `$FAKE_DIR/<thread>.missing` names. In a thread opened so, also while `limited`, a turn whose text is
@@ -744,6 +745,9 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     Ok(bytes) => serde_json::from_slice(&bytes).expect("rate limits answer"),
                     Err(_) => serde_json::json!({"result": {"rateLimits": {}}}),
                 };
+                if env::var_os("FAKE_HOLD_RATE_LIMITS").is_some() {
+                    hold(&format!("{name}.limits"), dir);
+                }
                 answer["id"] = request["id"].clone();
                 put_line(name, dir, &answer.to_string());
             }
