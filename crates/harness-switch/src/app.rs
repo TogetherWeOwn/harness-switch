@@ -264,7 +264,11 @@ fn dispatch(command: Command) -> Result<i32, i32> {
             println!("harness-switch {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
-        Command::Status { cli, json } => {
+        Command::Status {
+            cli,
+            json,
+            refresh_usage,
+        } => {
             let adapters = selected(cli.as_deref())?;
             let paths = Paths::from_env().map_err(|e| fail(e, 1))?;
             let config = load_config(&paths)?;
@@ -274,7 +278,18 @@ fn dispatch(command: Command) -> Result<i32, i32> {
                 match setup_for(adapter, &paths, &config) {
                     Ok(setup) => {
                         let store = Store::new(&paths.state_dir, adapter.name);
-                        refresh::stale(adapter, &setup, &store, None);
+                        if let Some(name) = &refresh_usage {
+                            let Some(account) =
+                                setup.accounts.iter().find(|it| it.id.as_str() == name)
+                            else {
+                                return Err(fail("unknown Codex account for --refresh-usage", 2));
+                            };
+                            refresh::stale_codex_windows(&setup, &store, account).map_err(
+                                |error| fail(format!("cannot refresh Codex usage: {error}"), 1),
+                            )?;
+                        } else {
+                            refresh::stale_for_status(adapter, &setup, &store);
+                        }
                         let sessions = Sessions::new(&paths.state_dir, adapter.name);
                         reports.push(status::report(
                             adapter,

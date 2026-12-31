@@ -15,6 +15,7 @@ pub enum Command {
     Status {
         cli: Option<String>,
         json: bool,
+        refresh_usage: Option<String>,
     },
     Help(Option<&'static str>),
     Version,
@@ -313,14 +314,35 @@ fn parse_remote(raw: &[OsString]) -> Result<Command, String> {
 fn status(args: &[OsString]) -> Result<Command, String> {
     let mut cli = None;
     let mut json = false;
-    for arg in args {
-        match text(Some(arg))?.as_deref() {
-            Some("--json") => json = true,
-            Some(name) if cli.is_none() && !name.starts_with('-') => cli = Some(name.to_owned()),
+    let mut refresh_usage = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let arg = required(Some(arg))?;
+        match split_flag(&arg) {
+            ("--json", None) => json = true,
+            ("--refresh-usage", value) if refresh_usage.is_none() => {
+                let name = match value {
+                    Some(value) => Some(value.to_owned()),
+                    None => text(args.next())?
+                        .filter(|name| !matches!(split_flag(name).0, "--json" | "--refresh-usage")),
+                };
+                refresh_usage =
+                    Some(name.filter(|name| !name.is_empty()).ok_or_else(|| {
+                        "--refresh-usage requires a Codex account name".to_owned()
+                    })?);
+            }
+            _ if cli.is_none() && !arg.starts_with('-') => cli = Some(arg),
             _ => return Err(USAGE.to_owned()),
         }
     }
-    Ok(Command::Status { cli, json })
+    if refresh_usage.is_some() && cli.as_deref() != Some("codex") {
+        return Err("--refresh-usage requires status codex".to_owned());
+    }
+    Ok(Command::Status {
+        cli,
+        json,
+        refresh_usage,
+    })
 }
 
 fn help_request(rest: &[OsString]) -> Result<Option<Command>, String> {
@@ -477,7 +499,8 @@ mod tests {
             parse(&argv(&["harness-switch", "status"])),
             Ok(Command::Status {
                 cli: None,
-                json: false
+                json: false,
+                refresh_usage: None,
             })
         );
         for args in [
@@ -488,7 +511,8 @@ mod tests {
                 parse(&argv(&args)),
                 Ok(Command::Status {
                     cli: Some("claude".into()),
-                    json: true
+                    json: true,
+                    refresh_usage: None,
                 })
             );
         }
@@ -552,6 +576,42 @@ mod tests {
                 name: "work".into()
             })
         );
+    }
+
+    #[test]
+    fn a_usage_refresh_requires_one_explicit_codex_account() {
+        assert_eq!(
+            parse(&argv(&[
+                "harness-switch",
+                "status",
+                "--refresh-usage",
+                "work",
+                "codex",
+                "--json"
+            ])),
+            Ok(Command::Status {
+                cli: Some("codex".into()),
+                json: true,
+                refresh_usage: Some("work".into()),
+            }),
+        );
+        for args in [
+            &["--refresh-usage", "work"][..],
+            &["claude", "--refresh-usage", "work"],
+            &["codex", "--refresh-usage"],
+            &["codex", "--refresh-usage", "--json"],
+            &["codex", "--refresh-usage="],
+            &["codex", "--refresh-usage", "--refresh-usage=work"],
+            &[
+                "codex",
+                "--refresh-usage",
+                "work",
+                "--refresh-usage",
+                "other",
+            ],
+        ] {
+            assert!(parse(&argv(&[&["harness-switch", "status"], args].concat())).is_err());
+        }
     }
 
     #[test]
