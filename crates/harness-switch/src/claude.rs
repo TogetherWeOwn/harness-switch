@@ -218,13 +218,34 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
     sign_in_env_works(command.get_program())?;
     let has_token = use_setup_token(command, home)?;
     if has_token {
-        if let Some(config) = ADAPTER.default_home() {
+        let mut sources = None;
+        let mut flags = args.iter().take_while(|arg| *arg != "--");
+        while let Some(arg) = flags.next() {
+            if arg == "--setting-sources" {
+                sources = flags.next().and_then(|value| value.to_str());
+            } else if let Some(value) = arg
+                .to_str()
+                .and_then(|s| s.strip_prefix("--setting-sources="))
+            {
+                sources = Some(value);
+            }
+        }
+        let enabled =
+            |name: &str| sources.is_none_or(|list| list.split(',').any(|s| s.trim() == name));
+        if enabled("user")
+            && let Some(config) = ADAPTER.default_home()
+        {
             check_token_settings(&config.join("settings.json"))?;
         }
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
         for dir in cwd.ancestors() {
-            for name in ["settings.json", "settings.local.json"] {
-                check_token_settings(&dir.join(".claude").join(name))?;
+            for (source, name) in [
+                ("project", "settings.json"),
+                ("local", "settings.local.json"),
+            ] {
+                if enabled(source) {
+                    check_token_settings(&dir.join(".claude").join(name))?;
+                }
             }
         }
     }

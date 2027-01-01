@@ -226,30 +226,40 @@ fn shared_settings_cannot_replace_the_selected_key() {
     let local = project.join(".claude");
     fs::create_dir_all(&local).unwrap();
     fs::create_dir_all(&config).unwrap();
-    for path in [
-        config.join("settings.json"),
-        local.join("settings.local.json"),
-        local.join("settings.json"),
+    for (path, other) in [
+        (
+            config.join("settings.json"),
+            "--setting-sources=project,local",
+        ),
+        (
+            local.join("settings.local.json"),
+            "--setting-sources=user,project",
+        ),
+        (local.join("settings.json"), "--setting-sources=user,local"),
     ] {
         fs::write(
             &path,
             r#"{"env":{"claude_code_oauth_token":"planted-key-other"}}"#,
         )
         .unwrap();
-        let launch = || {
+        let launch = |flags: &[&str]| {
             wrapper(&sandbox)
                 .env("CLAUDE_CONFIG_DIR", &config)
                 .current_dir(&project)
                 .args(START)
+                .args(flags)
                 .output()
                 .unwrap()
         };
-        let output = launch();
+        let output = launch(&[]);
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains(KEY));
         no_key(&output.stderr);
         no_key(&output.stdout);
+        assert!(launch(&["--setting-sources", ""]).status.success());
+        assert!(launch(&[other]).status.success());
+        assert!(!launch(&["--", "--setting-sources", ""]).status.success());
         fs::write(&path, r#"{"env":{"UNRELATED":"ok"}}"#).unwrap();
-        assert!(launch().status.success());
+        assert!(launch(&[]).status.success());
     }
 }
