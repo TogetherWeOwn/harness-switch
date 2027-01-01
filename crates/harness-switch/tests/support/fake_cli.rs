@@ -2266,6 +2266,9 @@ fn main() {
     {
         command = rest;
     }
+    if !is_codex && command == ["--setting-sources", "", "auth", "status"] {
+        command = &command[2..];
+    }
     let first = command.first().map(String::as_str);
     if !is_codex && first == Some("--version") {
         if env::var_os("FAKE_CHECK_TOKEN").is_some() {
@@ -2317,7 +2320,7 @@ fn main() {
     if args.iter().any(|arg| arg == "--no-session-persistence") && dir.as_os_str().is_empty() {
         std::process::exit(check_week(&home, &args, &raw[1].to_string_lossy()));
     }
-    let code = if first == Some("auth") && args.get(1).is_some_and(|arg| arg == "status") {
+    let code = if first == Some("auth") && command.get(1).is_some_and(|arg| arg == "status") {
         auth_status(&name, &dir)
     } else if matches!(first, Some("auth" | "login")) {
         login(&dir, &home, &args)

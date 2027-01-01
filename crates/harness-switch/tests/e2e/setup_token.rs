@@ -294,3 +294,32 @@ fn a_project_below_home_does_not_reenable_user_settings() {
     fs::create_dir(home.join(".git")).unwrap();
     assert!(launch("project,local").status.success());
 }
+
+#[test]
+fn refresh_ignores_disabled_settings_even_under_a_symlinked_home() {
+    let sandbox = Sandbox::new("token-refresh");
+    sandbox.write_config(&["acctA", "acctB"]);
+    plant(&sandbox, "acctA");
+    plant(&sandbox, "acctB");
+    let home = sandbox.root.join("physical");
+    let alias = sandbox.root.join("alias");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir(home.join(".git")).unwrap();
+    fs::create_dir(home.join("project")).unwrap();
+    symlink(&home, &alias).unwrap();
+    fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"wrong"}}"#,
+    )
+    .unwrap();
+    let output = wrapper(&sandbox)
+        .env("HOME", &alias)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .current_dir(home.join("project"))
+        .args(START)
+        .args(["--setting-sources", "project,local"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(KEY));
+}

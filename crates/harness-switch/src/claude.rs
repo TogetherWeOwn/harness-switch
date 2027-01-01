@@ -217,7 +217,11 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
     }
     sign_in_env_works(command.get_program())?;
     let has_token = use_setup_token(command, home)?;
-    if has_token {
+    if has_token && args == ["auth", "status"] {
+        // Refresh checks the account itself before the caller's launch flags
+        // are available. Keep user and project settings out of this check.
+        command.arg("--setting-sources").arg("");
+    } else if has_token {
         let mut sources = None;
         // Claude consumes a required option value even when it looks like a
         // flag. A literal prompt must not disable validation of user settings.
@@ -276,9 +280,9 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
         }
         let enabled =
             |name: &str| sources.is_none_or(|list| list.split(',').any(|s| s.trim() == name));
-        let user_config = ADAPTER.default_home();
+
         if enabled("user")
-            && let Some(config) = &user_config
+            && let Some(config) = ADAPTER.default_home()
         {
             check_token_settings(&config.join("settings.json"))?;
         }
@@ -291,7 +295,7 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
                 ("project", "settings.json"),
                 ("local", "settings.local.json"),
             ] {
-                if source == "project" && user_config.as_ref() == Some(&dir.join(".claude")) {
+                if source == "project" && is_default_home(&dir.join(".claude")) {
                     continue;
                 }
                 if enabled(source) {
