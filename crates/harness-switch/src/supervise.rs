@@ -262,6 +262,8 @@ struct Link {
     at_once: VecDeque<HostLine>,
     /// How many bytes came from the host during the current read-ahead.
     ahead: usize,
+    /// Space for cancellations queued beyond the limit before the first open.
+    cancel_room: usize,
     host_closed: bool,
     /// The wrapper stopped a CLI. What that left unanswered is the wrapper's to answer, and what it asked needs none.
     moved: bool,
@@ -405,6 +407,7 @@ impl Link {
             waiting: VecDeque::new(),
             at_once: VecDeque::new(),
             ahead: 0,
+            cancel_room: READ_AHEAD,
             host_closed: false,
             moved: false,
             stayed: false,
@@ -459,12 +462,23 @@ impl Link {
         }
     }
 
-    /// The host names its id, which may have been used for more than one request.
-    fn cancels_before_first_open(&self, replay: &Replay) -> bool {
-        self.waiting_for_first_open()
-            && self.at_once.is_empty()
-            && matches!(replay, Replay::Cancel(Cancels::Request(id))
-                if self.requests.latest(id).is_some_and(|id| self.replay.owed.contains(id)))
+    fn can_take_cancel(&self, replay: &Replay, bytes: usize) -> bool {
+        let Replay::Cancel(cancel) = replay else {
+            return false;
+        };
+        if !self.waiting_for_first_open() {
+            return false;
+        }
+        // Only the latest request with this host id can be cancelled.
+        if let Cancels::Request(id) = cancel
+            && let Some(id) = self.requests.latest(id)
+            && self.replay.owed.contains(id)
+        {
+            // The initialized CLI can drain these even while the open waits.
+            return self.at_once.is_empty();
+        }
+        // Keep a queued prompt's cancellation behind it and read on for EOF or a list cancellation.
+        bytes <= self.cancel_room
     }
 
     /// A line of the host as the current CLI gets it. `None` for an answer to a question that is over or that a CLI before
@@ -530,13 +544,16 @@ impl Link {
     fn take(&mut self, line: HostLine) {
         let first_open = self.waiting_for_first_open();
         if self.after_setup.is_some() || first_open {
-            self.ahead += line.bytes.len();
             let at_once = match &line.replay {
                 Replay::Answer { .. } => self.after_setup.is_some(),
                 Replay::Cancel(Cancels::Request(id)) if first_open => self.replay.owed.contains(id),
                 Replay::Cancel(Cancels::Request(id)) => self.replay.entries.open(id).is_some(),
                 _ => false,
             };
+            if first_open && self.full() && !at_once {
+                self.cancel_room = self.cancel_room.saturating_sub(line.bytes.len());
+            }
+            self.ahead += line.bytes.len();
             if at_once {
                 self.at_once.push_back(line);
                 return;
@@ -813,8 +830,7 @@ fn with_newline(line: &[u8]) -> Vec<u8> {
 fn pump_stdin(switching: &Switching, driven: bool, shared: &Shared) {
     let mut input = io::stdin().lock();
     loop {
-        // A bound open can be waiting for a list whose cancellation is next on stdin.
-        // Look at one more line without growing the queue, so that cancellation can reach the old CLI.
+        // Inspect at most one more bounded line when the first open stalls a full queue.
         let look_ahead = shared
             .wait_while(|link| link.full() && !link.waiting_for_first_open())
             .full();
@@ -836,7 +852,7 @@ fn pump_stdin(switching: &Switching, driven: bool, shared: &Shared) {
                 link.full()
                     && !replay
                         .as_ref()
-                        .is_some_and(|replay| link.cancels_before_first_open(replay))
+                        .is_some_and(|replay| link.can_take_cancel(replay, line.len()))
             });
             if complete {
                 link

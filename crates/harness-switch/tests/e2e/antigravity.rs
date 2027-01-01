@@ -781,12 +781,34 @@ mod acp_first_open {
         );
     }
 
+    fn large_prompt() -> String {
+        let content = format!(r#"[{{"type":"text","text":"{}"}}]"#, "x".repeat(33 << 20));
+        prompt("2").replace("[]", &content)
+    }
+
+    #[test]
+    fn host_eof_after_cancelling_a_large_queued_prompt() {
+        let (sandbox, _, mut host) = start();
+        script(&sandbox, "acctA", &["1 ok", "", "3 ok", "", "4 cancelled"]);
+        for line in [LIST, &load(), &large_prompt(), &cancel("2")] {
+            host.send(line);
+        }
+
+        let (lines, status) = host.finish();
+        assert!(status.success(), "{lines:?}");
+        assert_eq!(
+            lines.iter().map(|line| id_of(line)).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(stop_reasons(&lines), [(2.into(), "cancelled".to_owned())]);
+        assert!(sandbox.fake_note("acctB.stdin").is_empty());
+    }
+
     #[test]
     fn cancelling_a_list_unblocks_the_queued_load_after_a_large_prompt() {
         let (sandbox, _, mut host) = start();
         script(&sandbox, "acctA", &["1 ok", "", "2 refused"]);
-        let content = format!(r#"[{{"type":"text","text":"{}"}}]"#, "x".repeat(33 << 20));
-        let prompt = prompt("2").replace("[]", &content);
+        let prompt = large_prompt();
         for line in [LIST, &load(), &prompt, &cancel("3")] {
             host.send(line);
         }
