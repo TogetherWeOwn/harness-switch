@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind::{Interrupted, WouldBlock};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{ChildStdout, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
@@ -459,6 +459,14 @@ impl Link {
         }
     }
 
+    /// The host names its id, which may have been used for more than one request.
+    fn cancels_before_first_open(&self, replay: &Replay) -> bool {
+        self.waiting_for_first_open()
+            && self.at_once.is_empty()
+            && matches!(replay, Replay::Cancel(Cancels::Request(id))
+                if self.requests.latest(id).is_some_and(|id| self.replay.owed.contains(id)))
+    }
+
     /// A line of the host as the current CLI gets it. `None` for an answer to a question that is over or that a CLI before
     /// it asked, and for the cancellation of a request that only a CLI before it had.
     fn for_cli(&mut self, switching: &Switching, bytes: Vec<u8>) -> Option<HostLine> {
@@ -805,12 +813,43 @@ fn with_newline(line: &[u8]) -> Vec<u8> {
 fn pump_stdin(switching: &Switching, driven: bool, shared: &Shared) {
     let mut input = io::stdin().lock();
     loop {
-        drop(shared.wait_while(|link| link.full()));
+        // A bound open can be waiting for a list whose cancellation is next on stdin.
+        // Look at one more line without growing the queue, so that cancellation can reach the old CLI.
+        let look_ahead = shared
+            .wait_while(|link| link.full() && !link.waiting_for_first_open())
+            .full();
         let mut line = Vec::new();
-        if !matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+        let read = if look_ahead {
+            (&mut input)
+                .take(READ_AHEAD as u64)
+                .read_until(b'\n', &mut line)
+        } else {
+            input.read_until(b'\n', &mut line)
+        };
+        if !matches!(read, Ok(n) if n > 0) {
             break;
         }
-        let mut link = lock(&shared.link);
+        let mut link = if look_ahead {
+            let complete = line.len() < READ_AHEAD || line.ends_with(b"\n");
+            let replay = complete.then(|| (switching.replay)(&line));
+            let link = shared.wait_while(|link| {
+                link.full()
+                    && !replay
+                        .as_ref()
+                        .is_some_and(|replay| link.cancels_before_first_open(replay))
+            });
+            if complete {
+                link
+            } else {
+                drop(link);
+                if input.read_until(b'\n', &mut line).is_err() {
+                    break;
+                }
+                lock(&shared.link)
+            }
+        } else {
+            lock(&shared.link)
+        };
         let line = if driven {
             link.for_cli(switching, line)
         } else {

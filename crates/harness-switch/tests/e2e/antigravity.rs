@@ -742,6 +742,29 @@ mod acp_first_open {
     }
 
     #[test]
+    fn cancelling_a_list_unblocks_the_queued_load_after_a_large_prompt() {
+        let (sandbox, _, mut host) = start();
+        script(&sandbox, "acctA", &["1 ok", "", "2 refused"]);
+        let list = r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}"#;
+        let content = format!(r#"[{{"type":"text","text":"{}"}}]"#, "x".repeat(33 << 20));
+        let prompt = prompt("2").replace("[]", &content);
+        host.send_all_and_close(vec![list.to_owned(), load(), prompt, cancel("3")]);
+
+        host.read_until("the cancelled list after a large prompt", |line| {
+            id_of(line) == 3
+        });
+        host.read_until("the queued load", |line| id_of(line) == 1);
+        host.read_until("the large prompt's answer", |line| id_of(line) == 2);
+        let (lines, status) = host.finish();
+        assert!(status.success(), "{lines:?}");
+        assert_eq!(
+            sandbox.fake_note("acctA.stdin").lines().collect::<Vec<_>>(),
+            [INIT, list, &cancel("3")]
+        );
+        assert!(lines.iter().any(|line| line.contains("ok from acctB")));
+    }
+
+    #[test]
     fn unbound_load_can_finish_before_a_list() {
         let sandbox = sandbox("agy-unbound");
         nearly_full(&sandbox, "acctB");
