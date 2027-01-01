@@ -462,25 +462,6 @@ impl Link {
         }
     }
 
-    fn can_take_cancel(&self, replay: &Replay, bytes: usize) -> bool {
-        let Replay::Cancel(cancel) = replay else {
-            return false;
-        };
-        if !self.waiting_for_first_open() {
-            return false;
-        }
-        // Only the latest request with this host id can be cancelled.
-        if let Cancels::Request(id) = cancel
-            && let Some(id) = self.requests.latest(id)
-            && self.replay.owed.contains(id)
-        {
-            // The initialized CLI can drain these even while the open waits.
-            return self.at_once.is_empty();
-        }
-        // Keep a queued prompt's cancellation behind it and read on for EOF or a list cancellation.
-        bytes <= self.cancel_room
-    }
-
     /// A line of the host as the current CLI gets it. `None` for an answer to a question that is over or that a CLI before
     /// it asked, and for the cancellation of a request that only a CLI before it had.
     fn for_cli(&mut self, switching: &Switching, bytes: Vec<u8>) -> Option<HostLine> {
@@ -849,10 +830,30 @@ fn pump_stdin(switching: &Switching, driven: bool, shared: &Shared) {
             let complete = line.len() < READ_AHEAD || line.ends_with(b"\n");
             let replay = complete.then(|| (switching.replay)(&line));
             let link = shared.wait_while(|link| {
+                if !link.full() || !link.waiting_for_first_open() {
+                    return link.full();
+                }
+                if let Some(Replay::Cancel(cancel)) = &replay {
+                    if let Cancels::Request(id) = cancel
+                        && let Some(id) = link.requests.latest(id)
+                        && link.replay.owed.contains(id)
+                    {
+                        // The initialized CLI can drain this cancellation while the open waits.
+                        return !link.at_once.is_empty();
+                    }
+                    if line.len() <= link.cancel_room {
+                        return false;
+                    }
+                }
+                if !link.replay.owed.is_empty()
+                    && matches!(link.first_open, FirstOpen::Waiting(Ok(_)))
+                {
+                    // This frame can hide EOF or the cancellation of an outstanding setup request.
+                    // Let the initialized CLI drain the queue before waiting for room for it.
+                    link.finish_first_open();
+                    shared.changed.notify_all();
+                }
                 link.full()
-                    && !replay
-                        .as_ref()
-                        .is_some_and(|replay| link.can_take_cancel(replay, line.len()))
             });
             if complete {
                 link

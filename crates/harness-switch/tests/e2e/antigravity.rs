@@ -655,6 +655,7 @@ mod acp_first_open {
     const AUTH: &str =
         r#"{"jsonrpc":"2.0","id":3,"method":"authenticate","params":{"methodId":"test"}}"#;
     const LIST: &str = r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}"#;
+    const NEXT_LIST: &str = r#"{"jsonrpc":"2.0","id":4,"method":"session/list","params":{}}"#;
 
     fn load() -> String {
         about_the_session(r#""id":1,"method":"session/load""#)
@@ -801,6 +802,103 @@ mod acp_first_open {
             [0, 1, 2]
         );
         assert_eq!(stop_reasons(&lines), [(2.into(), "cancelled".to_owned())]);
+        assert!(sandbox.fake_note("acctB.stdin").is_empty());
+    }
+
+    #[test]
+    fn full_first_open_queue_releases_an_ordinary_request_at_eof() {
+        let (sandbox, _, mut host) = start();
+        script(
+            &sandbox,
+            "acctA",
+            &["1 ok", "", "3 ok", "", "4 cancelled", "6 ok"],
+        );
+        host.send_all_and_close(vec![
+            LIST.to_owned(),
+            load(),
+            large_prompt(),
+            cancel("2"),
+            NEXT_LIST.to_owned(),
+        ]);
+
+        let (lines, status) = host.wait();
+        assert!(status.success(), "{lines:?}");
+        assert_eq!(
+            lines.iter().map(|line| id_of(line)).collect::<Vec<_>>(),
+            [0, 1, 2, 4]
+        );
+        assert_eq!(stop_reasons(&lines), [(2.into(), "cancelled".to_owned())]);
+        assert!(sandbox.fake_note("acctB.stdin").is_empty());
+    }
+
+    #[test]
+    fn full_first_open_queue_releases_a_list_cancel_behind_an_ordinary_request() {
+        let (sandbox, _, mut host) = start();
+        script(
+            &sandbox,
+            "acctA",
+            &["1 ok", "", "3 ok", "", "4 cancelled", "6 ok", "2 refused"],
+        );
+        for line in [
+            LIST,
+            &load(),
+            &large_prompt(),
+            &cancel("2"),
+            NEXT_LIST,
+            &cancel("3"),
+        ] {
+            host.send(line);
+        }
+
+        host.read_until("the list cancellation with stdin still open", |line| {
+            id_of(line) == 3
+        });
+        let (lines, status) = host.finish();
+        assert!(status.success(), "{lines:?}");
+        assert_eq!(
+            lines.iter().map(|line| id_of(line)).collect::<Vec<_>>(),
+            [0, 1, 2, 4, 3]
+        );
+        assert_eq!(stop_reasons(&lines), [(2.into(), "cancelled".to_owned())]);
+        assert_eq!(
+            sandbox.fake_note("acctA.stdin").lines().last(),
+            Some(cancel("3").as_str())
+        );
+        assert!(sandbox.fake_note("acctB.stdin").is_empty());
+    }
+
+    #[test]
+    fn full_first_open_queue_releases_a_second_queued_prompt_cancel_at_eof() {
+        let (sandbox, _, mut host) = start();
+        script(
+            &sandbox,
+            "acctA",
+            &["1 ok", "", "3 ok", "", "", "4 cancelled"],
+        );
+        let cancel = cancel("2");
+        // The first cancel fills the 32 MiB allowance, including its newline.
+        let mut padded = cancel.clone().into_bytes();
+        padded.resize((32 << 20) - 1, b' ');
+        host.send_all_and_close(vec![
+            LIST.to_owned(),
+            load(),
+            large_prompt(),
+            String::from_utf8(padded).expect("padded cancel"),
+            cancel.clone(),
+        ]);
+
+        let (lines, status) = host.wait();
+        assert!(status.success(), "{lines:?}");
+        assert_eq!(
+            lines.iter().map(|line| id_of(line)).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(stop_reasons(&lines), [(2.into(), "cancelled".to_owned())]);
+        let input = sandbox.fake_note("acctA.stdin");
+        let mut tail = input.lines().skip(4);
+        assert_eq!(tail.next().map(str::trim_end), Some(cancel.as_str()));
+        assert_eq!(tail.next(), Some(cancel.as_str()));
+        assert!(tail.next().is_none());
         assert!(sandbox.fake_note("acctB.stdin").is_empty());
     }
 
