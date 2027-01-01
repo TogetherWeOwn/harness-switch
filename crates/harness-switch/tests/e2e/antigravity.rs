@@ -647,6 +647,110 @@ fn after_an_acp_turn_runs_out_or_is_disabled_the_next_one_runs_on_the_next_accou
 
 #[cfg(target_os = "linux")]
 #[test]
+fn acp_load_returns_to_the_account_that_answered() {
+    check_acp_home("session/load", false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn acp_resume_returns_home_after_pipelined_initialize_and_list() {
+    check_acp_home("session/resume", true);
+}
+
+#[cfg(target_os = "linux")]
+fn check_acp_home(method: &str, list_first: bool) {
+    let initialize =
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#;
+    let list = r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{"cwd":"/w"}}"#;
+    let open = |method: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"sessionId":"{CONVERSATION}","cwd":"/w","mcpServers":[]}}}}"#
+        )
+    };
+    let sandbox = sandbox("agy-acp-home");
+    nearly_full(&sandbox, "acctB");
+    let turn = |opens: &str, list_first: bool| {
+        let (mut host, _) = acp_with_stderr(&sandbox);
+        host.send(initialize);
+        if list_first {
+            host.send(list);
+        } else {
+            host.read_until("initialize", |line| id_of(line) == 0);
+        }
+        host.send(&open(opens));
+        host.read_until("the open's answer", |line| id_of(line) == 1);
+        host.send(&prompt("2"));
+        host.read_until("the prompt's answer", |line| id_of(line) == 2);
+        let (lines, status) = host.finish();
+        assert_eq!(status.code(), Some(0), "{lines:#?}");
+        for id in 0..(if list_first { 4 } else { 3 }) {
+            assert_eq!(lines.iter().filter(|line| id_of(line) == id).count(), 1);
+        }
+        assert!(
+            lines.iter().any(|line| line.contains("ok from acctA")),
+            "{opens}: {lines:#?}"
+        );
+        assert_eq!(owner(&sandbox, CONVERSATION).as_deref(), Some("acctA"));
+    };
+    turn("session/load", false);
+
+    nearly_full(&sandbox, "acctA");
+    sandbox.seed("acctB", &[("five_hour", 0.1, FAR_RESET)], None);
+    let before = sandbox.fake_note("acctA.stdin");
+    turn(method, list_first);
+    let input = sandbox.fake_note("acctB.stdin");
+    let expected = if list_first {
+        vec![initialize, list]
+    } else {
+        vec![initialize]
+    };
+    assert_eq!(input.lines().collect::<Vec<_>>(), expected);
+    let input = sandbox.fake_note("acctA.stdin");
+    let input = input.strip_prefix(&before).expect("recorded input");
+    assert_eq!(
+        input.lines().collect::<Vec<_>>(),
+        [initialize, &open(method), &prompt("2")]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_acp_chat_does_not_move_the_process_away_from_an_open_chat() {
+    let sandbox = sandbox("agy-acp-second-chat");
+    let (mut host, _) = acp_with_stderr(&sandbox);
+    host.send(&about_the_session(r#""id":1,"method":"session/load""#));
+    host.read_until("the first load", |line| id_of(line) == 1);
+    host.send(&prompt("2"));
+    host.read_until("the first answer", |line| id_of(line) == 2);
+    let (lines, status) = host.finish();
+    assert_eq!(status.code(), Some(0), "{lines:#?}");
+    assert_eq!(owner(&sandbox, CONVERSATION).as_deref(), Some("acctA"));
+
+    nearly_full(&sandbox, "acctA");
+    sandbox.seed("acctB", &[("five_hour", 0.1, FAR_RESET)], None);
+    let (mut host, _) = acp_with_stderr(&sandbox);
+    let load = |id, session| {
+        about_the_session(&format!(r#""id":{id},"method":"session/load""#))
+            .replace(CONVERSATION, session)
+    };
+    host.send(&load(1, LATER));
+    host.read_until("a different chat's load", |line| id_of(line) == 1);
+    host.send(&load(2, CONVERSATION));
+    host.read_until("the bound chat's load", |line| id_of(line) == 2);
+    assert_eq!(owner(&sandbox, CONVERSATION).as_deref(), Some("acctA"));
+    host.send(&prompt("3"));
+    host.read_until("the bound chat's answer", |line| id_of(line) == 3);
+    let (lines, status) = host.finish();
+    assert_eq!(status.code(), Some(0), "{lines:#?}");
+    assert!(
+        lines.iter().any(|line| line.contains("ok from acctB")),
+        "{lines:#?}"
+    );
+    assert_eq!(owner(&sandbox, CONVERSATION).as_deref(), Some("acctB"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_loaded_acp_session_moves_and_can_go_back() {
     let sandbox = sandbox("agy-acp-loaded");
     sandbox.set_behavior("acctA", "limited");
