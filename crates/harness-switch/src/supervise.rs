@@ -30,9 +30,6 @@ use crate::usage::{AccountId, Quota, Usage, UsageUpdate};
 /// How long a new CLI may take for its next answer to the replayed setup. The Agent SDK waits as long for each.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
-/// A pipelined open can wait for the account-neutral requests ahead of it.
-const HOME_WAIT: Duration = Duration::from_secs(10);
-
 /// How long the wrapper reads on after it stopped a CLI, for an answer that is there already. The output ends with the CLI,
 /// unless a process it left behind holds it open.
 const LAST_ANSWERS_WAIT: Duration = Duration::from_secs(1);
@@ -282,22 +279,14 @@ struct Link {
     turn_started: Option<i64>,
     interrupts: Vec<Interrupt>,
     replay: ReplayLog,
-    /// The first chat can choose the account while the CLI has only had initialize and list requests.
+    /// Only a fresh ACP process can move to the account of the first chat.
     first_open: FirstOpen,
-    /// A stdout read that can be interrupted by a first open waiting in the input queue.
-    early_output: Option<(BufReader<ChildStdout>, Vec<u8>)>,
-    reading_early: bool,
 }
 
-#[derive(Default)]
 enum FirstOpen {
-    #[default]
     Off,
     Ready(Sessions),
-    Waiting {
-        session: String,
-        until: Instant,
-    },
+    Waiting(io::Result<String>),
 }
 
 /// A request of the host to stop the turn that runs.
@@ -341,6 +330,47 @@ fn spawn(command: &Command, forwarder: &SignalForwarder) -> io::Result<Spawned> 
         }),
         _ => Err(io::Error::other("child pipes missing")),
     }
+}
+
+/// Starts a prospective ACP home and checks all answered setup requests before it can receive the host's open request.
+fn start_acp_home(
+    command: &Command,
+    forwarder: &SignalForwarder,
+    setup: &[&SetupRequest],
+    classify: fn(&[u8]) -> Signal,
+) -> io::Result<(OwnedChild, Arc<Input>, BufReader<ChildStdout>)> {
+    let mut child = OwnedChild::spawn_forwarded(command, StdioConfig::piped_inout(), forwarder)?;
+    let mut stdin = child
+        .take_stdin()
+        .ok_or_else(|| io::Error::other("child stdin missing"))?;
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| io::Error::other("child stdout missing"))?;
+    let mut reader = BufReader::new(stdout);
+    for entry in setup {
+        let line = entry.line.clone();
+        let (written, ready) = mpsc::channel();
+        // Read while writing, even if the request or the child's output fills a pipe.
+        thread::spawn(move || {
+            let _ = written.send(stdin.write_all(&line).map(|()| stdin));
+        });
+        let deadline = Instant::now() + ANSWER_WAIT;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let timeout = || io::Error::new(io::ErrorKind::TimedOut, "did not finish initialization");
+        loop {
+            let (back, line) = line_within(reader, remaining()).ok_or_else(timeout)?;
+            reader = back;
+            match classify(&line) {
+                Signal::Response {
+                    id, refused: false, ..
+                } if id == entry.request_id => break,
+                Signal::Pass if !line.is_empty() && !remaining().is_zero() => {}
+                _ => return Err(io::Error::other("did not accept replayed setup")),
+            }
+        }
+        stdin = ready.recv_timeout(remaining()).map_err(|_| timeout())??;
+    }
+    Ok((child, Arc::new(Input::new(stdin)?), reader))
 }
 
 /// Gives each CLI its replay and then the host's lines. A CLI whose output nobody reads stops reading its input, so the
@@ -387,8 +417,6 @@ impl Link {
             interrupts: Vec::new(),
             replay: ReplayLog::default(),
             first_open: FirstOpen::Off,
-            early_output: None,
-            reading_early: false,
         }
     }
 
@@ -402,7 +430,7 @@ impl Link {
     }
 
     fn idle(&self) -> bool {
-        if matches!(self.first_open, FirstOpen::Waiting { .. }) {
+        if matches!(self.first_open, FirstOpen::Waiting(_)) {
             return true;
         }
         let setting_up = self.after_setup.is_some();
@@ -551,19 +579,26 @@ impl Link {
         let FirstOpen::Ready(sessions) = &self.first_open else {
             return false;
         };
-        self.first_open = match self.waiting.front().map(|line| &line.replay) {
-            None | Some(Replay::Once { reads: true, .. }) => return false,
-            Some(Replay::Keep { slot, .. }) if slot == "initialize" => return false,
-            Some(Replay::Keep {
+        let Some(line) = self.waiting.front() else {
+            return false;
+        };
+        self.first_open = match &line.replay {
+            Replay::Once { reads: true, .. }
+            | Replay::Keep {
+                opens: Opens::Nothing,
+                ..
+            } => return false,
+            Replay::Keep {
                 opens: Opens::Session(session),
                 ..
-            }) if sessions.get(session).is_some() => FirstOpen::Waiting {
-                session: session.clone(),
-                until: Instant::now() + HOME_WAIT,
+            } => match sessions.try_get(session) {
+                Ok(None) => FirstOpen::Off,
+                Ok(Some(_)) => FirstOpen::Waiting(Ok(session.clone())),
+                Err(error) => FirstOpen::Waiting(Err(error)),
             },
-            Some(_) => FirstOpen::Off,
+            _ => FirstOpen::Off,
         };
-        matches!(self.first_open, FirstOpen::Waiting { .. })
+        matches!(self.first_open, FirstOpen::Waiting(_))
     }
 
     /// The prompts without an answer, each with its session, that came from the host so far.
@@ -955,49 +990,38 @@ pub fn run(
 }
 
 impl<'a> Supervisor<'a> {
-    /// Reads the initial CLI until the first chat can choose its account. The host can name the chat while the CLI is silent.
+    /// The first open can arrive while the CLI is silent. Each read has its own receiver, so
+    /// replacing the CLI also discards any late output (including EOF) from its predecessor.
     fn read_before_open(
         &mut self,
         mut reader: BufReader<ChildStdout>,
-    ) -> (BufReader<ChildStdout>, Option<Vec<u8>>) {
+    ) -> Result<(BufReader<ChildStdout>, Option<Vec<u8>>), String> {
         let shared = Arc::clone(&self.shared);
-        let mut link = lock(&shared.link);
-        link.reading_early = true;
         let output = Arc::clone(&shared);
+        let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let line = next_line(&mut reader);
-            let mut link = lock(&output.link);
-            if link.reading_early {
-                link.early_output = Some((reader, line));
-                output.changed.notify_all();
-            }
+            let _guard = lock(&output.link);
+            let _ = tx.send((reader, line));
+            output.changed.notify_all();
         });
+        let mut link = lock(&shared.link);
         loop {
-            if let Some((reader, line)) = link.early_output.take() {
-                link.reading_early = false;
-                return (reader, Some(line));
+            if let FirstOpen::Waiting(Err(error)) = &link.first_open {
+                return Err(format!("cannot read session binding: {error}"));
             }
-            if let FirstOpen::Waiting { session, until } = &link.first_open {
-                let wait = until.saturating_duration_since(Instant::now());
-                if link.replay.owed.is_empty() || wait.is_zero() {
-                    let session = session.clone();
-                    link.first_open = FirstOpen::Off;
-                    let next = if link.replay.owed.is_empty() {
-                        self.go_home(&session, &mut link)
-                    } else {
-                        None
-                    };
-                    shared.changed.notify_all();
-                    if let Some(reader) = next {
-                        link.reading_early = false;
-                        return (reader, None);
-                    }
-                } else {
-                    (link, _) = shared
-                        .changed
-                        .wait_timeout(link, wait)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    continue;
+            if let Ok((reader, line)) = rx.try_recv() {
+                return Ok((reader, Some(line)));
+            }
+            if link.replay.owed.is_empty()
+                && let FirstOpen::Waiting(Ok(session)) = &link.first_open
+            {
+                let session = session.clone();
+                let next = self.go_home(&session, &mut link)?;
+                link.first_open = FirstOpen::Off;
+                shared.changed.notify_all();
+                if let Some(reader) = next {
+                    return Ok((reader, None));
                 }
             }
             link = shared
@@ -1007,14 +1031,18 @@ impl<'a> Supervisor<'a> {
         }
     }
 
-    /// Replaces the account before forwarding the host's open request. The replacement repeats only accepted initialization.
-    fn go_home(&mut self, session: &str, link: &mut Link) -> Option<BufReader<ChildStdout>> {
+    /// The open is still queued and the initial CLI has answered every setup request.
+    fn go_home(
+        &mut self,
+        session: &str,
+        link: &mut Link,
+    ) -> Result<Option<BufReader<ChildStdout>>, String> {
         if self.signalled.load(Ordering::SeqCst) || self.leaving {
-            return None;
+            return Ok(None);
         }
-        let old = self.current()?;
+        let old = self.current().ok_or("missing current account")?;
         let model = self.model(&link.replay);
-        let start = link.start.as_mut()?;
+        let start = link.start.as_mut().ok_or("missing current start")?;
         start.withdraw();
         let mut setup = self.setup;
         let mut picked = launch::for_session(
@@ -1024,52 +1052,63 @@ impl<'a> Supervisor<'a> {
             self.sessions,
             session,
             model.as_deref(),
-        )?;
-        if let Some(home) = picked.home.take() {
-            self.homes.insert(session.to_owned(), home);
-        }
+        )
+        .ok_or("cannot pick an account for the session")?;
+        let home = picked
+            .home
+            .take()
+            .filter(|home| home.known.is_some())
+            .ok_or("session binding unavailable during account pick")?;
+        self.homes.insert(session.to_owned(), home);
         if picked.account.id == self.account {
             *start = picked.start;
-            return None;
+            return Ok(None);
         }
         accounts::prepare(self.adapter, picked.account);
         let command = self
             .adapter
-            .command(&setup.binary, picked.account, &self.args);
-        let report = |error: &String| eprintln!("harness-switch: cannot start agy acp: {error}");
-        let command = command.inspect_err(report).ok()?;
+            .command(&setup.binary, picked.account, &self.args)?;
         if self.signalled.load(Ordering::SeqCst) {
-            return None;
+            return Err("stopped before opening the session".to_owned());
         }
-        // The waiting open has gone to neither process, and the old one has answered all its setup.
+        let answered_setup: Vec<&SetupRequest> = link
+            .replay
+            .entries
+            .iter()
+            .filter(|entry| entry.answered)
+            .collect();
+        // Each live child keeps its own signal target until the prospective home is ready.
+        let forwarder = SignalForwarder::start();
+        let (child, input, reader) =
+            match start_acp_home(&command, &forwarder, &answered_setup, self.adapter.classify) {
+                Ok(started) => started,
+                Err(error) => {
+                    eprintln!("harness-switch: cannot return to the agy acp home account: {error}");
+                    drop(picked);
+                    let now = clock::now();
+                    link.start = Some(
+                        self.sessions
+                            .pick(now)
+                            .start(self.store, &old.id, false, now),
+                    );
+                    return Ok(None);
+                }
+            };
+        if self.signalled.load(Ordering::SeqCst) || forwarder.signalled().load(Ordering::SeqCst) {
+            return Err("stopped before opening the session".to_owned());
+        }
         self.child.terminate();
         link.end_input();
-        let spawned = match spawn(&command, &self.forwarder) {
-            Ok(spawned) => {
-                self.setup = setup;
-                self.account = picked.account.id.clone();
-                link.start = Some(picked.start);
-                spawned
-            }
-            Err(error) => {
-                report(&error.to_string());
-                let command = self.adapter.command(&self.setup.binary, old, &self.args);
-                command
-                    .and_then(|command| {
-                        spawn(&command, &self.forwarder).map_err(|error| error.to_string())
-                    })
-                    .inspect_err(report)
-                    .ok()?
-            }
-        };
+        self.setup = setup;
+        self.account = picked.account.id.clone();
+        link.start = Some(picked.start);
         self.start_over();
         self.was_refused = observe::has_refused(self.store, &self.account, model.as_deref());
-        self.child = spawned.child;
-        link.input = Some(spawned.stdin);
-        let replayed = link.replay_setup(self.switching, session);
-        link.after_setup = (!replayed.is_empty()).then(Vec::new);
-        self.machine.replayed(replayed);
-        Some(BufReader::new(spawned.stdout))
+        self.signalled = forwarder.signalled();
+        self.forwarder = forwarder;
+        self.child = child;
+        link.input = Some(input);
+        Ok(Some(reader))
     }
 
     fn pump_stdout(&mut self, mut reader: BufReader<ChildStdout>) -> i32 {
@@ -1093,7 +1132,14 @@ impl<'a> Supervisor<'a> {
                 reader = back;
                 line
             } else if before_open {
-                let (back, line) = self.read_before_open(reader);
+                let (back, line) = match self.read_before_open(reader) {
+                    Ok(read) => read,
+                    Err(error) => {
+                        eprintln!("harness-switch: {error}");
+                        self.child.terminate();
+                        return 1;
+                    }
+                };
                 reader = back;
                 let Some(line) = line else {
                     deadline = Instant::now() + ANSWER_WAIT;

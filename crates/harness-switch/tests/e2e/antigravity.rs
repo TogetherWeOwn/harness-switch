@@ -646,6 +646,167 @@ fn after_an_acp_turn_runs_out_or_is_disabled_the_next_one_runs_on_the_next_accou
 }
 
 #[cfg(target_os = "linux")]
+mod acp_first_open {
+    use super::*;
+    use harness_switch::{clock, sessions::Sessions};
+
+    const INIT: &str =
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#;
+    const AUTH: &str =
+        r#"{"jsonrpc":"2.0","id":3,"method":"authenticate","params":{"methodId":"test"}}"#;
+
+    fn load() -> String {
+        about_the_session(r#""id":1,"method":"session/load""#)
+    }
+
+    fn start() -> (Sandbox, Sessions, Host) {
+        let sandbox = sandbox("agy-first-open");
+        nearly_full(&sandbox, "acctB");
+        let sessions = Sessions::new(&sandbox.state, "antigravity");
+        sessions
+            .bind(CONVERSATION, &AccountId::new("acctB"), clock::now())
+            .expect("bind");
+        let (mut host, _) = acp_with_stderr(&sandbox);
+        host.send(INIT);
+        host.read_until("initialize", |line| id_of(line) == 0);
+        (sandbox, sessions, host)
+    }
+
+    #[test]
+    fn replays_authenticate_and_keeps_reading_the_replacement() {
+        let (sandbox, _, mut host) = start();
+        host.send(AUTH);
+        host.send(&load());
+        host.read_until("load", |line| id_of(line) == 1);
+        host.send(&prompt("2"));
+        let (lines, status) = host.finish();
+        assert!(status.success(), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("ok from acctB")),
+            "{lines:?}"
+        );
+        assert_eq!(lines.iter().filter(|line| id_of(line) == 3).count(), 1);
+        assert_eq!(
+            sandbox.fake_note("acctA.stdin").lines().collect::<Vec<_>>(),
+            [INIT, AUTH]
+        );
+        assert_eq!(
+            sandbox.fake_note("acctB.stdin").lines().collect::<Vec<_>>(),
+            [INIT, AUTH, &load(), &prompt("2")]
+        );
+    }
+
+    #[test]
+    fn waits_for_a_slow_list() {
+        let (sandbox, _, mut host) = start();
+        sandbox.set_behavior("acctA", "slow-list");
+        host.send(r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}"#);
+        host.send(&load());
+        let (lines, status) = host.finish();
+        assert!(status.success(), "{lines:?}");
+        assert_eq!(
+            lines.iter().map(|line| id_of(line)).collect::<Vec<_>>(),
+            [0, 3, 1]
+        );
+        assert_eq!(
+            sandbox.fake_note("acctB.stdin").lines().collect::<Vec<_>>(),
+            [INIT, &load()]
+        );
+    }
+
+    #[test]
+    fn unbound_load_can_finish_before_a_list() {
+        let sandbox = sandbox("agy-unbound");
+        nearly_full(&sandbox, "acctB");
+        script(&sandbox, "acctA", &["", "2 ok, 1 ok"]);
+        let (mut host, _) = acp_with_stderr(&sandbox);
+        host.send(r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}"#);
+        host.send(&load());
+        let (lines, status) = host.finish();
+        assert!(status.success(), "{lines:?}");
+        assert_eq!(
+            lines.iter().map(|line| id_of(line)).collect::<Vec<_>>(),
+            [1, 3]
+        );
+    }
+
+    #[test]
+    fn binding_error_stops_the_load() {
+        check_error(true);
+    }
+
+    #[test]
+    fn picker_error_stops_the_load() {
+        check_error(false);
+    }
+
+    fn check_error(binding: bool) {
+        let (sandbox, _, mut host) = start();
+        if binding {
+            fs::write(
+                sandbox
+                    .state
+                    .join(format!("antigravity-sessions/{CONVERSATION}.json")),
+                "{",
+            )
+            .expect("bad binding");
+        } else {
+            sandbox.write_raw_config("[");
+        }
+        host.send(&load());
+        let (lines, status) = host.finish();
+        assert!(!status.success(), "{lines:?}");
+        assert_eq!(sandbox.fake_note("acctA.stdin").trim(), INIT);
+        assert!(
+            sandbox
+                .fake_note("stderr")
+                .contains(if binding { "binding" } else { "pick" })
+        );
+    }
+
+    #[test]
+    fn fallback_restart_counts_until_prompted() {
+        let (sandbox, sessions, mut host) = start();
+        // Exceed Linux's per-argument limit for the bound account's --app_data_dir only.
+        sandbox.write_raw_config(&format!(
+            r#"[antigravity]
+homes = ['{}', "/{}/acctB"]
+"#,
+            sandbox.home_of("acctA").display(),
+            "x".repeat(2_100_000)
+        ));
+        host.send(&load());
+        host.read_until("load on fallback", |line| id_of(line) == 1);
+        assert!(
+            sandbox
+                .fake_note("stderr")
+                .contains("cannot return to the agy acp home account"),
+            "{}",
+            sandbox.fake_note("stderr")
+        );
+        assert_eq!(
+            sandbox.fake_note("acctA.stdin").lines().collect::<Vec<_>>(),
+            [INIT, &load()]
+        );
+        assert!(
+            sessions
+                .pending_until(clock::now())
+                .contains_key(&AccountId::new("acctA"))
+        );
+        host.send(&prompt("2"));
+        host.read_until("fallback prompt", |line| id_of(line) == 2);
+        assert!(sessions.pending_until(clock::now()).is_empty());
+        assert_eq!(
+            sessions
+                .recent_starts(clock::now())
+                .get(&AccountId::new("acctA")),
+            Some(&1)
+        );
+        assert!(host.finish().1.success());
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn acp_load_returns_to_the_account_that_answered() {
     check_acp_home("session/load", false);
@@ -655,6 +816,46 @@ fn acp_load_returns_to_the_account_that_answered() {
 #[test]
 fn acp_resume_returns_home_after_pipelined_initialize_and_list() {
     check_acp_home("session/resume", true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn acp_load_succeeds_when_the_home_account_refuses_initialization() {
+    let sandbox = sandbox("agy-acp-refused-home");
+    let initialize =
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#;
+    let load = about_the_session(r#""id":1,"method":"session/load""#);
+    let ask = prompt("2");
+
+    let (mut host, _) = acp_with_stderr(&sandbox);
+    host.send(&load);
+    host.read_until("the first load", |line| id_of(line) == 1);
+    host.send(&ask);
+    host.read_until("the first prompt's answer", |line| id_of(line) == 2);
+    assert!(host.finish().1.success());
+    assert_eq!(owner(&sandbox, CONVERSATION).as_deref(), Some("acctA"));
+
+    nearly_full(&sandbox, "acctA");
+    sandbox.seed("acctB", &[("five_hour", 0.1, FAR_RESET)], None);
+    sandbox.set_behavior("acctA", "scripted");
+    sandbox.set_script("acctA", &["1 refused".to_owned()]);
+
+    let (mut host, stderr) = acp_with_stderr(&sandbox);
+    host.send(initialize);
+    host.read_until("initialization on acctB", |line| id_of(line) == 0);
+    host.send(&load);
+    let (lines, status) = host.finish();
+    assert!(
+        status.success(),
+        "{lines:#?}\n{}",
+        fs::read_to_string(stderr).unwrap_or_default()
+    );
+    assert_eq!(replies(&lines), vec![(0.into(), "ok"), (1.into(), "ok")]);
+    assert_eq!(
+        sandbox.fake_note("acctB.stdin").lines().collect::<Vec<_>>(),
+        [initialize, load.as_str()]
+    );
+    assert_eq!(owner(&sandbox, CONVERSATION).as_deref(), Some("acctA"));
 }
 
 #[cfg(target_os = "linux")]
