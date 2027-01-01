@@ -1995,6 +1995,10 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                     .to_string(),
                 );
             }
+            Some("session/list") if behavior_of(name, dir) == "slow-list" => {
+                std::thread::sleep(std::time::Duration::from_secs(11));
+                reply(serde_json::json!({"sessions": []}));
+            }
             Some("session/list") if behavior_of(name, dir) == "limited" => fail(AGY_LIMIT),
             Some("authenticate") if behavior_of(name, dir) == "asking" => {
                 // agy writes the method of a request before the id.

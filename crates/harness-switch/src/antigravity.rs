@@ -724,10 +724,10 @@ fn replay(line: &[u8]) -> Replay {
     };
     // `session/load` and `session/resume` name the session they open, and their answers do not. With `session/new` it
     // is the other way round.
-    let opens = match names {
-        _ if slot != "session" => Opens::Nothing,
-        Some(session) => Opens::Session(session),
-        None => Opens::Unnamed,
+    let opens = match method {
+        "session/load" | "session/resume" => names.map_or(Opens::Unnamed, Opens::Session),
+        "session/new" => Opens::Unnamed,
+        _ => Opens::Nothing,
     };
     Replay::Keep {
         slot,
