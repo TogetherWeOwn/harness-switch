@@ -16,8 +16,7 @@ import json
 import os
 import pathlib
 import queue
-import select
-import signal
+import socket
 import shutil
 import subprocess
 import sys
@@ -174,7 +173,8 @@ class AppServer:
         self.child = subprocess.Popen([*program, *args, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=self.log, env=env, text=True, bufsize=1)
         self.lines, self.seen, self.last_id = queue.Queue(), [], 0
-        threading.Thread(target=self.read, daemon=True).start()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
         self.ask("initialize", clientInfo={"name": "probe", "version": "0"}, capabilities={"experimentalApi": True})
         self.send({"method": "initialized"})
 
@@ -474,39 +474,45 @@ def drain(world, facts):
     old.send({"id": question["id"], "result": {"decision": "accept"}})
     old.until(lambda line: line.get("method") == "turn/completed")
 
-    # A shell's "& echo started" can exit before setsid runs, losing the child
-    # while the server is still alive. Popen waits for both setsid and exec.
-    launch = (
-        "import subprocess; "
-        "child = subprocess.Popen([\"sleep\", \"60\"], start_new_session=True); "
-        "print(child.pid)"
-    )
-    old.turn(chat, command(f"python3 -I -c '{launch}' </dev/null > detached.pid 2>/dev/null"))
-    pid = int((world.root / "detached.pid").read_text())
-    # A Linux pidfd tracks exactly this child, even if its PID is reused.
-    fd = os.pidfd_open(pid)
-    try:
-        exited = select.poll()
-        exited.register(fd, select.POLLIN)
-        if exited.poll(0):
-            raise RuntimeError("detached sleep exited before stdin closed")
+    # "& echo started" could exit before setsid ran. Wait for the detached
+    # child itself, then ask that same child to answer after server exit.
+    (world.root / "detach.py").write_text("""
+import socket, subprocess, sys
+if len(sys.argv) == 1:
+    subprocess.Popen([sys.executable, "-I", __file__, "child"], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+else:
+    with socket.socket(socket.AF_UNIX) as child:
+        child.settimeout(60)
+        child.connect("detached.sock")
+        if child.recv(1) == b"?":
+            child.sendall(b"!")
+""")
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.settimeout(WAIT)
+        listener.bind(str(world.root / "detached.sock"))
+        listener.listen(1)
+        old.turn(chat, command("python3 -I detach.py"))
+        connection, _ = listener.accept()
+    with connection:
+        connection.settimeout(WAIT)
         old.send({"id": "last", "method": "turn/start",
                   "params": {"threadId": chat, "input": [{"type": "text", "text": "last"}]}})
         began = time.monotonic()
         old.child.stdin.close()
         facts["exit_code_once_stdin_ends"] = old.child.wait(20)
         facts["seconds_until_the_exit_are_below_1"] = time.monotonic() - began < 1
-        time.sleep(0.5)
+        old.reader.join(WAIT)
+        if old.reader.is_alive():
+            raise RuntimeError("app-server stdout did not close")
         rest = [old.lines.get() for _ in range(old.lines.qsize())]
         facts["a_request_right_before_stdin_ends_is_answered"] = any(line.get("id") == "last" for line in rest)
-        facts["a_detached_process_outlives_the_exit"] = not exited.poll(0)
-    finally:
+        time.sleep(0.5)
         try:
-            signal.pidfd_send_signal(fd, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        finally:
-            os.close(fd)
+            connection.sendall(b"?")
+            facts["a_detached_process_outlives_the_exit"] = connection.recv(1) == b"!"
+        except (ConnectionError, TimeoutError):
+            facts["a_detached_process_outlives_the_exit"] = False
 
 
 def reopen(world, facts):
