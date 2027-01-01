@@ -17,7 +17,7 @@ use crate::proc::{self, Output};
 use crate::sessions::{Home, LastRun, Unread};
 use crate::store::Store;
 use crate::usage::{Models, Quota, Usage};
-use crate::{clock, codex, launch, observe, rank};
+use crate::{claude, clock, codex, launch, observe, rank};
 
 pub const STALE_AFTER: i64 = 600;
 const WAIT: Duration = Duration::from_secs(20);
@@ -358,7 +358,17 @@ pub fn account_now(adapter: &Adapter, setup: &CliSetup, store: &Store, account: 
             heard.get().is_some()
         }
     };
-    let output = ask(adapter, setup, account, check.args, check.stdin, answered);
+    // Only the internal token refresh checks the account without the
+    // caller's settings. An explicit auth status follows normal launch rules.
+    let args = if adapter.name == claude::ADAPTER.name
+        && !claude::is_default_home(&account.home)
+        && account.home.join("setup-token").is_file()
+    {
+        &["--setting-sources", "", "auth", "status"][..]
+    } else {
+        check.args
+    };
+    let output = ask(adapter, setup, account, args, check.stdin, answered);
     let sign_in = (check.sign_in)(&output).or(heard.get());
     record_check(adapter, &store, account, sign_in, &output)
 }

@@ -102,12 +102,16 @@ fn check(binary: &Path, home: &Path, dir: &Path, blocked_at: i64) -> Option<Open
         return None;
     }
     let mut command = isolated();
+    let has_token = !claude::is_default_home(home)
+        && claude::use_setup_token(&mut command, home)
+            .inspect_err(|error| eprintln!("harness-switch: {error}"))
+            .ok()?;
     let mut settings = serde_json::Map::new();
     settings.insert("disableAllHooks".into(), true.into());
     command
         .env(claude::SIGN_IN_ENV, std::path::absolute(home).ok()?)
         .arg("--settings")
-        .arg(claude::unrouted(settings))
+        .arg(claude::unrouted(settings, has_token))
         .args([
             "-p",
             "--verbose",

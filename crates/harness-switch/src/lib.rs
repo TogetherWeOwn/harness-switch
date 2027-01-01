@@ -1,8 +1,8 @@
 //! `harness-switch` runs a vendor CLI on the subscription account with the most usage left and
 //! moves a running session to the next account when one hits its usage limit.
 //!
-//! It is a process wrapper. It has no network code: it only sets the CLI's home environment
-//! variable and starts the real binary, and it never opens a file inside an account home.
+//! The wrapper starts the real binary and has no network code. Inside added account homes
+//! it reads Codex's config and Claude Code's optional `setup-token` file.
 
 #![deny(clippy::disallowed_methods)]
 

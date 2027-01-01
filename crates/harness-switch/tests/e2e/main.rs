@@ -17,6 +17,8 @@ mod model_refused;
 mod passthrough;
 mod remote;
 mod sandbox;
+#[cfg(unix)]
+mod setup_token;
 mod signed_out;
 mod starts;
 mod supervised;
