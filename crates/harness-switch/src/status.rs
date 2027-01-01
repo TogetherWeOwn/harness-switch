@@ -79,7 +79,8 @@ pub struct AccountReport {
     pub options: Options,
     pub home: String,
     pub priming: Priming,
-    /// The models that another account has and this one does not. Nothing while its CLI has not listed its own.
+    /// The models that another account has and this one does not, also one out of rotation. Nothing while its CLI has not
+    /// listed its own.
     pub missing_models: Option<Vec<String>>,
     /// The models that the account refused, whatever its CLI lists.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -93,6 +94,8 @@ pub struct WindowReport {
     /// Nothing while nothing has used the window.
     pub resets_at: Option<String>,
     pub rolled_over: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -121,6 +124,7 @@ fn windows(usage: &Usage, now: i64) -> Vec<WindowReport> {
             used_percent: percent(window.used),
             resets_at: (!window.is_unused()).then(|| clock::rfc3339(window.resets_at)),
             rolled_over: !window.is_unused() && window.resets_at <= now,
+            observed_at: window.observed_at,
         })
         .collect()
 }
@@ -178,7 +182,7 @@ pub fn report(
         Some(&primes),
     );
     let next = next.filter(|&(_, reason)| preference.is_some() || reason != NextReason::Fallback);
-    let missing = rank::missing_models(&cands, now);
+    let missing = rank::missing_models(&cands);
     let recorded: Vec<_> = setup.accounts.iter().map(|it| store.load(&it.id)).collect();
     let until = |at: Option<i64>| at.filter(|&until| until > now).map(clock::rfc3339);
     let accounts = setup
@@ -311,7 +315,7 @@ fn blocked_text(account: &AccountReport) -> String {
     or_dash((!blocks.is_empty()).then(|| blocks.join(", ")).as_deref())
 }
 
-/// Why starts pass the account over for the models it has, if they do. `listed` says that another account's are known.
+/// What the account's models have to do with where starts go, if anything. `listed` says that another account's are known.
 fn models_text(account: &AccountReport, listed: bool) -> Option<String> {
     let name = &account.account;
     if account.disabled || account.disabled_since.is_some() || account.signed_out_since.is_some() {
@@ -322,8 +326,7 @@ fn models_text(account: &AccountReport, listed: bool) -> Option<String> {
             "{name}: its CLI has not listed its models yet, so accounts that are known to have the model come first"
         )),
         Some(missing) if !missing.is_empty() => Some(format!(
-            "{name}: its plan lacks {} models that another account has, so a start that names one passes it over and a start that \
-             names no model takes it last: {}",
+            "{name}: its plan lacks {} models that another account has: {}",
             missing.len(),
             missing.join(", ")
         )),

@@ -48,6 +48,7 @@
 //! every byte it writes to stdout in `<name>.out` and every byte `app-server` reads in `<name>.raw`. While `busy`,
 //! `exec --json` has named its session and does not end. Both honor `working`. `<name>.limits` holds the answer to
 //! `account/rateLimits/read`, with the id supplied by the request, and while `<name>.no-limits` exists none comes.
+//! `FAKE_HOLD_RATE_LIMITS` makes this reply wait while `<name>.limits.hold` exists, marking `<name>.limits.held`.
 //! `app-server` opens a thread per
 //! `thread/start`, `thread/fork` and `thread/resume` ([`CodexThread`]), and none for a thread that
 //! `$FAKE_DIR/<thread>.missing` names. In a thread opened so, also while `limited`, a turn whose text is
@@ -126,6 +127,7 @@ const AGY_RESULT_LIMIT: &str = include_str!("../fixtures/antigravity_result_limi
 const AGY_RESULT_DISABLED: &str = include_str!("../fixtures/antigravity_result_disabled.json");
 const AGY_RESULT_NO_LOGIN: &str = r#"{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out","num_turns":0}"#;
 const AGY_LIMIT: &str = "You have exhausted your quota on this model.";
+const AGY_INDIVIDUAL_QUOTA: &str = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 162h18m42s.";
 const AGY_FLAG: &str = "--app_data_dir=";
 const AGY_CONVERSATION: &str = "5f4f5ae2-9519-40ca-add4-f76886ed463d";
 const AGY_LATER: &str = "7d1c0a52-90be-4f0e-8f0c-2b6f4e1f3a11";
@@ -401,6 +403,10 @@ impl CodexThread {
         Some(match method {
             "thread/start" | "thread/resume" => {
                 let mut answer = self.live.clone();
+                if let Some(provider) = params["modelProvider"].as_str() {
+                    answer["modelProvider"] = provider.into();
+                    answer["model"] = params["model"].clone();
+                }
                 answer["thread"] = self.shown(dir);
                 answer
             }
@@ -597,6 +603,17 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
         let of_thread = opened
             .iter_mut()
             .find(|open| params["threadId"] == open.id.as_str());
+        if let Some(thread) = &of_thread
+            && request["method"] == "thread/resume"
+            && let Some(path) = params["path"].as_str()
+            && !path.is_empty()
+            && Path::new(path) != thread.file(dir)
+        {
+            let error = serde_json::json!({"code": -32602, "message": "rollout path mismatch"});
+            let answer = serde_json::json!({"id":request["id"], "error":error});
+            put_line(name, dir, &answer.to_string());
+            continue;
+        }
         if of_thread.is_some()
             && let Some(answer) = codex_goal(name, dir, &request)
         {
@@ -701,6 +718,10 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                 let data: Vec<_> = ids
                     .map(|(id, shown)| serde_json::json!({"id": id, "model": id, "displayName": shown}))
                     .collect();
+                let data = match fs::read(dir.join(format!("{name}.catalog"))) {
+                    Ok(bytes) => serde_json::from_slice(&bytes).expect("Codex model rows"),
+                    Err(_) => data,
+                };
                 let answer = serde_json::json!({"id": request["id"], "result": {"data": data}});
                 put_line(name, dir, &answer.to_string());
             }
@@ -725,6 +746,9 @@ fn codex_app_server(name: &str, dir: &Path) -> i32 {
                     Ok(bytes) => serde_json::from_slice(&bytes).expect("rate limits answer"),
                     Err(_) => serde_json::json!({"result": {"rateLimits": {}}}),
                 };
+                if env::var_os("FAKE_HOLD_RATE_LIMITS").is_some() {
+                    hold(&format!("{name}.limits"), dir);
+                }
                 answer["id"] = request["id"].clone();
                 put_line(name, dir, &answer.to_string());
             }
@@ -1992,6 +2016,10 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                     .to_string(),
                 );
             }
+            Some("session/list") if behavior_of(name, dir) == "slow-list" => {
+                std::thread::sleep(std::time::Duration::from_secs(11));
+                reply(serde_json::json!({"sessions": []}));
+            }
             Some("session/list") if behavior_of(name, dir) == "limited" => fail(AGY_LIMIT),
             Some("authenticate") if behavior_of(name, dir) == "asking" => {
                 // agy writes the method of a request before the id.
@@ -2011,6 +2039,16 @@ fn agy_acp(name: &str, dir: &Path) -> i32 {
                 }
             }
             Some("session/prompt") => {
+                if behavior_of(name, dir) == "individual-quota" {
+                    let session = &request["params"]["sessionId"];
+                    emit(&serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": session,
+                        "update": {"sessionUpdate": "agent_message_chunk",
+                                   "content": {"type": "text", "text": format!("\n⚠ {AGY_INDIVIDUAL_QUOTA}\n")}}
+                    }}).to_string());
+                    reply(serde_json::json!({"stopReason": "end_turn"}));
+                    continue;
+                }
                 let error = match behavior_of(name, dir).as_str() {
                     "limited" | "partway" => Some(AGY_LIMIT),
                     "disabled" => Some(
@@ -2150,6 +2188,10 @@ fn agy(name: &str, dir: &Path, home: &Path, args: &[String]) -> i32 {
             }
             if ["acting", "partway"].contains(&behavior.as_str()) {
                 append(&dir.join(format!("{name}.acts")), "the prompt");
+            }
+            if behavior == "individual-quota" {
+                emit(&AGY_RESULT_LIMIT.replace(AGY_LIMIT, AGY_INDIVIDUAL_QUOTA));
+                return 1;
             }
             if ["limited", "acting"].contains(&behavior.as_str()) {
                 emit(AGY_RESULT_LIMIT);

@@ -103,7 +103,7 @@ pub struct Unread {
 }
 
 impl RunId {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static LAST: AtomicI64 = AtomicI64::new(0);
         let now = clock::now_us();
         let after = |last: i64| now.max(last + 1);
@@ -123,6 +123,11 @@ impl LastRun {
 }
 
 impl Binding {
+    /// Older files without a run id cannot identify a previous write.
+    pub(crate) fn written_by(&self, run: RunId) -> bool {
+        run != RunId::default() && self.last_run_by == run
+    }
+
     /// Whether the session has stayed on its account from `earlier` to this binding.
     fn continues(&self, earlier: &Self) -> bool {
         self.account == earlier.account
@@ -175,7 +180,7 @@ struct Pending {
 pub struct Home {
     sessions: Sessions,
     session: String,
-    run: RunId,
+    pub(crate) run: RunId,
     /// What the file said when the run began, or what the run has written since.
     pub known: Option<Binding>,
     /// What this run leaves for the next start. [`Home::ran_on`] writes it, unless a run that began later has left something.
@@ -218,8 +223,20 @@ impl Sessions {
     }
 
     pub fn get(&self, session: &str) -> Option<Binding> {
-        let bytes = fs::read(self.file(session)?).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.try_get(session).ok().flatten()
+    }
+
+    pub(crate) fn try_get(&self, session: &str) -> io::Result<Option<Binding>> {
+        let Some(path) = self.file(session) else {
+            return Ok(None);
+        };
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Records that `session` now runs on `account`. Re-binding to the same account keeps its start time.

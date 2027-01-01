@@ -21,7 +21,7 @@ use crate::observe;
 use crate::paths::Paths;
 use crate::rank::{self, Access, Candidate, NextReason};
 use crate::refresh;
-use crate::sessions::{self, Binding, Sessions};
+use crate::sessions::{self, Binding, RunId, Sessions};
 use crate::store::{Store, WeekSource};
 use crate::usage::AccountId;
 
@@ -156,9 +156,50 @@ pub struct RunRecord {
     #[serde(default)]
     pub output_recorded: bool,
     pub home_before: Option<Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_home: Option<EndHome>,
+    /// Once the ended run has been counted, late output can still change its refusal note.
+    #[serde(default)]
+    home_counted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct EndHome {
+    before: Option<Binding>,
+    refused_model: Option<String>,
+    #[serde(default)]
+    bind: Option<bool>,
+    #[serde(default)]
+    run: RunId,
+}
+
+impl EndHome {
+    fn should_bind(&self) -> bool {
+        self.bind.unwrap_or(self.refused_model.is_none())
+    }
 }
 
 impl RunRecord {
+    fn queue_late_home(&mut self, served: bool, refused_model: Option<String>) {
+        let bind = served && !self.home_counted;
+        if !bind && refused_model.is_none() {
+            return;
+        }
+        // Keep the original snapshot and run id across retries, even if the previous
+        // write succeeded and only its acknowledgement failed.
+        if let Some(end) = &mut self.end_home {
+            end.bind = Some(end.should_bind() || bind);
+            end.refused_model = refused_model;
+        } else {
+            self.end_home = Some(EndHome {
+                before: self.home_before.clone(),
+                refused_model,
+                bind: Some(bind),
+                run: RunId::new(),
+            });
+        }
+    }
+
     pub fn effective_model(&self) -> Option<&str> {
         self.resolved_model.as_deref().or(self.model.as_deref())
     }
@@ -905,6 +946,8 @@ pub fn start(
                 failed: false,
                 output_recorded: false,
                 home_before: binding,
+                end_home: None,
+                home_counted: false,
             };
             if let Err(error) = save_run(sessions, &record) {
                 return fail(format!("cannot save run `{run_id}`: {error}"), 1);
@@ -1033,7 +1076,8 @@ fn apply_output_lines(
     sessions: &Sessions,
     record: &mut RunRecord,
     lines: &[Vec<u8>],
-) -> RecordJson {
+    update_home: bool,
+) -> (RecordJson, Option<String>) {
     let account = account_for_record(setup, &record.account);
     let effective_model = record.effective_model().map(str::to_owned);
     let quota = store.quota(effective_model.as_deref());
@@ -1113,7 +1157,9 @@ fn apply_output_lines(
                         eprintln!("harness-switch: cannot record usage: {error}");
                     }
                 }
-                signal => observe::record(store, &account, signal, quota),
+                signal => {
+                    observe::record_since(store, &account, signal, quota, Some(record.started_at));
+                }
             }
         }
     }
@@ -1127,7 +1173,8 @@ fn apply_output_lines(
     record.output_recorded = true;
     record.served |= served;
     record.failed |= failed;
-    if let Some(sid) = record.session.as_deref()
+    if update_home
+        && let Some(sid) = record.session.as_deref()
         && (served || last_run_model.is_some())
     {
         let mut home = sessions.home_from_known(sid, record.home_before.clone());
@@ -1142,18 +1189,21 @@ fn apply_output_lines(
         record.home_before = home.known;
     }
 
-    RecordJson {
-        cli: adapter.name,
-        run_id: record.run_id.clone(),
-        account: record.account.to_string(),
-        session: record.session.clone(),
-        signals,
-        served,
-        limited,
-        signed_out,
-        disabled,
-        model_refused,
-    }
+    (
+        RecordJson {
+            cli: adapter.name,
+            run_id: record.run_id.clone(),
+            account: record.account.to_string(),
+            session: record.session.clone(),
+            signals,
+            served,
+            limited,
+            signed_out,
+            disabled,
+            model_refused,
+        },
+        last_run_model,
+    )
 }
 
 fn ingest_output(
@@ -1164,7 +1214,7 @@ fn ingest_output(
     run_id: &RemoteRunId,
     output: Option<&str>,
 ) -> Result<RecordJson, i32> {
-    {
+    let mut reading = {
         let _lock = sessions.lock_picks();
         let mut record = load_run(sessions, run_id.as_str())
             .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
@@ -1173,14 +1223,36 @@ fn ingest_output(
             save_run(sessions, &record)
                 .map_err(|error| fail(format!("cannot save run `{run_id}`: {error}"), 1))?;
         }
-    }
+        record
+    };
     let lines = read_output_lines(output)?;
     let _lock = sessions.lock_picks();
     let mut record = load_run(sessions, run_id.as_str())
         .ok_or_else(|| fail(format!("unknown run `{run_id}`"), 1))?;
-    let summary = apply_output_lines(adapter, setup, store, sessions, &mut record, &lines);
+    if record.moves != reading.moves
+        || record.account != reading.account
+        || record.started_at != reading.started_at
+    {
+        return Ok(apply_output_lines(
+            adapter,
+            setup,
+            store,
+            sessions,
+            &mut reading,
+            &lines,
+            false,
+        )
+        .0);
+    }
+    let ended = record.ended_at.is_some();
+    let (summary, refused_model) =
+        apply_output_lines(adapter, setup, store, sessions, &mut record, &lines, !ended);
+    if ended && record.session.is_some() {
+        record.queue_late_home(summary.served, refused_model);
+    }
     save_run(sessions, &record)
         .map_err(|error| fail(format!("cannot save run `{run_id}`: {error}"), 1))?;
+    finish_end_home(sessions, &mut record);
     Ok(summary)
 }
 
@@ -1299,7 +1371,7 @@ pub fn next(
     }
 
     if let Some(lines) = &lines {
-        apply_output_lines(adapter, &setup, store, sessions, &mut record, lines);
+        apply_output_lines(adapter, &setup, store, sessions, &mut record, lines, true);
         if let Err(error) = save_run(sessions, &record) {
             return fail(format!("cannot save run `{run_id}`: {error}"), 1);
         }
@@ -1468,6 +1540,66 @@ pub fn record(
     }
 }
 
+fn finish_end_home(sessions: &Sessions, record: &mut RunRecord) {
+    let (Some(sid), Some(end)) = (record.session.as_deref(), &record.end_home) else {
+        return;
+    };
+    // A previous attempt may already have written the home. A later binding always wins.
+    let Ok(mut current) = sessions.try_get(sid) else {
+        return;
+    };
+    let mut bind = end.should_bind();
+    let mut write = current == end.before;
+    if let Some(binding) = current
+        .as_ref()
+        .filter(|binding| binding.written_by(end.run))
+    {
+        // More output may have arrived before we could acknowledge our write. A
+        // refusal note alone leaves the run count unchanged, so an answer can still bind.
+        bind &= end
+            .before
+            .as_ref()
+            .is_some_and(|old| old.runs == binding.runs);
+        write =
+            bind || (end.refused_model.is_some() && binding.last_run.model != end.refused_model);
+        record.home_before = current.clone();
+    }
+    if write {
+        let mut home = sessions.home_from_known(sid, record.home_before.clone());
+        if end.run != RunId::default() {
+            home.run = end.run;
+        }
+        home.last_run.model = end.refused_model.clone();
+        if bind {
+            home.ran_on_locked(&record.account, true);
+        } else {
+            home.leave_word_locked();
+        }
+        let Ok(after) = sessions.try_get(sid) else {
+            return;
+        };
+        if after == current {
+            return;
+        }
+        current = after;
+    }
+    if current
+        .as_ref()
+        .is_some_and(|binding| binding.written_by(end.run))
+    {
+        record.home_before = current;
+        record.home_counted |= end.should_bind();
+    }
+    record.end_home = None;
+    // The saved intent is safe to replay if this final save fails.
+    if let Err(error) = save_run(sessions, record) {
+        eprintln!(
+            "harness-switch: cannot clear session update for run `{}`: {error}",
+            record.run_id
+        );
+    }
+}
+
 /// Ends a remote run (idempotent). Never reads stdin unless `--output -` is explicitly passed.
 pub fn end(
     adapter: &Adapter,
@@ -1499,6 +1631,7 @@ pub fn end(
         return fail(format!("unknown run `{run_id}`"), 1);
     };
     if let Some(ended_at) = record.ended_at {
+        finish_end_home(sessions, &mut record);
         if json {
             print_json(&EndJson {
                 cli: adapter.name,
@@ -1517,21 +1650,25 @@ pub fn end(
         return 0;
     }
 
-    if let Some(lines) = &lines {
-        apply_output_lines(adapter, setup, store, sessions, &mut record, lines);
-    }
-
+    let refused_model = lines.as_ref().and_then(|lines| {
+        apply_output_lines(adapter, setup, store, sessions, &mut record, lines, false).1
+    });
+    let bind = record.served || (!record.failed && !record.output_recorded);
     if let Some(sid) = record.session.as_deref()
-        && (record.served || (!record.failed && !record.output_recorded))
+        && (bind || refused_model.is_some())
     {
-        let mut home = sessions.home_from_known(sid, record.home_before.clone());
-        home.ran_on_locked(&record.account, true);
-        record.home_before = home.known;
+        record.end_home = Some(EndHome {
+            before: sessions.get(sid),
+            refused_model: if bind { None } else { refused_model },
+            bind: Some(bind),
+            run: RunId::new(),
+        });
     }
     record.ended_at = Some(now);
     if let Err(error) = save_run(sessions, &record) {
         return fail(format!("cannot save run `{run_id}`: {error}"), 1);
     }
+    finish_end_home(sessions, &mut record);
     store.log(
         now,
         &format!(
@@ -1599,7 +1736,94 @@ mod tests {
             failed: false,
             output_recorded: false,
             home_before: None,
+            end_home: None,
+            home_counted: false,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_refusal_after_recovered_end_survives_read_only_sessions() {
+        check_late_refusal(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_refusal_survives_an_unreadable_binding() {
+        check_late_refusal(true);
+    }
+
+    #[cfg(unix)]
+    fn check_late_refusal(unreadable: bool) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = Scratch::new("late-refusal");
+        let sessions = Sessions::new(&dir, "codex");
+        let store = Store::new(&dir, "codex");
+        let setup = setup_of(vec![]);
+        let adapter = &crate::codex::ADAPTER;
+        let id = RemoteRunId::parse("job").expect("run id");
+        let sid = "11111111-1111-1111-1111-111111111111";
+        let mut job = run_record("job", "a", NOW, NOW + 60);
+        job.session = Some(sid.to_owned());
+        save_run(&sessions, &job).expect("fake run");
+        let runs = sessions.runs_dir();
+        let homes = runs.parent().expect("sessions");
+        let finish = || end(adapter, &setup, &store, &sessions, &id, None, true);
+        let output = dir.join("output.json");
+        let refusal = r#"{"type":"turn.failed","error":{"message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}}"#;
+        fs::write(&output, refusal).expect("refusal");
+        let ingest = || ingest_output(adapter, &setup, &store, &sessions, &id, output.to_str());
+
+        let permissions = fs::metadata(homes).expect("sessions").permissions();
+        fs::set_permissions(homes, fs::Permissions::from_mode(0o500)).expect("block end");
+        let ended = finish();
+        fs::set_permissions(homes, permissions).expect("restore");
+        assert_eq!(ended, 0);
+        assert!(sessions.get(sid).is_none());
+        assert_eq!(finish(), 0);
+        let bound = sessions.get(sid).expect("recovered binding");
+        assert_eq!(bound.runs, 1);
+
+        let binding = homes.join(format!("{sid}.json"));
+        let (blocked, mode) = if unreadable {
+            (binding.as_path(), 0)
+        } else {
+            (homes, 0o500)
+        };
+        let original = fs::metadata(blocked).expect("storage").permissions();
+        fs::set_permissions(blocked, fs::Permissions::from_mode(mode)).expect("block note");
+        let recorded = ingest();
+        fs::set_permissions(blocked, original).expect("restore");
+        assert!(recorded.expect("record").model_refused);
+        assert_eq!(sessions.get(sid).as_ref(), Some(&bound));
+        let pending = load_run(&sessions, "job")
+            .expect("run")
+            .end_home
+            .expect("pending note");
+        assert_eq!(pending.refused_model.as_deref(), Some("gpt-6.3-astra"));
+
+        assert_eq!(finish(), 0);
+        let saved = sessions.get(sid).expect("recovered note");
+        assert_eq!(saved.last_run.model, pending.refused_model);
+        assert_eq!(saved.last_run_by, pending.run);
+        assert_eq!(saved.runs, bound.runs);
+        let inode = || fs::metadata(&binding).expect("binding").ino();
+        let recovered = inode();
+        assert_eq!(finish(), 0);
+        assert_eq!(inode(), recovered);
+        assert_eq!(sessions.get(sid).as_ref(), Some(&saved));
+
+        // The output marker already exists, so this blocks the final run save.
+        let ended_job = load_run(&sessions, "job").expect("ended job");
+        fs::write(&output, refusal.replace("gpt-6.3-astra", "gpt-5")).expect("another refusal");
+        let writable = fs::metadata(&runs).expect("runs").permissions();
+        fs::set_permissions(&runs, fs::Permissions::from_mode(0o500)).expect("block run");
+        let failed = ingest();
+        fs::set_permissions(&runs, writable).expect("restore runs");
+        assert_eq!(failed.err(), Some(1));
+        assert_eq!(sessions.get(sid), Some(saved));
+        assert_eq!(load_run(&sessions, "job"), Some(ended_job));
     }
 
     #[test]

@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind::{Interrupted, WouldBlock};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{ChildStdout, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::accounts;
 use crate::adapter::{
     Adapter, Cancels, IsPrompt, Opens, Replay, Shown, Signal, Switching, UNANSWERED, UNSENT,
 };
@@ -42,7 +43,7 @@ const UNCERTAIN: &str =
 const NONE_RAN: &str = "No open request ran.";
 const ALL_ANSWERED: &str = "Every request has its answer.";
 
-/// How many bytes the wrapper reads ahead while a new CLI takes its setup, to find the host's lines it waits for.
+/// How many bytes the wrapper reads ahead while it waits for replayed setup or for the answers before a bound open.
 const READ_AHEAD: usize = 32 << 20;
 
 #[derive(Default)]
@@ -255,13 +256,14 @@ struct Link {
     next: Option<HostLine>,
     /// How much of `next` the current CLI has.
     sent: usize,
-    /// The host's further lines: one at most, unless the current CLI has yet to answer its setup.
+    /// The host's further lines, including any buffered by read-ahead.
     waiting: VecDeque<HostLine>,
-    /// The host's answers to the current CLI, and its cancellations of requests in the setup. They do not wait for the
-    /// setup, because the setup may wait for them.
+    /// The host's answers and cancellations that the current CLI may need before it can finish an outstanding request.
     at_once: VecDeque<HostLine>,
-    /// How many bytes came from the host since the current CLI got its setup.
+    /// How many bytes came from the host during the current read-ahead.
     ahead: usize,
+    /// Space for cancellations queued beyond the limit before the first open.
+    cancel_room: usize,
     host_closed: bool,
     /// The wrapper stopped a CLI. What that left unanswered is the wrapper's to answer, and what it asked needs none.
     moved: bool,
@@ -278,6 +280,14 @@ struct Link {
     turn_started: Option<i64>,
     interrupts: Vec<Interrupt>,
     replay: ReplayLog,
+    /// Only a fresh ACP process can move to the account of the first chat.
+    first_open: FirstOpen,
+}
+
+enum FirstOpen {
+    Off,
+    Ready(Sessions),
+    Waiting(io::Result<String>),
 }
 
 /// A request of the host to stop the turn that runs.
@@ -323,6 +333,47 @@ fn spawn(command: &Command, forwarder: &SignalForwarder) -> io::Result<Spawned> 
     }
 }
 
+/// Starts a prospective ACP home and checks all answered setup requests before it can receive the host's open request.
+fn start_acp_home(
+    command: &Command,
+    forwarder: &SignalForwarder,
+    setup: &[&SetupRequest],
+    classify: fn(&[u8]) -> Signal,
+) -> io::Result<(OwnedChild, Arc<Input>, BufReader<ChildStdout>)> {
+    let mut child = OwnedChild::spawn_forwarded(command, StdioConfig::piped_inout(), forwarder)?;
+    let mut stdin = child
+        .take_stdin()
+        .ok_or_else(|| io::Error::other("child stdin missing"))?;
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| io::Error::other("child stdout missing"))?;
+    let mut reader = BufReader::new(stdout);
+    for entry in setup {
+        let line = entry.line.clone();
+        let (written, ready) = mpsc::channel();
+        // Read while writing, even if the request or the child's output fills a pipe.
+        thread::spawn(move || {
+            let _ = written.send(stdin.write_all(&line).map(|()| stdin));
+        });
+        let deadline = Instant::now() + ANSWER_WAIT;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let timeout = || io::Error::new(io::ErrorKind::TimedOut, "did not finish initialization");
+        loop {
+            let (back, line) = line_within(reader, remaining()).ok_or_else(timeout)?;
+            reader = back;
+            match classify(&line) {
+                Signal::Response {
+                    id, refused: false, ..
+                } if id == entry.request_id => break,
+                Signal::Pass if !line.is_empty() && !remaining().is_zero() => {}
+                _ => return Err(io::Error::other("did not accept replayed setup")),
+            }
+        }
+        stdin = ready.recv_timeout(remaining()).map_err(|_| timeout())??;
+    }
+    Ok((child, Arc::new(Input::new(stdin)?), reader))
+}
+
 /// Gives each CLI its replay and then the host's lines. A CLI whose output nobody reads stops reading its input, so the
 /// thread that reads the output must never wait for room in this pipe, nor for a lock held meanwhile.
 fn feed(switching: &Switching, shared: &Shared) {
@@ -356,6 +407,7 @@ impl Link {
             waiting: VecDeque::new(),
             at_once: VecDeque::new(),
             ahead: 0,
+            cancel_room: READ_AHEAD,
             host_closed: false,
             moved: false,
             stayed: false,
@@ -366,6 +418,7 @@ impl Link {
             turn_started: None,
             interrupts: Vec::new(),
             replay: ReplayLog::default(),
+            first_open: FirstOpen::Off,
         }
     }
 
@@ -378,7 +431,21 @@ impl Link {
             })
     }
 
+    fn waiting_for_first_open(&self) -> bool {
+        matches!(self.first_open, FirstOpen::Waiting(_))
+    }
+
+    fn finish_first_open(&mut self) {
+        self.first_open = FirstOpen::Off;
+        if self.after_setup.is_none() {
+            self.ahead = 0;
+        }
+    }
+
     fn idle(&self) -> bool {
+        if self.waiting_for_first_open() {
+            return self.next.is_none() && self.at_once.is_empty();
+        }
         let setting_up = self.after_setup.is_some();
         (self.replaying.is_empty() || self.opening())
             && self.next.is_none()
@@ -388,9 +455,10 @@ impl Link {
 
     /// Whether the wrapper reads no further, which makes the host wait as a CLI that does not read would.
     fn full(&self) -> bool {
-        match self.after_setup {
-            Some(_) => self.ahead >= READ_AHEAD,
-            None => self.next.is_some() || !self.waiting.is_empty(),
+        if self.after_setup.is_some() || self.waiting_for_first_open() {
+            self.ahead >= READ_AHEAD
+        } else {
+            self.next.is_some() || !self.waiting.is_empty()
         }
     }
 
@@ -455,13 +523,18 @@ impl Link {
     }
 
     fn take(&mut self, line: HostLine) {
-        if self.after_setup.is_some() {
-            self.ahead += line.bytes.len();
+        let first_open = self.waiting_for_first_open();
+        if self.after_setup.is_some() || first_open {
             let at_once = match &line.replay {
-                Replay::Answer { .. } => true,
+                Replay::Answer { .. } => self.after_setup.is_some(),
+                Replay::Cancel(Cancels::Request(id)) if first_open => self.replay.owed.contains(id),
                 Replay::Cancel(Cancels::Request(id)) => self.replay.entries.open(id).is_some(),
                 _ => false,
             };
+            if first_open && self.full() && !at_once {
+                self.cancel_room = self.cancel_room.saturating_sub(line.bytes.len());
+            }
+            self.ahead += line.bytes.len();
             if at_once {
                 self.at_once.push_back(line);
                 return;
@@ -472,6 +545,9 @@ impl Link {
 
     /// The next line the current CLI may have.
     fn pop(&mut self) -> Option<HostLine> {
+        if self.waiting_for_first_open() {
+            return self.at_once.pop_front();
+        }
         let setup = match self.opening() {
             true => None,
             false => self.replaying.pop_front(),
@@ -487,6 +563,9 @@ impl Link {
     /// Writes as much as the current CLI has room for, or closes its stdin when the host is done.
     fn write(&mut self, switching: &Switching, input: &Input) -> io::Result<()> {
         if self.next.is_none() {
+            if self.check_first_open() {
+                return Ok(());
+            }
             self.next = self.pop();
         }
         let Some(next) = &mut self.next else {
@@ -516,6 +595,32 @@ impl Link {
         self.sent = 0;
         self.replay.has_next = false;
         Ok(())
+    }
+
+    fn check_first_open(&mut self) -> bool {
+        let FirstOpen::Ready(sessions) = &self.first_open else {
+            return false;
+        };
+        let Some(line) = self.waiting.front() else {
+            return false;
+        };
+        self.first_open = match &line.replay {
+            Replay::Once { reads: true, .. }
+            | Replay::Keep {
+                opens: Opens::Nothing,
+                ..
+            } => return false,
+            Replay::Keep {
+                opens: Opens::Session(session),
+                ..
+            } => match sessions.try_get(session) {
+                Ok(None) => FirstOpen::Off,
+                Ok(Some(_)) => FirstOpen::Waiting(Ok(session.clone())),
+                Err(error) => FirstOpen::Waiting(Err(error)),
+            },
+            _ => FirstOpen::Off,
+        };
+        self.waiting_for_first_open()
     }
 
     /// The prompts without an answer, each with its session, that came from the host so far.
@@ -671,6 +776,28 @@ impl Link {
         self.replay.has_next = false;
         next.filter(|_| landed.is_none())
     }
+
+    fn replay_setup(&mut self, switching: &Switching, session: &str) -> VecDeque<Replayed> {
+        let mut replayed = VecDeque::new();
+        for entry in self.replay.entries.iter() {
+            let (line, before) = if entry.answered {
+                let left_out = entry.left_out.clone();
+                let line = (switching.reopen)(&entry.line, session);
+                (line, Before::Accepted { left_out })
+            } else {
+                (entry.line.clone(), Before::Open)
+            };
+            let replay = (switching.replay)(&line);
+            self.replaying.push_back(HostLine::again(line, replay));
+            replayed.push_back(Replayed {
+                slot: entry.slot.clone(),
+                request_id: entry.request_id.clone(),
+                opens: entry.opens.clone(),
+                before,
+            });
+        }
+        replayed
+    }
 }
 
 fn with_newline(line: &[u8]) -> Vec<u8> {
@@ -684,12 +811,62 @@ fn with_newline(line: &[u8]) -> Vec<u8> {
 fn pump_stdin(switching: &Switching, driven: bool, shared: &Shared) {
     let mut input = io::stdin().lock();
     loop {
-        drop(shared.wait_while(|link| link.full()));
+        // Inspect at most one more bounded line when the first open stalls a full queue.
+        let look_ahead = shared
+            .wait_while(|link| link.full() && !link.waiting_for_first_open())
+            .full();
         let mut line = Vec::new();
-        if !matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+        let read = if look_ahead {
+            (&mut input)
+                .take(READ_AHEAD as u64)
+                .read_until(b'\n', &mut line)
+        } else {
+            input.read_until(b'\n', &mut line)
+        };
+        if !matches!(read, Ok(n) if n > 0) {
             break;
         }
-        let mut link = lock(&shared.link);
+        let mut link = if look_ahead {
+            let complete = line.len() < READ_AHEAD || line.ends_with(b"\n");
+            let replay = complete.then(|| (switching.replay)(&line));
+            let link = shared.wait_while(|link| {
+                if !link.full() || !link.waiting_for_first_open() {
+                    return link.full();
+                }
+                if let Some(Replay::Cancel(cancel)) = &replay {
+                    if let Cancels::Request(id) = cancel
+                        && let Some(id) = link.requests.latest(id)
+                        && link.replay.owed.contains(id)
+                    {
+                        // The initialized CLI can drain this cancellation while the open waits.
+                        return !link.at_once.is_empty();
+                    }
+                    if line.len() <= link.cancel_room {
+                        return false;
+                    }
+                }
+                if !link.replay.owed.is_empty()
+                    && matches!(link.first_open, FirstOpen::Waiting(Ok(_)))
+                {
+                    // This frame can hide EOF or the cancellation of an outstanding setup request.
+                    // Let the initialized CLI drain the queue before waiting for room for it.
+                    link.finish_first_open();
+                    shared.changed.notify_all();
+                }
+                link.full()
+            });
+            if complete {
+                link
+            } else {
+                drop(link);
+                if input.read_until(b'\n', &mut line).is_err() {
+                    break;
+                }
+                lock(&shared.link)
+            }
+        } else {
+            lock(&shared.link)
+        };
         let line = if driven {
             link.for_cli(switching, line)
         } else {
@@ -835,12 +1012,15 @@ pub fn run(
     let mut link = Link::new(Some(spawned.stdin));
     link.start = Some(start);
     link.is_prompt = (adapter.prompts)(&args).unwrap_or(link.is_prompt);
+    let driven = (switching.driven)(&args);
+    if driven && adapter.name == "antigravity" && setup.accounts.len() > 1 {
+        link.first_open = FirstOpen::Ready(sessions.clone());
+    }
     let shared = Arc::new(Shared {
         link: Mutex::new(link),
         changed: Condvar::new(),
     });
     let pump_shared = Arc::clone(&shared);
-    let driven = (switching.driven)(&args);
     thread::spawn(move || pump_stdin(switching, driven, &pump_shared));
     let feed_shared = Arc::clone(&shared);
     thread::spawn(move || feed(switching, &feed_shared));
@@ -882,13 +1062,155 @@ pub fn run(
 }
 
 impl<'a> Supervisor<'a> {
+    /// The first open can arrive while the CLI is silent. Each read has its own receiver, so
+    /// replacing the CLI also discards any late output (including EOF) from its predecessor.
+    fn read_before_open(
+        &mut self,
+        mut reader: BufReader<ChildStdout>,
+        out: &mut impl Write,
+    ) -> Result<(BufReader<ChildStdout>, Option<Vec<u8>>), String> {
+        let shared = Arc::clone(&self.shared);
+        let output = Arc::clone(&shared);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let line = next_line(&mut reader);
+            let _guard = lock(&output.link);
+            let _ = tx.send((reader, line));
+            output.changed.notify_all();
+        });
+        let mut link = lock(&shared.link);
+        loop {
+            if let FirstOpen::Waiting(Err(error)) = &link.first_open {
+                return Err(format!("cannot read session binding: {error}"));
+            }
+            if let Ok((reader, line)) = rx.try_recv() {
+                return Ok((reader, Some(line)));
+            }
+            if link.replay.owed.is_empty()
+                && let FirstOpen::Waiting(Ok(session)) = &link.first_open
+            {
+                let session = session.clone();
+                let mut replies = Vec::new();
+                let next = self.go_home(&session, &mut link, &mut replies)?;
+                link.finish_first_open();
+                shared.changed.notify_all();
+                if let Some(reader) = next {
+                    drop(link);
+                    self.emit(out, &replies)
+                        .map_err(|error| error.to_string())?;
+                    return Ok((reader, None));
+                }
+            } else if link.host_closed && link.waiting_for_first_open() {
+                // A setup request may need more input. Drain the queue into the initialized child and let it see EOF.
+                link.finish_first_open();
+                shared.changed.notify_all();
+            }
+            link = shared
+                .changed
+                .wait(link)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// The open is still queued and the initial CLI has answered every setup request.
+    fn go_home(
+        &mut self,
+        session: &str,
+        link: &mut Link,
+        replies: &mut Vec<Vec<u8>>,
+    ) -> Result<Option<BufReader<ChildStdout>>, String> {
+        if self.signalled.load(Ordering::SeqCst) || self.leaving {
+            return Ok(None);
+        }
+        let old = self.current().ok_or("missing current account")?;
+        let model = self.model(&link.replay);
+        let start = link.start.as_mut().ok_or("missing current start")?;
+        start.withdraw();
+        let mut setup = self.setup;
+        let mut picked = launch::for_session(
+            self.adapter,
+            &mut setup,
+            self.store,
+            self.sessions,
+            session,
+            model.as_deref(),
+        )
+        .ok_or("cannot pick an account for the session")?;
+        let home = picked
+            .home
+            .take()
+            .filter(|home| home.known.is_some())
+            .ok_or("session binding unavailable during account pick")?;
+        self.homes.insert(session.to_owned(), home);
+        if picked.account.id == self.account {
+            *start = picked.start;
+            return Ok(None);
+        }
+        accounts::prepare(self.adapter, picked.account);
+        let command = self
+            .adapter
+            .command(&setup.binary, picked.account, &self.args);
+        if self.signalled.load(Ordering::SeqCst) {
+            return Err("stopped before opening the session".to_owned());
+        }
+        let answered_setup: Vec<&SetupRequest> = link
+            .replay
+            .entries
+            .iter()
+            .filter(|entry| entry.answered)
+            .collect();
+        let started = command.map_err(io::Error::other).and_then(|command| {
+            // Each live child keeps its own signal target until the prospective home is ready.
+            let forwarder = SignalForwarder::start();
+            start_acp_home(&command, &forwarder, &answered_setup, self.adapter.classify)
+                .map(|child| (forwarder, child))
+        });
+        let (forwarder, (child, input, reader)) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                eprintln!("harness-switch: cannot return to the agy acp home account: {error}");
+                drop(picked);
+                let now = clock::now();
+                link.start = Some(
+                    self.sessions
+                        .pick(now)
+                        .start(self.store, &old.id, false, now),
+                );
+                return Ok(None);
+            }
+        };
+        if self.signalled.load(Ordering::SeqCst) || forwarder.signalled().load(Ordering::SeqCst) {
+            return Err("stopped before opening the session".to_owned());
+        }
+        self.child.terminate();
+        link.end_input();
+        replies.extend(
+            link.take_cancelled(self.switching)
+                .into_iter()
+                .map(|lost| lost.answer),
+        );
+        self.setup = setup;
+        self.account = picked.account.id.clone();
+        link.start = Some(picked.start);
+        self.start_over();
+        self.was_refused = observe::has_refused(self.store, &self.account, model.as_deref());
+        self.signalled = forwarder.signalled();
+        self.forwarder = forwarder;
+        self.child = child;
+        link.input = Some(input);
+        Ok(Some(reader))
+    }
+
     fn pump_stdout(&mut self, mut reader: BufReader<ChildStdout>) -> i32 {
         let mut out = io::stdout().lock();
         let mut billing_reported = false;
         // The last switch, until the new account has the setup and then shows the host anything.
         let mut moving: Option<Moving> = None;
         let mut deadline = Instant::now();
+        let mut before_open = true;
         let given_up: Option<GivenUp> = loop {
+            before_open =
+                before_open && !matches!(lock(&self.shared.link).first_open, FirstOpen::Off);
             let line = if self.machine.setting_up() && !reader.buffer().contains(&b'\n') {
                 let wait = deadline.saturating_duration_since(Instant::now());
                 let Some((back, line)) = line_within(reader, wait) else {
@@ -898,6 +1220,28 @@ impl<'a> Supervisor<'a> {
                     });
                 };
                 reader = back;
+                line
+            } else if before_open {
+                let (back, line) = match self.read_before_open(reader, &mut out) {
+                    Ok(read) => read,
+                    Err(error) => {
+                        eprintln!("harness-switch: {error}");
+                        let replies: Vec<_> = {
+                            let link = lock(&self.shared.link);
+                            link.unsent()
+                                .map(|id| link.lose(self.switching, id).answer)
+                                .collect()
+                        };
+                        self.child.terminate();
+                        let _ = self.emit(&mut out, &replies);
+                        return 1;
+                    }
+                };
+                reader = back;
+                let Some(line) = line else {
+                    deadline = Instant::now() + ANSWER_WAIT;
+                    continue;
+                };
                 line
             } else {
                 next_line(&mut reader)
@@ -925,6 +1269,11 @@ impl<'a> Supervisor<'a> {
             let setting_up = self.machine.setting_up();
             let mut guard = lock(&self.shared.link);
             let link = &mut *guard;
+            if before_open && matches!(signal, Signal::Asks { .. }) {
+                // An outstanding question may need the host's next line before it answers its setup.
+                link.finish_first_open();
+                self.shared.changed.notify_all();
+            }
             // The current CLI answered this one before or never got it, so the line is no answer.
             let stray = |id: &str| !link.replay.owed.remove(id) && link.requests.used(id);
             if signal.answers().is_some_and(stray) {
@@ -970,11 +1319,11 @@ impl<'a> Supervisor<'a> {
             let turn = turn.unwrap_or_default();
             // Also when the quota ended it, after a part of the answer.
             let ended_well = signal.ends_turn_well();
-            if let (Signal::Response { id, .. }, Some(Shown::Failure { limit: true })) =
+            if let (Signal::Response { id, .. }, Some(Shown::Quota { resets_at })) =
                 (&signal, turn.last)
             {
                 signal = Signal::LimitReached {
-                    resets_at: None,
+                    resets_at,
                     session: None,
                     request_id: Some(id.clone()),
                 };
@@ -1376,16 +1725,22 @@ impl<'a> Supervisor<'a> {
                 None
             }
             Signal::Usage(update) => {
-                self.update_usage(&self.account, update.clone());
+                self.update_usage(&self.account, update.clone(), started);
                 None
             }
             Signal::Rejected(update) => {
-                self.update_usage(&self.account, update.clone());
+                self.update_usage(&self.account, update.clone(), started);
                 return;
             }
             Signal::FullUsage { .. } => {
                 if let Some(current) = self.current() {
-                    observe::record(self.store, current, signal.clone(), Quota::Main);
+                    observe::record_since(
+                        self.store,
+                        current,
+                        signal.clone(),
+                        Quota::Main,
+                        started,
+                    );
                 }
                 return;
             }
@@ -1511,8 +1866,12 @@ impl<'a> Supervisor<'a> {
         !self.served.contains(session) && home.is_none_or(|home| home.is_not(&self.account))
     }
 
-    fn update_usage(&self, account: &AccountId, update: UsageUpdate) {
-        if let Err(error) = self.store.update(account, update, clock::now()) {
+    fn update_usage(&self, account: &AccountId, update: UsageUpdate, started: Option<i64>) {
+        let now = clock::now();
+        if let Err(error) = self
+            .store
+            .update(account, update.observed(started.unwrap_or(now)), now)
+        {
             eprintln!("harness-switch: cannot record usage: {error}");
         }
     }
@@ -1553,7 +1912,7 @@ impl<'a> Supervisor<'a> {
             && let Some(current) = self.current()
         {
             let quota = self.store.quota(model.as_deref());
-            observe::record(self.store, current, cause, quota);
+            observe::record_since(self.store, current, cause, quota, link.turn_started);
         }
         let at_work = link.at_work();
         self.leaving = at_work;
@@ -1689,26 +2048,7 @@ impl<'a> Supervisor<'a> {
         link.replay.owed.clear();
         link.replay.models = SessionModels::default();
         link.replay.turns.clear();
-        let mut replayed = VecDeque::new();
-        let mut setup = VecDeque::new();
-        for entry in link.replay.entries.iter() {
-            let (line, before) = if entry.answered {
-                let left_out = entry.left_out.clone();
-                let line = (self.switching.reopen)(&entry.line, &session);
-                (line, Before::Accepted { left_out })
-            } else {
-                (entry.line.clone(), Before::Open)
-            };
-            let replay = (self.switching.replay)(&line);
-            setup.push_back(HostLine::again(line, replay));
-            replayed.push_back(Replayed {
-                slot: entry.slot.clone(),
-                request_id: entry.request_id.clone(),
-                opens: entry.opens.clone(),
-                before,
-            });
-        }
-        link.replaying = setup;
+        let replayed = link.replay_setup(self.switching, &session);
         let continue_line = self.switching.continue_line;
         link.after_setup = Some(continue_line.map_or_else(Vec::new, |line| line(&session)));
         link.input = Some(spawned.stdin);

@@ -33,6 +33,7 @@
 //! `agent-roles/src/loader.rs` (`hooks.json`, `rules`, `skills`, `agents`), `core-plugin-common/src/installed.rs`
 //! (`plugins/cache`), `exec-server/src/environment_toml.rs` (`environments.toml`) and `arg0/src/lib.rs` (`.env`).
 
+mod catalog;
 mod chats;
 pub mod drain;
 
@@ -144,6 +145,16 @@ pub(crate) fn checked_usage(output: &Output) -> Option<Signal> {
     }
     let reading = full_reading(&answer_to(output, 4)?["result"]);
     matches!(reading, Signal::FullUsage { .. } | Signal::Rejected(_)).then_some(reading)
+}
+
+pub(crate) fn catalog_rows(output: &Output) -> Vec<Value> {
+    let Some(mut page) = answer_to(output, 3) else {
+        return Vec::new();
+    };
+    page["result"]["data"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default()
 }
 
 /// When Codex cannot ask its service, as without a network or with an API key, it lists the models it ships with, which say
@@ -806,9 +817,11 @@ struct WindowInfo {
 impl WindowInfo {
     fn window(&self) -> Option<Window> {
         Some(Window {
-            used: (self.used_percent? / 100.0).clamp(0.0, 1.0),
-            resets_at: self.resets_at?,
             minutes: self.window_duration_mins,
+            ..Window::new(
+                (self.used_percent? / 100.0).clamp(0.0, 1.0),
+                self.resets_at?,
+            )
         })
     }
 }

@@ -184,10 +184,9 @@ pub enum Shown {
     /// Work of the model.
     Work,
     /// The CLI's own words that the turn failed.
-    Failure {
-        /// Because the account hit its usage limit.
-        limit: bool,
-    },
+    Failure,
+    /// The CLI reported a usage limit, optionally with its reset time.
+    Quota { resets_at: Option<i64> },
 }
 
 /// Which session a request opens once the CLI accepts it.

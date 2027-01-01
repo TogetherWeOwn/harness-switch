@@ -690,6 +690,15 @@ fn full_account_and_model_refusal_reported_by_remote_run_are_avoided_locally() {
     assert_eq!(start.status.code(), Some(0), "{}", printed(&start));
     assert_eq!(json_of(&start)["account"], "acctA");
 
+    let path = Sessions::new(&claude.state, "claude")
+        .runs_dir()
+        .join("job-cl.json");
+    let mut record: Value =
+        serde_json::from_slice(&fs::read(&path).expect("run record")).expect("run JSON");
+    let started = clock::now() - 60;
+    record["started_at"] = started.into();
+    fs::write(&path, record.to_string()).expect("earlier run start");
+
     let limit_line = claude_rejected_line(clock::now() + 3_600, None);
     let rec = run_with_stdin(
         &claude,
@@ -700,6 +709,8 @@ fn full_account_and_model_refusal_reported_by_remote_run_are_avoided_locally() {
     let rec_json = json_of(&rec);
     assert_eq!(rec_json["limited"], true);
     assert_eq!(rec_json["signals"], 1);
+    let account = status_account(&claude, "acctA");
+    assert_eq!(account["windows"][0]["observed_at"], started);
 
     let end = run(&claude, &["run", "end", "claude", "job-cl", "--json"]);
     assert_eq!(end.status.code(), Some(0), "{}", printed(&end));
@@ -1313,6 +1324,198 @@ fn check_unanswered_end(session: &str, contents: &str) {
 }
 
 #[test]
+#[cfg(unix)]
+fn an_unsaved_end_does_not_change_the_session_home() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for session in [SESSION_A, SESSION_B] {
+        for supplied_output in [false, true] {
+            let sandbox = start_on_b(session);
+            let sessions = Sessions::new(&sandbox.state, "claude");
+            let old = sessions.get(session);
+            let path = sandbox.temp.join("failed-end-output");
+            fs::write(
+                &path,
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}"#,
+            )
+            .expect("answer");
+            let mut args = vec!["run", "end", "claude", "job", "--json"];
+            if supplied_output {
+                args.extend(["--output", path.to_str().expect("path")]);
+            }
+            let dir = sessions.runs_dir();
+            let permissions = fs::metadata(&dir).expect("run storage").permissions();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).expect("read-only runs");
+            let failed = run(&sandbox, &args);
+            fs::set_permissions(&dir, permissions).expect("restore run storage");
+
+            assert_eq!(failed.status.code(), Some(1), "{}", printed(&failed));
+            assert_eq!(
+                sessions.get(session),
+                old,
+                "output supplied: {supplied_output}"
+            );
+            assert_eq!(status_account(&sandbox, "acctB")["active_runs"], 1);
+            assert_eq!(json_of(&run(&sandbox, &args))["already_ended"], false);
+            assert_eq!(json_of(&run(&sandbox, &args))["already_ended"], true);
+            assert_eq!(
+                sessions
+                    .get(session)
+                    .expect("ended session")
+                    .account
+                    .as_str(),
+                "acctB"
+            );
+            assert_eq!(status_account(&sandbox, "acctB")["active_runs"], 0);
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn an_ended_run_retries_the_home_write_without_overwriting_a_newer_binding() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for intervening_binding in [false, true] {
+        let sandbox = start_on_b(SESSION_A);
+        let sessions = Sessions::new(&sandbox.state, "claude");
+        let runs = sessions.runs_dir();
+        let dir = runs.parent().expect("session storage");
+        let permissions = fs::metadata(dir).expect("session storage").permissions();
+        let old = sessions.get(SESSION_A);
+        let args = ["run", "end", "claude", "job", "--json"];
+
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).expect("read-only sessions");
+        let ended = run(&sandbox, &args);
+        fs::set_permissions(dir, permissions).expect("restore session storage");
+        assert_eq!(json_of(&ended)["already_ended"], false);
+        assert_eq!(sessions.get(SESSION_A), old);
+        assert_eq!(status_account(&sandbox, "acctB")["active_runs"], 0);
+
+        if intervening_binding {
+            sessions
+                .bind(SESSION_A, &AccountId::new("acctA"), clock::now())
+                .expect("later run");
+        }
+        assert_eq!(json_of(&run(&sandbox, &args))["already_ended"], true);
+        let saved = sessions.get(SESSION_A).expect("session home");
+        let expected = if intervening_binding {
+            "acctA"
+        } else {
+            "acctB"
+        };
+        assert_eq!(saved.account.as_str(), expected);
+        assert_eq!(json_of(&run(&sandbox, &args))["already_ended"], true);
+        assert_eq!(sessions.get(SESSION_A), Some(saved));
+    }
+}
+
+#[test]
+fn a_late_model_refusal_updates_the_home_written_by_run_end() {
+    let sandbox = prioritized_sandbox(
+        "remote-end-late-model",
+        "codex",
+        &["acctA", "acctB"],
+        "strategy = 'fill-first'\nprime_idle_windows = false\n",
+    );
+    let sessions = Sessions::new(&sandbox.state, "codex");
+    sessions
+        .bind(SESSION_A, &AccountId::new("acctA"), clock::now())
+        .expect("original home");
+    let start = run_json_with_timeout(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "codex",
+            "job",
+            "--session",
+            SESSION_A,
+            "--allow",
+            "acctB",
+        ],
+    );
+    assert_eq!(start["account"], "acctB");
+    assert_eq!(
+        run_json_with_timeout(&sandbox, &["run", "end", "codex", "job"])["already_ended"],
+        false
+    );
+    let refusal = r#"{"type":"turn.failed","error":{"message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}}"#;
+    let record = run_with_stdin(
+        &sandbox,
+        &["run", "record", "codex", "job", "--json"],
+        refusal,
+    );
+    assert_eq!(json_of(&record)["model_refused"], true);
+    let binding = sessions.get(SESSION_A).expect("new home");
+    assert_eq!(binding.account.as_str(), "acctB");
+    assert_eq!(binding.last_run.model.as_deref(), Some("gpt-6.3-astra"));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_late_model_refusal_is_kept_until_the_home_can_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = prioritized_sandbox(
+        "remote-end-blocked-model",
+        "codex",
+        &["acctA", "acctB"],
+        "strategy = 'fill-first'\nprime_idle_windows = false\n",
+    );
+    let sessions = Sessions::new(&sandbox.state, "codex");
+    sessions
+        .bind(SESSION_A, &AccountId::new("acctA"), clock::now())
+        .expect("original home");
+    let start = run_json_with_timeout(
+        &sandbox,
+        &[
+            "run",
+            "start",
+            "codex",
+            "job",
+            "--session",
+            SESSION_A,
+            "--allow",
+            "acctB",
+        ],
+    );
+    assert_eq!(start["account"], "acctB");
+    let old = sessions.get(SESSION_A);
+    let runs = sessions.runs_dir();
+    let dir = runs.parent().expect("session storage");
+    let permissions = fs::metadata(dir).expect("session storage").permissions();
+    let args = ["run", "end", "codex", "job"];
+    let refusal = r#"{"type":"turn.failed","error":{"message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}}"#;
+
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).expect("read-only sessions");
+    let ended = run_json_with_timeout(&sandbox, &args);
+    let record = run_with_stdin(
+        &sandbox,
+        &["run", "record", "codex", "job", "--json"],
+        refusal,
+    );
+    let blocked = sessions.get(SESSION_A);
+    fs::set_permissions(dir, permissions).expect("restore session storage");
+    assert_eq!(ended["already_ended"], false);
+    assert_eq!(blocked, old);
+    assert_eq!(json_of(&record)["model_refused"], true);
+
+    assert_eq!(
+        run_json_with_timeout(&sandbox, &args)["already_ended"],
+        true
+    );
+    let saved = sessions.get(SESSION_A).expect("recovered home");
+    assert_eq!(saved.account.as_str(), "acctB");
+    assert_eq!(saved.last_run.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(
+        run_json_with_timeout(&sandbox, &args)["already_ended"],
+        true
+    );
+    assert_eq!(sessions.get(SESSION_A), Some(saved));
+}
+
+#[test]
 fn empty_output_keeps_the_previous_session_home() {
     check_unanswered_end(SESSION_A, "");
     check_unanswered_end(SESSION_A, " \t\r\n\n");
@@ -1338,7 +1541,7 @@ fn empty_output_recorded_before_end_is_still_unanswered() {
 fn blocked_record(sandbox: &Sandbox) -> Running {
     let child = sandbox
         .wrapper(&[])
-        .args(["run", "record", "claude", "job"])
+        .args(["run", "record", "claude", "job", "--json"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1391,7 +1594,46 @@ fn end_during_record_keeps_unanswered_sessions_in_place() {
 }
 
 #[test]
-fn end_after_interrupted_record_allows_a_late_answer() {
+fn recording_after_a_switch_credits_only_the_account_that_produced_the_answer() {
+    let answer = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}"#;
+    for overlapping in [false, true] {
+        let sandbox = start_on_b(SESSION_B);
+        let mut old = blocked_record(&sandbox);
+        let next = run_json_with_timeout(
+            &sandbox,
+            &[
+                "run", "next", "claude", "job", "--step", "1", "--allow", "acctA",
+            ],
+        );
+        assert_eq!(next["account"], "acctA");
+        let new = overlapping.then(|| blocked_record(&sandbox));
+        writeln!(old.stdin.as_mut().expect("old stdin"), "\n{answer}").expect("old answer");
+        let old = old.output();
+        assert!(old.status.success(), "{}", printed(&old));
+        let old = json_of(&old);
+        assert_eq!(old["account"], "acctB");
+        assert_eq!(old["served"], true);
+
+        let sessions = Sessions::new(&sandbox.state, "claude");
+        assert!(sessions.get(SESSION_B).is_none());
+        if let Some(mut new) = new {
+            writeln!(new.stdin.as_mut().expect("new stdin"), "\n{answer}").expect("new answer");
+            let new = new.output();
+            assert!(new.status.success(), "{}", printed(&new));
+            let new = json_of(&new);
+            assert_eq!(new["account"], "acctA");
+            assert_eq!(new["served"], true);
+        }
+        let end = run_json_with_timeout(&sandbox, &["run", "end", "claude", "job"]);
+        assert_eq!(end["already_ended"], false);
+        assert_eq!(
+            sessions.get(SESSION_B).expect("account A").account.as_str(),
+            "acctA"
+        );
+    }
+}
+
+fn end_after_interrupted_record() -> (Sandbox, Sessions) {
     let sandbox = start_on_b(SESSION_B);
     let mut record = blocked_record(&sandbox);
     record.kill().expect("interrupt record");
@@ -1403,18 +1645,139 @@ fn end_after_interrupted_record_allows_a_late_answer() {
         assert!(sessions.get(SESSION_B).is_none());
         assert_eq!(status_account(&sandbox, "acctB")["active_runs"], 0);
     }
-    let answer = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}"#;
-    let retry = run_with_stdin(
-        &sandbox,
+    (sandbox, sessions)
+}
+
+fn record_late_answer(sandbox: &Sandbox) -> Output {
+    run_with_stdin(
+        sandbox,
         &["run", "record", "claude", "job", "--json"],
-        answer,
-    );
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}"#,
+    )
+}
+
+#[test]
+fn end_after_interrupted_record_allows_a_late_answer() {
+    let (sandbox, sessions) = end_after_interrupted_record();
+    let retry = record_late_answer(&sandbox);
     assert_eq!(json_of(&retry)["served"], true);
     assert_eq!(
         sessions.get(SESSION_B).expect("answered").account,
         AccountId::new("acctB")
     );
     assert_eq!(status_account(&sandbox, "acctB")["active_runs"], 0);
+}
+
+#[cfg(unix)]
+fn with_read_only_dir(dir: &std::path::Path, command: impl FnOnce() -> Output) -> Output {
+    use std::os::unix::fs::PermissionsExt;
+
+    let permissions = fs::metadata(dir).expect("storage").permissions();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).expect("read-only storage");
+    let output = command();
+    fs::set_permissions(dir, permissions).expect("restore storage");
+    output
+}
+
+#[cfg(unix)]
+fn check_late_answer_retries(sandbox: &Sandbox, sessions: &Sessions) {
+    use std::os::unix::fs::MetadataExt;
+
+    let saved = sessions
+        .get(SESSION_B)
+        .expect("late answer bound the session");
+    assert_eq!(saved.account.as_str(), "acctB");
+    assert_eq!(saved.runs, 1);
+    let runs = sessions.runs_dir();
+    let job: Value =
+        serde_json::from_slice(&fs::read(runs.join("job.json")).expect("run")).expect("run JSON");
+    assert_eq!(job["served"], true);
+    assert!(job["end_home"].is_null());
+    let binding = runs
+        .parent()
+        .expect("sessions")
+        .join(format!("{SESSION_B}.json"));
+    let inode = || fs::metadata(&binding).expect("binding").ino();
+    let original = inode();
+    let end = run_json_with_timeout(sandbox, &["run", "end", "claude", "job"]);
+    assert_eq!(end["already_ended"], true);
+    assert_eq!(inode(), original);
+    assert_eq!(json_of(&record_late_answer(sandbox))["served"], true);
+    assert_eq!(inode(), original);
+    assert_eq!(sessions.get(SESSION_B), Some(saved));
+}
+
+#[cfg(unix)]
+fn pending_late_answer() -> (Sandbox, Sessions) {
+    let (sandbox, sessions) = end_after_interrupted_record();
+    let runs = sessions.runs_dir();
+    let recorded = with_read_only_dir(runs.parent().expect("sessions"), || {
+        record_late_answer(&sandbox)
+    });
+    assert!(recorded.status.success(), "{}", printed(&recorded));
+    assert_eq!(json_of(&recorded)["served"], true);
+    assert!(sessions.get(SESSION_B).is_none());
+    let job: Value =
+        serde_json::from_slice(&fs::read(runs.join("job.json")).expect("run")).expect("run JSON");
+    assert_eq!(job["served"], true);
+    assert_eq!(job["end_home"]["bind"], true);
+    (sandbox, sessions)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_answer_is_recovered_once_when_sessions_become_writable() {
+    let (sandbox, sessions) = pending_late_answer();
+    let end = run_json_with_timeout(&sandbox, &["run", "end", "claude", "job"]);
+    assert_eq!(end["already_ended"], true);
+    check_late_answer_retries(&sandbox, &sessions);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_answer_only_binds_after_the_run_is_saved() {
+    let (sandbox, sessions) = end_after_interrupted_record();
+    let runs = sessions.runs_dir();
+    let job = runs.join("job.json");
+    let before = fs::read(&job).expect("unanswered run");
+    let failed = with_read_only_dir(&runs, || record_late_answer(&sandbox));
+    assert_eq!(failed.status.code(), Some(1), "{}", printed(&failed));
+    assert_eq!(fs::read(&job).expect("unchanged run"), before);
+    assert!(sessions.get(SESSION_B).is_none());
+    let retry = record_late_answer(&sandbox);
+    assert!(retry.status.success(), "{}", printed(&retry));
+    assert_eq!(json_of(&retry)["served"], true);
+    check_late_answer_retries(&sandbox, &sessions);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_answer_is_counted_once_if_clearing_the_pending_update_fails() {
+    let (sandbox, sessions) = pending_late_answer();
+    let runs = sessions.runs_dir();
+    let args = ["run", "end", "claude", "job", "--json"];
+    // The session write succeeds, but the run still holds the pending update.
+    let end = with_read_only_dir(&runs, || run(&sandbox, &args));
+    assert_eq!(json_of(&end)["already_ended"], true);
+    let saved = sessions.get(SESSION_B).expect("recovered binding");
+    assert_eq!(saved.runs, 1);
+    assert_eq!(json_of(&record_late_answer(&sandbox))["served"], true);
+    assert_eq!(sessions.get(SESSION_B), Some(saved));
+    check_late_answer_retries(&sandbox, &sessions);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pending_late_answer_respects_a_newer_binding() {
+    let (sandbox, sessions) = pending_late_answer();
+    sessions
+        .bind(SESSION_B, &AccountId::new("acctA"), clock::now())
+        .expect("later run");
+    let newer = sessions.get(SESSION_B).expect("newer binding");
+    let end = run_json_with_timeout(&sandbox, &["run", "end", "claude", "job"]);
+    assert_eq!(end["already_ended"], true);
+    assert_eq!(json_of(&record_late_answer(&sandbox))["served"], true);
+    assert_eq!(sessions.get(SESSION_B), Some(newer));
 }
 
 #[test]

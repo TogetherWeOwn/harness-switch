@@ -392,6 +392,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 const LIMIT_MESSAGE: &str = "You have exhausted your quota on this model.";
+const INDIVIDUAL_LIMIT: &str = "Individual quota reached.";
 const DISABLED_MESSAGE: &str =
     "This service has been disabled in this account for violation of Terms of Service";
 /// `agy acp` and print mode say this with a sign-in too, while there is no network.
@@ -400,10 +401,11 @@ const UNAUTHENTICATED_PRINT: &str = "authentication failed or timed out";
 /// How `agy` refuses a `--model`. While it cannot list the account's models it says the same of every one, but then without the
 /// list (seen in 1.6.3).
 const MODEL_REFUSED: &str = "invalid model selection (--model \"";
-const PARSE_MARKERS: [&[u8]; 4] = [
+const PARSE_MARKERS: [&[u8]; 5] = [
     b"remaining_fraction",
     UNAUTHENTICATED_PRINT.as_bytes(),
     LIMIT_MESSAGE.as_bytes(),
+    INDIVIDUAL_LIMIT.as_bytes(),
     DISABLED_MESSAGE.as_bytes(),
 ];
 const SESSION_PREFIXES: [&[u8]; 3] = [
@@ -411,6 +413,30 @@ const SESSION_PREFIXES: [&[u8]; 3] = [
     br#"{"event":"result""#,
     br#"{"conversation_id""#,
 ];
+
+fn is_quota_error(error: &str) -> bool {
+    error.contains(LIMIT_MESSAGE) || error.contains(INDIVIDUAL_LIMIT)
+}
+
+fn quota_reset(error: &str) -> Option<i64> {
+    let (_, warning) = error.split_once(INDIVIDUAL_LIMIT)?;
+    let (_, remaining) = warning.split_once("Resets in ")?;
+    let mut time = remaining
+        .split(|c: char| !c.is_ascii_digit() && !matches!(c, 'h' | 'm' | 's'))
+        .next()?;
+    let mut seconds = 0i64;
+    for (unit, multiplier) in [('h', 3600), ('m', 60), ('s', 1)] {
+        if let Some((count, rest)) = time.split_once(unit) {
+            let count = count.parse::<i64>().ok()?;
+            seconds = seconds.checked_add(count.checked_mul(multiplier)?)?;
+            time = rest;
+        }
+    }
+    if !time.is_empty() || seconds == 0 {
+        return None;
+    }
+    clock::now().checked_add(seconds)
+}
 
 fn refused_model(error: &str) -> Option<&str> {
     let (model, why) = error.strip_prefix(MODEL_REFUSED)?.split_once('"')?;
@@ -465,9 +491,9 @@ fn classify_acp(line: &[u8]) -> Signal {
     // Only an error may have this member. A CLI that sets it to null reports none.
     let error = message.get("error").map(|error| error.get());
     let error = error.filter(|error| *error != "null");
-    if error.is_some_and(|error| error.contains(LIMIT_MESSAGE)) {
+    if let Some(error) = error.filter(|error| is_quota_error(error)) {
         return Signal::LimitReached {
-            resets_at: None,
+            resets_at: quota_reset(error),
             session: None,
             request_id: Some(id),
         };
@@ -506,9 +532,10 @@ fn shown(line: &[u8]) -> Option<(String, Shown)> {
             let text = field(update, "content").and_then(|content| string_field(content, "text"));
             let error = text.as_deref().and_then(|text| text.strip_prefix("\n⚠ "));
             match error.and_then(|error| error.strip_suffix('\n')) {
-                Some(error) => Shown::Failure {
-                    limit: error.contains(LIMIT_MESSAGE),
+                Some(error) if is_quota_error(error) => Shown::Quota {
+                    resets_at: quota_reset(error),
                 },
+                Some(_) => Shown::Failure,
                 None => Shown::Work,
             }
         }
@@ -551,9 +578,13 @@ fn classify(line: &[u8]) -> Signal {
                 .as_str()
                 .is_some_and(|error| error.contains(message))
     };
-    if failed_with(LIMIT_MESSAGE) {
+    if result["status"] == "ERROR"
+        && let Some(error) = result["error"]
+            .as_str()
+            .filter(|error| is_quota_error(error))
+    {
         return Signal::LimitReached {
-            resets_at: None,
+            resets_at: quota_reset(error),
             session: conversation(result),
             request_id: None,
         };
@@ -693,10 +724,10 @@ fn replay(line: &[u8]) -> Replay {
     };
     // `session/load` and `session/resume` name the session they open, and their answers do not. With `session/new` it
     // is the other way round.
-    let opens = match names {
-        _ if slot != "session" => Opens::Nothing,
-        Some(session) => Opens::Session(session),
-        None => Opens::Unnamed,
+    let opens = match method {
+        "session/load" | "session/resume" => names.map_or(Opens::Unnamed, Opens::Session),
+        "session/new" => Opens::Unnamed,
+        _ => Opens::Nothing,
     };
     Replay::Keep {
         slot,
@@ -1411,15 +1442,19 @@ mod tests {
             })
         };
         let message = |text: &str| shows("agent_message_chunk", text);
-        let failure = |limit| Some(Shown::Failure { limit });
+        let quota_failure = Some(Shown::Quota { resets_at: None });
         let quota = format!(r"\n⚠ {LIMIT_MESSAGE}\n");
-        assert_eq!(message(&quota), failure(true));
+        assert_eq!(message(&quota), quota_failure);
         // Print mode puts this in front.
         let with_code = format!(r"\n⚠ RESOURCE_EXHAUSTED (code 429): {LIMIT_MESSAGE}\n");
-        assert_eq!(message(&with_code), failure(true));
-        assert_eq!(message(r"\n⚠ The model was not found.\n"), failure(false));
+        assert_eq!(message(&with_code), quota_failure);
+        assert_eq!(
+            message(r"\n⚠ The model was not found.\n"),
+            Some(Shown::Failure)
+        );
         for text in [
             LIMIT_MESSAGE,
+            "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 162h18m42s.",
             &format!("⚠ {LIMIT_MESSAGE}"),
             &format!(r"⚠ {LIMIT_MESSAGE}\n"),
             &format!(r"\n⚠ {LIMIT_MESSAGE}"),

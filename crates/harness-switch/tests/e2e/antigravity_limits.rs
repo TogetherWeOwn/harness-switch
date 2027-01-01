@@ -168,6 +168,45 @@ fn prompt(host: &mut Host, id: u32) -> String {
 }
 
 #[test]
+fn an_individual_quota_warning_blocks_only_its_model_family_until_the_reported_reset() {
+    let seconds = 162 * 3600 + 18 * 60 + 42;
+    for (use_acp, model) in [
+        (false, CLAUDE),
+        (false, GEMINI),
+        (true, CLAUDE),
+        (true, GEMINI),
+    ] {
+        let plenty = limits([0.9; 4]);
+        let sandbox = sandbox(
+            "agy-individual-quota",
+            &[("acctA", &plenty), ("acctB", &plenty)],
+        );
+        sandbox.set_behavior("acctA", "individual-quota");
+        let before = harness_switch::clock::now();
+        if use_acp {
+            let mut host = acp(&sandbox);
+            choose(&mut host, 2, model);
+            assert!(prompt(&mut host, 3).contains("Individual quota reached"));
+            host.finish();
+        } else {
+            assert!(ask(&sandbox, Some(model), &[]).contains("Individual quota reached"));
+        }
+        let usage = sandbox.usage_of("acctA");
+        let (blocked, other) = if model == CLAUDE {
+            (usage.blocked_until_3p, usage.blocked_until)
+        } else {
+            (usage.blocked_until, usage.blocked_until_3p)
+        };
+        assert_eq!(other, None, "{model}, ACP={use_acp}");
+        let after = harness_switch::clock::now();
+        assert!(
+            blocked.is_some_and(|until| (before + seconds..=after + seconds).contains(&until)),
+            "{model}, ACP={use_acp}: {blocked:?}"
+        );
+    }
+}
+
+#[test]
 fn an_acp_session_moves_by_the_limits_of_the_model_its_host_chose() {
     let sandbox = sandbox(
         "agy-limits-acp-move",
