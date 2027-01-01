@@ -994,6 +994,26 @@ mod tests {
     }
 
     #[test]
+    fn blocked_accounts_in_mixed_codex_windows() {
+        let month = usage_with(&[("thirty_day", window(0.2, NOW + 20 * DAY))], None);
+        let blocked_week = usage_with(
+            &[("seven_day", window(0.3, NOW + 5 * DAY))],
+            Some(NOW + HOUR),
+        );
+        let shown = pooled(&[month.clone(), blocked_week.clone()]).windows;
+        assert_eq!(shown["thirty_day"].used, 0.6);
+        assert_eq!(shown["seven_day"].used, 0.3);
+
+        let blocked_month = usage_with(
+            &[("thirty_day", window(0.2, NOW + 20 * DAY))],
+            Some(NOW + 2 * HOUR),
+        );
+        let shown = pooled(&[blocked_month, blocked_week]).windows;
+        assert_eq!(shown["thirty_day"], window(1.0, NOW + HOUR));
+        assert_eq!(shown["seven_day"], window(1.0, NOW + HOUR));
+    }
+
+    #[test]
     fn an_account_with_a_week_and_no_such_limit_counts_by_the_room_it_has() {
         let hours = |used| ("five_hour", window(used, NOW + HOUR));
         let week = |used, days| ("seven_day", window(used, NOW + days * DAY));

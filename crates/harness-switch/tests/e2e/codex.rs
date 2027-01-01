@@ -2743,3 +2743,39 @@ fn a_spent_week_holds_until_a_full_reading_says_it_is_gone() {
         assert!(full || usage.blocked_until.is_some(), "{why}: {usage:?}");
     }
 }
+
+#[test]
+fn pooled_codex_monthly_and_blocked_examples_match_readme() {
+    let sandbox = sandbox("codex-30day-readme-examples");
+    let now = harness_switch::clock::now();
+
+    // Example 1: acctB reports a weekly-only reading at 30%; acctA reports a 30-day reading at 20%.
+    // The 30-day pool averages 20% and acctB's 30% weekly fallback -> 25%.
+    // The weekly pool only counts acctB -> 30% (acctA's 30-day-only plan does not count in weekly).
+    let _ = session_on(&sandbox, "acctB", answer((30, WEEK, 4 * DAY), None));
+    let monthly = session_on(&sandbox, "acctA", answer((20, THIRTY_DAYS, 20 * DAY), None));
+    assert_eq!(
+        monthly["result"]["rateLimits"]["primary"]["usedPercent"], 25.0,
+        "monthly pool uses weekly fallback: {monthly}"
+    );
+    let weekly = session_on(&sandbox, "acctB", answer((30, WEEK, 4 * DAY), None));
+    assert_eq!(
+        weekly["result"]["rateLimits"]["primary"]["usedPercent"], 30.0,
+        "30-day-only account does not count in weekly pool: {weekly}"
+    );
+
+    // Example 2: when acctB (weekly-only) is blocked, it counts as 100% in its shortest general
+    // window and therefore 100% in the 30-day fallback -> (20% + 100%) / 2 = 60%.
+    let mut blocked_b = sandbox.usage_of("acctB");
+    blocked_b.blocked_until = Some(now + HOUR);
+    fs::write(
+        sandbox.store().file(&AccountId::new("acctB")),
+        serde_json::to_string(&blocked_b).expect("serialize blocked usage"),
+    )
+    .expect("block acctB");
+    let blocked_monthly = session_on(&sandbox, "acctA", answer((20, THIRTY_DAYS, 20 * DAY), None));
+    assert_eq!(
+        blocked_monthly["result"]["rateLimits"]["primary"]["usedPercent"], 60.0,
+        "blocked weekly-only account counts as full in 30-day pool: {blocked_monthly}"
+    );
+}
