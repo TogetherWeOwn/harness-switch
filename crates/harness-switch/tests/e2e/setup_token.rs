@@ -263,3 +263,31 @@ fn shared_settings_cannot_replace_the_selected_key() {
         assert!(launch(&[]).status.success());
     }
 }
+
+#[test]
+fn a_project_below_home_does_not_reenable_user_settings() {
+    let sandbox = Sandbox::new("token-nested");
+    sandbox.write_config(&["acctA"]);
+    plant(&sandbox, "acctA");
+    let home = sandbox.root.join("user");
+    let project = home.join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"wrong"}}"#,
+    )
+    .unwrap();
+    let launch = |sources: &str| {
+        wrapper(&sandbox)
+            .env("HOME", &home)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .current_dir(&project)
+            .args(START)
+            .args(["--setting-sources", sources])
+            .output()
+            .unwrap()
+    };
+    assert!(launch("project,local").status.success());
+    assert!(!launch("user").status.success());
+}

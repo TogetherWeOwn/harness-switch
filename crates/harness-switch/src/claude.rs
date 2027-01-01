@@ -238,7 +238,10 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
             check_token_settings(&config.join("settings.json"))?;
         }
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        for dir in cwd.ancestors() {
+        // An arbitrary parent (especially $HOME) is not a project settings
+        // source. Check the launch directory and the enclosing repository.
+        let root = cwd.ancestors().find(|dir| dir.join(".git").exists());
+        for dir in std::iter::once(cwd.as_path()).chain(root.filter(|dir| *dir != cwd)) {
             for (source, name) in [
                 ("project", "settings.json"),
                 ("local", "settings.local.json"),
