@@ -16,6 +16,8 @@ import json
 import os
 import pathlib
 import queue
+import select
+import signal
 import shutil
 import subprocess
 import sys
@@ -472,19 +474,39 @@ def drain(world, facts):
     old.send({"id": question["id"], "result": {"decision": "accept"}})
     old.until(lambda line: line.get("method") == "turn/completed")
 
-    seconds = f"77{os.getpid()}"
-    old.turn(chat, command(f"setsid sleep {seconds} >/dev/null 2>&1 & echo started"))
-    old.send({"id": "last", "method": "turn/start",
-              "params": {"threadId": chat, "input": [{"type": "text", "text": "last"}]}})
-    began = time.monotonic()
-    old.child.stdin.close()
-    facts["exit_code_once_stdin_ends"] = old.child.wait(20)
-    facts["seconds_until_the_exit_are_below_1"] = time.monotonic() - began < 1
-    time.sleep(0.5)
-    rest = [old.lines.get() for _ in range(old.lines.qsize())]
-    facts["a_request_right_before_stdin_ends_is_answered"] = any(line.get("id") == "last" for line in rest)
-    stopped = subprocess.run(["pkill", "-f", f"^sleep {seconds}$"], check=False).returncode
-    facts["a_detached_process_outlives_the_exit"] = stopped == 0
+    # A shell's "& echo started" can exit before setsid runs, losing the child
+    # while the server is still alive. Popen waits for both setsid and exec.
+    launch = (
+        "import subprocess; "
+        "child = subprocess.Popen([\"sleep\", \"60\"], start_new_session=True); "
+        "print(child.pid)"
+    )
+    old.turn(chat, command(f"python3 -I -c '{launch}' </dev/null > detached.pid 2>/dev/null"))
+    pid = int((world.root / "detached.pid").read_text())
+    # A Linux pidfd tracks exactly this child, even if its PID is reused.
+    fd = os.pidfd_open(pid)
+    try:
+        exited = select.poll()
+        exited.register(fd, select.POLLIN)
+        if exited.poll(0):
+            raise RuntimeError("detached sleep exited before stdin closed")
+        old.send({"id": "last", "method": "turn/start",
+                  "params": {"threadId": chat, "input": [{"type": "text", "text": "last"}]}})
+        began = time.monotonic()
+        old.child.stdin.close()
+        facts["exit_code_once_stdin_ends"] = old.child.wait(20)
+        facts["seconds_until_the_exit_are_below_1"] = time.monotonic() - began < 1
+        time.sleep(0.5)
+        rest = [old.lines.get() for _ in range(old.lines.qsize())]
+        facts["a_request_right_before_stdin_ends_is_answered"] = any(line.get("id") == "last" for line in rest)
+        facts["a_detached_process_outlives_the_exit"] = not exited.poll(0)
+    finally:
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        finally:
+            os.close(fd)
 
 
 def reopen(world, facts):
