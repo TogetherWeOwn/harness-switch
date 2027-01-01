@@ -2622,6 +2622,83 @@ fn check_answer(now: i64) -> String {
         .replace("2100-01-01T00:00:00+00:00", &rfc3339(now + 6 * 86400))
 }
 
+fn check_answer_without_breakdown(reset: i64) -> Value {
+    let mut answer = parsed(&check_answer(reset - 6 * 86400));
+    let limits = &mut answer["response"]["response"]["rate_limits"];
+    limits["seven_day_breakdown"] = Value::Null;
+    limits["seven_day"]["utilization"] = 0.into();
+    limits["seven_day"]["utilization_precise"] = 0.into();
+    limits["limits"][0]["percent"] = 0.into();
+    limits["limits"][0]["percent_precise"] = 0.into();
+    answer
+}
+
+#[test]
+fn the_weekly_check_recovers_a_reset_with_a_null_breakdown() {
+    let sandbox = Sandbox::new("null-week-breakdown");
+    sandbox.write_config(&["acctA"]);
+    let now = harness_switch::clock::now();
+    let until = now + 2 * 86400;
+    weekly_block(&sandbox, until, 1.0);
+    let reset = now + 7 * 86400 - 30;
+    std::fs::write(
+        sandbox.fake_dir.join("acctA.usage"),
+        check_answer_without_breakdown(reset).to_string(),
+    )
+    .expect("reply");
+
+    assert!(check_week(&sandbox).status().expect("check").success());
+    let after = sandbox.usage_of("acctA");
+    assert_eq!(after.blocked_until, None);
+    assert_observed_window(after.windows["seven_day"], 0.0, reset);
+    assert_eq!(after.windows["seven_day_sonnet"], Window::new(1.0, until));
+    assert!(
+        sandbox
+            .decision_log()
+            .contains("weekly-reset account=acctA")
+    );
+}
+
+#[test]
+fn the_weekly_check_keeps_the_block_without_evidence_of_a_reset() {
+    let sandbox = Sandbox::new("unproven-week-reset");
+    sandbox.write_config(&["acctA"]);
+    let now = harness_switch::clock::now();
+    let until = now + 2 * 86400;
+    weekly_block(&sandbox, until, 1.0);
+    let before = sandbox.usage_of("acctA");
+    let reset = now + 7 * 86400 - 30;
+    let mut missing = check_answer_without_breakdown(reset);
+    missing["response"]["response"]["rate_limits"]
+        .as_object_mut()
+        .expect("rate limits")
+        .remove("seven_day_breakdown");
+    let mut inconsistent = check_answer_without_breakdown(reset);
+    inconsistent["response"]["response"]["rate_limits"]["limits"][0]["percent"] = 1.into();
+    let mut extra_usage = check_answer_without_breakdown(reset);
+    extra_usage["response"]["response"]["rate_limits"]["extra_usage"]["is_enabled"] = true.into();
+    let file = sandbox.fake_dir.join("acctA.usage");
+    for (case, answer) in [
+        ("missing field", missing),
+        ("same reset", check_answer_without_breakdown(until)),
+        (
+            "window started before the block",
+            check_answer_without_breakdown(now + 7 * 86400 - 90),
+        ),
+        (
+            "window starts in the future",
+            check_answer_without_breakdown(now + 8 * 86400),
+        ),
+        ("inconsistent percentages", inconsistent),
+        ("extra usage enabled", extra_usage),
+    ] {
+        std::fs::write(&file, answer.to_string()).expect("reply");
+        assert!(check_week(&sandbox).status().expect("check").success());
+        assert_eq!(sandbox.usage_of("acctA"), before, "{case}");
+    }
+    assert_eq!(sandbox.fake_note("acctA.checks").lines().count(), 6);
+}
+
 #[test]
 fn the_weekly_check_waits_through_ui_invalidation_for_one_complete_reply() {
     let sandbox = Sandbox::new("week-stream");

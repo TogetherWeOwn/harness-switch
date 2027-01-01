@@ -323,7 +323,7 @@ PATH=/usr/local/bin:/usr/bin:/bin
 */15 * * * * harness-switch check-week claude
 ```
 
-The command checks each eligible weekly block once. It asks Claude Code for usage in a fresh config folder and sends no prompt. Chat starts and `status` never run this command. Overlapping checks exit without waiting. A timeout, missing or stale weekly breakdown, enabled extra usage or a change to the account record or configuration leaves the block in place. After saving a recovery, Harness Switch tries to log `weekly-reset` and the account label in `claude.log`. If logging fails, the account stays unblocked.
+The command checks each eligible weekly block once. It asks Claude Code for usage in a fresh config folder and sends no prompt. Chat starts and `status` never run this command. Overlapping checks exit without waiting. When Claude Code reports `seven_day_breakdown: null`, the reported reset must put the start of the current seven-day window after the recorded block. A timeout, missing or stale weekly breakdown, enabled extra usage or a change to the account record or configuration leaves the block in place. After saving a recovery, Harness Switch tries to log `weekly-reset` and the account label in `claude.log`. If logging fails, the account stays unblocked.
 
 ## How switching works
 

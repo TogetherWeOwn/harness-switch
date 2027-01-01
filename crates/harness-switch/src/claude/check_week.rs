@@ -18,6 +18,7 @@ const REQUEST: &str = concat!(
     "\n"
 );
 const WAIT: Duration = Duration::from_secs(10);
+const WEEK_SECONDS: i64 = 7 * 86400;
 
 pub(crate) fn run(
     setup: &CliSetup,
@@ -56,7 +57,8 @@ pub(crate) fn run(
         #[cfg(not(unix))]
         fs::create_dir(&dir)?;
         let store = store.asking(&account.id);
-        let answer = check(&setup.binary, &account.home, &dir);
+        let blocked_at = before.weekly_blocked_at.unwrap_or(before.updated_at);
+        let answer = check(&setup.binary, &account.home, &dir, blocked_at);
         fs::remove_dir_all(&dir)?;
         if !still_configured() {
             break;
@@ -68,7 +70,7 @@ pub(crate) fn run(
     Ok(())
 }
 
-fn check(binary: &Path, home: &Path, dir: &Path) -> Option<OpenWeek> {
+fn check(binary: &Path, home: &Path, dir: &Path, blocked_at: i64) -> Option<OpenWeek> {
     if launch::is_self(binary) {
         return None;
     }
@@ -123,7 +125,7 @@ fn check(binary: &Path, home: &Path, dir: &Path) -> Option<OpenWeek> {
         ]);
     let started = clock::now();
     let body = exchange(&command, usage_reply)?;
-    reading(&body, started, clock::now())
+    reading(&body, started, clock::now(), blocked_at)
 }
 
 fn usage_reply(mut input: ChildStdin, reader: &mut dyn BufRead) -> Option<Value> {
@@ -230,7 +232,7 @@ fn open_percent(window: &Value) -> Option<f64> {
     .then_some(percent)
 }
 
-fn reading(body: &Value, started: i64, now: i64) -> Option<OpenWeek> {
+fn reading(body: &Value, started: i64, now: i64, blocked_at: i64) -> Option<OpenWeek> {
     if body["rate_limits_available"] != true
         || body["session"]["total_cost_usd"].as_f64()? != 0.0
         || body["session"]["total_api_duration_ms"] != 0
@@ -257,14 +259,19 @@ fn reading(body: &Value, started: i64, now: i64) -> Option<OpenWeek> {
     }
 
     let week = &limits["seven_day"];
-    let breakdown = &limits["seven_day_breakdown"];
-    let as_of = timestamp(&breakdown["as_of"])?;
     let reset = timestamp(&week["resets_at"])?;
-    let begin = timestamp(&breakdown["window_started_at"])?;
-    if !(started..=now).contains(&as_of)
-        || !(begin..reset).contains(&as_of)
-        || reset - begin != 7 * 86400
-    {
+    let breakdown = limits.get("seven_day_breakdown")?;
+    let current = if breakdown.is_null() {
+        let begin = reset - WEEK_SECONDS;
+        begin > blocked_at && (begin..reset).contains(&now)
+    } else {
+        let as_of = timestamp(&breakdown["as_of"])?;
+        let begin = timestamp(&breakdown["window_started_at"])?;
+        (started..=now).contains(&as_of)
+            && (begin..reset).contains(&as_of)
+            && reset - begin == WEEK_SECONDS
+    };
+    if !current {
         return None;
     }
 
