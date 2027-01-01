@@ -654,6 +654,7 @@ mod acp_first_open {
         r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#;
     const AUTH: &str =
         r#"{"jsonrpc":"2.0","id":3,"method":"authenticate","params":{"methodId":"test"}}"#;
+    const LIST: &str = r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}"#;
 
     fn load() -> String {
         about_the_session(r#""id":1,"method":"session/load""#)
@@ -700,8 +701,9 @@ mod acp_first_open {
     fn waits_for_a_slow_list() {
         let (sandbox, _, mut host) = start();
         sandbox.set_behavior("acctA", "slow-list");
-        host.send(r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}"#);
+        host.send(LIST);
         host.send(&load());
+        host.read_until("the queued load", |line| id_of(line) == 1);
         let (lines, status) = host.finish();
         assert!(status.success(), "{lines:?}");
         assert_eq!(
@@ -715,15 +717,31 @@ mod acp_first_open {
     }
 
     #[test]
+    fn host_eof_releases_the_queued_load_when_the_list_has_no_answer() {
+        let (sandbox, _, mut host) = start();
+        script(&sandbox, "acctA", &["1 ok", "", "3 ok"]);
+        host.send(LIST);
+        host.send(&load());
+
+        let (lines, status) = host.finish();
+        assert!(status.success(), "{lines:?}");
+        assert_eq!(replies(&lines), [(0.into(), "ok"), (1.into(), "ok")]);
+        assert_eq!(
+            sandbox.fake_note("acctA.stdin").lines().collect::<Vec<_>>(),
+            [INIT, LIST, &load()]
+        );
+        assert!(sandbox.fake_note("acctB.stdin").is_empty());
+    }
+
+    #[test]
     fn cancelling_a_list_unblocks_the_queued_load() {
         let (sandbox, _, mut host) = start();
         // After initialize, acctA answers the list only when it gets another line.
         script(&sandbox, "acctA", &["1 ok", "", "2 refused"]);
-        let list = r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}"#;
         let load = load();
         let prompt = prompt("2");
         let cancel = cancel("3");
-        for line in [list, &load, &prompt, &cancel] {
+        for line in [LIST, &load, &prompt, &cancel] {
             host.send(line);
         }
 
@@ -733,7 +751,7 @@ mod acp_first_open {
         assert!(status.success(), "{lines:?}");
         assert_eq!(
             sandbox.fake_note("acctA.stdin").lines().collect::<Vec<_>>(),
-            [INIT, list, &cancel]
+            [INIT, LIST, &cancel]
         );
         assert_eq!(
             sandbox.fake_note("acctB.stdin").lines().collect::<Vec<_>>(),
@@ -742,13 +760,36 @@ mod acp_first_open {
     }
 
     #[test]
+    fn a_cancelled_prompt_is_removed_before_returning_home() {
+        let (sandbox, _, mut host) = start();
+        script(&sandbox, "acctA", &["1 ok", "", "2 refused"]);
+        // The list cancellation reaches acctA after the prompt and its cancellation have been queued.
+        for line in [LIST, &load(), &prompt("2"), &cancel("2"), &cancel("3")] {
+            host.send(line);
+        }
+        host.read_until("the queued load", |line| id_of(line) == 1);
+        let (lines, status) = host.finish();
+        assert!(status.success(), "{lines:?}");
+        assert_eq!(stop_reasons(&lines), [(2.into(), "cancelled".to_owned())]);
+        assert_eq!(
+            sandbox.fake_note("acctA.stdin").lines().collect::<Vec<_>>(),
+            [INIT, LIST, &cancel("3")]
+        );
+        assert_eq!(
+            sandbox.fake_note("acctB.stdin").lines().collect::<Vec<_>>(),
+            [INIT, &load()]
+        );
+    }
+
+    #[test]
     fn cancelling_a_list_unblocks_the_queued_load_after_a_large_prompt() {
         let (sandbox, _, mut host) = start();
         script(&sandbox, "acctA", &["1 ok", "", "2 refused"]);
-        let list = r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}"#;
         let content = format!(r#"[{{"type":"text","text":"{}"}}]"#, "x".repeat(33 << 20));
         let prompt = prompt("2").replace("[]", &content);
-        host.send_all_and_close(vec![list.to_owned(), load(), prompt, cancel("3")]);
+        for line in [LIST, &load(), &prompt, &cancel("3")] {
+            host.send(line);
+        }
 
         host.read_until("the cancelled list after a large prompt", |line| {
             id_of(line) == 3
@@ -759,7 +800,7 @@ mod acp_first_open {
         assert!(status.success(), "{lines:?}");
         assert_eq!(
             sandbox.fake_note("acctA.stdin").lines().collect::<Vec<_>>(),
-            [INIT, list, &cancel("3")]
+            [INIT, LIST, &cancel("3")]
         );
         assert!(lines.iter().any(|line| line.contains("ok from acctB")));
     }
@@ -802,16 +843,96 @@ mod acp_first_open {
             .expect("bad binding");
         } else {
             sandbox.write_raw_config("[");
+            script(&sandbox, "acctA", &["1 ok", "", "2 refused"]);
+            host.send(LIST);
         }
         host.send(&load());
+        if !binding {
+            host.send(&prompt("2"));
+            host.send(&cancel("2"));
+            host.send(r#"{"jsonrpc":"2.0","id":4,"method":"session/list","params":{}}"#);
+            host.send(&cancel("3"));
+            host.read_until("the list cancellation", |line| id_of(line) == 3);
+        }
         let (lines, status) = host.finish();
         assert!(!status.success(), "{lines:?}");
-        assert_eq!(sandbox.fake_note("acctA.stdin").trim(), INIT);
+        let input = sandbox.fake_note("acctA.stdin");
+        let ids: Vec<_> = lines.iter().map(|line| id_of(line)).collect();
+        if binding {
+            assert_eq!(input.trim(), INIT);
+            assert_eq!(ids, [0, 1], "{lines:?}");
+        } else {
+            assert_eq!(
+                input.lines().collect::<Vec<_>>(),
+                [INIT, LIST, &cancel("3")]
+            );
+            assert_eq!(ids, [0, 3, 1, 2, 4], "{lines:?}");
+            assert_eq!(stop_reasons(&lines), [(2.into(), "cancelled".to_owned())]);
+            assert!(replies(&lines).contains(&(4.into(), "unsent")), "{lines:?}");
+        }
+        assert!(replies(&lines).contains(&(1.into(), "unsent")), "{lines:?}");
         assert!(
             sandbox
                 .fake_note("stderr")
                 .contains(if binding { "binding" } else { "pick" })
         );
+    }
+
+    #[test]
+    fn command_preparation_failure_keeps_the_initialized_fallback() {
+        let sandbox = Sandbox::for_cli("agy-first-open-prepare-error", "antigravity");
+        sandbox.write_config(&["acctB"]);
+        sandbox.install_fake_as("agy");
+        let default = sandbox.home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&default).expect("default home");
+        sandbox.write_raw_config(&format!(
+            "[antigravity]\nhomes = ['{}', '{}']\n",
+            default.display(),
+            sandbox.home_of("acctB").display()
+        ));
+        sandbox.seed("antigravity-cli", &[("five_hour", 0.1, FAR_RESET)], None);
+        nearly_full(&sandbox, "acctB");
+        Sessions::new(&sandbox.state, "antigravity")
+            .bind(CONVERSATION, &AccountId::new("acctB"), clock::now())
+            .expect("bind");
+        let errors = sandbox.fake_dir.join("stderr");
+        let mut command = sandbox.wrapper(&[]);
+        command
+            .args(["agy", "acp"])
+            .env("FAKE_IGNORE_APP_DATA_DIR", "1")
+            .stderr(fs::File::create(errors).expect("stderr"));
+        let mut host = Host::start(command);
+        host.send(INIT);
+        host.read_until("initialize on fallback", |line| id_of(line) == 0);
+        host.send(&load());
+        host.read_until("load on fallback", |line| id_of(line) == 1);
+        host.send(&prompt("2"));
+        let (lines, status) = host.finish();
+
+        assert!(status.success(), "{lines:?}");
+        assert_eq!(
+            replies(&lines),
+            [(0.into(), "ok"), (1.into(), "ok"), (2.into(), "ok")]
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("ok from antigravity-cli"))
+        );
+        assert_eq!(
+            sandbox
+                .fake_note("antigravity-cli.stdin")
+                .lines()
+                .collect::<Vec<_>>(),
+            [INIT, &load(), &prompt("2")]
+        );
+        assert!(sandbox.fake_note("acctB.stdin").is_empty());
+        let stderr = sandbox.fake_note("stderr");
+        assert!(
+            stderr.contains("cannot return to the agy acp home account"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("ignores --app_data_dir"), "{stderr}");
     }
 
     #[test]

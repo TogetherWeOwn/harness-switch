@@ -1050,6 +1050,7 @@ impl<'a> Supervisor<'a> {
     fn read_before_open(
         &mut self,
         mut reader: BufReader<ChildStdout>,
+        out: &mut impl Write,
     ) -> Result<(BufReader<ChildStdout>, Option<Vec<u8>>), String> {
         let shared = Arc::clone(&self.shared);
         let output = Arc::clone(&shared);
@@ -1072,12 +1073,20 @@ impl<'a> Supervisor<'a> {
                 && let FirstOpen::Waiting(Ok(session)) = &link.first_open
             {
                 let session = session.clone();
-                let next = self.go_home(&session, &mut link)?;
+                let mut replies = Vec::new();
+                let next = self.go_home(&session, &mut link, &mut replies)?;
                 link.finish_first_open();
                 shared.changed.notify_all();
                 if let Some(reader) = next {
+                    drop(link);
+                    self.emit(out, &replies)
+                        .map_err(|error| error.to_string())?;
                     return Ok((reader, None));
                 }
+            } else if link.host_closed && link.waiting_for_first_open() {
+                // A setup request may need more input. Drain the queue into the initialized child and let it see EOF.
+                link.finish_first_open();
+                shared.changed.notify_all();
             }
             link = shared
                 .changed
@@ -1091,6 +1100,7 @@ impl<'a> Supervisor<'a> {
         &mut self,
         session: &str,
         link: &mut Link,
+        replies: &mut Vec<Vec<u8>>,
     ) -> Result<Option<BufReader<ChildStdout>>, String> {
         if self.signalled.load(Ordering::SeqCst) || self.leaving {
             return Ok(None);
@@ -1122,7 +1132,7 @@ impl<'a> Supervisor<'a> {
         accounts::prepare(self.adapter, picked.account);
         let command = self
             .adapter
-            .command(&setup.binary, picked.account, &self.args)?;
+            .command(&setup.binary, picked.account, &self.args);
         if self.signalled.load(Ordering::SeqCst) {
             return Err("stopped before opening the session".to_owned());
         }
@@ -1132,28 +1142,36 @@ impl<'a> Supervisor<'a> {
             .iter()
             .filter(|entry| entry.answered)
             .collect();
-        // Each live child keeps its own signal target until the prospective home is ready.
-        let forwarder = SignalForwarder::start();
-        let (child, input, reader) =
-            match start_acp_home(&command, &forwarder, &answered_setup, self.adapter.classify) {
-                Ok(started) => started,
-                Err(error) => {
-                    eprintln!("harness-switch: cannot return to the agy acp home account: {error}");
-                    drop(picked);
-                    let now = clock::now();
-                    link.start = Some(
-                        self.sessions
-                            .pick(now)
-                            .start(self.store, &old.id, false, now),
-                    );
-                    return Ok(None);
-                }
-            };
+        let started = command.map_err(io::Error::other).and_then(|command| {
+            // Each live child keeps its own signal target until the prospective home is ready.
+            let forwarder = SignalForwarder::start();
+            start_acp_home(&command, &forwarder, &answered_setup, self.adapter.classify)
+                .map(|child| (forwarder, child))
+        });
+        let (forwarder, (child, input, reader)) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                eprintln!("harness-switch: cannot return to the agy acp home account: {error}");
+                drop(picked);
+                let now = clock::now();
+                link.start = Some(
+                    self.sessions
+                        .pick(now)
+                        .start(self.store, &old.id, false, now),
+                );
+                return Ok(None);
+            }
+        };
         if self.signalled.load(Ordering::SeqCst) || forwarder.signalled().load(Ordering::SeqCst) {
             return Err("stopped before opening the session".to_owned());
         }
         self.child.terminate();
         link.end_input();
+        replies.extend(
+            link.take_cancelled(self.switching)
+                .into_iter()
+                .map(|lost| lost.answer),
+        );
         self.setup = setup;
         self.account = picked.account.id.clone();
         link.start = Some(picked.start);
@@ -1187,11 +1205,18 @@ impl<'a> Supervisor<'a> {
                 reader = back;
                 line
             } else if before_open {
-                let (back, line) = match self.read_before_open(reader) {
+                let (back, line) = match self.read_before_open(reader, &mut out) {
                     Ok(read) => read,
                     Err(error) => {
                         eprintln!("harness-switch: {error}");
+                        let replies: Vec<_> = {
+                            let link = lock(&self.shared.link);
+                            link.unsent()
+                                .map(|id| link.lose(self.switching, id).answer)
+                                .collect()
+                        };
                         self.child.terminate();
+                        let _ = self.emit(&mut out, &replies);
                         return 1;
                     }
                 };
