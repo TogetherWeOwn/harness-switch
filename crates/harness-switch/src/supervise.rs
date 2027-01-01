@@ -43,7 +43,7 @@ const UNCERTAIN: &str =
 const NONE_RAN: &str = "No open request ran.";
 const ALL_ANSWERED: &str = "Every request has its answer.";
 
-/// How many bytes the wrapper reads ahead while a new CLI takes its setup, to find the host's lines it waits for.
+/// How many bytes the wrapper reads ahead while it waits for replayed setup or for the answers before a bound open.
 const READ_AHEAD: usize = 32 << 20;
 
 #[derive(Default)]
@@ -256,12 +256,11 @@ struct Link {
     next: Option<HostLine>,
     /// How much of `next` the current CLI has.
     sent: usize,
-    /// The host's further lines: one at most, unless the current CLI has yet to answer its setup.
+    /// The host's further lines, including any buffered by read-ahead.
     waiting: VecDeque<HostLine>,
-    /// The host's answers to the current CLI, and its cancellations of requests in the setup. They do not wait for the
-    /// setup, because the setup may wait for them.
+    /// The host's answers and cancellations that the current CLI may need before it can finish an outstanding request.
     at_once: VecDeque<HostLine>,
-    /// How many bytes came from the host since the current CLI got its setup.
+    /// How many bytes came from the host during the current read-ahead.
     ahead: usize,
     host_closed: bool,
     /// The wrapper stopped a CLI. What that left unanswered is the wrapper's to answer, and what it asked needs none.
@@ -429,9 +428,20 @@ impl Link {
             })
     }
 
+    fn waiting_for_first_open(&self) -> bool {
+        matches!(self.first_open, FirstOpen::Waiting(_))
+    }
+
+    fn finish_first_open(&mut self) {
+        self.first_open = FirstOpen::Off;
+        if self.after_setup.is_none() {
+            self.ahead = 0;
+        }
+    }
+
     fn idle(&self) -> bool {
-        if matches!(self.first_open, FirstOpen::Waiting(_)) {
-            return true;
+        if self.waiting_for_first_open() {
+            return self.next.is_none() && self.at_once.is_empty();
         }
         let setting_up = self.after_setup.is_some();
         (self.replaying.is_empty() || self.opening())
@@ -442,9 +452,10 @@ impl Link {
 
     /// Whether the wrapper reads no further, which makes the host wait as a CLI that does not read would.
     fn full(&self) -> bool {
-        match self.after_setup {
-            Some(_) => self.ahead >= READ_AHEAD,
-            None => self.next.is_some() || !self.waiting.is_empty(),
+        if self.after_setup.is_some() || self.waiting_for_first_open() {
+            self.ahead >= READ_AHEAD
+        } else {
+            self.next.is_some() || !self.waiting.is_empty()
         }
     }
 
@@ -509,10 +520,12 @@ impl Link {
     }
 
     fn take(&mut self, line: HostLine) {
-        if self.after_setup.is_some() {
+        let first_open = self.waiting_for_first_open();
+        if self.after_setup.is_some() || first_open {
             self.ahead += line.bytes.len();
             let at_once = match &line.replay {
-                Replay::Answer { .. } => true,
+                Replay::Answer { .. } => self.after_setup.is_some(),
+                Replay::Cancel(Cancels::Request(id)) if first_open => self.replay.owed.contains(id),
                 Replay::Cancel(Cancels::Request(id)) => self.replay.entries.open(id).is_some(),
                 _ => false,
             };
@@ -526,6 +539,9 @@ impl Link {
 
     /// The next line the current CLI may have.
     fn pop(&mut self) -> Option<HostLine> {
+        if self.waiting_for_first_open() {
+            return self.at_once.pop_front();
+        }
         let setup = match self.opening() {
             true => None,
             false => self.replaying.pop_front(),
@@ -598,7 +614,7 @@ impl Link {
             },
             _ => FirstOpen::Off,
         };
-        matches!(self.first_open, FirstOpen::Waiting(_))
+        self.waiting_for_first_open()
     }
 
     /// The prompts without an answer, each with its session, that came from the host so far.
@@ -1018,7 +1034,7 @@ impl<'a> Supervisor<'a> {
             {
                 let session = session.clone();
                 let next = self.go_home(&session, &mut link)?;
-                link.first_open = FirstOpen::Off;
+                link.finish_first_open();
                 shared.changed.notify_all();
                 if let Some(reader) = next {
                     return Ok((reader, None));
@@ -1174,7 +1190,7 @@ impl<'a> Supervisor<'a> {
             let link = &mut *guard;
             if before_open && matches!(signal, Signal::Asks { .. }) {
                 // An outstanding question may need the host's next line before it answers its setup.
-                link.first_open = FirstOpen::Off;
+                link.finish_first_open();
                 self.shared.changed.notify_all();
             }
             // The current CLI answered this one before or never got it, so the line is no answer.
