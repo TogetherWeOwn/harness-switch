@@ -322,4 +322,13 @@ fn refresh_ignores_disabled_settings_even_under_a_symlinked_home() {
         .unwrap();
     assert!(output.status.success());
     assert!(!String::from_utf8_lossy(&output.stderr).contains(KEY));
+    let explicit = wrapper(&sandbox)
+        .env("HOME", &alias)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .current_dir(home.join("project"))
+        .args(["claude", "auth", "status"])
+        .output()
+        .unwrap();
+    assert!(!explicit.status.success());
+    assert!(String::from_utf8_lossy(&explicit.stderr).contains(KEY));
 }

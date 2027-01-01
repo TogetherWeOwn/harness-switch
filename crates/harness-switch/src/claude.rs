@@ -119,7 +119,7 @@ pub(crate) const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const SIGN_IN_SINCE: (u32, u32, u32) = (2, 1, 144);
 const VERSION_WAIT: Duration = Duration::from_secs(10);
 
-fn is_default_home(home: &Path) -> bool {
+pub(crate) fn is_default_home(home: &Path) -> bool {
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     ADAPTER
@@ -217,11 +217,7 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
     }
     sign_in_env_works(command.get_program())?;
     let has_token = use_setup_token(command, home)?;
-    if has_token && args == ["auth", "status"] {
-        // Refresh checks the account itself before the caller's launch flags
-        // are available. Keep user and project settings out of this check.
-        command.arg("--setting-sources").arg("");
-    } else if has_token {
+    if has_token {
         let mut sources = None;
         // Claude consumes a required option value even when it looks like a
         // flag. A literal prompt must not disable validation of user settings.
