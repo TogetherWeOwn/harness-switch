@@ -258,6 +258,7 @@ fn shared_settings_cannot_replace_the_selected_key() {
         no_key(&output.stdout);
         assert!(launch(&["--setting-sources", ""]).status.success());
         assert!(launch(&[other]).status.success());
+        assert!(!launch(&["--append-system-prompt", other]).status.success());
         assert!(!launch(&["--", "--setting-sources", ""]).status.success());
         fs::write(&path, r#"{"env":{"UNRELATED":"ok"}}"#).unwrap();
         assert!(launch(&[]).status.success());
@@ -290,4 +291,6 @@ fn a_project_below_home_does_not_reenable_user_settings() {
     };
     assert!(launch("project,local").status.success());
     assert!(!launch("user").status.success());
+    fs::create_dir(home.join(".git")).unwrap();
+    assert!(launch("project,local").status.success());
 }

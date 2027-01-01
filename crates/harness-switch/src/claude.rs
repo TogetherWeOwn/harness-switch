@@ -219,9 +219,53 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
     let has_token = use_setup_token(command, home)?;
     if has_token {
         let mut sources = None;
-        let mut flags = args.iter().take_while(|arg| *arg != "--");
+        // Claude consumes a required option value even when it looks like a
+        // flag. A literal prompt must not disable validation of user settings.
+        const TAKES_VALUE: &[&str] = &[
+            "--add-dir",
+            "--agent",
+            "--agents",
+            "--allowedTools",
+            "--allowed-tools",
+            "--append-system-prompt",
+            "--append-system-prompt-file",
+            "--autocompact",
+            "--betas",
+            "--debug-file",
+            "--disallowedTools",
+            "--disallowed-tools",
+            "--effort",
+            "--environment",
+            "--fallback-model",
+            "--file",
+            "--input-format",
+            "--json-schema",
+            "--max-budget-usd",
+            "--mcp-config",
+            "--model",
+            "-n",
+            "--name",
+            "--output-format",
+            "--permission-mode",
+            "--permission-prompts",
+            "--plugin-dir",
+            "--plugin-url",
+            "--remote-control-session-name-prefix",
+            "--session-id",
+            "--settings",
+            "--system-prompt",
+            "--system-prompt-file",
+            "--system-prompt-snapshot",
+            "--tools",
+        ];
+        let mut flags = args.iter();
         while let Some(arg) = flags.next() {
-            if arg == "--setting-sources" {
+            if arg == "--" {
+                break;
+            }
+            if arg.to_str().is_some_and(|s| TAKES_VALUE.contains(&s)) {
+                flags.next();
+            } else if arg == "--setting-sources" {
                 sources = flags.next().and_then(|value| value.to_str());
             } else if let Some(value) = arg
                 .to_str()
@@ -232,8 +276,9 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
         }
         let enabled =
             |name: &str| sources.is_none_or(|list| list.split(',').any(|s| s.trim() == name));
+        let user_config = ADAPTER.default_home();
         if enabled("user")
-            && let Some(config) = ADAPTER.default_home()
+            && let Some(config) = &user_config
         {
             check_token_settings(&config.join("settings.json"))?;
         }
@@ -246,6 +291,9 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
                 ("project", "settings.json"),
                 ("local", "settings.local.json"),
             ] {
+                if source == "project" && user_config.as_ref() == Some(&dir.join(".claude")) {
+                    continue;
+                }
                 if enabled(source) {
                     check_token_settings(&dir.join(".claude").join(name))?;
                 }
