@@ -8,6 +8,7 @@ const usage = readme.split('**A usage reading shows the pool.**')[1].split('\n\n
 
 test('pooled usage explains free Codex windows and blocked accounts', () => {
   assert.match(usage, /30-day window does not count in the weekly average/);
-  assert.match(usage, /account with a weekly window counts in the 30-day average/);
-  assert.match(usage, /blocked account keeps its own window readings in the average/);
+  assert.match(usage, /account with a weekly window and no 30-day reading counts in the 30-day average/);
+  assert.match(usage, /Blocking removes an account's remaining capacity in its shortest reported window/);
+  assert.match(usage, /Whole percentages shown in `status` can round a small non-zero fraction down to `0%`/);
 });
