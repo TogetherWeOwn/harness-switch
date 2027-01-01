@@ -215,3 +215,41 @@ fn the_weekly_check_uses_the_same_key() {
     assert!(run(&sandbox, &["check-week", "claude"]).status.success());
     assert_eq!(sandbox.fake_note("acctA.token"), "matched\n");
 }
+
+#[test]
+fn shared_settings_cannot_replace_the_selected_key() {
+    let sandbox = Sandbox::new("token-shared");
+    sandbox.write_config(&["acctA"]);
+    plant(&sandbox, "acctA");
+    let config = sandbox.root.join("config-dir");
+    let project = sandbox.root.join("project");
+    let local = project.join(".claude");
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    for path in [
+        config.join("settings.json"),
+        local.join("settings.local.json"),
+        local.join("settings.json"),
+    ] {
+        fs::write(
+            &path,
+            r#"{"env":{"claude_code_oauth_token":"planted-key-other"}}"#,
+        )
+        .unwrap();
+        let launch = || {
+            wrapper(&sandbox)
+                .env("CLAUDE_CONFIG_DIR", &config)
+                .current_dir(&project)
+                .args(START)
+                .output()
+                .unwrap()
+        };
+        let output = launch();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(KEY));
+        no_key(&output.stderr);
+        no_key(&output.stdout);
+        fs::write(&path, r#"{"env":{"UNRELATED":"ok"}}"#).unwrap();
+        assert!(launch().status.success());
+    }
+}

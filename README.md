@@ -92,6 +92,8 @@ The account must be in the pool and able to take the session. A full window that
 
 On a machine with a browser, run [`claude setup-token`](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token). On the machine that runs harness-switch, put just the one-year key on one line in `setup-token` in the added account's home. For example, create `<data>/accounts/claude/work/` and put the file there, or use a home listed in `[claude].homes`. You can skip `account add`. Run `harness-switch account list claude` to see the homes.
 
+Remove `CLAUDE_CODE_OAUTH_TOKEN` from your user and project settings before using a setup token. harness-switch refuses to launch that account if it finds a conflicting setting or cannot verify those settings.
+
 On Linux and macOS use a regular file only you can read (`chmod 600 setup-token`). harness-switch refuses to start that account if the file is a link, gives anyone else access, is empty or has more than one line. On Windows it cannot check who can read the file and refuses it.
 
 The file takes precedence over a saved sign-in. On each start, harness-switch drops the caller's `CLAUDE_CODE_OAUTH_TOKEN`. If the picked account has the file, harness-switch sets that variable from the file for that process alone. When a session moves, the next account supplies its own key or saved sign-in. The default account ignores the file. If Claude Code refuses the key, replace it or remove the file to use the saved sign-in again.

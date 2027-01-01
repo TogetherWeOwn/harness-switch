@@ -180,6 +180,36 @@ fn use_setup_token(command: &mut Command, home: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+// Shared settings override the process environment. Putting the key in
+// --settings would expose it in the command line or a merged settings file.
+fn check_token_settings(path: &Path) -> Result<(), String> {
+    let unreadable = || format!("cannot verify Claude settings in {}", path.display());
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    }
+    let file = match options.open(path) {
+        Ok(file) if file.metadata().is_ok_and(|meta| meta.is_file()) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        _ => return Err(unreadable()),
+    };
+    let settings: serde_json::Value =
+        serde_json::from_reader(io::BufReader::new(file)).map_err(|_| unreadable())?;
+    if settings["env"]
+        .as_object()
+        .is_some_and(|env| env.keys().any(|key| key.eq_ignore_ascii_case(TOKEN_ENV)))
+    {
+        return Err(format!(
+            "remove {TOKEN_ENV} from {} to use setup-token",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Result<(), String> {
     if is_default_home(home) {
         command.args(args);
@@ -187,6 +217,17 @@ fn point_at_home(command: &mut Command, home: &Path, args: &[OsString]) -> Resul
     }
     sign_in_env_works(command.get_program())?;
     let has_token = use_setup_token(command, home)?;
+    if has_token {
+        if let Some(config) = ADAPTER.default_home() {
+            check_token_settings(&config.join("settings.json"))?;
+        }
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        for dir in cwd.ancestors() {
+            for name in ["settings.json", "settings.local.json"] {
+                check_token_settings(&dir.join(".claude").join(name))?;
+            }
+        }
+    }
     command
         .env(SIGN_IN_ENV, home)
         .args(without_routes(args, has_token)?);
